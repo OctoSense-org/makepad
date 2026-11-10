@@ -238,8 +238,15 @@ fn widget_node_impl(
                 // A field's own widget (a `WidgetRef`) is a child, unnamed (a path skips it): it
                 // draws as a widget of its own, so it is a node of the semantic tree, and the widget
                 // graph has to hold every drawn widget for that node's path to be named. A widget
-                // struct drawn as part of this one gives its children.
+                // struct drawn as part of this one gives its children. When a widget also has a
+                // `#[deref]` field alongside `#[find]` fields, include the deref field's children too
+                // so lookups from the widget itself do not drop the view's subtree.
                 tb.add("    fn children(&self, visit:&mut dyn FnMut(LiveId, WidgetRef)){");
+                if let Some(deref_field) = &deref_field {
+                    tb.add("    self.")
+                        .ident(deref_field)
+                        .add(".children(visit);");
+                }
                 for find_field in &find_fields {
                     if find_refs.contains(find_field) {
                         tb.add("    visit(LiveId(0), self.")
@@ -254,6 +261,11 @@ fn widget_node_impl(
                 tb.add("    }");
                 tb.add("    fn cancel_children_impl(&self, visit:&mut dyn FnMut(LiveId, WidgetRef))->bool{");
                 tb.add("    if !self.visible() { return false; }");
+                if let Some(deref_field) = &deref_field {
+                    tb.add("    self.")
+                        .ident(deref_field)
+                        .add(".visit_cancel(visit);");
+                }
                 for find_field in &find_fields {
                     tb.add("    self.")
                         .ident(find_field)
@@ -261,6 +273,11 @@ fn widget_node_impl(
                 }
                 tb.add("    true }");
                 tb.add("    fn find_widgets_from_point(&self, cx:&Cx, point:DVec2, found:&mut dyn FnMut(&WidgetRef)){");
+                if let Some(deref_field) = &deref_field {
+                    tb.add("    self.")
+                        .ident(deref_field)
+                        .add(".find_widgets_from_point(cx, point, found);");
+                }
                 for find_field in &find_fields {
                     tb.add("    self.")
                         .ident(find_field)
