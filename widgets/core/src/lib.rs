@@ -283,9 +283,10 @@ pub use crate::{
         WidgetSet, WidgetSetIterator, WidgetUid,
     },
     widget_async::{
-        enter_isolate, leave_isolate, set_splash_theme, set_splash_theme_script,
-        set_widget_async_trace, with_splash_resources, HostGrants, CxSplashVmExt, CxWidgetToScriptCallExt, IsolateEntry,
-        ScriptAsyncCalls, ScriptAsyncId, ScriptAsyncResult, SplashTheme, SplashThemeScript, SplashVmConfig,
+        enter_isolate, leave_isolate, set_splash_bail_on_uncaught_error, set_splash_theme,
+        set_splash_theme_script, set_widget_async_trace, with_splash_resources, HostGrants,
+        CxSplashVmExt, CxWidgetToScriptCallExt, IsolateEntry, ScriptAsyncCalls, ScriptAsyncId,
+        ScriptAsyncResult, SplashTheme, SplashThemeScript, SplashVmConfig,
         SplashVmId, MAIN_SPLASH_VM_ID,
     },
     widget_match_event::WidgetMatchEvent,
