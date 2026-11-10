@@ -139,6 +139,7 @@ fn the_module_evaluates_light_and_dark_without_errors() {
             storage,
             viewport: Viewport { size: dvec2(920.0, 640.0) },
             replies,
+            windows: Default::default(),
         };
         let open = SETTINGS_MODULE.open_schema().empty_open().unwrap();
         let parts = cx.with_script_vm_id(vm_id, |vm| {
