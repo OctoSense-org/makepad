@@ -218,8 +218,10 @@ pub fn host_dark() -> Option<bool> {
         None
     }
 }
-#[cfg(all(any(target_os = "android", target_env = "ohos"), not(relax)))]
+#[cfg(all(target_os = "android", not(relax)))]
 pub use crate::app_main::android_on_load;
+#[cfg(all(target_env = "ohos", not(relax)))]
+pub use crate::app_main::ohos_on_load;
 pub use crate::background_launch::set_background_launch;
 pub use crate::app_main::{
     attach_parent_console, hosted_by_window_manager, is_window_manager, launched_by_host, launched_by_window_manager, set_menu_bar_app, set_outlives_window_manager,

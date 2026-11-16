@@ -594,11 +594,11 @@ fn audio_entry_buffer() -> AudioBuffer {
     // before registering the entry so resize in a realtime callback only changes the length.
     #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     { AudioBuffer::new_with_size(makepad_hal::linux::AUDIO_BLOCK_FRAMES, 2) }
-    #[cfg(any(target_os = "android", target_env = "ohos"))]
+    #[cfg(target_os = "android")]
     { AudioBuffer::new_with_size(makepad_hal::android::AUDIO_BLOCK_FRAMES, 2) }
     // Elsewhere the device picks the period: room for 8192 frames of 8 channels up front, so
     // the callback's resize only changes the length (a larger period grows it once).
-    #[cfg(not(any(all(target_os = "linux", not(makepad_os)), target_os = "android", target_env = "ohos")))]
+    #[cfg(not(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android")))]
     { AudioBuffer::new_with_size(8192, 8) }
 }
 
