@@ -202,6 +202,7 @@ pub const kCGMouseEventClickState: u32 = 1;
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     pub fn CGEventSourceCreate(state_id: u32) -> ObjcId;
+    pub fn CGEventGetIntegerValueField(event: ObjcId, field: u32) -> i64;
     pub fn CGEventSetIntegerValueField(event: ObjcId, field: u32, value: u64);
     pub fn CGEventCreateMouseEvent(
         source: ObjcId,

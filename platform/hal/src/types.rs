@@ -650,6 +650,12 @@ pub mod input {
     pub const MOD_LOGO: u32 = 8;
     /// On a pointer event: the remote endpoint fed it, no person did.
     pub const MOD_INJECTED: u32 = 1 << 31;
+    /// On a `MouseDown` / `MouseUp`: the platform's own input callback took it from the OS's
+    /// hardware event source (macOS: an NSEvent whose CGEvent is from the HID system state, posted
+    /// by no process). Only a native backend sets it; every path that queues an event it did not
+    /// read from the OS clears it ([`crate::RawEvent::untrusted`]). Source metadata, not
+    /// attestation against a compromised OS forging hardware input.
+    pub const MOD_TRUSTED: u32 = 1 << 30;
 
     // `MouseDown` / `MouseUp` `button` is the bit mask Cx's `MouseButton` uses (primary 1,
     // secondary 2, middle 4, back 8, forward 16). A key event's `key` is the index of the key in

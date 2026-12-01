@@ -66,6 +66,8 @@ pub enum Pointer {
 
 /// Posts `event` at (`x`, `y`) points of `window`, with modifiers `mods` (`input::MOD_*`).
 pub fn pointer(window: &AppWindow, x: f64, y: f64, event: Pointer, mods: u32) {
+    // injected: never a person's press (`input::MOD_TRUSTED`)
+    let mods = mods & !crate::input::MOD_TRUSTED;
     let post = |q: &mut crate::buffers::EventQueue, id: Id| match event {
         Pointer::Move => q.mouse_move(id, x, y, 0., 0., mods),
         Pointer::Down(button) => q.mouse_down(id, x, y, button, mods),

@@ -414,6 +414,9 @@ pub mod location_op {
     /// start the location service (prompts for permission when not determined yet)
     pub const START: u32 = 0;
     pub const STOP: u32 = 1;
+    /// start only when the OS already authorized location: never shows a dialog, and
+    /// reports denial (`location_kind::DENIED`) instead. STOP ends it.
+    pub const START_NO_PROMPT: u32 = 2;
 }
 
 /// `Location` event kinds.

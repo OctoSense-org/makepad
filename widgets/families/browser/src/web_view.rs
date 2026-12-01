@@ -270,6 +270,8 @@ impl WebView {
             NativeLayerEventKind::Cursor(cursor) => WebViewAction::Cursor(cursor),
             NativeLayerEventKind::Crashed(error) => WebViewAction::Crashed(error),
             NativeLayerEventKind::Closed => WebViewAction::Closed,
+            // Only a sign-in layer (`NativeContent::WebAuth`) reports these; a WebView opens none.
+            NativeLayerEventKind::Auth(_) => return,
         };
         cx.widget_action(self.uid, action);
     }

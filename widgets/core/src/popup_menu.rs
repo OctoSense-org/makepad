@@ -1,17 +1,94 @@
 use crate::{
-    animator::{Animator, AnimatorImpl},
+    animator::{Animator, AnimatorAction, AnimatorImpl, Play},
     makepad_derive_widget::*,
     makepad_draw::*,
-    overlay_place::span_inboard,
-    scroll_bars::ScrollBars,
+    modal::ModalBounds,
     widget::*,
     widget_async::CxSplashVmExt,
     widget_tree::CxWidgetExt,
 };
 
+/// A chevron at the end of a menu too tall for its window.
+/// The ring round the row or card a right click's menu is about, as a Mac draws one.
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawMenuRing {
+    #[deref]
+    draw_super: DrawQuad,
+    #[live]
+    color: Vec4f,
+}
+
+/// Finder's marks for what a right click's menu is about: a rounded backing
+/// behind a card's picture, a capsule behind its name.
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawMenuMark {
+    #[deref]
+    draw_super: DrawQuad,
+    #[live]
+    color: Vec4f,
+    #[live]
+    radius: f32,
+}
+
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawMenuArrow {
+    #[deref]
+    draw_super: DrawQuad,
+    #[live]
+    pub color: Vec4f,
+    #[live]
+    pub up: f32,
+}
+
+/// How close a menu comes to the edges of what bounds it.
+const MENU_MARGIN: f64 = 4.0;
+/// How far Finder's backing reaches past a card's picture.
+const MARK_OUTSET: f64 = 6.0;
+/// The band at a menu's end that says more rows lie past it, and scrolls to them.
+const ARROW_BAND: f64 = 18.0;
+/// How far the rows move each frame while the pointer rests on an arrow.
+const ARROW_STEP: f64 = 5.0;
+
 script_mod! {
     use mod.prelude.widgets_internal.*
     use mod.widgets.*
+
+    set_type_default() do #(DrawMenuRing::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        pixel: fn(){
+            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+            sdf.box(1.0, 1.0, self.rect_size.x - 2.0, self.rect_size.y - 2.0, 2.5)
+            sdf.stroke(self.color, 2.0)
+            return sdf.result
+        }
+    }
+
+    set_type_default() do #(DrawMenuMark::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        pixel: fn(){
+            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+            sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, min(self.radius, min(self.rect_size.x, self.rect_size.y) * 0.5))
+            sdf.fill(self.color)
+            return sdf.result
+        }
+    }
+
+    set_type_default() do #(DrawMenuArrow::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        pixel: fn(){
+            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+            let c = self.rect_size * 0.5
+            let tip = 2.5 - self.up * 5.0
+            sdf.move_to(c.x - 5.0, c.y - tip)
+            sdf.line_to(c.x, c.y + tip)
+            sdf.line_to(c.x + 5.0, c.y - tip)
+            sdf.stroke(self.color, 1.4)
+            return sdf.result
+        }
+    }
 
     mod.widgets.PopupMenuItemBase = #(PopupMenuItem::register_widget(vm))
     mod.widgets.PopupMenuBase = #(PopupMenu::script_component(vm))
@@ -46,26 +123,22 @@ script_mod! {
             }
         }
 
-        /** The per-item icon ink. Flat rather than state-mixed like `draw_text`,
-        because a chrome glyph has to stay readable against the row's active
-        fill; the row itself already carries the state. */
-        draw_icon +: {
-            color: theme.color_label_inner
-        }
-
-        /** The icon sits in front of the label with a small gap. This is only
-        walked when the dropdown handed this row an icon, so a menu without
-        icons keeps exactly its old metrics. */
-        icon_walk: Walk{
-            width: 10
-            height: Fit
-            margin: Inset{right: 5.0}
+        // A section's heading (`PopupMenu::draw_heading`), as a Mac's menus
+        // have them: smaller, bold and quiet words.
+        draw_heading +: {
+            ink_centered: true
+            color: theme.color_label_inner_disabled
+            text_style: theme.font_bold{
+                font_size: 8.25
+            }
         }
 
         draw_bg +: {
             active: instance(0.0)
             hover: instance(0.0)
             disabled: instance(0.0)
+            ticked: instance(0.0)
+            sub: instance(0.0)
 
             gradient_border_horizontal: uniform(0.0)
             gradient_fill_horizontal: uniform(0.0)
@@ -96,7 +169,14 @@ script_mod! {
 
             mark_color: uniform(theme.color_u_hidden)
             mark_color_active: uniform(theme.color_mark_active)
+            mark_color_highlight: uniform(theme.color_mark_active)
             mark_color_disabled: uniform(theme.color_mark_disabled)
+            // The tick's size and stroke; a style's sheet can make it a Mac's.
+            mark_size: uniform(3.0)
+            mark_stroke: uniform(1.0)
+            // 1.0 draws a Mac's ✓ in place of the V: a short stroke down, a long one up,
+            // about 2 * mark_size across.
+            mark_check: uniform(0.0)
 
             pixel: fn() {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
@@ -174,18 +254,44 @@ script_mod! {
                 sdf.stroke(stroke, self.border_size)
 
                 // Mark
-                let sz = 3.
-                let dx = 2.0
-                let c = vec2(8.0, 0.5 * self.rect_size.y)
-                sdf.move_to(c.x - sz + dx * 0.5, c.y - sz + dx)
-                sdf.line_to(c.x, c.y + sz)
-                sdf.line_to(c.x + sz, c.y - sz)
+                let sz = self.mark_size
+                if self.mark_check > 0.5 {
+                    // The system font's ✓, as a Mac's menus draw it: its ink starts 5
+                    // points into the row.
+                    let c = vec2(5.0 + 0.9 * sz + 0.5 * self.mark_stroke, 0.5 * self.rect_size.y)
+                    sdf.move_to(c.x - 0.9 * sz, c.y - 0.06 * sz)
+                    sdf.line_to(c.x - 0.3 * sz, c.y + 0.8 * sz)
+                    sdf.line_to(c.x + 0.86 * sz, c.y - 0.9 * sz)
+                } else {
+                    let dx = sz * 2.0 / 3.0
+                    // A larger tick grows to the left, clear of the row's text.
+                    let c = vec2(11.0 - sz, 0.5 * self.rect_size.y)
+                    sdf.move_to(c.x - sz + dx * 0.5, c.y - sz + dx)
+                    sdf.line_to(c.x, c.y + sz)
+                    sdf.line_to(c.x + sz, c.y - sz)
+                }
 
+                // The highlight's colour where the row is lit: under the pointer or by
+                // the keyboard, and when `active` paints a fill and isn't left clear.
+                let lit = max(self.hover, self.active * self.color_active.a)
                 sdf.stroke(
                     self.mark_color
-                        .mix(self.mark_color_active, self.active)
+                        .mix(self.mark_color_active.mix(self.mark_color_highlight, lit), self.ticked)
                         .mix(self.mark_color_disabled, self.disabled)
-                    1.)
+                    self.mark_stroke)
+
+                // A row with a submenu ends in a chevron, as a Mac's does.
+                if self.sub > 0.5 {
+                    let h = 0.9 * sz
+                    let c = vec2(self.rect_size.x - 11.0, 0.5 * self.rect_size.y)
+                    sdf.move_to(c.x - 0.5 * h, c.y - h)
+                    sdf.line_to(c.x + 0.5 * h, c.y)
+                    sdf.line_to(c.x - 0.5 * h, c.y + h)
+                    sdf.stroke(
+                        self.mark_color_active.mix(self.mark_color_highlight, lit)
+                            .mix(self.mark_color_disabled, self.disabled)
+                        self.mark_stroke)
+                }
 
                 return sdf.result
             }
@@ -207,6 +313,28 @@ script_mod! {
                         draw_bg: {disabled: 1.0}
                         draw_text: {disabled: 1.0}
                     }
+                }
+            }
+            sub: {
+                default: @off
+                off: AnimatorState{
+                    from: {all: Snap}
+                    apply: {draw_bg: {sub: 0.0}}
+                }
+                on: AnimatorState{
+                    from: {all: Snap}
+                    apply: {draw_bg: {sub: 1.0}}
+                }
+            }
+            ticked: {
+                default: @off
+                off: AnimatorState{
+                    from: {all: Snap}
+                    apply: {draw_bg: {ticked: 0.0}}
+                }
+                on: AnimatorState{
+                    from: {all: Snap}
+                    apply: {draw_bg: {ticked: 1.0}}
                 }
             }
             hover: {
@@ -281,9 +409,13 @@ script_mod! {
 
         menu_item: mod.widgets.PopupMenuItem{}
 
-        /** The scroll area of a menu whose owner caps its height (the
-        dropdown's `popup_max_height`). A menu without a cap never draws it. */
-        scroll_bars: mod.widgets.ScrollBars{show_scroll_x: false show_scroll_y: true}
+        draw_separator +: {color: theme.color_bevel}
+
+        draw_arrow +: {color: theme.color_label_inner}
+        draw_ring +: {color: theme.color_focus}
+        draw_backing +: {color: #x0000001a radius: 8.0}
+        draw_capsule +: {color: theme.color_focus radius: 8.0}
+        capsule_ink: #xffffff
 
         draw_bg +: {
             border_size: uniform(theme.beveling)
@@ -297,8 +429,32 @@ script_mod! {
             border_color_2: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
             color_dither: uniform(1.0)
 
+            // A menu floats on a Mac: a sheet that sets `shadow_radius` spreads
+            // the quad by it for the shadow (as RoundedShadowView). At 0 this
+            // draws exactly the menu's rect, as every other style does.
+            shadow_color: uniform(#0000)
+            shadow_radius: uniform(0.0)
+            shadow_offset: uniform(vec2(0))
+            rect_size2: varying(vec2(0))
+            rect_size3: varying(vec2(0))
+            rect_pos2: varying(vec2(0))
+            rect_shift: varying(vec2(0))
+            sdf_rect_pos: varying(vec2(0))
+            sdf_rect_size: varying(vec2(0))
+
+            vertex: fn() {
+                let min_offset = min(self.shadow_offset vec2(0))
+                self.rect_size2 = self.rect_size + 2.0*vec2(self.shadow_radius)
+                self.rect_size3 = self.rect_size2 + abs(self.shadow_offset)
+                self.rect_pos2 = self.rect_pos - vec2(self.shadow_radius) + min_offset
+                self.sdf_rect_size = self.rect_size2 - vec2(self.shadow_radius * 2.0 + self.border_size * 2.0)
+                self.sdf_rect_pos = -min_offset + vec2(self.border_size + self.shadow_radius)
+                self.rect_shift = -min_offset
+                return self.clip_and_transform_vertex(self.rect_pos2 self.rect_size3)
+            }
+
             pixel: fn() {
-                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size3)
                 let dither = Math.random_2d(self.pos.xy) * 0.04 * self.color_dither
 
                 let color_2 = if self.color_2.x > -0.5 self.color_2 else self.color
@@ -334,12 +490,22 @@ script_mod! {
                 let gradient_fill_dir = if self.gradient_fill_horizontal > 0.5 gradient_fill.x else gradient_fill.y
 
                 sdf.box(
-                    self.border_size
-                    self.border_size
-                    self.rect_size.x - self.border_size * 2.
-                    self.rect_size.y - self.border_size * 2.
-                    self.border_radius
+                    self.sdf_rect_pos.x
+                    self.sdf_rect_pos.y
+                    self.sdf_rect_size.x
+                    self.sdf_rect_size.y
+                    // A menu of one or two rows is never a capsule.
+                    min(self.border_radius, self.sdf_rect_size.y * 0.125)
                 )
+
+                if self.shadow_radius > 0.0 {
+                    if sdf.shape > -1.0 {
+                        let m = self.shadow_radius
+                        let o = self.shadow_offset + self.rect_shift
+                        let v = GaussShadow.rounded_box_shadow(vec2(m) + o self.rect_size2+o self.pos * (self.rect_size3+vec2(m)) self.shadow_radius*0.5 self.border_radius*2.0)
+                        sdf.clear(self.shadow_color*v)
+                    }
+                }
 
                 sdf.fill_keep(mix(self.color, color_2, gradient_fill_dir))
 
@@ -396,25 +562,20 @@ pub struct PopupMenuItem {
     /// The label the menu hands in before each draw.
     #[rust]
     pub label: String,
+    /// Can't be chosen now: greyed, and deaf to the pointer.
     #[rust]
-    disabled: bool,
+    off: bool,
+    /// A section's heading: its words in `draw_heading`.
+    #[rust]
+    heading: bool,
 
     #[redraw]
     #[live]
     draw_bg: DrawQuad,
     #[live]
     draw_text: DrawText,
-    /// The row's icon, seated by the menu before each draw the same way `label`
-    /// is. Left empty by every caller that does not pass one, and an empty
-    /// `DrawSvg` is never walked, so an icon-less menu keeps its old metrics.
     #[live]
-    draw_icon: DrawSvg,
-    /// Hold the icon slot open on a row that has no icon of its own, so a list
-    /// where only some items carry one still reads as a column of labels. Off
-    /// unless the menu says otherwise, which is what keeps an icon-less menu on
-    /// its old metrics.
-    #[rust]
-    reserve_icon: bool,
+    draw_heading: DrawText,
 
     #[layout]
     layout: Layout,
@@ -436,12 +597,8 @@ pub struct PopupMenuItem {
     active: f32,
 }
 
-#[derive(Script, Widget)]
+#[derive(Script)]
 pub struct PopupMenu {
-    #[uid]
-    uid: WidgetUid,
-    #[rust]
-    semantic_token: Option<u32>,
     #[source]
     source: ScriptObjectRef,
 
@@ -451,8 +608,31 @@ pub struct PopupMenu {
     menu_item: ScriptValue,
 
     #[live]
-    #[redraw]
     draw_bg: DrawQuad,
+    /// The rule between a context menu's groups.
+    #[live]
+    draw_separator: DrawColor,
+    /// A tall menu's arrows.
+    #[live]
+    draw_arrow: DrawMenuArrow,
+    /// A theme whose right click rings what it is about, and the ring.
+    #[live]
+    context_ring: bool,
+    #[live]
+    draw_ring: DrawMenuRing,
+    /// Finder's look for what the menu is about, where a card names its name
+    /// (`GestureView::menu_ring_name`): the backing behind its picture, the
+    /// capsule behind its name, and the name's ink over the capsule.
+    #[live]
+    draw_backing: DrawMenuMark,
+    #[live]
+    draw_capsule: DrawMenuMark,
+    #[live]
+    capsule_ink: Vec4f,
+    /// How far past the menu's top left its shadow reaches: a style with a
+    /// shadow says, or the menu's root clip cuts it off on those two sides.
+    #[live]
+    shadow_outset: f64,
     #[layout]
     layout: Layout,
     #[walk]
@@ -472,48 +652,57 @@ pub struct PopupMenu {
     pub tree_parent: WidgetUid,
     #[rust]
     init_select_item: Option<PopupMenuItemId>,
-    /// Whether this pass draws an icon column. Set per open by whoever fills
-    /// the menu, alongside `tree_parent`, since one menu instance is shared by
-    /// every dropdown on the same template and only some of them have icons.
+    /// The current choice, ticked wherever the highlight goes. A menu of
+    /// actions has none.
     #[rust]
-    pub icon_column: bool,
-    /// The tallest the menu may be, in points; 0 is no cap, and a menu
-    /// without one draws every item exactly as it always did. Past the cap
-    /// the items scroll inside the menu. Set per open by whoever fills the
-    /// menu, alongside `icon_column`, for the same reason: one menu instance
-    /// serves every dropdown on the same template.
+    pub ticked_item: Option<PopupMenuItemId>,
+    /// More ticked rows, for a menu of choices that are each on or off (a
+    /// Mac's Repeat days). Whoever draws the menu sets it: one instance is shared.
     #[rust]
-    pub max_height: f64,
-    /// The scroll area a capped menu holds its items in.
-    #[live]
-    scroll_bars: ScrollBars,
-    /// Whether the last draw put the items in the scroll area, for the
-    /// event side.
+    pub ticked_also: Vec<PopupMenuItemId>,
+    /// The rows that open a submenu, each drawn with a chevron at its end.
+    /// Whoever draws the menu sets it, as `ticked_also`.
     #[rust]
-    scrolling: bool,
-    /// While a capped menu draws: where its items begin in the align list,
-    /// so the end of the draw can move them as one.
+    pub subs: Vec<PopupMenuItemId>,
+    /// A submenu's other place, for this draw: its right edge here when its
+    /// menu's right has no room (`end_beside`).
     #[rust]
-    scroll_content_start: Option<usize>,
-    /// The item to bring into view on the next draw: the chosen one, as the
-    /// menu opens.
+    beside: Option<f64>,
+    /// Where the last `end_inside_window` put the menu's top left, from its
+    /// `shift_area`'s (`placed_at`).
     #[rust]
-    reveal: Option<PopupMenuItemId>,
-    /// That item's rect this draw, from the top of the scrolled content.
-    #[rust]
-    reveal_rect: Option<Rect>,
-    /// The offset the menu opened at. A menu placed by one of its items
-    /// (`end_at_item`) is placed as if still at this offset, so it stays
-    /// where it opened while its items scroll.
-    #[rust]
-    opened_scroll: f64,
+    placed_at: Vec2d,
 
     #[rust]
     count: usize,
+    /// The owner's own width, set while it draws: a fixed-width menu grows to it.
+    #[rust]
+    pub min_width: f64,
+    /// How far a menu too tall for its window is scrolled; `None` until its
+    /// first draw has placed it.
+    #[rust]
+    scrolled: Option<f64>,
+    /// How much of a menu too tall for its window doesn't fit.
+    #[rust]
+    overflow: f64,
+    /// A pop-up's height once its first draw found it would run past the
+    /// window's top with its current row over the button: what would run past
+    /// is cut off, behind the menu's arrow, as a Mac's is at the screen's edge.
+    #[rust]
+    cap: Option<f64>,
+    /// Where the rows' own clip stands in the align list, until the menu's
+    /// end knows the menu's rect.
+    #[rust]
+    rows_clip: usize,
+    /// Which ends show an arrow: rows lie past them.
+    #[rust]
+    arrows: (bool, bool),
+    /// The arrow the pointer rests on, and the frames that scroll for it.
+    #[rust]
+    arrow_held: f64,
+    #[rust]
+    arrow_frame: NextFrame,
 }
-
-/// The least a menu keeps clear of the pass's edges.
-const MENU_MARGIN: f64 = 4.0;
 
 impl ScriptHook for PopupMenu {
     fn on_after_apply(
@@ -555,28 +744,21 @@ pub enum PopupMenuAction {
 pub struct PopupMenuItemId(pub LiveId);
 
 impl PopupMenuItem {
-    /// Point the row's icon at `svg`, or clear it. Only writes on an actual
-    /// change: a `ScriptHandleRef` is a GC root, and re-seating one every frame
-    /// churns the root table and makes `DrawSvg` think the document moved.
-    pub fn set_icon(&mut self, svg: Option<&ScriptHandleRef>) {
-        let want = svg.map(|s| s.as_handle());
-        if self.draw_icon.svg.as_ref().map(|s| s.as_handle()) != want {
-            self.draw_icon.svg = svg.cloned();
-        }
+    /// How wide the item is with `label` whole: the text and the room its
+    /// layout and margin keep round it (the tick's, the ends').
+    pub fn width_for(&self, cx: &mut Cx, label: &str) -> f64 {
+        let laidout = self.draw_text.layout(cx, 0.0, 0.0, None, false, Align::default(), label);
+        laidout.size_in_lpxs.width as f64 * self.draw_text.font_scale as f64
+            + self.layout.padding.left
+            + self.layout.padding.right
+            + self.walk.margin.left
+            + self.walk.margin.right
     }
 
     pub fn draw_item(&mut self, cx: &mut Cx2d, label: &str) {
         self.draw_bg.begin(cx, self.walk, self.layout);
-        // Guarded rather than left to `DrawSvg`'s own empty-document bail, so
-        // the turtle provably never sees the icon walk when there is no icon
-        // and no column to hold open.
-        if self.draw_icon.svg.is_some() {
-            self.draw_icon.draw_walk(cx, self.icon_walk);
-        } else if self.reserve_icon {
-            cx.walk_turtle(self.icon_walk);
-        }
-        self.draw_text
-            .draw_walk(cx, Walk::fit(), Align::default(), label);
+        let words = if self.heading { &mut self.draw_heading } else { &mut self.draw_text };
+        words.draw_walk(cx, Walk::fit(), Align::default(), label);
         self.draw_bg.end(cx);
     }
 
@@ -590,17 +772,15 @@ impl PopupMenuItem {
         if self.animator_handle_event(cx, event).must_redraw() {
             self.draw_bg.area().redraw(cx);
         }
+        if self.off {
+            return;
+        }
 
-        let hit = event.hits_with_options(
+        match event.hits_with_options(
             cx,
             self.draw_bg.area(),
             HitOptions::new().with_sweep_area(sweep_area),
-        );
-        // Consume hits on an unavailable row without selecting or hovering it.
-        if self.disabled {
-            return;
-        }
-        match hit {
+        ) {
             Hit::FingerHoverIn(_) => {
                 self.animator_play(cx, ids!(hover.on));
             }
@@ -613,7 +793,7 @@ impl PopupMenuItem {
                 self.animator_play(cx, ids!(active.on));
             }
             Hit::FingerUp(se) if se.is_primary_hit() => {
-                if !se.is_sweep && !se.cancelled {
+                if !se.is_sweep {
                     dispatch_action(cx, PopupMenuItemAction::WasSelected);
                 } else {
                     self.animator_play(cx, ids!(hover.off));
@@ -626,20 +806,6 @@ impl PopupMenuItem {
 }
 
 impl Widget for PopupMenuItem {
-    fn semantics(&self, cx: &Cx, node: &mut a11y_tree::Node) {
-        let _ = cx;
-        node.role = a11y_tree::Role::MenuItem;
-        makepad_platform::a11y::set_string(&mut node.name, &self.label);
-        node.states = a11y_tree::States::FOCUSABLE;
-        node.states
-            .set(a11y_tree::States::DISABLED, self.disabled(cx));
-        node.actions = a11y_tree::Actions::FOCUS | a11y_tree::Actions::PRESS;
-    }
-
-    fn disabled(&self, _cx: &Cx) -> bool {
-        self.disabled
-    }
-
     fn handle_event(&mut self, _cx: &mut Cx, _event: &Event, _scope: &mut Scope) {
         // Driven by `PopupMenu::handle_event_with`, which needs the menu's
         // sweep area and action sink; nothing to do on the plain seam.
@@ -651,13 +817,9 @@ impl Widget for PopupMenuItem {
         self.label = label;
         DrawStep::done()
     }
-}
 
-impl Widget for PopupMenu {
-    fn semantics(&self, _cx: &Cx, node: &mut a11y_tree::Node) {
-        node.role = a11y_tree::Role::Menu;
-        node.states.remove(a11y_tree::States::HIDDEN);
-        node.set_size = self.count as u32;
+    fn text(&self) -> String {
+        self.label.clone()
     }
 }
 
@@ -678,180 +840,255 @@ impl PopupMenu {
             .clone()
     }
 
+    /// How wide the menu is with every one of `labels` whole on its row.
+    pub fn width_for_rows<'a>(&mut self, cx: &mut Cx, labels: impl IntoIterator<Item = &'a str>) -> f64 {
+        let item = self.item(cx, LiveId(0).into());
+        let Some(item) = item.borrow::<PopupMenuItem>() else {
+            return 0.0;
+        };
+        let widest = labels.into_iter().map(|label| item.width_for(cx, label)).fold(0.0, f64::max);
+        widest + self.layout.padding.left + self.layout.padding.right
+    }
+
+    /// The ring round what a right click's menu is about, where the theme has one.
+    pub fn draw_context_ring(&mut self, cx: &mut Cx2d, rect: Rect) {
+        if self.context_ring {
+            self.draw_ring.draw_abs(cx, rect);
+        }
+    }
+
+    /// Finder's marks in place of the ring, where the theme has one: the backing
+    /// round `picture`, the capsule at `name`. Drawn before the card, so its
+    /// picture and words lie over them; the name's ink for over the capsule.
+    pub fn draw_context_marks(&mut self, cx: &mut Cx2d, picture: Rect, name: Rect) -> Option<Vec4f> {
+        if !self.context_ring {
+            return None;
+        }
+        let out = dvec2(MARK_OUTSET, MARK_OUTSET);
+        self.draw_backing.draw_abs(cx, Rect { pos: picture.pos - out, size: picture.size + out * 2.0 });
+        self.draw_capsule.draw_abs(cx, name);
+        Some(self.capsule_ink)
+    }
+
     pub fn menu_contains_pos(&self, cx: &mut Cx, pos: Vec2d) -> bool {
         self.draw_bg.area().clipped_rect(cx).contains(pos)
     }
 
-    #[cfg(test)]
-    pub(crate) fn area(&self) -> Area {
-        self.draw_bg.area()
+    /// What the menu's frame adds beside its rows, on both sides together.
+    pub fn side_padding(&self) -> f64 {
+        self.layout.padding.left + self.layout.padding.right
     }
 
-    #[cfg(test)]
-    pub(crate) fn scroll_bars(&self) -> &ScrollBars {
-        &self.scroll_bars
+    /// How far a row's words start in from the row's own edge: a Mac's rows keep a
+    /// column for the ✓ before them. Read from the first row (made now if the menu
+    /// hasn't drawn one yet), so a style's own padding counts.
+    pub fn row_words_inset(&mut self, cx: &mut Cx) -> f64 {
+        let row = self.item(cx, LiveId(0).into());
+        let inset = row.borrow::<PopupMenuItem>().map(|item| item.layout.padding.left).unwrap_or(0.0);
+        inset
+    }
+
+    /// How far a row's words start in from the menu's edge: its frame's padding and a
+    /// row's own. A pop-up hangs its menu by this, so that a row's words lie where the
+    /// pop-up asks.
+    pub fn words_inset(&mut self, cx: &mut Cx) -> f64 {
+        self.layout.padding.left + self.row_words_inset(cx)
+    }
+
+    /// The radius a person sees at the menu's corners: its shader's `box` takes half of it.
+    fn shown_radius(&self, cx: &mut Cx2d) -> f64 {
+        let mut radius = [0.0f32];
+        self.draw_bg.draw_vars.get_uniform(cx, live_id!(border_radius), &mut radius);
+        radius[0] as f64 * 2.0
     }
 
     pub fn begin(&mut self, cx: &mut Cx2d) {
-        let list = cx.draw_list_stack.last().copied();
-        self.semantic_token = cx.a11y.on.then(|| cx.a11y.begin_node(self.uid.0, list));
-        self.draw_list.begin_popup_overlay(cx);
+        self.draw_list.begin_overlay_reuse(cx);
+        cx.draw_lists[self.draw_list.id()].is_menu = true;
 
         let size = cx.current_pass_size();
-        cx.begin_root_turtle(size, Layout::flow_down());
+        cx.begin_root_turtle_outset(size, dvec2(self.shadow_outset, self.shadow_outset), Layout::flow_down());
 
-        self.draw_bg.begin(cx, self.walk, self.layout);
+        let mut walk = self.walk;
+        if let Size::Fixed(width) = walk.width {
+            walk.width = Size::Fixed(width.max(self.min_width));
+        }
+        // Too tall for its window, a menu scrolls, as a long Mac menu does.
+        let room = self.bounds(cx).size.y - 2.0 * MENU_MARGIN - self.layout.padding.height();
+        walk.max_height = Some(FitBound::Abs(self.cap.map_or(room, |cap| cap.min(room))));
+        let mut layout = self.layout;
+        layout.scroll.y = self.scrolled.unwrap_or(0.0);
+        self.draw_bg.begin(cx, walk, layout);
+        // The rows alone stop at the menu's edge: a turtle's own clip takes its
+        // quad too, which would cut the shadow off above and below the menu.
+        self.rows_clip = cx.push_clip_rect_tracked(Rect::default());
         self.count = 0;
-
-        // A capped menu holds its items in a scroll area no taller than the
-        // cap, nor than the pass: a menu taller than the window would leave
-        // its last rows past an edge no scroll could bring them over.
-        self.scrolling = self.max_height > 0.0;
-        self.reveal_rect = None;
-        if self.scrolling {
-            let room = self.max_height.min(size.y - MENU_MARGIN * 2.0);
-            let padding = self.layout.padding;
-            let walk = Walk::new(
-                if self.walk.width.is_fit() { Size::fit() } else { Size::fill() },
-                Size::Fit {
-                    min: None,
-                    max: Some(FitBound::Abs((room - padding.top - padding.bottom).max(0.0))),
-                },
-            );
-            let layout = Layout {
-                flow: self.layout.flow,
-                spacing: self.layout.spacing,
-                align: self.layout.align,
-                ..Layout::default()
-            };
-            self.scroll_bars.begin(cx, walk, layout);
-            self.scroll_content_start = Some(cx.align_list_len());
-        }
     }
 
-    /// Close a capped menu's scroll area. The items were laid out at the
-    /// offset the last draw left, before this draw's total was known; now it
-    /// is, so the offset is settled here (kept inside the new total, and
-    /// moved just far enough to show the item asked for, if one was) and the
-    /// items already drawn are moved to it within this same draw, so the menu
-    /// never shows a frame at the old offset. Returns how far the offset the
-    /// items were laid out at lies past the one the menu opened at, which is
-    /// what `end_at_item` corrects the item's place by.
-    fn end_scroll(&mut self, cx: &mut Cx2d) -> f64 {
-        let Some(start) = self.scroll_content_start.take() else {
-            return 0.0;
-        };
-        let total = cx.turtle().used().y;
-        let visible = cx.current_turtle_max_height().map_or(total, |max| total.min(max));
-        let end = (total - visible).max(0.0);
-        let was = cx.turtle().scroll().y;
-        let mut to = was.min(end).max(0.0);
-        if let Some(rect) = self.reveal_rect.take() {
-            if rect.pos.y < to {
-                to = rect.pos.y;
-            } else if rect.pos.y + rect.size.y > to + visible {
-                to = rect.pos.y + rect.size.y - visible;
-            }
-            to = to.min(end).max(0.0);
-        }
-        if to != was {
-            let items = TurtleAlignRange { start, end: cx.align_list_len() };
-            cx.shift_align_range(&items, dvec2(0.0, was - to));
-            self.scroll_bars.set_scroll_pos_no_clip(cx, dvec2(0.0, to));
-        }
-        self.scroll_bars.end(cx);
-        // The draw after `init_select_item` is the opening one.
-        if self.reveal.is_some() {
-            self.opened_scroll = to;
-        }
-        was - self.opened_scroll
-    }
-
-    /// Seed a Fit menu's content width before its Fill rows are drawn, so
-    /// every row has the width of the widest label, padding and icon included.
-    /// Fixed-width menus keep their declared size.
-    pub fn fit_width_to_items<'a>(
-        &mut self,
-        cx: &mut Cx2d,
-        items: impl Iterator<Item = (PopupMenuItemId, &'a str, Option<&'a ScriptHandleRef>)>,
-    ) {
-        if !self.walk.width.is_fit() {
-            return;
-        }
-        let mut widest = 0.0_f64;
-        for (item_id, label, icon) in items {
-            let item = self.item(cx, item_id);
-            let Some(mut item) = item.borrow_mut::<PopupMenuItem>() else { continue };
-            let text = item.draw_text.layout(cx, 0.0, 0.0, None, false, Align::default(), label);
-            let mut width = (text.size_in_lpxs.width * item.draw_text.font_scale) as f64;
-            if self.icon_column || icon.is_some() {
-                item.set_icon(icon);
-                let walk = item.icon_walk;
-                let icon_width = item.draw_icon.measure(cx, walk)
-                    .map(|size| size.x)
-                    .unwrap_or_else(|| walk.width.to_fixed().unwrap_or(0.0))
-                    + walk.margin.width();
-                width = match item.layout.flow {
-                    Flow::Right { .. } => width + icon_width + item.layout.spacing,
-                    Flow::Down | Flow::Overlay => width.max(icon_width),
-                };
-            }
-            widest = widest.max(width.ceil() + item.layout.padding.width() + item.walk.margin.width());
-        }
-        let height = cx.turtle().used_height();
-        cx.turtle_mut().set_used(widest + self.layout.padding.left, height);
+    fn end_rows(&mut self, cx: &mut Cx2d) {
+        cx.pop_clip_rect();
+        self.draw_bg.end(cx);
+        let menu = self.draw_bg.area().rect(cx);
+        cx.update_clip_rect_at(self.rows_clip, menu);
     }
 
     pub fn end(&mut self, cx: &mut Cx2d, shift_area: Area, shift: Vec2d) {
-        self.end_placed(cx, shift_area, shift, None)
-    }
+        self.end_rows(cx);
 
-    /// As `end`, for a menu placed by one of its own items: `item_pos` is
-    /// where the turtle stood as that item began, and the menu moves by
-    /// `shift - item_pos`, which puts that item at `shift`. A capped menu is
-    /// placed by where the item stood at the offset the menu opened at (the
-    /// one that brought the chosen item into view), so the menu stays put
-    /// while its items scroll.
-    pub fn end_at_item(&mut self, cx: &mut Cx2d, shift_area: Area, shift: Vec2d, item_pos: Vec2d) {
-        self.end_placed(cx, shift_area, shift, Some(item_pos))
-    }
-
-    fn end_placed(&mut self, cx: &mut Cx2d, shift_area: Area, shift: Vec2d, item_pos: Option<Vec2d>) {
-        let past_opened = self.end_scroll(cx);
-        self.draw_bg.end(cx);
-        self.reveal = None;
-        let shift = match item_pos {
-            Some(item_pos) => shift - item_pos - dvec2(0.0, past_opened),
-            None => shift,
-        };
-
-        // The caller's shift is a WANT, not an answer. The turtle translates
-        // the menu by trigger.pos + shift and never asks whether the result
-        // is still on screen, so a dropdown low in a window opened a menu
-        // whose last rows fell past the bottom edge — not merely clipped,
-        // unreachable, since a menu without a cap has no scroll and never
-        // flips. Pull the span back inside the pass on both axes first.
-        let menu = self.draw_bg.area().rect(cx);
-        let trigger = shift_area.rect(cx);
-        let pass = cx.current_pass_size();
-        let want = menu.pos + trigger.pos + shift;
-        let placed = dvec2(
-            span_inboard(want.x, menu.size.x, MENU_MARGIN, pass.x - MENU_MARGIN * 2.0),
-            span_inboard(want.y, menu.size.y, MENU_MARGIN, pass.y - MENU_MARGIN * 2.0),
-        );
-        let shift = shift + (placed - want);
-
+        let size = self.draw_bg.area().rect(cx).size;
+        let radius = self.shown_radius(cx);
+        crate::web_reader::cover_web_views_overlay(Rect { pos: shift_area.rect(cx).pos + shift, size }, radius);
         cx.end_pass_sized_turtle_with_shift(shift_area, shift);
         self.draw_list.end(cx);
         self.menu_items.retain_visible();
         if let Some(init_select_item) = self.init_select_item.take() {
             self.select_item_state(cx, init_select_item);
         }
-        if let Some(token) = self.semantic_token.take() {
-            let mut node = cx.a11y.take_node(token);
-            self.semantics(cx, &mut node);
-            crate::semantics::apply_overrides(self, None, cx, &mut node);
-            cx.a11y.end_node(token, node, self.draw_bg.area());
+    }
+
+    /// `end`, with the menu's top left at `at` from the top left of
+    /// `shift_area` (whose window position is `origin`), moved back inside the
+    /// window when that would put it past an edge.
+    pub fn end_inside_window(&mut self, cx: &mut Cx2d, shift_area: Area, origin: Vec2d, at: Vec2d) {
+        self.end_bounded(cx, shift_area, origin, at, true)
+    }
+
+    /// `end_inside_window` for a submenu at `at`, its menu's right edge: where
+    /// the window has no room there, its right edge goes to `left_edge`, its
+    /// menu's left.
+    pub fn end_beside(&mut self, cx: &mut Cx2d, shift_area: Area, origin: Vec2d, at: Vec2d, left_edge: f64) {
+        self.beside = Some(left_edge);
+        self.end_bounded(cx, shift_area, origin, at, true)
+    }
+
+    /// Where the menu was drawn last, in the window. In the draw that drew it
+    /// the menu has not moved to its place yet: see `placed_at`.
+    pub fn menu_rect(&self, cx: &Cx) -> Rect {
+        self.draw_bg.area().rect(cx)
+    }
+
+    /// Where the last `end_inside_window` put the menu's top left, from the top
+    /// left of its `shift_area`. The menu moves there only once the frame is
+    /// laid out: until then `menu_rect` and `item_rect` are from the menu's own
+    /// top left, and what goes beside it in the same draw adds this.
+    pub fn placed_at(&self) -> Vec2d {
+        self.placed_at
+    }
+
+    /// How far its first row sits under its top.
+    pub fn top_padding(&self) -> f64 {
+        self.layout.padding.top
+    }
+
+    /// `end_inside_window` for a pop-up button: past the right edge it slides
+    /// back, where a context menu opens to the left of the pointer.
+    pub fn end_slid_inside_window(&mut self, cx: &mut Cx2d, shift_area: Area, origin: Vec2d, at: Vec2d) {
+        self.end_bounded(cx, shift_area, origin, at, false)
+    }
+
+    /// Where a menu may go. A hosted module's tile: its pass may be a capture of
+    /// the tile, drawn in the window's coordinates, so the pass's size says nothing
+    /// of where.
+    fn bounds(&self, cx: &mut Cx2d) -> Rect {
+        cx.global::<ModalBounds>().0.unwrap_or_else(|| Rect {
+            pos: dvec2(0.0, 0.0),
+            size: cx.current_pass_size(),
+        })
+    }
+
+    fn end_bounded(&mut self, cx: &mut Cx2d, shift_area: Area, origin: Vec2d, at: Vec2d, flips: bool) {
+        // A turtle's used height counts the padding above its rows.
+        let rows = cx.turtle().used().y - self.layout.padding.top;
+        self.end_rows(cx);
+        let size = self.draw_bg.area().rect(cx).size;
+        let bounds = self.bounds(cx);
+        let (left, top) = (bounds.pos.x + MENU_MARGIN, bounds.pos.y + MENU_MARGIN);
+        let (right, bottom) = (bounds.pos.x + bounds.size.x - MENU_MARGIN, bounds.pos.y + bounds.size.y - MENU_MARGIN);
+        let mut at = at;
+        let over = rows - (size.y - self.layout.padding.height());
+        self.overflow = if over > 0.5 { over } else { 0.0 };
+        if self.overflow > 0.0 && self.scrolled.is_none() {
+            // Opened with its current row far down: that row where it was asked for.
+            self.scrolled = Some((top - origin.y - at.y).clamp(0.0, self.overflow));
+            // Asked for while it draws: `redraw()` would be dropped, and the menu would wait
+            // for the next pointer move to stand where it belongs.
+            cx.redraw_area_in_draw(self.draw_bg.area());
+        } else if !flips && self.scrolled.is_none() && origin.y + at.y < top - 0.5 {
+            // A pop-up whose current row, over its button, would put the menu's top past
+            // the window's: the rows above are cut off and come back with the arrow, as a
+            // Mac's do at the screen's edge. Sliding the menu down would put another row
+            // over the button. A button closer to the top than the arrow is tall keeps its
+            // row just under the arrow.
+            let lift = (top + ARROW_BAND - origin.y).max(0.0);
+            let cut = top - origin.y - at.y - lift;
+            if cut > 0.5 && size.y - cut > 3.0 * ARROW_BAND {
+                self.cap = Some(size.y - cut);
+                self.scrolled = Some(cut);
+                cx.redraw_area_in_draw(self.draw_bg.area());
+            }
+        }
+        self.draw_arrows(cx);
+        let beside = self.beside.take();
+        if origin.x + at.x + size.x > right {
+            // A Mac's context menu opens to the left of the pointer there, and a
+            // submenu at its menu's left.
+            at.x = if let Some(edge) = beside {
+                (edge - size.x - origin.x).max(left - origin.x)
+            } else if flips {
+                (at.x - size.x).max(left - origin.x)
+            } else {
+                right - size.x - origin.x
+            };
+        }
+        if origin.y + at.y + size.y > bottom {
+            at.y = bottom - size.y - origin.y;
+        }
+        at.y = at.y.max(top - origin.y);
+        at.x = at.x.max(left - origin.x);
+        self.placed_at = at;
+        let radius = self.shown_radius(cx);
+        crate::web_reader::cover_web_views_overlay(Rect { pos: origin + at, size }, radius);
+        cx.end_pass_sized_turtle_with_shift(shift_area, at);
+        self.draw_list.end(cx);
+        self.menu_items.retain_visible();
+        if let Some(item) = self.init_select_item.take() {
+            self.select_item_state(cx, item);
+        }
+    }
+
+    /// A menu that runs on says so at the end it runs on past, and its rows
+    /// stop short of the arrow, as a long Mac menu's do.
+    fn draw_arrows(&mut self, cx: &mut Cx2d) {
+        let scrolled = self.scrolled.unwrap_or(0.0);
+        self.arrows = (self.overflow > 0.0 && scrolled > 0.5, self.overflow > 0.0 && scrolled < self.overflow - 0.5);
+        let menu = self.draw_bg.area().rect(cx);
+        let (above, below) = (if self.arrows.0 { ARROW_BAND } else { 0.0 }, if self.arrows.1 { ARROW_BAND } else { 0.0 });
+        cx.update_clip_rect_at(self.rows_clip, Rect {
+            pos: menu.pos + dvec2(0.0, above),
+            size: dvec2(menu.size.x, (menu.size.y - above - below).max(0.0)),
+        });
+        if self.arrows.0 {
+            self.draw_arrow.up = 1.0;
+            self.draw_arrow.draw_abs(cx, Rect { pos: menu.pos, size: dvec2(menu.size.x, ARROW_BAND) });
+        }
+        if self.arrows.1 {
+            self.draw_arrow.up = 0.0;
+            self.draw_arrow.draw_abs(cx, Rect { pos: menu.pos + dvec2(0.0, menu.size.y - ARROW_BAND), size: dvec2(menu.size.x, ARROW_BAND) });
+        }
+    }
+
+    /// Which way the arrow under the pointer scrolls; none off them.
+    fn arrow_under(&self, cx: &mut Cx, pos: Vec2d) -> f64 {
+        let menu = self.draw_bg.area().clipped_rect(cx);
+        if !menu.contains(pos) {
+            return 0.0;
+        }
+        if self.arrows.0 && pos.y < menu.pos.y + ARROW_BAND {
+            -ARROW_STEP
+        } else if self.arrows.1 && pos.y >= menu.pos.y + menu.size.y - ARROW_BAND {
+            ARROW_STEP
+        } else {
+            0.0
         }
     }
 
@@ -859,19 +1096,47 @@ impl PopupMenu {
         self.draw_list.redraw(cx);
     }
 
-    pub fn draw_item(&mut self, cx: &mut Cx2d, item_id: PopupMenuItemId, label: &str) {
-        self.draw_item_full(cx, item_id, label, None, false, false)
+    /// The rule between two groups of items.
+    pub fn draw_separator(&mut self, cx: &mut Cx2d) {
+        let walk = Walk {
+            width: Size::fill(),
+            height: Size::Fixed(1.0),
+            margin: Inset { left: 8.0, right: 8.0, top: 4.0, bottom: 4.0 },
+            ..Walk::default()
+        };
+        self.draw_separator.draw_walk(cx, walk);
     }
 
-    /// As `draw_item`, plus the icon to draw in front of the label.
-    pub fn draw_item_with_icon(
-        &mut self,
-        cx: &mut Cx2d,
-        item_id: PopupMenuItemId,
-        label: &str,
-        icon: Option<&ScriptHandleRef>,
-    ) {
-        self.draw_item_full(cx, item_id, label, icon, false, false)
+    /// Marks `which_id` as the item the keyboard is on.
+    pub fn highlight_item(&mut self, cx: &mut Cx, which_id: PopupMenuItemId) {
+        self.select_item_state(cx, which_id);
+        if self.overflow <= 0.0 {
+            return;
+        }
+        let Some(item) = self.menu_items.get(&which_id) else {
+            return;
+        };
+        let row = item.area().rect(cx);
+        let menu = self.draw_bg.area().rect(cx);
+        let top = menu.pos.y + self.layout.padding.top + ARROW_BAND;
+        let bottom = menu.pos.y + menu.size.y - self.layout.padding.bottom - ARROW_BAND;
+        if row.pos.y < top {
+            self.scroll_by(cx, row.pos.y - top);
+        } else if row.pos.y + row.size.y > bottom {
+            self.scroll_by(cx, row.pos.y + row.size.y - bottom);
+        }
+    }
+
+    fn scroll_by(&mut self, cx: &mut Cx, by: f64) {
+        let scrolled = (self.scrolled.unwrap_or(0.0) + by).clamp(0.0, self.overflow);
+        if self.scrolled != Some(scrolled) {
+            self.scrolled = Some(scrolled);
+            self.draw_list.redraw(cx);
+        }
+    }
+
+    pub fn draw_item(&mut self, cx: &mut Cx2d, item_id: PopupMenuItemId, label: &str) {
+        self.draw_item_dimmed(cx, item_id, label, false);
     }
 
     /// Draw a selectable item using the disabled palette. This is visual
@@ -883,44 +1148,43 @@ impl PopupMenu {
         label: &str,
         dimmed: bool,
     ) {
-        self.draw_item_full(cx, item_id, label, None, dimmed, false)
+        self.draw_row(cx, item_id, label, dimmed, false);
     }
 
-    /// An optional icon, dimmed palette, and an independent input-disabled
-    /// state. Disabled rows always use the disabled palette.
-    ///
-    /// The three above are kept as their own entry points so no caller had
-    /// to change: each names the one thing it cares about and takes the
-    /// default for the other.
-    pub fn draw_item_full(
-        &mut self,
-        cx: &mut Cx2d,
-        item_id: PopupMenuItemId,
-        label: &str,
-        icon: Option<&ScriptHandleRef>,
-        dimmed: bool,
-        disabled: bool,
-    ) {
+    /// A section's heading row, as a Mac's menus have since macOS 14: smaller,
+    /// bold and quiet words that can't be chosen; the pointer passes it by.
+    pub fn draw_heading(&mut self, cx: &mut Cx2d, item_id: PopupMenuItemId, label: &str) {
+        self.draw_row(cx, item_id, label, true, true);
+        if let Some(mut menu_item) = self.item(cx, item_id).borrow_mut::<PopupMenuItem>() {
+            menu_item.off = true;
+        }
+    }
+
+    fn draw_row(&mut self, cx: &mut Cx2d, item_id: PopupMenuItemId, label: &str, dimmed: bool, heading: bool) {
         self.count += 1;
 
         let item = self.item(cx, item_id);
         if let Some(mut menu_item) = item.borrow_mut::<PopupMenuItem>() {
             menu_item.label = label.to_string();
-            menu_item.disabled = disabled;
-            menu_item.set_icon(icon);
-            menu_item.reserve_icon = self.icon_column;
+            menu_item.off = false;
+            menu_item.heading = heading;
             menu_item.animator_cut(
                 cx,
-                if dimmed || disabled {
+                if dimmed {
                     ids!(disabled.on)
                 } else {
                     ids!(disabled.off)
                 },
             );
-            if disabled {
-                menu_item.animator_cut(cx, ids!(active.off));
-                menu_item.animator_cut(cx, ids!(hover.off));
-            }
+            menu_item.animator_cut(
+                cx,
+                if self.ticked_item == Some(item_id) || self.ticked_also.contains(&item_id) {
+                    ids!(ticked.on)
+                } else {
+                    ids!(ticked.off)
+                },
+            );
+            menu_item.animator_cut(cx, if self.subs.contains(&item_id) { ids!(sub.on) } else { ids!(sub.off) });
         }
         // Re-seat on every draw: one menu instance is shared by every dropdown
         // that uses the same template, so the items belong to whichever
@@ -929,11 +1193,28 @@ impl PopupMenu {
         // Through the widget seam, so the item counts as its own nesting level
         // and the design tweaker's plane pick lands on it.
         item.draw_all(cx, &mut Scope::empty());
-        if self.scroll_content_start.is_some() && self.reveal == Some(item_id) {
-            let rect = item.area().rect(cx);
-            let origin = cx.turtle().origin();
-            self.reveal_rect = Some(Rect { pos: rect.pos - origin, size: rect.size });
+    }
+
+    /// Draw an item that can't be chosen now, as a Mac's menu greys one: unlike
+    /// [`draw_item_dimmed`](Self::draw_item_dimmed), the pointer passes it by.
+    pub fn draw_item_off(&mut self, cx: &mut Cx2d, item_id: PopupMenuItemId, label: &str) {
+        self.draw_item_dimmed(cx, item_id, label, true);
+        if let Some(mut menu_item) = self.item(cx, item_id).borrow_mut::<PopupMenuItem>() {
+            menu_item.off = true;
         }
+    }
+
+    /// Where an item was drawn last, in the window.
+    pub fn item_rect(&self, cx: &Cx, item_id: PopupMenuItemId) -> Option<Rect> {
+        self.menu_items.get(&item_id).map(|item| item.area().rect(cx))
+    }
+
+    /// The item drawn under `pos`, if the menu is.
+    pub fn item_under(&self, cx: &mut Cx, pos: Vec2d) -> Option<PopupMenuItemId> {
+        if !self.menu_contains_pos(cx, pos) {
+            return None;
+        }
+        self.menu_items.iter().find(|(_, item)| item.area().rect(cx).contains(pos)).map(|(id, _)| *id)
     }
 
     /// The items as widgets, for whoever enumerates children (the DropDown).
@@ -945,8 +1226,25 @@ impl PopupMenu {
 
     pub fn init_select_item(&mut self, which_id: PopupMenuItemId) {
         self.init_select_item = Some(which_id);
-        self.reveal = Some(which_id);
+        self.ticked_item = Some(which_id);
+        self.ticked_also.clear();
         self.first_tap = true;
+        self.scrolled = None;
+        self.cap = None;
+        self.arrow_held = 0.0;
+    }
+
+    /// No row lit: the menu is shared and keeps the row last picked.
+    pub fn clear_item_states(&mut self, cx: &mut Cx) {
+        self.scrolled = None;
+        self.cap = None;
+        self.arrow_held = 0.0;
+        for (_, item) in &mut *self.menu_items {
+            if let Some(mut item) = item.borrow_mut::<PopupMenuItem>() {
+                item.animator_cut(cx, ids!(active.off));
+                item.animator_cut(cx, ids!(hover.off));
+            }
+        }
     }
 
     fn select_item_state(&mut self, cx: &mut Cx, which_id: PopupMenuItemId) {
@@ -954,7 +1252,7 @@ impl PopupMenu {
             let Some(mut item) = item.borrow_mut::<PopupMenuItem>() else {
                 continue;
             };
-            if *id == which_id && !item.disabled {
+            if *id == which_id {
                 item.animator_cut(cx, ids!(active.on));
                 item.animator_cut(cx, ids!(hover.on));
             } else {
@@ -971,21 +1269,28 @@ impl PopupMenu {
         sweep_area: Area,
         dispatch_action: &mut dyn FnMut(&mut Cx, PopupMenuAction),
     ) {
-        if self.scrolling {
-            // The bar hit-tests with plain `hits`, which the owner's lock on
-            // `sweep_area` (held while the menu is open) turns away, so it is
-            // lifted around the bar, as a Popover lifts its own around its
-            // content. Only a lock on top is the owner's to lift; the stored
-            // handle follows the owner's area through every redraw. The bar
-            // goes first so a press on it is the bar's, not the row it lies
-            // over.
-            let lifted = cx.sweep_lock_area() == Some(sweep_area);
-            if lifted {
-                cx.sweep_unlock(sweep_area);
+        if let Event::Scroll(e) = event {
+            if self.menu_contains_pos(cx, e.abs) && !e.handled_y.get() {
+                e.handled_y.set(true);
+                if self.overflow > 0.0 {
+                    self.scroll_by(cx, e.scroll.y);
+                }
             }
-            self.scroll_bars.handle_event(cx, event, &mut Scope::empty());
-            if lifted {
-                cx.sweep_lock(sweep_area);
+        }
+        if let Event::MouseMove(e) = event {
+            let held = self.arrow_under(cx, e.abs);
+            if held != 0.0 && self.arrow_held == 0.0 {
+                self.arrow_frame = cx.new_next_frame();
+            }
+            self.arrow_held = held;
+        }
+        if self.arrow_frame.is_event(event).is_some() && self.arrow_held != 0.0 {
+            let before = self.scrolled;
+            self.scroll_by(cx, self.arrow_held);
+            if self.scrolled != before {
+                self.arrow_frame = cx.new_next_frame();
+            } else {
+                self.arrow_held = 0.0;
             }
         }
         let mut actions = Vec::new();

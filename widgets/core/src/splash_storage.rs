@@ -36,6 +36,11 @@ use makepad_script::*;
 
 /// Largest single file the jail accepts (write or append result).
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
+/// Largest file a native host may stage into a jail
+/// ([`StorageSnapshot::prepare_import`]): a document the person chose, a
+/// recording. Staged bytes never pass through the script heap, so the
+/// per-file write limit does not apply; the jail's byte quota still does.
+pub const MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
 /// Largest total jail size.
 pub const MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 /// Most entries (files + dirs) a jail may hold.
@@ -121,6 +126,117 @@ fn root_for_vm(vm: &ScriptVm) -> Option<PathBuf> {
     SANDBOX_ROOTS.with(|r| r.borrow().get(&heap_key).cloned())
 }
 
+/// A native host's view of a live isolate's existing jail. Never constructed
+/// from script arguments. Obtain and commit on the UI thread, where script
+/// filesystem writes are serialized. worker_snapshot permits bounded worker
+/// IO; refresh this live scope before committing an asynchronous result.
+pub struct StorageAccess {
+    root: PathBuf,
+    quota: u64,
+}
+
+/// Immutable native scope captured on the UI. Workers may read bounded bytes
+/// or stage a new file; only StorageAccess::commit_import exposes staged data
+/// in the live jail, serialized with script writes and current quota checks.
+#[derive(Clone)]
+pub struct StorageSnapshot { root: PathBuf, quota: u64 }
+pub struct PreparedStorageImport { scope: StorageSnapshot, path: String, temporary: PathBuf, bytes: u64 }
+impl Drop for PreparedStorageImport {
+    fn drop(&mut self) { let _ = std::fs::remove_file(&self.temporary); }
+}
+impl StorageSnapshot {
+    pub fn read_bytes(&self, path: &str) -> Result<Vec<u8>, String> {
+        let target=resolve_jailed(&self.root,path)?;
+        verify_no_symlinks(&self.root,&target)?;
+        read_storage_bytes(&target)
+    }
+    /// Write privately beside (outside) the app's jail on a worker. The app
+    /// cannot read the temporary through fs, and Drop removes abandoned work.
+    pub fn prepare_import(&self, path:&str, bytes:&[u8])->Result<PreparedStorageImport,String>{
+        use std::io::Write;
+        if bytes.len() as u64>MAX_IMPORT_BYTES{return Err("file too large".into());}
+        let target=resolve_jailed(&self.root,path)?;
+        if target==self.root{return Err("cannot write the storage root".into());}
+        verify_no_symlinks(&self.root,&target)?;
+        let parent=self.root.parent().ok_or("storage has no private staging area")?;
+        std::fs::create_dir_all(parent).map_err(|_|"cannot prepare native file staging")?;
+        static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+        let sequence=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|"invalid clock")?.as_nanos();
+        let temporary=parent.join(format!(".native-import-{}-{stamp}-{sequence}",std::process::id()));
+        let mut options=std::fs::OpenOptions::new();options.write(true).create_new(true);
+        #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}
+        let mut file=options.open(&temporary).map_err(|_|"cannot stage native file")?;
+        let staged=PreparedStorageImport{scope:self.clone(),path:path.into(),temporary,bytes:bytes.len() as u64};
+        let written=file.write_all(bytes).and_then(|_|file.sync_all());
+        drop(file);
+        written.map_err(|_|"native file staging failed")?;
+        Ok(staged)
+    }
+}
+
+pub fn storage_for_heap(heap_key: usize, app_id: &str) -> Option<StorageAccess> {
+    if crate::splash_host::app_tag_for_heap(heap_key).as_deref() != Some(app_id) { return None; }
+    Some(StorageAccess {
+        root: root_for_heap(heap_key)?,
+        quota: JAIL_QUOTAS.with(|q| q.borrow().get(&heap_key).copied()).unwrap_or(MAX_TOTAL_BYTES),
+    })
+}
+
+impl StorageAccess {
+    pub fn quota(&self) -> u64 { self.quota }
+
+    /// Native sessions must not save into a different account/jail after an
+    /// asynchronous operation. This compares host scopes without exposing paths.
+    pub fn same_scope(&self, other: &Self) -> bool { self.root == other.root && self.quota == other.quota }
+
+    pub fn worker_snapshot(&self)->StorageSnapshot{StorageSnapshot{root:self.root.clone(),quota:self.quota}}
+
+    /// UI-thread-only final commit. Bulk IO has finished; quota/entry checks
+    /// and an atomic no-overwrite link run between script turns. Staging is on
+    /// this same filesystem, never copied across it on the UI thread.
+    pub fn commit_import(&self, staged:PreparedStorageImport)->Result<(),String>{
+        if self.root!=staged.scope.root||self.quota!=staged.scope.quota{return Err("app storage scope changed".into());}
+        let real=self.target(&staged.path)?;
+        if std::fs::symlink_metadata(&real).is_ok(){return Err("destination already exists".into());}
+        if staged.bytes>MAX_IMPORT_BYTES{return Err("file too large".into());}
+        let(total,entries)=jail_usage(&self.root);
+        if total.saturating_add(staged.bytes)>self.quota{return Err("app storage is full".into());}
+        if entries.saturating_add(missing_entries(&self.root,&real))>MAX_ENTRIES{return Err("too many files".into());}
+        if let Some(parent)=real.parent(){std::fs::create_dir_all(parent).map_err(|_|"cannot prepare destination")?;}
+        verify_no_symlinks(&self.root,&real)?;
+        let metadata=std::fs::symlink_metadata(&staged.temporary).map_err(|_|"staged native file is unavailable")?;
+        if !metadata.is_file()||metadata.len()!=staged.bytes{return Err("staged native file changed".into());}
+        std::fs::hard_link(&staged.temporary,&real).map_err(|_|"cannot commit native file without overwriting".into())
+    }
+
+    pub fn validate_path(&self, path: &str) -> Result<(), String> {
+        self.target(path).map(|_| ())
+    }
+
+    fn target(&self, path: &str) -> Result<PathBuf, String> {
+        let real = resolve_jailed(&self.root, path)?;
+        if real == self.root { return Err("cannot use the storage root as a file".into()); }
+        verify_no_symlinks(&self.root, &real)?;
+        Ok(real)
+    }
+
+    /// Single-file import never replaces an app's existing document.
+    pub fn import_new(&self, path: &str, bytes: &[u8]) -> Result<(), String> {
+        write_storage_bytes(&self.root, &self.target(path)?, self.quota, bytes, false, true)
+    }
+
+    pub fn read_bytes(&self, path: &str) -> Result<Vec<u8>, String> {
+        read_storage_bytes(&self.target(path)?)
+    }
+
+    /// The bytes of a file on its way out of the jail: what an import may
+    /// have let in, not the bound on what a script reads into its heap.
+    pub fn read_bytes_up_to(&self, path: &str, limit: u64) -> Result<Vec<u8>, String> {
+        read_storage_bytes_up_to(&self.target(path)?, limit.min(MAX_IMPORT_BYTES))
+    }
+}
+
 /// Resolves an app-visible path to a real path inside `root`, purely
 /// lexically — no filesystem access. `..` that would climb above the root is
 /// an error (not clamped: a climbing path is always an app bug or an escape
@@ -139,6 +255,15 @@ pub fn resolve_jailed(root: &Path, virtual_path: &str) -> Result<PathBuf, String
                 }
             }
             name => {
+                // A drive prefix or NTFS alternate stream is never a jail
+                // component. Refuse Windows device names on every host too.
+                let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+                if name.contains(':') || name.ends_with([' ', '.'])
+                    || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+                    || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                        && matches!(stem.as_bytes()[3], b'1'..=b'9')) {
+                    return Err("invalid path component".into());
+                }
                 if name.len() > MAX_NAME {
                     return Err("path component too long".to_string());
                 }
@@ -163,13 +288,15 @@ pub fn resolve_jailed(root: &Path, virtual_path: &str) -> Result<PathBuf, String
 pub(crate) fn verify_no_symlinks(root: &Path, real: &Path) -> Result<(), String> {
     let mut cursor = root.to_path_buf();
     let rel = real.strip_prefix(root).map_err(|_| "path escapes the app's storage")?;
-    for comp in rel.components() {
-        cursor.push(comp);
+    for comp in std::iter::once(None).chain(rel.components().map(Some)) {
+        if let Some(comp) = comp { cursor.push(comp); }
         match std::fs::symlink_metadata(&cursor) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err("path escapes the app's storage".to_string());
             }
-            _ => {}
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("cannot inspect storage path".into()),
         }
     }
     Ok(())
@@ -178,22 +305,95 @@ pub(crate) fn verify_no_symlinks(root: &Path, real: &Path) -> Result<(), String>
 /// Current jail usage: (total bytes, entry count). Small trees by
 /// construction (entry cap), so a full walk per write is fine.
 fn jail_usage(root: &Path) -> (u64, usize) {
-    fn walk(dir: &Path, bytes: &mut u64, entries: &mut usize) {
-        let Ok(read) = std::fs::read_dir(dir) else { return };
+    fn walk(dir: &Path, bytes: &mut u64, entries: &mut usize, depth: usize) {
+        if depth > MAX_DEPTH { *entries = MAX_ENTRIES + 1; return; }
+        let Ok(read) = std::fs::read_dir(dir) else {
+            if dir.exists() { *entries = MAX_ENTRIES + 1; }
+            return;
+        };
         for entry in read.flatten() {
             *entries += 1;
-            let Ok(meta) = entry.metadata() else { continue };
+            if *entries > MAX_ENTRIES { return; }
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                *entries = MAX_ENTRIES + 1; return;
+            };
+            if meta.file_type().is_symlink() { *entries = MAX_ENTRIES + 1; return; }
             if meta.is_dir() {
-                walk(&entry.path(), bytes, entries);
+                walk(&entry.path(), bytes, entries, depth + 1);
             } else {
-                *bytes += meta.len();
+                *bytes = bytes.saturating_add(meta.len());
             }
         }
     }
     let mut bytes = 0;
     let mut entries = 0;
-    walk(root, &mut bytes, &mut entries);
+    walk(root, &mut bytes, &mut entries, 0);
     (bytes, entries)
+}
+
+fn open_storage_file(real: &Path) -> Result<std::fs::File, String> {
+    // Refuse devices/FIFOs before opening: inspecting an open descriptor is too
+    // late for a FIFO, whose open could block the script/UI thread indefinitely.
+    let before = std::fs::symlink_metadata(real).map_err(|_| "file not found")?;
+    if !before.is_file() { return Err("not a regular file".into()); }
+    let file = std::fs::File::open(real).map_err(|_| "file not found")?;
+    let meta = file.metadata().map_err(|_| "cannot inspect file")?;
+    if !meta.is_file() { return Err("not a regular file".into()); }
+    Ok(file)
+}
+
+fn read_storage_bytes(real: &Path) -> Result<Vec<u8>, String> {
+    read_storage_bytes_up_to(real, MAX_FILE_BYTES)
+}
+
+fn read_storage_bytes_up_to(real: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let file = open_storage_file(real)?;
+    if file.metadata().map_err(|_| "cannot inspect file")?.len() > limit { return Err("file too large".into()); }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).map_err(|_| "read failed")?;
+    if bytes.len() as u64 > limit { return Err("file too large".into()); }
+    Ok(bytes)
+}
+
+// Keep existing script reads compatible with native camera files: capture can
+// create a photo larger than the per-file write limit and only checks whether
+// the jail has room before capture. Applying either MAX_FILE_BYTES or the jail
+// cap here would newly make those existing images unreadable. The new transfer
+// service deliberately uses the bounded read above instead.
+fn read_script_bytes(real: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut file = open_storage_file(real)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|_| "read failed")?;
+    Ok(bytes)
+}
+
+fn write_storage_bytes(root: &Path, real: &Path, quota: u64, bytes: &[u8], append: bool, create_new: bool) -> Result<(), String> {
+    use std::io::Write;
+    if real == root { return Err("cannot write the storage root".into()); }
+    verify_no_symlinks(root, real)?;
+    let existing = match std::fs::symlink_metadata(real) {
+        Ok(meta) => {
+            if create_new { return Err("destination already exists".into()); }
+            if !meta.is_file() { return Err("not a regular file".into()); }
+            meta.len()
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(_) => return Err("cannot inspect storage path".into()),
+    };
+    let new_len = (if append { existing } else { 0 }).saturating_add(bytes.len() as u64);
+    if new_len > MAX_FILE_BYTES { return Err("file too large".into()); }
+    let (total, entries) = jail_usage(root);
+    if total.saturating_sub(existing).saturating_add(new_len) > quota { return Err("app storage is full".into()); }
+    if entries.saturating_add(missing_entries(root, real)) > MAX_ENTRIES { return Err("too many files".into()); }
+    if let Some(parent) = real.parent() {
+        std::fs::create_dir_all(parent).map_err(|_| "write failed")?;
+    }
+    verify_no_symlinks(root, real)?;
+    std::fs::OpenOptions::new().write(true).create(true).create_new(create_new)
+        .append(append).truncate(!append).open(real)
+        .and_then(|mut file| file.write_all(bytes)).map_err(|_| "write failed".into())
 }
 
 /// How many path components between `root` and `real` don't exist yet — what
@@ -237,8 +437,22 @@ pub fn script_mod(vm: &mut ScriptVm) {
     vm.add_method(fs, id_lut!(read), script_args_def!(path = NIL), |vm, args| {
         let path = script_value!(vm, args.path);
         match target(vm, path) {
-            Ok((_root, real)) => match std::fs::read_to_string(&real) {
+            Ok((_root, real)) => match read_script_bytes(&real).and_then(|bytes| String::from_utf8(bytes).map_err(|_| "file is not UTF-8".into())) {
                 Ok(text) => vm.new_string_with(|_vm, s| s.push_str(&text)).into(),
+                Err(_) => script_err_io!(vm.trap(), "file not found"),
+            },
+            Err(e) => script_err_io!(vm.trap(), "{}", e),
+        }
+    });
+
+    // `fs.read_bytes(path)`: a file as a byte array, for what is not text (a
+    // photo the camera took, to hand to an Image). Charged to the heap like
+    // any allocation.
+    vm.add_method(fs, id_lut!(read_bytes), script_args_def!(path = NIL), |vm, args| {
+        let path = script_value!(vm, args.path);
+        match target(vm, path) {
+            Ok((_root, real)) => match read_script_bytes(&real) {
+                Ok(bytes) => vm.heap_mut().new_array_from_vec_u8(bytes).into(),
                 Err(_) => script_err_io!(vm.trap(), "file not found"),
             },
             Err(e) => script_err_io!(vm.trap(), "{}", e),
@@ -268,39 +482,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
                 let Some(text) = text else {
                     return script_err_io!(vm.trap(), "data must be a string");
                 };
-                // Quotas, before any bytes land.
-                let existing = std::fs::metadata(&real).map(|m| m.len()).unwrap_or(0);
-                let new_len = if append {
-                    existing + text.len() as u64
-                } else {
-                    text.len() as u64
-                };
-                if new_len > MAX_FILE_BYTES {
-                    return script_err_io!(vm.trap(), "file too large");
-                }
-                let cap = quota_for_vm(vm);
-                let (total, entries) = jail_usage(&root);
-                if total - existing.min(total) + new_len > cap {
-                    return script_err_io!(vm.trap(), "app storage is full");
-                }
-                // Charge the file AND any parent dirs create_dir_all would make,
-                // so a deep write can't overshoot the entry cap.
-                if entries + missing_entries(&root, &real) > MAX_ENTRIES {
-                    return script_err_io!(vm.trap(), "too many files");
-                }
-                if let Some(parent) = real.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let result = if append {
-                    use std::io::Write;
-                    std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&real)
-                        .and_then(|mut f| f.write_all(text.as_bytes()))
-                } else {
-                    std::fs::write(&real, text.as_bytes())
-                };
+                let result = write_storage_bytes(&root, &real, quota_for_vm(vm), text.as_bytes(), append, false);
                 match result {
                     Ok(()) => NIL,
                     Err(_) => script_err_io!(vm.trap(), "write failed"),
@@ -308,6 +490,25 @@ pub fn script_mod(vm: &mut ScriptVm) {
             },
         );
     }
+
+    vm.add_method(fs, id_lut!(write_bytes), script_args_def!(path = NIL, data = NIL), |vm, args| {
+        let path = script_value!(vm, args.path);
+        let data = script_value!(vm, args.data);
+        let (root, real) = match target(vm, path) {
+            Ok(target) => target,
+            Err(e) => return script_err_io!(vm.trap(), "{}", e),
+        };
+        let Some(array) = data.as_array() else {
+            return script_err_io!(vm.trap(), "data must be a u8 byte array");
+        };
+        let ScriptArrayStorage::U8(bytes) = vm.heap().array_storage(array) else {
+            return script_err_io!(vm.trap(), "data must be a u8 byte array");
+        };
+        match write_storage_bytes(&root, &real, quota_for_vm(vm), bytes, false, false) {
+            Ok(()) => NIL,
+            Err(e) => script_err_io!(vm.trap(), "{}", e),
+        }
+    });
 
     vm.add_method(fs, id_lut!(exists), script_args_def!(path = NIL), |vm, args| {
         let path = script_value!(vm, args.path);
@@ -395,6 +596,84 @@ pub fn script_mod(vm: &mut ScriptVm) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_large_camera_files_remain_script_readable_but_not_exportable() {
+        let file = std::env::temp_dir().join(format!("mp-camera-read-{}", std::process::id()));
+        let bytes = vec![0x7f; MAX_FILE_BYTES as usize + 256 * 1024];
+        std::fs::write(&file, &bytes).unwrap();
+        assert_eq!(read_script_bytes(&file).unwrap(), bytes);
+        assert!(read_storage_bytes(&file).is_err(), "new interactive transfer still enforces its 1 MiB bound");
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn native_import_uses_live_owner_quota_and_refuses_overwrite() {
+        let heap = 918293;
+        let dir = std::env::temp_dir().join(format!("mp-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        set_root_for_heap(heap, Some(dir.clone()));
+        set_quota_for_heap(heap, Some(4));
+        crate::splash_host::set_tag_for_heap(heap, Some("app.one".into()));
+        assert!(storage_for_heap(heap, "app.two").is_none());
+        let storage = storage_for_heap(heap, "app.one").unwrap();
+        storage.import_new("images/a.bin", &[0, 255, 1]).unwrap();
+        assert_eq!(storage.read_bytes("images/a.bin").unwrap(), [0, 255, 1]);
+        assert!(storage.import_new("images/a.bin", &[9]).is_err());
+        assert!(storage.import_new("b", &[1, 2]).is_err());
+        assert!(storage.import_new("../../outside", &[1]).is_err());
+        assert!(storage.import_new("/", &[1]).is_err());
+        gc_roots(&[heap]);
+        assert!(storage_for_heap(heap, "app.one").is_none());
+        crate::splash_host::set_tag_for_heap(heap, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_import_rejects_file_limit_entries_and_symlinked_jail() {
+        let dir = std::env::temp_dir().join(format!("mp-import-limits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = StorageAccess { root: dir.clone(), quota: MAX_TOTAL_BYTES };
+        assert!(storage.import_new("large", &vec![0; MAX_FILE_BYTES as usize + 1]).is_err());
+        for index in 0..MAX_ENTRIES { std::fs::write(dir.join(index.to_string()), []).unwrap(); }
+        assert!(storage.import_new("too-many", &[]).is_err());
+        #[cfg(unix)] {
+            assert!(read_storage_bytes(Path::new("/dev/null")).is_err(), "never open devices as app documents");
+            let link = dir.with_extension("link");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&dir, &link).unwrap();
+            let linked = StorageAccess { root: link.clone(), quota: MAX_TOTAL_BYTES };
+            assert!(linked.import_new("outside", &[0]).is_err());
+            assert!(linked.read_bytes("0").is_err());
+            std::fs::remove_file(link).unwrap();
+            std::fs::remove_file(dir.join("0")).unwrap();
+            std::os::unix::fs::symlink(&dir, dir.join("cycle")).unwrap();
+            assert!(storage.import_new("cycle/escape", &[]).is_err());
+            assert!(storage.import_new("new", &[]).is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn worker_staging_rechecks_scope_quota_and_destination_without_exposing_partial_bytes() {
+        let parent=std::env::temp_dir().join(format!("mp-staged-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let root=parent.join("app");std::fs::create_dir_all(&root).unwrap();
+        let storage=StorageAccess{root:root.clone(),quota:4};
+        let stage=storage.worker_snapshot().prepare_import("voice.wav",&[1,2]).unwrap();
+        let temporary=stage.temporary.clone();assert!(!root.join("voice.wav").exists());
+        std::fs::write(root.join("other"),[3,4,5]).unwrap();
+        assert!(storage.commit_import(stage).is_err());assert!(!temporary.exists());assert!(!root.join("voice.wav").exists());
+        std::fs::remove_file(root.join("other")).unwrap();
+        let stage=storage.worker_snapshot().prepare_import("voice.wav",&[1,2]).unwrap();
+        let other=StorageAccess{root:parent.join("another-account"),quota:4};assert!(other.commit_import(stage).is_err());
+        let stage=storage.worker_snapshot().prepare_import("voice.wav",&[1,2]).unwrap();storage.commit_import(stage).unwrap();
+        let stage=storage.worker_snapshot().prepare_import("voice.wav",&[9]).unwrap();assert!(storage.commit_import(stage).is_err());
+        assert_eq!(storage.read_bytes("voice.wav").unwrap(),[1,2]);
+        let stage=storage.worker_snapshot().prepare_import("cancelled.wav",&[1]).unwrap();let temporary=stage.temporary.clone();drop(stage);assert!(!temporary.exists());
+        assert!(storage.worker_snapshot().read_bytes("../outside").is_err());
+        std::fs::remove_dir_all(parent).unwrap();
+    }
 
     #[test]
     fn jail_resolution_contains_and_rejects() {

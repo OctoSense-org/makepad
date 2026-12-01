@@ -29,6 +29,29 @@ impl HostedImeState {
     }
 }
 
+/// What the text field holding the keyboard can do now, for a host's Edit menu.
+/// `field` false: nobody says, as with an editor of an app's own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, SerJson, DeJson)]
+pub struct HostedEdit {
+    pub field: bool,
+    pub selected: bool,
+    pub has_text: bool,
+    pub writable: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+}
+#[derive(SerJson, DeJson)]
+struct EditEnvelope { makepad_edit: HostedEdit }
+impl HostedEdit {
+    pub fn to_json(&self) -> String {
+        EditEnvelope { makepad_edit: *self }.serialize_json()
+    }
+    pub fn parse(json: &str) -> Option<Self> {
+        if !json.contains("\"makepad_edit\"") { return None; }
+        EditEnvelope::deserialize_json(json).ok().map(|e| e.makepad_edit)
+    }
+}
+
 #[derive(Clone, Debug, Default, SerJson, DeJson)]
 pub struct HostedKeyboard {
     pub height: f64,

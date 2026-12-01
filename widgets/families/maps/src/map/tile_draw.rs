@@ -309,6 +309,13 @@ fn tile_view(frame: &TileFrame, key: TileKey, entry: &TileEntry) -> TileView {
         x: tile_offset.x as f32,
         y: tile_offset.y as f32,
     };
+    // A tile waiting to be built again is marked with bucket u32::MAX; what it
+    // draws meanwhile was baked at its own bucket (an infinite width
+    // correction would drop its roads).
+    let baked_bucket = match &entry.state {
+        TileLoadState::Ready { baked_bucket, .. } => *baked_bucket,
+        _ => entry.bucket,
+    };
     let (fade_alpha, grow, reused_road, width_outgoing) = match &entry.fade {
         Some(fade) => {
             let fade_alpha = (((frame.now - fade.started).max(0.0) / TILE_FADE_SECONDS) as f32)
@@ -355,7 +362,7 @@ fn tile_view(frame: &TileFrame, key: TileKey, entry: &TileEntry) -> TileView {
     // symbols the moment the view drops below icon level, instead of
     // splattering hundreds of full-size shop icons across the region.
     let icons = !(frame.view_zoom < 7.75
-        || (entry.bucket >= ICON_MIN_ZOOM && frame.view_zoom < ICON_MIN_ZOOM as f64 - 0.25));
+        || (baked_bucket >= ICON_MIN_ZOOM && frame.view_zoom < ICON_MIN_ZOOM as f64 - 0.25));
     let units_per_m = MapView::tile_units_per_m(key);
     let shadow_dir = [
         frame.shadow_sun[0] * units_per_m,
@@ -367,7 +374,7 @@ fn tile_view(frame: &TileFrame, key: TileKey, entry: &TileEntry) -> TileView {
         fade_alpha,
         grow,
         reused_road,
-        width_resident: stroke_width_correction(entry.bucket, frame.view_zoom),
+        width_resident: stroke_width_correction(baked_bucket, frame.view_zoom),
         width_outgoing,
         lod,
         lod_band,

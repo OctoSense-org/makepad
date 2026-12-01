@@ -585,6 +585,16 @@ const ROUTE_FILL: Vec4f = Vec4f {
 const ROUTE_DIM_ALPHA: f32 = 0.30;
 const PIN_HEAD_LIFT: f64 = 15.0;
 
+/// Which part of the overlay one draw takes. A Mac's map draws the route
+/// under its labels and the pins and puck over them, as Maps keeps place
+/// names over a route line; elsewhere the whole overlay draws over both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayPart {
+    All,
+    Route,
+    Marks,
+}
+
 /// Draw the whole overlay. Order: route under markers under puck.
 pub fn draw_map_overlay(
     cx: &mut Cx2d,
@@ -592,7 +602,21 @@ pub fn draw_map_overlay(
     camera: &OverlayCamera,
     state: &mut MapOverlayState,
 ) {
-    if state.is_empty() {
+    draw_map_overlay_part(cx, dv, camera, state, OverlayPart::All);
+}
+
+/// Draw `part` of the overlay, in the same order.
+pub fn draw_map_overlay_part(
+    cx: &mut Cx2d,
+    dv: &mut DrawVector,
+    camera: &OverlayCamera,
+    state: &mut MapOverlayState,
+    part: OverlayPart,
+) {
+    let route_part = part != OverlayPart::Marks && state.route.is_some();
+    let marks_part =
+        part != OverlayPart::Route && (!state.markers.is_empty() || state.puck.is_some());
+    if !route_part && !marks_part {
         return;
     }
     let rect = camera.rect;
@@ -615,21 +639,49 @@ pub fn draw_map_overlay(
     );
     dv.begin();
 
-    let route = state.route.take();
-    if let Some(route) = &route {
-        draw_route(dv, camera, route, state.route_glow, &mut state.scratch_screen);
+    if route_part {
+        let route = state.route.take();
+        if let Some(route) = &route {
+            draw_route(dv, camera, route, state.route_glow, &mut state.scratch_screen);
+        }
+        state.route = route;
     }
-    state.route = route;
 
-    for marker in &state.markers {
-        draw_marker(dv, camera, marker);
-    }
-    if let Some(puck) = &state.puck {
-        draw_puck(dv, camera, puck);
+    if marks_part {
+        for marker in &state.markers {
+            draw_marker(dv, camera, marker);
+        }
+        if let Some(puck) = &state.puck {
+            draw_puck(dv, camera, puck);
+        }
     }
 
     dv.end(cx);
     cx.end_turtle();
+}
+
+/// The screen boxes of the pins `draw_marker` draws, head and tail, for the
+/// map's labels to keep clear of.
+pub fn marker_boxes(camera: &OverlayCamera, state: &MapOverlayState, out: &mut Vec<Rect>) {
+    for marker in &state.markers {
+        let p = camera.norm_to_screen(marker.pos_norm);
+        out.push(Rect {
+            pos: dvec2(p.x - 9.6, p.y - PIN_HEAD_LIFT - 9.6),
+            size: dvec2(19.2, PIN_HEAD_LIFT + 12.6),
+        });
+    }
+}
+
+/// Changes when the pins do: labels placed round other pins are stale.
+pub fn marker_sig(state: &MapOverlayState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for marker in &state.markers {
+        marker.id.hash(&mut hasher);
+        marker.pos_norm.x.to_bits().hash(&mut hasher);
+        marker.pos_norm.y.to_bits().hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 fn draw_route(
@@ -1093,5 +1145,40 @@ mod tests {
         let head = cursor - dvec2(0.0, PIN_HEAD_LIFT);
         assert_eq!(state.marker_at(&cam, head), Some(77));
         assert_eq!(state.marker_at(&cam, head + dvec2(60.0, 0.0)), None);
+    }
+
+    #[test]
+    fn a_macs_labels_keep_clear_of_each_pin_and_learn_when_pins_change() {
+        let flat = SpaceWarp {
+            amount: 0.0,
+            ..warp(800.0, 78.0, 1.0)
+        };
+        let world_size = 256.0 * 2f64.powi(17);
+        let cam = test_camera(dvec2(0.5213, 0.3357), world_size, flat);
+        let ground = cam.rot_pivot + dvec2(40.0, 60.0);
+        let mut state = MapOverlayState::default();
+        state.markers.push(MapMarker {
+            id: 1,
+            lon: 0.0,
+            lat: 0.0,
+            pos_norm: cam.screen_to_norm(ground),
+            color: Vec4f { x: 1.0, y: 0.0, z: 0.0, w: 1.0 },
+        });
+        let mut boxes = Vec::new();
+        marker_boxes(&cam, &state, &mut boxes);
+        assert_eq!(boxes.len(), 1);
+        let b = &boxes[0];
+        let inside = |p: Vec2d| {
+            p.x >= b.pos.x && p.x <= b.pos.x + b.size.x && p.y >= b.pos.y && p.y <= b.pos.y + b.size.y
+        };
+        // The head's disc (8.6 round its centre) and the tail's tip on the ground.
+        let head = ground - dvec2(0.0, PIN_HEAD_LIFT);
+        for p in [head - dvec2(8.6, 0.0), head + dvec2(8.6, 0.0), head - dvec2(0.0, 8.6), ground] {
+            assert!(inside(p), "{p:?} is outside {:?} {:?}", b.pos, b.size);
+        }
+        let before = marker_sig(&state);
+        assert_eq!(marker_sig(&state), before);
+        state.markers[0].pos_norm.x += 1e-6;
+        assert_ne!(marker_sig(&state), before, "a moved pin re-places the labels");
     }
 }

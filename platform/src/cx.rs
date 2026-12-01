@@ -73,6 +73,7 @@ pub struct Cx {
     pub(crate) remote_activity: crate::remote::RemoteActivity,
     pub(crate) font_set: crate::font_policy::FontSet,
     pub(crate) font_set_frozen: bool,
+    accessibility_preferences: crate::accessibility::AccessibilityPreferences,
 
     pub debug_trace_active: bool,
 
@@ -89,6 +90,8 @@ pub struct Cx {
     pub(crate) pass_time_origin: f64,
     pub(crate) pass_time_rebase: bool,
     pub(crate) mouse_cursor: crate::cursor::MouseCursor,
+    /// The event that last set `mouse_cursor`.
+    pub(crate) mouse_cursor_event: u64,
     pub(crate) gpu_info: GpuInfo,
     pub(crate) gpu_admission: crate::gpu_admission::GpuLedger,
     pub(crate) clipboard: crate::clipboard_read::ClipboardRequests,
@@ -141,6 +144,11 @@ pub struct Cx {
     /// drawings (`Cx::frame_drawn_again`).
     pub(crate) redraw_keep: crate::os::cx_shared::RedrawKeep,
 
+    /// A pop-up menu is in the overlay (set by `Overlay::end`), and what a child app
+    /// last told its host about it (`AppToStudio::MenuUp`).
+    pub menus_up: bool,
+    pub menus_up_told: bool,
+
     /// Process-wide source of uniform block generations. A generation is
     /// issued once and never reused, so pooled draw/pass/list slots cannot
     /// compare equal to a previous occupant's cached upload generation.
@@ -162,6 +170,10 @@ pub struct Cx {
     pub(crate) file_dialogs: FileDialogState,
 
     pub(crate) platform_ops: VecDeque<CxOsOp>,
+    // The host's no-prompt sampler and the app keep separate location ownership;
+    // each keeps its own idempotent start/stop.
+    pub(crate) location_updates_requested: bool,
+    pub(crate) location_updates_no_prompt_requested: bool,
     /// the trays the app has (`Cx::set_tray`): while there is one the app outlives its windows
     pub(crate) trays: Vec<LiveId>,
     pub(crate) pending_camera_playbacks: Vec<PendingCameraPlayback>,
@@ -332,6 +344,9 @@ pub struct Cx {
     /// The widget path and type of each given uid, registered by the widgets layer (frame capture
     /// attribution: `draw_owners`).
     pub widget_uid_paths_callback: Option<fn(&Cx, &[u64]) -> Vec<(u64, String, String)>>,
+    /// The widgets a host's instrument asks a hosted app for (`StudioToApp::WidgetSnapshot`).
+    pub widget_snapshot_callback: Option<fn(&Cx) -> Vec<crate::studio::WidgetSnapshot>>,
+    pub(crate) widget_snapshot_requests: Vec<u64>,
     /// Per-instance widget attribution, only while a capture asks for it (`draw_owners`).
     pub draw_owners: Option<Box<crate::draw_owners::DrawOwners>>,
     /// The names drawers give their instances (`Cx::draw_label`), interned once.
@@ -881,6 +896,23 @@ impl Cx {
         true
     }
 
+    /// The accessibility preferences the platform observed (high-contrast
+    /// text, font weight adjustment, animation scale). Defaults until a host
+    /// reports them.
+    pub fn accessibility_preferences(&self) -> crate::accessibility::AccessibilityPreferences {
+        self.accessibility_preferences
+    }
+    /// A platform host records what it observed; true when they changed
+    /// (everything is redrawn).
+    pub fn set_accessibility_preferences(&mut self, value: crate::accessibility::AccessibilityPreferences) -> bool {
+        if self.accessibility_preferences == value {
+            return false;
+        }
+        self.accessibility_preferences = value;
+        self.redraw_all();
+        true
+    }
+
     pub fn font_set(&self) -> crate::font_policy::FontSet {
         self.font_set
     }
@@ -1012,10 +1044,12 @@ impl Cx {
             remote_activity: Default::default(),
             font_set: crate::font_policy::FontSet::target_default(),
             font_set_frozen: false,
+            accessibility_preferences: Default::default(),
             demo_time_repaint: false,
             pass_time_origin: 0.0,
             pass_time_rebase: true,
             mouse_cursor: Default::default(),
+            mouse_cursor_event: 0,
             null_texture,
             null_cube_texture,
             cpu_cores: crate::thread::available_parallelism().get(),
@@ -1058,6 +1092,8 @@ impl Cx {
             drawing_start: 0,
             in_draw_redraws: Vec::new(),
             redraw_keep: Default::default(),
+            menus_up: false,
+            menus_up_told: false,
             uniform_gen: 1,
             event_id: 1,
             repaint_id: 1,
@@ -1074,6 +1110,8 @@ impl Cx {
             ime_area: Default::default(),
             keyboard_shift: 0.0,
             platform_ops: Default::default(),
+            location_updates_requested: false,
+            location_updates_no_prompt_requested: false,
             trays: Vec::new(),
             pending_camera_playbacks: Vec::new(),
             studio_http: "".to_string(),
@@ -1147,6 +1185,8 @@ impl Cx {
             widget_query_invalidation_event: None,
             app_clock: Default::default(),
             widget_uid_paths_callback: None,
+            widget_snapshot_callback: None,
+            widget_snapshot_requests: Vec::new(),
             draw_owners: None,
             draw_labels: Default::default(),
             async_load_probes: Vec::new(),

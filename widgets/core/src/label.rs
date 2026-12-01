@@ -319,6 +319,14 @@ pub struct Label {
     #[live]
     padding: Inset,
 
+    /// Clip overflowing glyphs to the label frame. Disable for source layouts
+    /// whose ink intentionally extends beyond their typographic line box
+    /// (a label with no padding keeps the tails of g, y and p).
+    #[live(true)]
+    pub clip_x: bool,
+    #[live(true)]
+    pub clip_y: bool,
+
     /// Maximum number of lines to display. 0 means unlimited (default).
     /// Combined with `text_overflow: Ellipsis`, truncated text shows "…".
     #[live(0usize)]
@@ -565,6 +573,8 @@ impl Widget for Label {
             walk,
             Layout {
                 flow: self.flow,
+                clip_x: self.clip_x,
+                clip_y: self.clip_y,
                 ..Default::default()
             },
         );
@@ -693,6 +703,12 @@ fn recolor_links(laid: &LaidoutText, links: &[(usize, usize)], base: Vec4f, ink:
 }
 
 impl Label {
+
+    /// The unclipped extent of the text drawn in the most recent frame (its laid-out
+    /// rows, which may run past the label's own area when it does not wrap).
+    pub fn text_layout_rect(&self) -> Rect {
+        self.laid.as_ref().map(|(rect, _)| *rect).unwrap_or_default()
+    }
     /// The label's whole laid-out box (its `area()` is the text's draw area, which can be one
     /// glyph's instance): what the window keeps a caption title off.
     pub(crate) fn box_rect(&self, cx: &Cx) -> Rect {

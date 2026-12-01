@@ -197,14 +197,26 @@ struct Browser {
     attached: Option<(u32, Id)>,
     host_view: ObjcId,
     web_view: ObjcId,
+    /// A sign-in page ([`kind::WEB_AUTH`]); `None` for an ordinary page.
+    auth: Option<super::web_auth::AuthBrowser>,
 }
 
 #[cfg(not(target_os = "tvos"))]
 impl Browser {
     fn new(sid: u32, id: Id, url: &str) -> Browser {
-        let mut browser = Browser { sid, id, current_url: String::new(), attached: None, host_view: nil, web_view: nil };
+        let mut browser = Browser { sid, id, current_url: String::new(), attached: None, host_view: nil, web_view: nil, auth: None };
         browser.ensure_web_view();
         browser.set_url(url);
+        browser
+    }
+
+    /// A sign-in page: its own private data store, held to its start URL's origin.
+    fn new_auth(sid: u32, id: Id, params: &[u8]) -> Browser {
+        let (auth, url) = super::web_auth::AuthBrowser::new(sid, id, params);
+        let mut browser = Browser { sid, id, current_url: String::new(), attached: None, host_view: nil, web_view: nil, auth: Some(auth) };
+        browser.ensure_web_view();
+        if let Some(auth) = &browser.auth { auth.loading(); }
+        browser.set_url(&url);
         browser
     }
 
@@ -214,13 +226,22 @@ impl Browser {
         }
         unsafe {
             let config: ObjcId = msg_send![class!(WKWebViewConfiguration), new];
+            if let Some(auth) = &self.auth {
+                if !auth.configure(config) {
+                    if config != nil { let () = msg_send![config, release]; }
+                    return;
+                }
+            }
             let web_view: ObjcId = msg_send![super::web_state::class(), alloc];
             let web_view: ObjcId = msg_send![web_view, initWithFrame: NSRect { origin: NSPoint { x: 0.0, y: 0.0 }, size: NSSize { width: 1.0, height: 1.0 } } configuration: config];
             let () = msg_send![config, release];
             if web_view != nil {
+                if let Some(auth) = &self.auth { auth.attach(web_view); }
                 let () = msg_send![web_view, setHidden: YES];
                 self.web_view = web_view;
                 super::web_state::watch(web_view, self.sid, self.id);
+            } else if let Some(auth) = &self.auth {
+                auth.error();
             }
         }
     }
@@ -295,6 +316,9 @@ impl Browser {
     }
 
     fn set_url(&mut self, url: &str) {
+        if self.auth.as_ref().is_some_and(|auth| !auth.may_load(url)) {
+            return;
+        }
         if self.current_url == url {
             return;
         }
@@ -312,6 +336,9 @@ impl Browser {
     }
 
     fn cleanup(&mut self) {
+        if let Some(auth) = &self.auth {
+            auth.detach(self.web_view);
+        }
         unsafe {
             if self.web_view != nil {
                 let () = msg_send![self.web_view, stopLoading];
@@ -439,8 +466,12 @@ pub fn create(sid: u32, id: Id, kind: u32, params: Vec<u8>) -> bool {
         let mut layers = layers.borrow_mut();
         match kind {
             #[cfg(not(target_os = "tvos"))]
-            kind::WEB => {
-                let browser = Browser::new(sid, id, &String::from_utf8_lossy(&params));
+            kind::WEB | kind::WEB_AUTH => {
+                let browser = if kind == kind::WEB_AUTH {
+                    Browser::new_auth(sid, id, &params)
+                } else {
+                    Browser::new(sid, id, &String::from_utf8_lossy(&params))
+                };
                 if browser.web_view == nil { return false; }
                 layers.browsers.insert((sid, id), browser);
                 true
@@ -465,7 +496,7 @@ pub fn operate(sid: u32, id: Id, operation: u32, arg: u64, data: Vec<u8>) {
             match operation {
                 op::NAVIGATE => {
                     let url = String::from_utf8_lossy(&data);
-                    if arg == 0 { browser.set_url(&url); }
+                    if arg == 0 || browser.auth.is_some() { browser.set_url(&url); }
                     else {
                         // Escaping UTF-16 units keeps arbitrary URLs inside the JS string.
                         let literal: String = url.encode_utf16().map(|c| format!("\\u{c:04x}")).collect();

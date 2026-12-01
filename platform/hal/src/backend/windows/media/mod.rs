@@ -316,7 +316,7 @@ impl Media {
             }
             HalCmd::Location { op } => {
                 match op {
-                    location_op::START => s.events.location(location_kind::UNAVAILABLE, 0.0, 0.0, 0.0, 0.0, f32::NAN, f32::NAN, f32::NAN, b"no location service on Windows"),
+                    location_op::START | location_op::START_NO_PROMPT => s.events.location(location_kind::UNAVAILABLE, 0.0, 0.0, 0.0, 0.0, f32::NAN, f32::NAN, f32::NAN, b"no location service on Windows"),
                     location_op::STOP => {}
                     _ => s.bad(),
                 }
