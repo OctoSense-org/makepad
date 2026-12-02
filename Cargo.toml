@@ -369,6 +369,9 @@ workspace.members = [
 ]
 
 workspace.exclude = [
+    # Standalone compatibility crates consumed by hagency-desktop and Rinx.
+    "compat/makepad-markdown",
+    "compat/makepad-markdown-widgets",
     # Relax's own fixtures, benches and std check crates: Relax programs and standalone
     # workspaces (their own [workspace] / Cargo.lock), not members
     "libs/relax/compiler/bench_rt",

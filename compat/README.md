@@ -8,3 +8,10 @@ equivalent for, ported so those apps run under relax (hagency-desktop / Rinx):
 - `makepad-markdown-widgets`: the fork's `libs/markdown_widgets`, ported to this tree's widgets.
 
 They are not workspace members.
+
+Check both packages directly from the repository root:
+
+```sh
+cargo test --manifest-path compat/makepad-markdown/Cargo.toml
+cargo test --manifest-path compat/makepad-markdown-widgets/Cargo.toml
+```
