@@ -934,6 +934,7 @@ impl Widget for TipLayer {
         }
         self.draw_bg.color = rest_bg;
         self.draw_text.color = rest_ink;
+        crate::web_reader::cover_web_views_overlay(placed.rect, 0.0);
         cx.end_pass_sized_turtle_with_shift(self.area, placed.rect.pos - origin - dvec2(inset, inset));
         draw_list.end(cx);
         DrawStep::done()

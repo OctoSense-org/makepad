@@ -361,3 +361,47 @@ hal_events! {
     /// The answer to `GpuProfQuery`: a recording (`makepad_gpu_trace::Recording::encode`).
     GpuProfRecording = 157, gpu_prof_recording { bytes: rng };
 }
+
+impl RawEvent {
+    /// This event without `input::MOD_TRUSTED`. Every path that queues an event the platform's
+    /// own input callback did not read from the OS (injection, forwarding, a remote device)
+    /// passes it through here, so only a native backend's press or release can carry the bit.
+    pub fn untrusted(self) -> RawEvent {
+        use crate::types::input::MOD_TRUSTED;
+        let mut clean = match self.decode(&[]) {
+            Some(HalEvent::MouseDown { window, x, y, button, mods }) if mods & MOD_TRUSTED != 0 => {
+                RawEvent::mouse_down(window, x, y, button, mods & !MOD_TRUSTED)
+            }
+            Some(HalEvent::MouseUp { window, x, y, button, mods }) if mods & MOD_TRUSTED != 0 => {
+                RawEvent::mouse_up(window, x, y, button, mods & !MOD_TRUSTED)
+            }
+            _ => return self,
+        };
+        clean.time_ns = self.time_ns;
+        clean.data = self.data;
+        clean
+    }
+}
+
+#[cfg(test)]
+mod trust_tests {
+    use super::HalEvent;
+    use crate::types::input::{MOD_SHIFT, MOD_TRUSTED};
+    use crate::types::{Id, RawEvent};
+
+    #[test]
+    fn untrusted_clears_only_the_trust_bit_of_a_press_or_release() {
+        let window = Id::new(3, 1);
+        let mut down = RawEvent::mouse_down(window, 10.0, 20.0, 1, MOD_SHIFT | MOD_TRUSTED);
+        down.time_ns = 77;
+        let clean = down.untrusted();
+        assert_eq!(clean.time_ns, 77);
+        assert_eq!(clean.decode(&[]), Some(HalEvent::MouseDown { window, x: 10.0, y: 20.0, button: 1, mods: MOD_SHIFT }));
+        let up = RawEvent::mouse_up(window, 1.0, 2.0, 2, MOD_TRUSTED).untrusted();
+        assert_eq!(up.decode(&[]), Some(HalEvent::MouseUp { window, x: 1.0, y: 2.0, button: 2, mods: 0 }));
+        let plain = RawEvent::mouse_down(window, 1.0, 2.0, 1, MOD_SHIFT);
+        assert_eq!(plain.untrusted(), plain);
+        let key = RawEvent::key_down(window, 65, false, MOD_SHIFT);
+        assert_eq!(key.untrusted(), key);
+    }
+}

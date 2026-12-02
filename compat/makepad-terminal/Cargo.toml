@@ -1,0 +1,23 @@
+[package]
+name = "makepad-terminal"
+version = "0.0.1"
+edition = "2021"
+
+[lib]
+path = "src/lib.rs"
+
+# The fork's binary name: a desktop runs Terminal as its own process, built as
+# `-p makepad-terminal --bin terminal`. The source is the app's own `main.rs`.
+[[bin]]
+name = "terminal"
+path = "../../apps/terminal/src/main.rs"
+
+[dependencies]
+makepad-app-terminal = { path = "../../apps/terminal" }
+makepad-widgets = { path = "../../widgets", default-features = false }
+makepad-ai-services = { path = "../../libs/ai/services" }
+makepad-wm-api = { path = "../../libs/wm_api" }
+
+[features]
+default = []
+standalone = []

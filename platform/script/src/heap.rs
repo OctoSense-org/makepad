@@ -1551,7 +1551,8 @@ impl ScriptHeap {
             let mut len = 0usize;
             for ch in value.chars() {
                 let additional = match ch {
-                    '\x08' | '\x0c' | '\n' | '\r' | '"' | '\\' => 2,
+                    '\x08' | '\x0c' | '\n' | '\r' | '\t' | '"' | '\\' => 2,
+                    ch if (ch as u32) < 0x20 => 6,
                     ch => ch.len_utf8(),
                 };
                 add(&mut len, additional, cap)?;
@@ -1559,7 +1560,7 @@ impl ScriptHeap {
             Some(len)
         }
 
-        if recur.len() >= 128 || recur.contains(&value) {
+        if cap == 0 || recur.len() >= 128 || recur.contains(&value) {
             return None;
         }
         if let Some(obj) = value.as_object() {
@@ -1569,7 +1570,7 @@ impl ScriptHeap {
             let mut ptr = obj;
             let mut proto_seen = Vec::new();
             loop {
-                if proto_seen.contains(&ptr) {
+                if proto_seen.len() >= 128 || proto_seen.contains(&ptr) {
                     return None;
                 }
                 proto_seen.push(ptr);
@@ -1653,6 +1654,16 @@ impl ScriptHeap {
             return (len <= cap).then_some(len);
         }
         (4 <= cap).then_some(4) // null
+    }
+
+    /// Serialize at a native boundary only after proving a byte ceiling and
+    /// refusing cycles. Shared subgraphs count every expanded occurrence;
+    /// a small script heap cannot allocate an exponential native String.
+    pub fn to_json_string_bounded(&self, value: ScriptValue, max_bytes: usize) -> Option<String> {
+        let size = self.to_json_len_bounded(value, &mut Vec::new(), max_bytes)?;
+        let mut out = String::with_capacity(size);
+        self.to_json_inner(value, &mut out);
+        (out.len() <= max_bytes).then_some(out)
     }
 
     pub fn to_json_inner(&self, value: ScriptValue, out: &mut String) {
@@ -1819,6 +1830,33 @@ mod tests {
 
     fn string_of(vm: &ScriptVm, value: ScriptValue) -> Option<String> {
         vm.bx.heap.string_with(value, |_, text| text.to_owned())
+    }
+
+    #[test]
+    fn native_json_boundary_bounds_shared_graphs_cycles_and_escaped_controls() {
+        let mut heap = ScriptHeap::empty();
+        let control = heap.new_string_from_str("\u{1}");
+        assert_eq!(heap.to_json_string_bounded(control, 8).as_deref(), Some("\"\\u0001\""));
+        assert!(heap.to_json_string_bounded(control, 7).is_none());
+        let array = heap.new_array();
+        assert!(heap.to_json_string_bounded(array.into(), 0).is_none());
+        assert!(heap.to_json_string_bounded(array.into(), 1).is_none());
+        assert_eq!(heap.to_json_string_bounded(array.into(), 2).as_deref(), Some("[]"));
+        heap.array_push(array, array.into(), ScriptTrap::NoTrap);
+        assert!(heap.to_json_string_bounded(array.into(), 1024).is_none());
+
+        let object = heap.new_object();
+        heap.objects[object].proto = object.into();
+        assert!(heap.to_json_string_bounded(object.into(), 1024).is_none());
+
+        let mut value = heap.new_string_from_str("shared");
+        for _ in 0..24 {
+            let pair = heap.new_array();
+            heap.array_push(pair, value, ScriptTrap::NoTrap);
+            heap.array_push(pair, value, ScriptTrap::NoTrap);
+            value = pair.into();
+        }
+        assert!(heap.to_json_string_bounded(value, 1024).is_none());
     }
 
     #[test]

@@ -68,6 +68,9 @@ pub struct Splash {
     /// widget tiles). Rides on every host.request as `may_prompt`.
     #[rust(true)]
     host_prompts: bool,
+    /// Host API v1 device consent; never exposed as a script field.
+    #[rust]
+    device_consent: bool,
     /// Whole-jail byte cap when the host has granted this app extra room.
     /// None leaves the storage default.
     #[rust]
@@ -318,6 +321,7 @@ impl Splash {
         }
         cx.set_splash_vm_time_budget(self.vm_id, self.time_budget);
         self.apply_policy(heap_key);
+        crate::splash_policy::set_device_consent_for_heap(heap_key, self.device_consent);
 
         let body_key = self.body_key();
         // Full code string: prefix + body (no closing - parser auto-closes)
@@ -369,6 +373,9 @@ impl Splash {
                 });
             }
             let (view, body_modules, errors) = cx.with_script_vm_id(vm_id, |vm| {
+                // Vocabulary this app's grants entitle it to, now that its policy is seated
+                // (see `register_splash_isolate_mod_for`).
+                crate::widget_async::apply_granted_isolate_mods(vm);
                 // Everything on `mod` that is not the body's own; whatever the run
                 // adds beyond this is the body's.
                 let mut known = module_keys(vm);
@@ -472,7 +479,7 @@ impl Splash {
                 b.contains("draw_pass.time")
                     || b.contains("WeatherIcon")
                     || b.contains("sys.simsecs")
-                    || (crate::splash_agent::body_binds_live_data(b) && !is_tick),
+                    || (binds_live_data(b) && !is_tick),
             )
         };
         if !preserve {
@@ -487,7 +494,7 @@ impl Splash {
         // The epoch AT this eval, so the pump only re-evaluates when a LATER
         // fetch completes: an eval only reads cached data or fires pending
         // fetches, it never bumps the epoch, so this settles and cannot loop.
-        self.last_data_epoch = cx.script_data_fetch_epoch();
+        self.last_data_epoch = live_data_epoch(cx);
     }
 
     /// FORK PORT: the `fn tick()` timer and the per-frame live-data pump.
@@ -497,7 +504,7 @@ impl Splash {
             self.view.redraw(cx);
         }
         if self.animating && self.anim_next_frame.is_event(event).is_some() {
-            let epoch = cx.script_data_fetch_epoch();
+            let epoch = live_data_epoch(cx);
             let sim_tick = crate::splash_agent::sim_clock_secs() as u64;
             let (sim_due, is_tick_card, needs_frame_anim, binds_live) = {
                 let b = self.body.as_ref();
@@ -505,7 +512,7 @@ impl Splash {
                     sim_tick != self.last_sim_tick && b.contains("sys.simsecs"),
                     b.contains("fn tick(") || b.contains("fn tick ("),
                     b.contains("draw_pass.time") || b.contains("WeatherIcon"),
-                    crate::splash_agent::body_binds_live_data(b),
+                    binds_live_data(b),
                 )
             };
             if (epoch != self.last_data_epoch && binds_live && !is_tick_card) || sim_due {
@@ -815,6 +822,8 @@ impl Widget for Splash {
         //cx.with_vm(|vm| {
         //    log!("{}", tree.display(vm.heap()));
         //});
+        // One script's fields are one group: an app's, or a host's sheet over it.
+        self.view.nav_group = true;
         if self.host_io_only {
             crate::widget_async::with_isolate(cx, self.vm_id, |cx| {
                 self.view.draw_walk(cx, scope, walk)
@@ -876,6 +885,34 @@ impl Splash {
         });
         });
         called
+    }
+
+    /// Like [`Self::call_script_fn`], for a hook with an answer: what it returned,
+    /// as JSON of at most `max_bytes`. None when the script has no such fn, or
+    /// answered nothing. Used for what a host reads on demand (a window's rows in
+    /// the menu bar).
+    pub fn ask_script_fn(&mut self, cx: &mut Cx, name: LiveId, args: &[ScriptValue], max_bytes: usize) -> Option<String> {
+        let scope = self.body_scope(cx)?;
+        let mut answer = None;
+        crate::widget_async::contain_isolate_panic("script hook call", || {
+        answer = cx.with_script_vm_id(self.vm_id, |vm| {
+            let heap_key = vm.bx.heap.heap_key();
+            if !crate::splash_policy::may_run(heap_key) {
+                return None;
+            }
+            let fnval = vm.bx.heap.scope_value(scope, name, NoTrap);
+            if fnval.is_nil() || fnval.is_err() {
+                return None;
+            }
+            let value = vm.with_instruction_limit(WIDGET_SCRIPT_INSTRUCTION_LIMIT as u64, |vm| vm.call(fnval, args));
+            crate::splash_policy::charge(heap_key, vm.last_limit_consumed());
+            if value.is_nil() || value.is_err() {
+                return None;
+            }
+            vm.bx.heap.to_json_string_bounded(value, max_bytes)
+        });
+        });
+        answer
     }
 
     /// Like [`Self::call_script_fn`], but with string arguments — those are
@@ -980,6 +1017,16 @@ impl Splash {
         }
     }
 
+    /// Require the host's per-app device consent before legacy camera/location
+    /// widgets or host methods act. Call before set_text, like set_policy.
+    pub fn set_device_consent(&mut self, cx: &mut Cx, required: bool) {
+        self.device_consent = required;
+        if self.vm_id != MAIN_SPLASH_VM_ID {
+            let heap_key = cx.with_script_vm_id(self.vm_id, |vm| vm.bx.heap.heap_key());
+            crate::splash_policy::set_device_consent_for_heap(heap_key, required);
+        }
+    }
+
     /// FORK PORT. Puts this isolate under an ENFORCED policy (ADR 0002):
     /// files stay in its jail, and the runtime's own reads of the person's
     /// data and devices (location, saved lists, the camera, `agent.notify`)
@@ -1046,6 +1093,15 @@ impl Splash {
             return None;
         }
         Some(cx.with_script_vm_id(self.vm_id, |vm| vm.heap_key()))
+    }
+
+    /// Opens `url` as a click on one of this script's own links would, through
+    /// the same checks, so a host's row for one of its links (a Mac's menu bar
+    /// Open in Browser) reaches no page the link itself couldn't.
+    pub fn open_page(&mut self, cx: &mut Cx, url: &str) {
+        if let Some(heap) = self.isolate_heap_key(cx) {
+            crate::link_label::open_external(cx, heap, url, OpenUrlInPlace::No);
+        }
     }
 
     /// Sets (or replaces) a global visible to this Splash's script, like the
@@ -1176,12 +1232,24 @@ impl SplashRef {
         }
     }
 
+    /// See [`Splash::set_device_consent`].
+    pub fn set_device_consent(&self, cx: &mut Cx, required: bool) {
+        if let Some(mut inner) = self.borrow_mut() { inner.set_device_consent(cx, required); }
+    }
+
     /// See [`Splash::isolate_heap_key`].
     pub fn isolate_heap_key(&self, cx: &mut Cx) -> Option<usize> {
         if let Some(mut inner) = self.borrow_mut() {
             inner.isolate_heap_key(cx)
         } else {
             None
+        }
+    }
+
+    /// See [`Splash::open_page`].
+    pub fn open_page(&self, cx: &mut Cx, url: &str) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.open_page(cx, url);
         }
     }
 
@@ -1192,6 +1260,11 @@ impl SplashRef {
         } else {
             false
         }
+    }
+
+    /// See [`Splash::ask_script_fn`].
+    pub fn ask_script_fn(&self, cx: &mut Cx, name: LiveId, args: &[ScriptValue], max_bytes: usize) -> Option<String> {
+        self.borrow_mut()?.ask_script_fn(cx, name, args, max_bytes)
     }
 
     /// See [`Splash::call_script_fn_with_strings`].
@@ -1588,4 +1661,16 @@ mod theme_tests {
         assert_eq!(seen_token(&mut cx, &mut splash), Some(0x445566ff));
         splash.stop(&mut cx);
     }
+}
+
+/// Whether a body reads live data: the built-in `sys` module's, or a host module's that
+/// declared its own (`widget_async::register_live_data_predicate`).
+fn binds_live_data(body: &str) -> bool {
+    crate::splash_agent::body_binds_live_data(body) || crate::widget_async::body_binds_live_data(body)
+}
+
+/// Changes when any live datum lands: a script data fetch, or a host module's own
+/// (`widget_async::bump_live_data_epoch`). Both counters only grow.
+fn live_data_epoch(cx: &mut Cx) -> u64 {
+    cx.script_data_fetch_epoch().wrapping_add(crate::widget_async::live_data_epoch())
 }

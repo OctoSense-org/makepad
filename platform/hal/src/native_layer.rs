@@ -6,6 +6,12 @@ pub mod kind {
     pub const CAMERA_PREVIEW: u32 = 2;
     /// UTF-8 registered WM app name, never a command line.
     pub const FOREIGN_WAYLAND: u32 = 3;
+    /// A host-owned sign-in page: the UTF-8 start URL, a NUL byte, then the exact UTF-8
+    /// callback URL. It runs in a private, non-persistent data store with no script bridge
+    /// and no popups. Navigation stays on the start URL's origin, and reaching the callback
+    /// ends the page with [`super::state::AUTH`] [`super::auth::CALLBACK`]. A backend
+    /// without it answers `REALIZED` `UNSUPPORTED`.
+    pub const WEB_AUTH: u32 = 4;
 }
 
 pub mod op {
@@ -49,6 +55,22 @@ pub mod state {
     pub const CLOSED: u32 = 10;
     /// The texture backing changed; retained draws need another frame.
     pub const FRAME: u32 = 11;
+    /// A [`super::kind::WEB_AUTH`] page's progress: `a` is one of [`super::auth`]. For
+    /// `CALLBACK`, `data` is the callback URL the page reached; otherwise it is empty.
+    pub const AUTH: u32 = 12;
+}
+
+/// [`state::AUTH`] values.
+pub mod auth {
+    pub const LOADING: u64 = 1;
+    pub const LOADED: u64 = 2;
+    /// The page tried to leave its origin, open a popup or show a response it may not.
+    pub const BLOCKED: u64 = 3;
+    pub const ERROR: u64 = 4;
+    /// Final: the page reached the callback URL.
+    pub const CALLBACK: u64 = 5;
+    /// Final: the page closed itself, or the layer was destroyed before the callback.
+    pub const CANCELLED: u64 = 6;
 }
 
 pub mod layer_flags {

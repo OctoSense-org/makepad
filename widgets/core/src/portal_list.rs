@@ -4641,9 +4641,13 @@ impl Widget for PortalList {
                     }
                 }
                 Hit::KeyFocus(_) => {}
-                Hit::KeyFocusLost(_) => {
-                    // Clear selection when losing focus (if selectable)
-                    if self.selectable && self.has_selection() {
+                Hit::KeyFocusLost(lost) => {
+                    // Clear selection when losing focus (if selectable). Where a pointer is
+                    // the input, it stays while nothing else took the keyboard: a window that
+                    // lost its focus, or a press on the menu bar, leaves it there to copy.
+                    let let_go = lost.focus.is_empty()
+                        && !cfg!(any(target_os = "android", target_os = "ios", target_env = "ohos"));
+                    if self.selectable && self.has_selection() && !let_go {
                         self.clear_selection(cx);
                     }
                 }

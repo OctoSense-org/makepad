@@ -510,11 +510,9 @@ impl VoiceWave {
         self.voice_input.set_echo_cancellation(cx, on);
     }
 
-    // NOTE: no ensure_voice_initialized here — initialization registers the
-    // GLOBAL audio-input callback slot (last registrant wins, platform-side),
-    // so a passive VoiceWave (e.g. the Window caption one) that inits on
-    // event traffic steals the mic audio from the active instance and every
-    // sample is silently discarded. Only set_enabled/prewarm may initialize.
+    // Keep worker/model prewarming explicit. Microphone callback registration
+    // happens only after set_enabled acquires the shared AudioInputLease;
+    // prewarm never replaces another owner of the process's microphone route.
     fn handle_voice_event(&mut self, cx: &mut Cx, event: &Event) {
         let uid = self.widget_uid();
 

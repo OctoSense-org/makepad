@@ -342,6 +342,10 @@ pub struct ScrollBar {
     /// Whether the bar fades out once scrolling stops and the pointer leaves it.
     #[live(true)]
     auto_hide: bool,
+    /// An overlay scroller (a Mac's): the handle shows while the position changes and
+    /// fades when it rests. This bar does that already when `auto_hide` is on.
+    #[live(false)]
+    flash_on_scroll: bool,
     /// How long the bar stays shown after the last scroll, in seconds.
     #[live(1.5)]
     hide_delay: f64,

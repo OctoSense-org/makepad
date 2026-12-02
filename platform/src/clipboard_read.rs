@@ -42,6 +42,9 @@ pub struct ClipboardEvent {
 #[derive(Default)]
 pub(crate) struct ClipboardRequests {
     next: u64,
+    /// Reads `Cx::paste_clipboard` made: their text arrives as a paste into whatever
+    /// holds the keyboard, not as `Event::Clipboard`.
+    pastes: Vec<u64>,
     #[cfg(target_arch = "wasm32")]
     pending: Vec<u64>,
 }
@@ -65,6 +68,29 @@ impl Cx {
             self.new_next_frame();
         }
         request
+    }
+
+    /// A read for a paste (`CxOsOp::PasteClipboard`): the reply goes in as typed text.
+    pub(crate) fn read_clipboard_for_paste(&mut self) {
+        let request = self.read_clipboard();
+        self.clipboard.pastes.push(request);
+    }
+
+    /// Deliver a clipboard reply: a paste's text as `TextInput`, anything else as
+    /// `Event::Clipboard` for the widget that asked.
+    pub(crate) fn deliver_clipboard(&mut self, event: ClipboardEvent) {
+        if let Some(at) = self.clipboard.pastes.iter().position(|request| *request == event.request) {
+            self.clipboard.pastes.remove(at);
+            if let Some(input) = event.content.text.clone().filter(|text| !text.is_empty()) {
+                self.call_event_handler(&crate::event::Event::TextInput(crate::event::TextInputEvent {
+                    input,
+                    was_paste: true,
+                    ..Default::default()
+                }));
+            }
+            return;
+        }
+        self.call_event_handler(&crate::event::Event::Clipboard(event));
     }
 
     #[cfg(target_arch = "wasm32")]

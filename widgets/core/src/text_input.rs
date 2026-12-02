@@ -1,12 +1,15 @@
 use {
     crate::{
-        animator::{Animate, Animator, AnimatorImpl},
+        animator::{Animate, Animator, AnimatorAction, AnimatorImpl, Play},
+        context_menu::{ContextMenu, ContextMenuEvent, ContextMenuOwner, ContextRow},
+        drop_down::{PopupMenuGlobal, PopupMenuKey},
+        gesture_view::MenuPressClaim,
         makepad_derive_widget::*,
         makepad_draw::{
-            event::finger::TouchState,
-            event::keyboard::CharOffset,
+            event::finger::{DigitId, ScrollDirection, TouchState},
+            event::keyboard::{CharOffset, FullTextState},
             ime::{
-                AutoCapitalize, AutoCorrect, InputMode, ReturnKeyType, SoftKeyboardConfig,
+                AutoCapitalize, AutoCorrect, HostedEdit, InputMode, ReturnKeyType, SoftKeyboardConfig,
                 TextInputConfig, TextInputContentType,
             },
             text::{
@@ -17,14 +20,35 @@ use {
             *,
         },
         makepad_script::{ScriptFnRef, ScriptRefOptionExt},
+        popup_menu::{PopupMenu, PopupMenuAction},
         scroll_bar::{ScrollAxis, ScrollBar},
         scroll_motion::can_scroll_toward,
         widget::*,
-        widget_async::{CxSplashVmExt, ScriptAsyncResult},
+        widget_async::{CxSplashVmExt, CxWidgetToScriptCallExt, ScriptAsyncResult},
     },
     std::{ops::Range, rc::Rc},
     unicode_segmentation::{GraphemeCursor, UnicodeSegmentation},
 };
+
+/// A Mac's keyboard focus ring: a soft band of the accent round a field that has
+/// the keyboard, outside its border.
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawFocusRing {
+    #[deref]
+    draw_super: DrawQuad,
+    #[live]
+    color: Vec4f,
+    /// The field's corner radius, as its shader's `box` takes it.
+    #[live]
+    radius: f32,
+    /// How far the band reaches out from the field.
+    #[live]
+    width: f32,
+    /// The field's border: the band covers its outer half.
+    #[live]
+    border: f32,
+}
 
 script_mod! {
     use mod.prelude.widgets_internal.*
@@ -95,6 +119,18 @@ script_mod! {
         }
     }
 
+    set_type_default() do #(DrawFocusRing::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        pixel: fn(){
+            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+            let edge = self.width + self.border
+            sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, self.radius + edge * 0.5)
+            sdf.box(edge, edge, self.rect_size.x - 2.0 * edge, self.rect_size.y - 2.0 * edge, self.radius)
+            sdf.subtract()
+            return sdf.fill(self.color)
+        }
+    }
+
     mod.widgets.TextInputBase = #(TextInput::register_widget(vm))
 
     /** The flat text field: an inset well with text, selection band and caret layers. */
@@ -108,6 +144,7 @@ script_mod! {
         is_read_only: false
         is_numeric_only: false
         empty_text: "Your text here"
+        popup_menu: mod.widgets.PopupMenu{}
         scroll_bar: mod.widgets.ScrollBar {
             bar_size: 8.0
             bar_side_margin: 2.0
@@ -132,6 +169,8 @@ script_mod! {
             border_radius: uniform(theme.corner_radius)
             /** bevel border thickness in pixels 0..4 step 0.5 */
             border_size: uniform(theme.beveling)
+            /** how far the border takes its focus colour; a Mac's field keeps its bezel and wears `focus_ring` instead 0..1 step 1 */
+            focus_border: uniform(1.0)
 
             /** bevel gradient axis: 0 vertical, 1 horizontal 0..1 step 1 */
             gradient_border_horizontal: uniform(0.0)
@@ -243,14 +282,14 @@ script_mod! {
 
                 let fill = color_fill
                     .mix(color_fill_empty, self.empty)
-                    .mix(color_fill_focus, self.focus)
                     .mix(color_fill_hover.mix(color_fill_down, self.down), self.hover)
+                    .mix(color_fill_focus, self.focus)
                     .mix(color_fill_disabled, self.disabled)
 
                 let stroke = color_stroke
                     .mix(color_stroke_empty, self.empty)
-                    .mix(color_stroke_focus, self.focus)
                     .mix(color_stroke_hover.mix(color_stroke_down, self.down), self.hover)
+                    .mix(color_stroke_focus, self.focus * self.focus_border)
                     .mix(color_stroke_disabled, self.disabled)
 
                 sdf.fill_keep(fill)
@@ -370,8 +409,8 @@ script_mod! {
 
                 let fill = color_fill
                     .mix(color_fill_empty, self.empty)
-                    .mix(color_fill_focus, self.focus)
                     .mix(color_fill_hover.mix(color_fill_down, self.down), self.hover)
+                    .mix(color_fill_focus, self.focus)
                     .mix(color_fill_disabled, self.disabled)
 
                 sdf.fill(fill)
@@ -834,6 +873,62 @@ impl DrawTextMark {
 /// Caret phases (half a blink each) a focused field shows after its last input.
 const CARET_BLINKS: u32 = 20;
 
+/// A right click in a text field on a Mac host, in another style: the Mac style's
+/// own menu is `TextInput::mac_text_menu`.
+const TEXT_MENU: [&str; 5] = ["Cut", "Copy", "Paste", "-", "Select All"];
+
+/// What a row of the Mac style's text menu does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MacText {
+    LookUp,
+    Search,
+    Cut,
+    Copy,
+    Paste,
+    Upper,
+    Lower,
+    Capitalize,
+}
+
+/// The selection as a Mac's Look Up row quotes it: on one line, and cut short.
+fn menu_quote(text: &str) -> String {
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if words.chars().count() > 24 {
+        format!("{}\u{2026}", words.chars().take(23).collect::<String>().trim_end())
+    } else {
+        words
+    }
+}
+
+/// A Mac's Capitalize: each word's first letter in upper case and the rest in lower.
+fn capitalized(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut first = true;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            first = true;
+            out.push(ch);
+        } else if first {
+            first = false;
+            out.extend(ch.to_uppercase());
+        } else {
+            out.extend(ch.to_lowercase());
+        }
+    }
+    out
+}
+
+/// The open menu: where it was asked for, what it can do now, and the row the keyboard is on.
+#[derive(Clone, Copy, Debug)]
+struct TextMenu {
+    /// The field's top left in the window when it opened.
+    origin: DVec2,
+    /// The pointer, from that top left.
+    at: DVec2,
+    live: [bool; TEXT_MENU.len()],
+    keyboard: Option<usize>,
+}
+
 #[derive(Script, Widget, Animator)]
 pub struct TextInput {
     #[uid]
@@ -864,6 +959,13 @@ pub struct TextInput {
     /// re-validates and marks again.
     #[rust]
     marks: TextMarkSet,
+    /// A Mac's focus ring, this many points round the field while it has the
+    /// keyboard: a style sheet sets it (0 draws none). A field without a border
+    /// wears none.
+    #[live]
+    focus_ring: f64,
+    #[live]
+    draw_ring: DrawFocusRing,
 
     #[layout]
     layout: Layout,
@@ -900,6 +1002,10 @@ pub struct TextInput {
     /// scrollable around it, like CSS `overscroll-behavior: contain`.
     #[live(false)]
     contain_scroll: bool,
+    /// An editing surface: Tab can arrive here but doesn't leave. Otherwise it
+    /// moves to the next field of the app or the sheet.
+    #[live(false)]
+    keeps_tab: bool,
     /// When `is_multiline` is true, controls whether plain Enter inserts a
     /// newline or emits the `Returned` action.
     ///
@@ -939,6 +1045,12 @@ pub struct TextInput {
 
     #[rust]
     password_text: String,
+    /// `take_key_focus` came before the field's first draw.
+    #[rust]
+    key_focus_on_draw: bool,
+    /// The last draw put a focus ring round the field.
+    #[rust]
+    ring_drawn: bool,
     #[rust]
     laidout_text: Option<Rc<LaidoutText>>,
     #[rust]
@@ -982,6 +1094,9 @@ pub struct TextInput {
     cached_caret_offset: DVec2,
     #[rust]
     cached_caret_size: DVec2,
+    /// Where the caret was when a pane last followed it; `None` without the keyboard.
+    #[rust]
+    followed_caret: Option<(usize, usize)>,
     /// Skip finger move after long press to prevent selection changes
     #[rust]
     ignore_next_move: bool,
@@ -1011,6 +1126,27 @@ pub struct TextInput {
     on_change: Option<ScriptFnRef>,
     #[live]
     on_return: Option<ScriptFnRef>,
+    #[live]
+    on_escape: Option<ScriptFnRef>,
+    /// `|text, shift|`: Tab is the app's, for a field that stands for a form's
+    /// next one (it draws one input at a time, so the next is not yet there to
+    /// walk to). Without it Tab moves on by itself, as `keeps_tab` says.
+    #[live]
+    on_tab: Option<ScriptFnRef>,
+
+    /// The look of a right click's menu.
+    #[live]
+    popup_menu: ScriptValue,
+    #[rust]
+    text_menu: Option<TextMenu>,
+    /// A left press that closed the menu, until its release: it goes no further.
+    #[rust]
+    text_menu_closing: bool,
+    /// The Mac style's menu, which has a submenu, and what each of its rows does.
+    #[rust]
+    mac_menu: ContextMenu,
+    #[rust]
+    mac_rows: Vec<Option<MacText>>,
 }
 
 impl ScriptHook for TextInput {
@@ -1023,6 +1159,377 @@ impl ScriptHook for TextInput {
 }
 
 impl TextInput {
+    /// A Mac's focus ring round a field that has the keyboard, over the outer half of
+    /// its border. A field drawn without a border (a document's text, a composer)
+    /// wears none, nor does one that can't be typed in.
+    fn draw_focus_ring(&mut self, cx: &mut Cx2d) {
+        self.ring_drawn = false;
+        let area = self.draw_bg.area();
+        if self.focus_ring <= 0.0 || self.is_read_only || area.is_empty() || !cx.has_key_focus(area) {
+            return;
+        }
+        let mut border = [0.0f32];
+        let mut color = [0.0f32; 4];
+        let mut radius = [0.0f32];
+        self.draw_bg.draw_vars.get_uniform(cx, live_id!(border_size), &mut border);
+        self.draw_bg.draw_vars.get_uniform(cx, live_id!(border_color), &mut color);
+        self.draw_bg.draw_vars.get_uniform(cx, live_id!(border_radius), &mut radius);
+        if border[0] <= 0.0 || color[3] < 0.05 {
+            return;
+        }
+        let field = area.rect(cx);
+        let w = self.focus_ring;
+        self.draw_ring.width = w as f32;
+        self.draw_ring.border = border[0];
+        self.draw_ring.radius = radius[0];
+        // Parents that fit the field tightly don't cut the ring off: it may reach
+        // its width past what clips the field.
+        cx.push_clip_outset(w);
+        self.draw_ring.draw_abs(cx, Rect { pos: field.pos - dvec2(w, w), size: field.size + dvec2(2.0 * w, 2.0 * w) });
+        cx.pop_clip_rect();
+        self.ring_drawn = true;
+    }
+
+    fn text_menu_key(&self) -> PopupMenuKey {
+        PopupMenuKey {
+            heap: self.source.heap_key(),
+            template: self.popup_menu,
+        }
+    }
+
+    /// A right click. As on a Mac the field takes the keyboard and the press keeps a
+    /// selection it lands in, or else takes the word under it.
+    fn open_text_menu(&mut self, cx: &mut Cx, abs: DVec2, time: f64) {
+        let Some(vm_id) = cx.script_ref_vm_id(&self.source) else {
+            return;
+        };
+        let global = cx.global::<PopupMenuGlobal>().clone();
+        let Ok(mut map) = global.map.try_borrow_mut() else {
+            return;
+        };
+        let template = self.popup_menu;
+        map.get_or_insert(cx, self.text_menu_key(), |cx| {
+            cx.with_script_vm_id(vm_id, |vm| PopupMenu::script_from_value(vm, template))
+        })
+        .clear_item_states(cx);
+        drop(map);
+        // The views around this field leave this press to it.
+        cx.global::<MenuPressClaim>().time = time;
+        self.set_key_focus(cx);
+        self.preserved_selection_cursor = None;
+        let rel = abs - self.text_area.rect(cx).pos;
+        if let Ok(cursor) = self.point_in_lpxs_to_cursor(Point::new(rel.x as f32, rel.y as f32)) {
+            let selection = self.selection();
+            let inside = selection.cursor != selection.anchor
+                && cursor.index >= selection.start().index
+                && cursor.index <= selection.end().index;
+            if !inside {
+                self.set_cursor(cx, cursor, false);
+                if !self.is_password {
+                    self.select_word(cx);
+                }
+            }
+        }
+        let words = !self.selected_text().is_empty() && !self.is_password;
+        if crate::desktop_style::is_macos(cx) {
+            let (rows, actions) = self.mac_text_menu(words);
+            self.mac_rows = actions;
+            let owner = ContextMenuOwner { source: &self.source, template: self.popup_menu, area: self.draw_bg.area() };
+            self.mac_menu.open(cx, owner, abs, time, rows);
+        } else {
+            let origin = self.draw_bg.area().rect(cx).pos;
+            self.text_menu = Some(TextMenu {
+                origin,
+                at: abs - origin,
+                live: [words && !self.is_read_only, words, !self.is_read_only, false, !self.text.is_empty()],
+                keyboard: None,
+            });
+            cx.sweep_take(self.draw_bg.area());
+            cx.set_cursor(MouseCursor::Default);
+        }
+        self.animator_play(cx, ids!(hover.off));
+        self.draw_bg.redraw(cx);
+    }
+
+    /// A Mac's text menu: the words under the pointer to look up or search the web
+    /// for, the clipboard's rows, and Transformations. Beside the rows, what each
+    /// does, in the order `ContextMenuEvent::Chosen` counts them: the menu's rows,
+    /// then the submenu's. Look Up opens the system's dictionary, which an app held
+    /// to its page grant may not open.
+    fn mac_text_menu(&self, words: bool) -> (Vec<ContextRow>, Vec<Option<MacText>>) {
+        let heap = self.source.heap_key();
+        let edits = !self.is_read_only;
+        let quoted = menu_quote(self.selected_text());
+        let mut rows = Vec::new();
+        let mut actions = Vec::new();
+        if words && !quoted.is_empty() && crate::splash_host::prompts_allowed_for_heap(heap) {
+            if !crate::splash_policy::is_enforced(heap) {
+                rows.push(ContextRow::new(&format!("Look Up \u{201c}{quoted}\u{201d}"), true));
+                actions.push(Some(MacText::LookUp));
+            }
+            rows.push(ContextRow::new("Search With Google", true));
+            rows.push(ContextRow::rule());
+            actions.extend([Some(MacText::Search), None]);
+        }
+        rows.push(ContextRow::new("Cut", words && edits));
+        rows.push(ContextRow::new("Copy", words));
+        rows.push(ContextRow::new("Paste", edits));
+        rows.push(ContextRow::rule());
+        actions.extend([Some(MacText::Cut), Some(MacText::Copy), Some(MacText::Paste), None]);
+        rows.push(ContextRow::new("Transformations", words && edits).with_sub(vec![
+            ContextRow::new("Make Upper Case", true),
+            ContextRow::new("Make Lower Case", true),
+            ContextRow::new("Capitalize", true),
+        ]));
+        actions.extend([None, Some(MacText::Upper), Some(MacText::Lower), Some(MacText::Capitalize)]);
+        (rows, actions)
+    }
+
+    fn mac_text_chose(&mut self, cx: &mut Cx, action: Option<MacText>) {
+        let uid = self.widget_uid();
+        let words = crate::splash_agent::percent_encode_query(self.selected_text().trim());
+        match action {
+            Some(MacText::LookUp) => {
+                crate::link_label::open_external(cx, self.source.heap_key(), &format!("dict://{words}"), OpenUrlInPlace::No)
+            }
+            Some(MacText::Search) => crate::link_label::open_external(
+                cx,
+                self.source.heap_key(),
+                &format!("https://www.google.com/search?q={words}"),
+                OpenUrlInPlace::No,
+            ),
+            Some(MacText::Cut) => {
+                let text = self.cut_selection(cx, uid);
+                cx.copy_to_clipboard(&text);
+            }
+            Some(MacText::Copy) => {
+                let text = self.selected_text().to_string();
+                cx.copy_to_clipboard(&text);
+            }
+            Some(MacText::Paste) => cx.paste_clipboard(),
+            Some(how @ (MacText::Upper | MacText::Lower | MacText::Capitalize)) => self.transform_selection(cx, uid, how),
+            None => {}
+        }
+        self.reset_blink_timer(cx);
+    }
+
+    /// A Mac's Transformations: the selection in upper or lower case, or capitalized,
+    /// and still selected, as one step to undo.
+    fn transform_selection(&mut self, cx: &mut Cx, uid: WidgetUid, how: MacText) {
+        let text = self.selected_text().to_string();
+        let changed = match how {
+            MacText::Upper => text.to_uppercase(),
+            MacText::Lower => text.to_lowercase(),
+            _ => capitalized(&text),
+        };
+        if changed == text {
+            return;
+        }
+        let start = self.selection.start().index;
+        self.history.create_or_extend_edit_group(EditKind::Other, self.selection);
+        self.apply_edit(cx, Edit { start, end: self.selection.end().index, replace_with: changed });
+        self.selection.anchor.index = start;
+        self.draw_bg.redraw(cx);
+        self.emit_change(cx, uid);
+    }
+
+    /// Whether a right click's menu is open on the field. Its keys are the
+    /// menu's: a view that reads keys before its widgets leaves them alone.
+    pub fn text_menu_open(&self) -> bool {
+        self.mac_menu.is_open() || self.text_menu.is_some()
+    }
+
+    fn close_text_menu(&mut self, cx: &mut Cx) {
+        if self.text_menu.take().is_some() {
+            cx.sweep_unlock(self.draw_bg.area());
+            self.draw_bg.redraw(cx);
+        }
+    }
+
+    /// While the menu is open, the pointer and the keys are its own. True when the event is spent.
+    fn text_menu_event(&mut self, cx: &mut Cx, event: &Event) -> bool {
+        let area = self.draw_bg.area();
+        // The keyboard went elsewhere, on a press this field never heard.
+        if self.mac_menu.is_open() && matches!(event, Event::KeyFocus(focus) if focus.prev == area) {
+            self.mac_menu.close(cx, area);
+            return false;
+        }
+        let owner = ContextMenuOwner { source: &self.source, template: self.popup_menu, area };
+        match self.mac_menu.handle_event(cx, event, owner) {
+            ContextMenuEvent::Chosen(index) => {
+                let action = self.mac_rows.get(index).copied().flatten();
+                self.mac_text_chose(cx, action);
+                return true;
+            }
+            ContextMenuEvent::Spent => return true,
+            ContextMenuEvent::Ignored => {}
+        }
+        if self.text_menu_closing && matches!(event, Event::MouseDown(_) | Event::MouseUp(_)) {
+            self.text_menu_closing = false;
+            cx.sweep_unlock(area);
+            if matches!(event, Event::MouseUp(_)) {
+                return true;
+            }
+        }
+        let Some(mut open) = self.text_menu else {
+            return false;
+        };
+        let global = cx.global::<PopupMenuGlobal>().clone();
+        let mut map = global.map.borrow_mut();
+        let Some(menu) = map.get_mut(&self.text_menu_key()) else {
+            drop(map);
+            self.close_text_menu(cx);
+            return false;
+        };
+        // The keyboard went elsewhere, on a press this field never heard.
+        if matches!(event, Event::KeyFocus(focus) if focus.prev == area) {
+            drop(map);
+            self.close_text_menu(cx);
+            return false;
+        }
+        let mut chosen = None;
+        let mut close = false;
+        menu.handle_event_with(cx, event, area, &mut |_, action| {
+            if let PopupMenuAction::WasSelected(id) = action {
+                chosen = Some(id.0.0 as usize);
+            }
+        });
+        match event {
+            Event::MouseDown(e) if !menu.menu_contains_pos(cx, e.abs) => {
+                close = true;
+                // A left press only closes the menu. A view can read a press someone
+                // handled, so the lock stays until its release.
+                if e.button.is_primary() {
+                    e.handled.set(area);
+                    self.text_menu_closing = true;
+                }
+            }
+            // A grey row, or a rule: the press is still the menu's.
+            Event::MouseDown(e) if e.handled.get().is_empty() => e.handled.set(area),
+            Event::KeyDown(key) => match key.key_code {
+                KeyCode::Escape => close = true,
+                KeyCode::ReturnKey => {
+                    chosen = open.keyboard;
+                    close = chosen.is_none();
+                }
+                KeyCode::ArrowDown | KeyCode::ArrowUp => {
+                    let count = TEXT_MENU.len() as isize;
+                    let step = if key.key_code == KeyCode::ArrowDown { 1 } else { -1 };
+                    let mut at = open.keyboard.map_or(if step > 0 { -1 } else { count }, |i| i as isize);
+                    for _ in 0..count {
+                        at = (at + step + count) % count;
+                        if open.live[at as usize] {
+                            open.keyboard = Some(at as usize);
+                            menu.highlight_item(cx, LiveId(at as u64).into());
+                            menu.redraw(cx);
+                            break;
+                        }
+                    }
+                    self.text_menu = Some(open);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        drop(map);
+        if let Some(index) = chosen {
+            self.close_text_menu(cx);
+            self.text_menu_chose(cx, index);
+            return true;
+        }
+        if close {
+            self.close_text_menu(cx);
+            if self.text_menu_closing {
+                cx.sweep_take(area);
+            }
+            // A right press goes on, and opens the menu of what it landed on.
+            return !matches!(event, Event::MouseDown(e) if !e.button.is_primary());
+        }
+        matches!(
+            event,
+            Event::MouseDown(_) | Event::MouseUp(_) | Event::MouseMove(_) | Event::KeyDown(_) | Event::KeyUp(_) | Event::TextInput(_)
+        )
+    }
+
+    fn text_menu_chose(&mut self, cx: &mut Cx, index: usize) {
+        let uid = self.widget_uid();
+        match TEXT_MENU.get(index).copied() {
+            Some("Cut") => {
+                let text = self.cut_selection(cx, uid);
+                cx.copy_to_clipboard(&text);
+            }
+            Some("Copy") => {
+                let text = self.selected_text().to_string();
+                cx.copy_to_clipboard(&text);
+            }
+            Some("Paste") => cx.paste_clipboard(),
+            Some("Select All") => self.select_all(cx),
+            _ => {}
+        }
+        self.reset_blink_timer(cx);
+    }
+
+    fn draw_text_menu(&mut self, cx: &mut Cx2d) {
+        if self.mac_menu.is_open() {
+            let uid = self.widget_uid();
+            let owner = ContextMenuOwner { source: &self.source, template: self.popup_menu, area: self.draw_bg.area() };
+            self.mac_menu.draw(cx, uid, owner);
+            return;
+        }
+        let Some(open) = self.text_menu else {
+            return;
+        };
+        let global = cx.global::<PopupMenuGlobal>().clone();
+        let mut map = global.map.borrow_mut();
+        let Some(menu) = map.get_mut(&self.text_menu_key()) else {
+            return;
+        };
+        // One menu instance serves everything with the same template.
+        menu.tree_parent = self.widget_uid();
+        menu.min_width = 160.0;
+        menu.ticked_item = None;
+        menu.ticked_also.clear();
+        menu.begin(cx);
+        for (index, title) in TEXT_MENU.iter().enumerate() {
+            if *title == "-" {
+                menu.draw_separator(cx);
+            } else if open.live[index] {
+                menu.draw_item(cx, LiveId(index as u64).into(), title);
+            } else {
+                menu.draw_item_off(cx, LiveId(index as u64).into(), title);
+            }
+        }
+        menu.end_inside_window(cx, self.draw_bg.area(), open.origin, open.at);
+    }
+
+    /// Takes the selection out of the text, and hands it back for the clipboard.
+    fn cut_selection(&mut self, cx: &mut Cx, uid: WidgetUid) -> String {
+        let text = self.selected_text().to_string();
+        if !text.is_empty() {
+            self.history
+                .create_or_extend_edit_group(EditKind::Other, self.selection);
+            self.apply_edit(
+                cx,
+                Edit {
+                    start: self.selection.start().index,
+                    end: self.selection.end().index,
+                    replace_with: String::new(),
+                },
+            );
+            self.draw_bg.redraw(cx);
+            self.emit_change(cx, uid);
+        }
+        text
+    }
+
+    // `on_change` / `on_return` go through the widget->script queue like
+    // every other widget handler (Button's `on_click`, CheckBox, ...), not a
+    // direct `vm.call`. These fire from inside an edit, while this input is
+    // mutably borrowed: a handler run right here could not resolve the input
+    // itself through `ui` (`ui.entry.text()` found a borrowed widget with no
+    // readable uid), and its `ui.*` calls had no `ui`/`self` call context.
+    // Queued, the handler runs once the edit has returned, with the text it
+    // was fired for.
     fn emit_change(&mut self, cx: &mut Cx, uid: WidgetUid) {
         cx.widget_action(uid, TextInputAction::Changed(self.text.clone()));
         if let Some(handler) = self.on_change.as_object() {
@@ -1071,6 +1578,42 @@ impl TextInput {
             cx.set_key_focus(Area::Empty);
         }
         self.emit_return(cx, uid, mods);
+    }
+
+    fn call_text_handler(&self, cx: &mut Cx, uid: WidgetUid, handler: Option<ScriptFnRef>) {
+        let Some(handler) = handler else {
+            return;
+        };
+        if handler.as_object() == ScriptObject::ZERO {
+            return;
+        }
+        // Nothing to call into if the isolate that minted this input is
+        // already gone.
+        let Some(vm_id) = cx.script_ref_vm_id(&self.source) else {
+            return;
+        };
+        // The text is a heap value: mint it in the heap of the isolate that
+        // owns the handler (the queue routes the call to that same isolate).
+        let text = cx.with_script_vm_id(vm_id, |vm| {
+            ScriptValue::from(vm.bx.heap.new_string_from_str(&self.text))
+        });
+        cx.widget_to_script_call(uid, NIL, self.source.clone(), handler, &[text]);
+    }
+
+    fn emit_tab(&mut self, cx: &mut Cx, uid: WidgetUid, shift: bool) {
+        let Some(handler) = self.on_tab.clone() else {
+            return;
+        };
+        if handler.as_object() == ScriptObject::ZERO {
+            return;
+        }
+        let Some(vm_id) = cx.script_ref_vm_id(&self.source) else {
+            return;
+        };
+        let text = cx.with_script_vm_id(vm_id, |vm| {
+            ScriptValue::from(vm.bx.heap.new_string_from_str(&self.text))
+        });
+        cx.widget_to_script_call(uid, NIL, self.source.clone(), handler, &[text, shift.into()]);
     }
 
     pub fn is_multiline(&self) -> bool {
@@ -1162,7 +1705,13 @@ impl TextInput {
     /// comes back typable but with no caret and no selection highlight, its
     /// animators still parked where the last focus-lost left them.
     pub fn take_key_focus(&mut self, cx: &mut Cx) {
-        cx.set_key_focus(self.draw_bg.area());
+        // A field not drawn yet (the first time a sheet opens) has no area: focusing
+        // that would clear the focus and leave a ring on a field that takes no keys.
+        if self.draw_bg.area().is_empty() {
+            self.key_focus_on_draw = true;
+        } else {
+            cx.set_key_focus(self.draw_bg.area());
+        }
         // Unconditional, not gated on the focus actually changing: the whole
         // point is to repair the visuals when it did NOT.
         self.animator_play(cx, ids!(focus.on));
@@ -1200,6 +1749,17 @@ impl TextInput {
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
         self.draw_bg.redraw(cx);
+    }
+
+    /// Text presented by the input, including its placeholder and masking.
+    pub fn display_text(&self) -> String {
+        if self.text.is_empty() {
+            self.empty_text.clone()
+        } else if self.is_password {
+            self.text.graphemes(true).map(|g| if g == "\n" { '\n' } else { '•' }).collect()
+        } else {
+            self.text.clone()
+        }
     }
 
     pub fn is_password(&self) -> bool {
@@ -1267,6 +1827,7 @@ impl TextInput {
     }
 
     pub fn set_empty_text(&mut self, cx: &mut Cx, empty_text: String) {
+        // Apps set this from their event handlers: the same words are no reason to draw.
         if self.empty_text == empty_text {
             return;
         }
@@ -1764,6 +2325,12 @@ impl TextInput {
         let max_scroll_x = (laidout_text_width - width).max(0.0);
         self.cached_max_scroll_x = max_scroll_x;
         self.scroll_x = self.scroll_x.max(0.0).min(max_scroll_x);
+        // A Mac's one-line field keeps text that fits where `label_align` puts its
+        // placeholder (an amount at a right-aligned column's right), through
+        // `scroll_x`, which the caret, the selection and the hit test allow for.
+        if !self.is_multiline && self.label_align.x > 0.0 && laidout_text_width < width && crate::desktop_style::is_macos(cx) {
+            self.scroll_x = (laidout_text_width - width) * self.label_align.x;
+        }
 
         // Shift the align range of the turtle with the scroll position, but do not include the
         // begin entry, since that would also scroll the background.
@@ -2988,6 +3555,10 @@ impl Widget for TextInput {
             let str_val = vm.new_string(&self.text);
             return ScriptAsyncResult::Return(str_val.into());
         }
+        if method == live_id!(focus) {
+            vm.with_cx_mut(|cx| self.take_key_focus(cx));
+            return ScriptAsyncResult::Return(NIL);
+        }
         if method == live_id!(set_text) {
             if let Some(args_obj) = args.as_object() {
                 let value = vm.vec_value_trap(args_obj, 0);
@@ -3066,6 +3637,23 @@ impl Widget for TextInput {
         cx.pop_clip_rect();
         self.draw_scroll_bar(cx);
         self.draw_bg.end(cx);
+        if std::mem::take(&mut self.key_focus_on_draw) {
+            cx.set_key_focus(self.draw_bg.area());
+        }
+        self.draw_focus_ring(cx);
+        if cx.has_key_focus(self.draw_bg.area()) {
+            cx.publish_hosted_edit(HostedEdit {
+                field: true,
+                selected: self.selection.cursor != self.selection.anchor && !self.is_password,
+                has_text: !self.text.is_empty(),
+                writable: !self.is_read_only,
+                can_undo: !self.is_read_only && self.history.can_undo(),
+                can_redo: !self.is_read_only && self.history.can_redo(),
+            });
+        }
+        if !cx.has_key_focus(self.draw_bg.area()) {
+            self.followed_caret = None;
+        }
         // A read-only field does no IME work at all (no state push, no keyboard).
         if cx.has_key_focus(self.draw_bg.area()) && !self.is_read_only {
             // Cache the caret relative to the draw_bg box (same draw space) so
@@ -3077,6 +3665,14 @@ impl Widget for TextInput {
                 - self.draw_bg.area().rect(cx).pos
                 - dvec2(self.scroll_x, self.scroll_y);
             self.cached_caret_size = cursor_rect.size;
+            // A pane that scrolls follows the caret, as a Mac's does: on arrival, and as it moves.
+            let caret = (self.selection.cursor.index, self.text.len());
+            if self.followed_caret != Some(caret) {
+                self.followed_caret = Some(caret);
+                if !cfg!(any(target_os = "android", target_os = "ios", target_env = "ohos")) {
+                    cx.global::<crate::view::FollowCaret>().ask(self.draw_bg.area(), self.cached_caret_offset, self.cached_caret_size);
+                }
+            }
             if self.ime_update_frame != cx.redraw_id() {
                 self.update_ime_context(cx);
             }
@@ -3089,7 +3685,11 @@ impl Widget for TextInput {
                 );
             }
         }
-        cx.add_nav_stop(self.draw_bg.area(), NavRole::TextInput, Inset::default());
+        if !self.is_read_only && !self.disabled(cx) {
+            let role = if self.keeps_tab { NavRole::Editor } else { NavRole::TextInput };
+            cx.add_nav_stop(self.draw_bg.area(), role, Inset::default());
+        }
+        self.draw_text_menu(cx);
         DrawStep::done()
     }
 
@@ -3108,6 +3708,30 @@ impl Widget for TextInput {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
+        if let Event::TextInputStateQuery(response) = event {
+            let area = self.draw_bg.area();
+            if !area.is_empty() && cx.has_key_focus(area) && !self.is_read_only {
+                let offset = |at: usize| CharOffset(self.text[..floor_grapheme_boundary(&self.text, at)].chars().count());
+                *response.borrow_mut() = Some((
+                    self.widget_uid().0,
+                    FullTextState {
+                        text: self.text.clone(),
+                        selection: offset(self.selection.start().index)..offset(self.selection.end().index),
+                        composition: self.has_composition().then(|| offset(self.composition_start)..offset(self.composition_end)),
+                    },
+                ));
+            }
+            return;
+        }
+        if self.text_menu_event(cx, event) {
+            return;
+        }
+        // The ring goes with the keyboard, also when the focus moved without this
+        // field hearing it lose the keys (a view drawn anew under it).
+        if self.ring_drawn && matches!(event, Event::KeyFocus(_) | Event::KeyFocusLost(_)) && !cx.has_key_focus(self.draw_bg.area()) {
+            self.ring_drawn = false;
+            self.draw_bg.redraw(cx);
+        }
         if self.animator_handle_event(cx, event).must_redraw() {
             self.draw_bg.redraw(cx);
             self.draw_cursor.redraw(cx);
@@ -3152,9 +3776,12 @@ impl Widget for TextInput {
         // focus another widget just took — every such input then cleared
         // the global focus on the same click, so a FabValueInput's editor
         // committed the old value before a keystroke could reach it.
+        // Nor a field its app keeps the keyboard with (`Cx::keep_key_focus`): a Mac's
+        // field keeps it through a press on a push button or the window's background.
         if !self.draw_bg.area().is_empty()
             && self.draw_bg.area().is_valid(cx)
             && cx.has_key_focus(self.draw_bg.area())
+            && !cx.key_focus_kept()
             && !cx.fingers.is_area_captured(self.draw_bg.area())
         {
             let rect = self.draw_bg.area().rect(cx);
@@ -3273,7 +3900,7 @@ impl Widget for TextInput {
                 self.animator_play(cx, ids!(hover.on));
             }
             Hit::FingerHoverOut(_) => {
-                cx.set_cursor(MouseCursor::Default);
+                cx.leave_cursor();
                 self.animator_play(cx, ids!(hover.off));
             }
             Hit::KeyFocus(_) => {
@@ -3282,6 +3909,10 @@ impl Widget for TextInput {
                 // Only `draw_walk` shows the IME (it knows where the caret is), so we redraw on focus.
                 // Focus set from a `draw_walk` arrives mid-draw, where a plain `redraw` gets dropped.
                 cx.redraw_area_in_draw(self.draw_bg.area());
+                // As on a Mac: Tab selects a field's words, to type over them.
+                if cx.take_tabbed_to(self.draw_bg.area()) && !self.is_multiline {
+                    self.select_all(cx);
+                }
                 // Sync text state to platform IME before keyboard shows
                 let sel_start_chars = self.text[..self.selection.start().index].chars().count();
                 let sel_end_chars = self.text[..self.selection.end().index].chars().count();
@@ -3313,6 +3944,15 @@ impl Widget for TextInput {
                     let selection_rect = self.get_selection_rect(cx);
                     cx.show_clipboard_actions(has_selection, selection_rect, cx.keyboard_shift);
                 }
+            }
+            Hit::FingerDown(FingerDownEvent { abs, device, time, .. })
+                if cfg!(target_os = "macos")
+                    && device.mouse_button().is_some_and(|button| button.is_secondary())
+                    && !self.popup_menu.is_nil()
+                    && !self.disabled(cx)
+                    && !scrollbar_captured =>
+            {
+                self.open_text_menu(cx, abs, time);
             }
             Hit::FingerDown(FingerDownEvent {
                 abs,
@@ -3501,6 +4141,14 @@ impl Widget for TextInput {
                 ..
             }) if !cx.has_cancel_owner() => {
                 cx.widget_action(uid, TextInputAction::Escaped);
+                self.call_text_handler(cx, uid, self.on_escape.clone());
+            }
+            Hit::KeyDown(KeyEvent {
+                key_code: KeyCode::Tab,
+                modifiers,
+                ..
+            }) if !modifiers.logo && !modifiers.control && !modifiers.alt => {
+                self.emit_tab(cx, uid, modifiers.shift);
             }
             Hit::KeyDown(KeyEvent {
                 key_code: KeyCode::Insert,
@@ -3930,21 +4578,7 @@ impl Widget for TextInput {
                 *event.response.borrow_mut() = Some(self.selected_text().to_string());
             }
             Hit::TextCut(event) => {
-                *event.response.borrow_mut() = Some(self.selected_text().to_string());
-                if !self.selected_text().is_empty() {
-                    self.history
-                        .create_or_extend_edit_group(EditKind::Other, self.selection);
-                    self.apply_edit(
-                        cx,
-                        Edit {
-                            start: self.selection.start().index,
-                            end: self.selection.end().index,
-                            replace_with: String::new(),
-                        },
-                    );
-                    self.draw_bg.redraw(cx);
-                    self.emit_change(cx, uid);
-                }
+                *event.response.borrow_mut() = Some(self.cut_selection(cx, uid));
             }
             Hit::ImeAction(event) => {
                 use crate::makepad_platform::event::ImeAction;
@@ -3994,6 +4628,12 @@ impl TextInputRef {
         self.borrow()
             .map(|inner| inner.marks().to_vec())
             .unwrap_or_default()
+
+    }
+
+    /// See [`TextInput::text_menu_open`].
+    pub fn text_menu_open(&self) -> bool {
+        self.borrow().is_some_and(|inner| inner.text_menu_open())
     }
 
     /// See [`TextInput::set_max_lines`].
@@ -4402,6 +5042,14 @@ struct History {
 }
 
 impl History {
+    fn can_undo(&self) -> bool {
+        !self.undo_stack.edit_groups.is_empty()
+    }
+
+    fn can_redo(&self) -> bool {
+        !self.redo_stack.edit_groups.is_empty()
+    }
+
     fn force_new_edit_group(&mut self) {
         self.current_edit_kind = None;
     }

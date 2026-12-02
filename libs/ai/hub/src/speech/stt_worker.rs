@@ -31,6 +31,9 @@ pub(crate) fn run(
     };
     send(SttEvent::Ready(engine.info()));
 
+    // Declared first so native capture is dropped before its ownership guard
+    // when the session worker exits (including a disconnected UI).
+    let mut _listening_guard: Option<Box<dyn Send>> = None;
     let mut listening: Option<Listening> = None;
     let mut stream = StreamBuffer::new(config.partial_interval_ms);
     let mut last_partial = String::new();
@@ -54,6 +57,7 @@ pub(crate) fn run(
             }
             if ended {
                 listening = None;
+                _listening_guard = None;
                 send(SttEvent::ListenEnded);
             }
         }
@@ -122,12 +126,12 @@ pub(crate) fn run(
                 finish_utterance(&mut *engine, &config, &mut stream, utterance, mine, &generation, &send);
                 last_partial.clear();
             }
-            Ok(SttMsg::Listen) => {
+            Ok(SttMsg::Listen(guard)) => {
                 if listening.is_some() {
                     continue;
                 }
                 match engine.listen(&config) {
-                    Ok(live) => listening = Some(live),
+                    Ok(live) => { listening = Some(live); _listening_guard = guard; }
                     Err(message) => send(SttEvent::Error { utterance: None, message }),
                 }
             }

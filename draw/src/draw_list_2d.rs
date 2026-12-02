@@ -115,9 +115,10 @@ impl DrawListExt for DrawList {
             if !is_main_draw_list {
                 let parent = &mut cx.cx.draw_lists[parent_id];
                 parent.append_sub_list(redraw_id, self.id());
-
-                cx.nav_list_item_push(parent_id, NavItem::Child(self.id()));
             }
+            // The first list of a child pass (a window's blur scene) paints
+            // apart, but what's in it is still this window's to Tab through.
+            cx.nav_list_item_push(parent_id, NavItem::Child(self.id()));
         }
 
         // set nesting draw list id for incremental repaint scanning

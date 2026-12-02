@@ -658,6 +658,10 @@ pub struct Window {
     /// are its own, and without this an open modal in it never owned Escape.
     #[rust]
     focus_known: bool,
+    /// A hosted process's window let go of the keyboard when the window manager
+    /// moved the focus away; `prev_key_focus` holds what had it.
+    #[rust]
+    hosted_focus_lost: bool,
     /// The calculated value of the caption bar height, a value that will result in
     /// the window chrome buttons being nicely vertically centered within the caption bar.
     /// `None` means no geometry has been reported by the platform yet.
@@ -3015,6 +3019,24 @@ impl WindowRef {
     }
 }
 
+/// The window manager's `WmEvent::Focus`, by its exact text on the wire.
+fn hosted_window_focus(json: &str) -> Option<bool> {
+    match json {
+        r#"{"wm":{"Focus":{"focused":true}}}"# => Some(true),
+        r#"{"wm":{"Focus":{"focused":false}}}"# => Some(false),
+        _ => None,
+    }
+}
+
+impl Window {
+    /// The keyboard back to what had it, unless the app moved it meanwhile.
+    fn hosted_focus_back(&mut self, cx: &mut Cx) {
+        if std::mem::take(&mut self.hosted_focus_lost) && cx.key_focus().is_empty() {
+            cx.revert_key_focus();
+        }
+    }
+}
+
 impl Widget for Window {
     fn semantics(&self, cx: &Cx, node: &mut a11y_tree::Node) {
         node.role = a11y_tree::Role::Window;
@@ -3077,6 +3099,27 @@ impl Widget for Window {
                 self.view.handle_event(cx, &Event::VirtualKeyboard(event), scope);
                 self.view.redraw(cx);
                 return;
+            }
+            // A hosted process hears its window's focus only from the window manager.
+            // As a real window, it lets go of the keyboard (an open drop down closes
+            // then) and takes it back. The app sees the event too.
+            match hosted_window_focus(json) {
+                Some(false) if !cx.key_focus().is_empty() => {
+                    self.hosted_focus_lost = true;
+                    cx.set_key_focus(Area::Empty);
+                }
+                Some(true) => self.hosted_focus_back(cx),
+                _ => {}
+            }
+        }
+        // The press that brought the window back reaches it first, then its focus
+        // message: the press has the last word on where the keyboard goes. A press
+        // off the window is its host closing the app's menus between the two focus
+        // messages: the keyboard waits for the second, so no field hears the release.
+        if let Event::MouseDown(e) = event {
+            let size = self.window.handle.get_inner_size(cx);
+            if e.abs.x >= 0.0 && e.abs.y >= 0.0 && e.abs.x < size.x && e.abs.y < size.y {
+                self.hosted_focus_back(cx);
             }
         }
         if let Event::Draw(e) = event {
@@ -3445,6 +3488,13 @@ impl Widget for Window {
             }
             if !tweaked && !ai_took {
                 self.view.handle_event(cx, event, scope);
+                // What the pointer moved onto may claim the hover without a cursor of
+                // its own (a scroll view does), and the root's then never comes back:
+                // the arrow or hand it left would stay, and to a Mac window's toolbar
+                // band an empty stretch would look like a control for good.
+                if matches!(event, Event::MouseMove(_)) && cx.mouse_hover_moved() {
+                    cx.leave_cursor();
+                }
             }
         }
 

@@ -608,6 +608,7 @@ impl Cx {
                     }
                 }
                 CxOsOp::ShareText(text) => self.hal.frames.w.share_text(text.as_bytes()),
+                CxOsOp::PasteClipboard => self.read_clipboard_for_paste(),
                 // a hosted child's selection is its host's primary selection
                 CxOsOp::SetPrimarySelection(text) => {
                     if self.hal.hosted.is_some() {
@@ -666,6 +667,7 @@ impl Cx {
                 CxOsOp::CheckPermission { permission, request_id } => self.hal_permission(makepad_hal::media::permission_op::CHECK, permission, request_id),
                 CxOsOp::RequestPermission { permission, request_id } => self.hal_permission(makepad_hal::media::permission_op::REQUEST, permission, request_id),
                 CxOsOp::StartLocationUpdates => self.hal_location(makepad_hal::media::location_op::START),
+                CxOsOp::StartLocationUpdatesNoPrompt => self.hal_location(makepad_hal::media::location_op::START_NO_PROMPT),
                 #[cfg(target_os = "android")]
                 CxOsOp::HapticFeedback(kind) => self.hal_haptic(kind),
                 CxOsOp::StopLocationUpdates => self.hal_location(makepad_hal::media::location_op::STOP),
@@ -689,6 +691,8 @@ impl Cx {
                 CxOsOp::NativeLayerDestroy { id } => self.hal.frames.w.native_layer_destroy(id.hal()),
                 CxOsOp::XrStartPresenting => self.hal_xr_start(),
                 CxOsOp::XrStopPresenting => self.hal_xr_stop(),
+                // Android-only requests; this backend has no extension to carry them.
+                CxOsOp::ShowQrScanner | CxOsOp::AndroidIntegration { .. } => {}
                 CxOsOp::XrSetRenderScale(_)
                 | CxOsOp::XrSetLocalAnchor(_)
                 | CxOsOp::XrSetLocalFloor(_)

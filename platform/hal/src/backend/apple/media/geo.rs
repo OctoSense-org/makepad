@@ -154,6 +154,23 @@ impl Geo {
         });
     }
 
+    /// Start streaming fixes only when CoreLocation already authorized this app: never
+    /// asks. Anything else reports denial once.
+    pub fn start_no_prompt(&self) {
+        self.with_manager(|shared, m| {
+            shared.state.lock().unwrap_or_else(|e| e.into_inner()).denied_reported = false;
+            unsafe {
+                let status: i32 = msg_send![m.manager.as_id(), authorizationStatus];
+                if matches!(status, CL_AUTH_AUTHORIZED_ALWAYS | CL_AUTH_AUTHORIZED_WHEN_IN_USE) {
+                    shared.state.lock().unwrap_or_else(|e| e.into_inner()).running_wanted = true;
+                    let () = msg_send![m.manager.as_id(), startUpdatingLocation];
+                } else {
+                    shared.report_denied_once();
+                }
+            }
+        });
+    }
+
     pub fn stop(&self) {
         self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).running_wanted = false;
         // a manager that was never made has nothing to stop

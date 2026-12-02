@@ -7,7 +7,8 @@ use {
     crate::widget_tree::CxWidgetExt,
     std::cell::RefCell,
     std::collections::{HashMap, VecDeque},
-    std::sync::atomic::{AtomicU64, Ordering},
+    std::sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    std::sync::{Arc, Weak},
 };
 
 static SCRIPT_ASYNC_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -236,13 +237,111 @@ pub fn register_splash_isolate_mod(f: fn(&mut ScriptVm)) {
     HOST_ISOLATE_MODS.with(|g| g.borrow_mut().push(f));
 }
 
+thread_local! {
+    /// Host mods that only isolates holding a grant receive, with the grant.
+    static GRANTED_ISOLATE_MODS: RefCell<Vec<(&'static str, fn(&mut ScriptVm))>> = const { RefCell::new(Vec::new()) };
+    /// heap key -> indices into `GRANTED_ISOLATE_MODS` already installed there.
+    static GRANTED_INSTALLED: RefCell<HashMap<usize, Vec<usize>>> = RefCell::new(HashMap::new());
+}
+
+/// Install a script mod only into the isolates granted `grant`.
+///
+/// [`register_splash_isolate_mod`] reaches every isolate, so vocabulary a host
+/// registers for its own cards also lands in every installed app. A mod
+/// registered here is installed into an isolate under a policy only when that
+/// policy grants `grant` (a capability family such as `agent`, or an exact
+/// service name), and into an unpoliced isolate (the host's own surfaces)
+/// always.
+///
+/// The grant is known only once the host has seated the policy, which is
+/// after allocation, so these mods install when a Splash first evaluates its
+/// body, before the body runs. A later policy that drops the grant does not
+/// remove a mod already installed: set the policy before the body loads.
+pub fn register_splash_isolate_mod_for(grant: &'static str, f: fn(&mut ScriptVm)) {
+    GRANTED_ISOLATE_MODS.with(|g| g.borrow_mut().push((grant, f)));
+}
+
+/// Install the granted mods this isolate is entitled to and does not yet
+/// have. Cheap when there is nothing new to install.
+pub(crate) fn apply_granted_isolate_mods(vm: &mut ScriptVm) {
+    let heap_key = vm.heap_key();
+    let mods = GRANTED_ISOLATE_MODS.with(|mods| mods.borrow().clone());
+    for (index, (grant, install)) in mods.into_iter().enumerate() {
+        let installed = GRANTED_INSTALLED.with(|i| i.borrow().get(&heap_key).is_some_and(|done| done.contains(&index)));
+        if installed {
+            continue;
+        }
+        let entitled = !crate::splash_policy::is_enforced(heap_key)
+            || crate::splash_policy::service_allowed(heap_key, grant).is_ok();
+        if entitled {
+            install(vm);
+            GRANTED_INSTALLED.with(|i| i.borrow_mut().entry(heap_key).or_default().push(index));
+        }
+    }
+}
+
+/// Forget which granted mods a heap has, so the next
+/// [`apply_granted_isolate_mods`] installs them again: a theme rebuild
+/// replaces the modules they bound into.
+pub(crate) fn forget_granted_isolate_mods(heap_key: usize) {
+    GRANTED_INSTALLED.with(|i| {
+        i.borrow_mut().remove(&heap_key);
+    });
+}
+
+
+thread_local! {
+    // Only the UI thread binds and retires isolates. Workers watch their own atomic
+    // flag; no lock, wait or callback runs while an isolate's owner drops.
+    static SPLASH_CANCELLATIONS: RefCell<HashMap<SplashVmId, Vec<Weak<AtomicBool>>>> = RefCell::new(HashMap::new());
+}
+
+/// Bind a host operation to an isolate's lifetime: `flag` is set when the isolate
+/// dies. The host resolves the VM from its own widget source; no script reaches
+/// this. A refused binding sets the flag, so the operation never runs unowned.
+pub fn bind_splash_cancellation(vm_id: SplashVmId, flag: Arc<AtomicBool>) -> bool {
+    if vm_id == MAIN_SPLASH_VM_ID
+        || flag.load(Ordering::SeqCst)
+        || DEAD_SPLASH_ISOLATES.with(|dead| dead.borrow().contains(&vm_id))
+    {
+        flag.store(true, Ordering::SeqCst);
+        return false;
+    }
+    let bound = SPLASH_CANCELLATIONS.with(|bindings| {
+        let mut bindings = bindings.borrow_mut();
+        bindings.retain(|_, flags| {
+            flags.retain(|flag| flag.upgrade().is_some_and(|flag| !flag.load(Ordering::SeqCst)));
+            !flags.is_empty()
+        });
+        if bindings.values().map(Vec::len).sum::<usize>() >= 1024
+            || bindings.get(&vm_id).is_some_and(|flags| flags.len() >= 16)
+        {
+            return false;
+        }
+        bindings.entry(vm_id).or_default().push(Arc::downgrade(&flag));
+        true
+    });
+    if !bound {
+        flag.store(true, Ordering::SeqCst);
+    }
+    bound
+}
+
 /// Queue a Splash isolate for reclamation on the next isolate alloc. Called from
 /// the `Drop` of an isolate's owner, which has no `Cx` (`Splash`, a game's script
-/// host). Ignores the main VM (id 0), never an isolate.
+/// host). Ignores the main VM (id 0), never an isolate. Host operations bound to
+/// the isolate ([`bind_splash_cancellation`]) are cancelled now.
 pub fn mark_splash_isolate_dead(vm_id: SplashVmId) {
     if vm_id == MAIN_SPLASH_VM_ID {
         return;
     }
+    SPLASH_CANCELLATIONS.with(|bindings| {
+        if let Some(flags) = bindings.borrow_mut().remove(&vm_id) {
+            for flag in flags.iter().filter_map(Weak::upgrade) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+    });
     DEAD_SPLASH_ISOLATES.with(|g| g.borrow_mut().push(vm_id));
 }
 
@@ -288,6 +387,9 @@ pub fn gc_dead_splash_isolates(cx: &mut Cx) {
     crate::splash_storage::gc_roots(&dead_heaps);
     crate::splash_host::gc_bridge(&dead_heaps);
     crate::splash_policy::gc_policies(&dead_heaps);
+    for heap in &dead_heaps {
+        forget_granted_isolate_mods(*heap);
+    }
     // Script tweens: the isolate's host (its rooted apply objects), its
     // callback closures and its handle type go with it.
     crate::tween_script::gc_vms(cx, &dead);
@@ -461,6 +563,26 @@ pub(crate) fn restyle_lazy_isolate(cx: &mut Cx, vm_id: SplashVmId, sheet: &crate
         return false;
     }
     match cx.global::<CxWidgetAsync>().isolate_ui.get_mut(&heap_key) {
+        Some(ui) if ui.custom.is_none() => {
+            ui.sheet = Some(sheet.clone());
+            ui.apply_sheet_widgets = true;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// A host styling an isolate it is running code in, whose UI modules are still lazy (a
+/// module host about to install its own sheet): the coming registration installs `sheet`
+/// rather than the sheet of the VM that allocated the isolate, which would otherwise go
+/// over the host's when a later read registers the UI. False when the UI is already
+/// registered or the host registers it itself.
+pub fn set_pending_isolate_sheet(vm: &mut ScriptVm, sheet: &crate::desktop_style::StyleSheet) -> bool {
+    if !vm.has_lazy_modules() {
+        return false;
+    }
+    let heap_key = vm.heap_key();
+    match vm.cx_mut().global::<CxWidgetAsync>().isolate_ui.get_mut(&heap_key) {
         Some(ui) if ui.custom.is_none() => {
             ui.sheet = Some(sheet.clone());
             ui.apply_sheet_widgets = true;
@@ -1884,6 +2006,7 @@ fn on_widget_script_thread_completed(
 }
 
 fn pump_widget_async(cx: &mut Cx) -> bool {
+    crate::web_reader::drain_dropped_web_readers(cx);
     let mut progressed = false;
 
     loop {
@@ -2659,6 +2782,67 @@ mod isolate_tests {
     }
 
     #[test]
+    fn a_rerender_builds_each_child_from_its_new_template() {
+        const RERENDER: &str = r#"
+    let items = []
+    let WithExtra = View{ height: Fit extra := Label{ text: "x" } }
+    let Plain = View{ height: Fit }
+    fn load(){
+        host.request("t.items", {}, fn(r){
+            items = r.data.items
+            ui.item_list.render()
+        })
+    }
+    item_list := View{ height: Fit, on_render: || {
+        for it in items {
+            if it.extra { WithExtra{} } else { Plain{} }
+        }
+    } }
+"#;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let template = cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            let v = vm.eval(crate::makepad_script::script! {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                View{ splash := Splash{} }
+            });
+            vm.new_object_ref(v.as_object().unwrap())
+        });
+        let pane = cx.with_vm(|vm| {
+            let v = vm.eval(crate::makepad_script::script! {
+                use mod.prelude.widgets.*
+                View{ height: Fit }
+            });
+            WidgetRef::script_from_value(vm, v)
+        });
+        set_ui_root(&mut cx, &pane);
+        let host = cx.with_vm(|vm| WidgetRef::script_from_value(vm, template.as_object().into()));
+        cx.widget_tree_insert_child_deep(pane.widget_uid(), live_id!(apphost), host.clone());
+        host.widget(&cx, &[live_id!(splash)]).set_text(&mut cx, RERENDER);
+        let item_list = host.widget(&cx, &[live_id!(item_list)]);
+        assert!(!item_list.is_empty());
+        let splash = host.widget(&cx, &[live_id!(splash)]);
+        let mut render = |cx: &mut Cx, json: &str| {
+            assert!(splash.borrow_mut::<Splash>().unwrap().call_script_fn(cx, live_id!(load), &[]));
+            pump_widget_async(cx);
+            let reqs = crate::splash_host::take_splash_host_requests();
+            assert_eq!(reqs.len(), 1);
+            crate::splash_host::splash_host_respond(cx, reqs[0].heap_key, reqs[0].req_id, Ok(json));
+            pump_widget_async(cx);
+            let first = item_list.borrow::<View>().unwrap().children.first().map(|(_, w)| w.clone()).unwrap();
+            !first.widget(cx, &[live_id!(extra)]).is_empty()
+        };
+        assert!(render(&mut cx, r#"{"items":[{"extra":true}]}"#), "the first render has the extra child");
+        assert!(
+            !render(&mut cx, r#"{"items":[{"extra":false}]}"#),
+            "a slot whose template changed keeps nothing of the old one"
+        );
+        drop(host);
+        gc_dead_splash_isolates(&mut cx);
+    }
+
+    #[test]
     fn second_isolate_render_commits() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let template = cx.with_vm(|vm| {
@@ -3267,4 +3451,44 @@ mod host_registration_tests {
         set_splash_bail_on_uncaught_error(false);
         assert!(run(&mut cx, false).1, "the setting is the host's to take back");
     }
+}
+
+// A host module installed into isolates (`register_splash_isolate_mod`) may answer a card's
+// calls from data it fetches on the card's behalf: the first evaluation reads a placeholder,
+// and the body must run again once the datum lands. The module bumps this epoch when it does;
+// a Splash whose body binds live data (the module says which bodies do, through a predicate)
+// re-evaluates once per change. The epoch is process-wide: a datum may serve several cards.
+
+static LIVE_DATA_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// A datum a host module fetched for cards landed (or failed for good): bodies that bind live
+/// data re-evaluate once.
+pub fn bump_live_data_epoch() {
+    LIVE_DATA_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The live-data epoch as it stands; a Splash records it at every evaluation.
+pub fn live_data_epoch() -> u64 {
+    LIVE_DATA_EPOCH.load(Ordering::Relaxed)
+}
+
+thread_local! {
+    static LIVE_DATA_PREDICATES: RefCell<Vec<fn(&str) -> bool>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A host module declares which bodies read its live data (its own vocabulary, such as
+/// `sys.weather`): those re-evaluate when the epoch changes, the others never do.
+pub fn register_live_data_predicate(f: fn(&str) -> bool) {
+    LIVE_DATA_PREDICATES.with(|p| p.borrow_mut().push(f));
+}
+
+/// Whether any registered host module says this body binds live data.
+pub fn body_binds_live_data(body: &str) -> bool {
+    LIVE_DATA_PREDICATES.with(|p| p.borrow().iter().any(|f| f(body)))
+}
+
+/// Monotonic seconds since first use: the clock a body animates from when it names
+/// `sys.simsecs`; one second of it re-evaluates such a body once.
+pub fn sim_clock_secs() -> f64 {
+    crate::splash_agent::sim_clock_secs()
 }
