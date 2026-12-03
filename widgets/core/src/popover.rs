@@ -981,6 +981,8 @@ impl Widget for Popover {
         };
         draw_list.begin_popup_overlay(cx);
         let pass = cx.current_pass_size();
+        // The root turtle's clip, the first entry it adds to the align list.
+        let root_clip = cx.align_list_len();
         cx.begin_root_turtle(
             pass,
             Layout {
@@ -1066,7 +1068,21 @@ impl Widget for Popover {
                 let first = self.focus_trap.first_stop(cx);
                 cx.set_key_focus(first.unwrap_or(content_area));
             }
-            cx.end_pass_sized_turtle_with_shift(Area::Empty, placed_rect.pos - panel.pos);
+            let shift = placed_rect.pos - panel.pos;
+            // The shift moves the root's clip along with the panel. Left at
+            // the window's rect, the clip would end the window's width less
+            // ROOT_MARGIN right of the panel's left edge (and its height less
+            // ROOT_MARGIN below its top), cutting off the side of a panel
+            // wider or taller than that. Started where the shift brings it
+            // back onto the window, it clips to the window.
+            cx.update_clip_rect_at(
+                root_clip,
+                Rect {
+                    pos: dvec2(0.0, 0.0) - shift,
+                    size: pass,
+                },
+            );
+            cx.end_pass_sized_turtle_with_shift(Area::Empty, shift);
         } else {
             cx.end_pass_sized_turtle();
         }
