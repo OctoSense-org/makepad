@@ -17,10 +17,20 @@ const TEMPLATE_BUNDLE_NAME: &str = "\"bundleName\": \"dev.makepad.app\"";
 const TEMPLATE_LABEL: &str = "\"value\": \"Makepad\"";
 /// The template's empty signing configuration: an unsigned HAP.
 const NO_SIGNING: &str = "\"signingConfigs\": []";
+const PROFILE_FILE: &str = "build-profile.json5";
+/// The unsigned build profile, kept beside the staged one for as long as that holds a signing
+/// configuration the packager put there. The copy is the mark of such a profile: one found
+/// when a build starts was left by a build that did not get to take the configuration out.
+const UNSIGNED_PROFILE_FILE: &str = "build-profile.unsigned.json5";
 /// The ability's gate on launch parameters, as the template has it and as a development
 /// build has it.
 const GATE_CLOSED: &str = "const FORWARD_LAUNCH_PARAMETERS: boolean = false;";
 const GATE_OPEN: &str = "const FORWARD_LAUNCH_PARAMETERS: boolean = true;";
+/// How the ability starts the app's library, with the launch parameters it passes on.
+const ABILITY_START: &str = "makepad.start(";
+/// What `makepad-hal` is compiled with (its `option_env!`) to take launch parameters at all.
+/// The gate above is a line of staged ArkTS; this is the same decision in the library itself.
+const FORWARD_LAUNCH_ENV: &str = "MAKEPAD_OHOS_FORWARD_LAUNCH_PARAMETERS";
 
 /// Every file of the staged project with the app's label in it.
 const LABEL_FILES: [&str; 4] = [
@@ -157,21 +167,30 @@ fn json_string(value: &str) -> String {
     out
 }
 
-/// The ability's source with its gate set to `forward`: `None` when it already is. An
-/// ability without the gate line (somebody's own) can't be switched on, and is left as it
-/// is when nothing is to be forwarded.
+/// The ability's source with its gate set to `forward`: `None` when it already is. The gate
+/// has to be there exactly once, as the template writes it. An ability that starts the app
+/// without it (a hand edit, a reformatted line, a second line) may pass launch parameters on
+/// whatever this build asked for, so it is refused, never left as it is.
 fn with_launch_gate(ability: &str, forward: bool) -> Result<Option<String>, String> {
     let (closed, open) = (
         ability.matches(GATE_CLOSED).count(),
         ability.matches(GATE_OPEN).count(),
     );
     match (forward, closed, open) {
-        (true, 0, 1) | (false, _, 0) => Ok(None),
+        (true, 0, 1) | (false, 1, 0) => Ok(None),
         (true, 1, 0) => Ok(Some(ability.replacen(GATE_CLOSED, GATE_OPEN, 1))),
+        (false, 0, 1) => Ok(Some(ability.replacen(GATE_OPEN, GATE_CLOSED, 1))),
         (true, _, _) => Err(format!(
             "{ABILITY_FILE} has no single FORWARD_LAUNCH_PARAMETERS line to switch on"
         )),
-        (false, _, _) => Ok(Some(ability.replace(GATE_OPEN, GATE_CLOSED))),
+        // (it starts no app, so there is nothing to pass launch parameters to)
+        (false, 0, 0) if !ability.contains(ABILITY_START) => Ok(None),
+        (false, _, _) => Err(format!(
+            "{ABILITY_FILE} does not have the template's FORWARD_LAUNCH_PARAMETERS line exactly \
+             once ({closed} set to false, {open} set to true), so the packager cannot tell \
+             whether launch parameters are forwarded; put the line back as the template has it \
+             or run \"deveco\" again"
+        )),
     }
 }
 
@@ -189,9 +208,68 @@ fn with_signing_configs(profile: &str, configs: &str) -> Result<String, String> 
         "build-profile.json5",
     )
     .map_err(|_| {
-        "build-profile.json5 already has a signing configuration; leave --signing-config out to use it"
+        "build-profile.json5 has a signing configuration of its own, which stays in the staged \
+         project; take it out there (\"signingConfigs\": []) to sign with --signing-config, \
+         which the packager removes again after the build"
             .to_string()
     })
+}
+
+/// Puts back the unsigned build profile that a signing build kept beside the signed one. True
+/// when there was one to put back.
+fn restore_unsigned_profile(project: &Path) -> Result<bool, String> {
+    let kept = project.join(UNSIGNED_PROFILE_FILE);
+    if !kept.is_file() {
+        return Ok(false);
+    }
+    write_text(&project.join(PROFILE_FILE), &read_text(&kept)?)?;
+    // (only now: the next build tries a restore again that did not get this far)
+    fs::remove_file(&kept).map_err(|error| format!("cannot remove {}: {error}", kept.display()))?;
+    Ok(true)
+}
+
+/// The staged build profile while it holds the caller's signing configuration. Dropping it
+/// puts the unsigned profile back, so every way out of the build does: an error, a panic.
+/// A packager that is killed drops nothing; the copy it leaves is what the next build restores.
+struct SignedProfile<'a> {
+    project: &'a Path,
+    restored: bool,
+}
+
+impl<'a> SignedProfile<'a> {
+    fn write(project: &'a Path, configs: &str) -> Result<Self, String> {
+        let profile_path = project.join(PROFILE_FILE);
+        let unsigned = read_text(&profile_path)?;
+        let signed = with_signing_configs(&unsigned, configs)?;
+        // The unsigned copy first: from here on a build that is cut short leaves the mark.
+        write_text(&project.join(UNSIGNED_PROFILE_FILE), &unsigned)?;
+        let guard = Self { project, restored: false };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&profile_path, fs::Permissions::from_mode(0o600))
+                .map_err(|error| format!("cannot restrict {}: {error}", profile_path.display()))?;
+        }
+        write_text(&profile_path, &signed)?;
+        Ok(guard)
+    }
+
+    /// The unsigned profile again, with the error when that failed.
+    fn restore(mut self) -> Result<(), String> {
+        self.restored = true;
+        restore_unsigned_profile(self.project).map(|_| ())
+    }
+}
+
+impl Drop for SignedProfile<'_> {
+    fn drop(&mut self) {
+        if self.restored {
+            return;
+        }
+        if let Err(error) = restore_unsigned_profile(self.project) {
+            eprintln!("the signing configuration is still in the staged {PROFILE_FILE}: {error}");
+        }
+    }
 }
 
 /// The bundle name of a staged project's `AppScope/app.json5`.
@@ -275,6 +353,28 @@ fn cargo_env(tools: &DevEco, target: OpenHarmonyTarget) -> Result<Vec<(String, S
     ])
 }
 
+/// `rustup` with the SDK's `env`, and with the library's forwarding signal set exactly when
+/// this build was asked to forward. Any other build runs without it, whatever the caller's
+/// shell holds: its library ignores launch parameters even if an ability passes them on.
+fn cargo_command(
+    env: &[(String, String)],
+    forward_launch_parameters: bool,
+    cwd: &Path,
+    args: &[&str],
+) -> std::process::Command {
+    let mut command = std::process::Command::new("rustup");
+    command
+        .args(args)
+        .current_dir(cwd)
+        .envs(env.iter().map(|(name, value)| (name, value)));
+    if forward_launch_parameters {
+        command.env(FORWARD_LAUNCH_ENV, "1");
+    } else {
+        command.env_remove(FORWARD_LAUNCH_ENV);
+    }
+    command
+}
+
 /// Builds the app's library for each target and answers the fonts it declares. A package
 /// that is only a binary is built through a wrapper manifest, as for Android.
 fn rust_build(tools: &DevEco, request: &Request) -> Result<FontAssetManifest, String> {
@@ -313,8 +413,12 @@ fn rust_build(tools: &DevEco, request: &Request) -> Result<FontAssetManifest, St
         ];
         rustup_args.extend(cargo_args.iter().map(String::as_str));
         let env = cargo_env(tools, *target)?;
-        let env: Vec<_> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        shell_env(&env, &cargo_cwd, "rustup", &rustup_args)?;
+        let built = cargo_command(&env, request.forward_launch_parameters, &cargo_cwd, &rustup_args)
+            .status()
+            .map_err(|error| format!("cannot start rustup in {}: {error}", cargo_cwd.display()))?;
+        if !built.success() {
+            return Err(format!("the library's build for {} failed", target.triple()));
+        }
 
         // The fonts the app declares are read from the library as linked, per target.
         let library = built_library(&target_root, *target, &profile, build_crate);
@@ -412,7 +516,10 @@ fn stage_launch_gate(project: &Path, forward: bool) -> Result<(), String> {
         Ok(edited)
     })?;
     if forward {
-        println!("Development build: the ability passes makepad.* launch parameters on to the app");
+        println!(
+            "Development build: the ability passes makepad.* launch parameters on and the \
+             library is built to take them"
+        );
     } else if switched {
         println!(
             "The staged ability passed launch parameters on; this build's does not \
@@ -422,15 +529,14 @@ fn stage_launch_gate(project: &Path, forward: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// The library, the resources and the launch gate into the staged project.
+/// The library and the resources into the staged project.
 fn stage_app(
     project: &Path,
     request: &Request,
     font_manifest: &FontAssetManifest,
 ) -> Result<(), String> {
     stage_resources(project, request, font_manifest)?;
-    stage_libraries(project, request)?;
-    stage_launch_gate(project, request.forward_launch_parameters)
+    stage_libraries(project, request)
 }
 
 /// The project anew from the template, named for the app.
@@ -512,7 +618,7 @@ fn assemble_hap(tools: &DevEco, project: &Path) -> Result<(), String> {
 
 /// Assembles the HAP, signed with the caller's configuration when one is given. That file
 /// holds passwords: it has to be outside the checkout, it is never printed, and the staged
-/// project has it only while hvigor runs.
+/// build profile has it only while hvigor runs (`SignedProfile`).
 fn build_hap(tools: &DevEco, project: &Path, signing_config: Option<&Path>) -> Result<(), String> {
     let Some(signing_config) = signing_config else {
         return assemble_hap(tools, project);
@@ -523,20 +629,11 @@ fn build_hap(tools: &DevEco, project: &Path, signing_config: Option<&Path>) -> R
     }
     let configs = fs::read_to_string(signing_config)
         .map_err(|error| format!("cannot read the signing configuration: {error}"))?;
-    let profile_path = project.join("build-profile.json5");
-    let unsigned = read_text(&profile_path)?;
-    let signed = with_signing_configs(&unsigned, &configs)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&profile_path, fs::Permissions::from_mode(0o600))
-            .map_err(|error| format!("cannot restrict {}: {error}", profile_path.display()))?;
-    }
-    write_text(&profile_path, &signed)?;
+    let signed = SignedProfile::write(project, &configs)?;
     let assembled = assemble_hap(tools, project);
-    // whether hvigor worked or not
-    write_text(&profile_path, &unsigned)?;
-    assembled
+    // whether hvigor worked or not; its error is the one to report when both failed
+    let restored = signed.restore();
+    assembled.and(restored)
 }
 
 pub fn cdylib(tools: &DevEco, request: &Request) -> Result<(), String> {
@@ -548,6 +645,7 @@ pub fn deveco(tools: &DevEco, request: &Request) -> Result<(), String> {
     let font_manifest = rust_build(tools, request)?;
     let project = project_dir(&std::env::current_dir().unwrap(), build_crate);
     create_project(&project, request)?;
+    stage_launch_gate(&project, request.forward_launch_parameters)?;
     stage_app(&project, request, &font_manifest)?;
     println!("DevEco project: {}", project.display());
     Ok(())
@@ -556,6 +654,16 @@ pub fn deveco(tools: &DevEco, request: &Request) -> Result<(), String> {
 pub fn build(tools: &DevEco, request: &Request) -> Result<(), String> {
     let build_crate = build_crate(&request.cargo_args)?;
     let project = existing_project(&std::env::current_dir().unwrap(), build_crate)?;
+    // Both before the library's build, which takes minutes and can fail: a signing
+    // configuration that a build cut short left behind goes first of all, and an ability
+    // whose gate cannot be set is refused at once.
+    if restore_unsigned_profile(&project)? {
+        println!(
+            "Took out the signing configuration an earlier build left in {}",
+            project.join(PROFILE_FILE).display()
+        );
+    }
+    stage_launch_gate(&project, request.forward_launch_parameters)?;
     let font_manifest = rust_build(tools, request)?;
     stage_app(&project, request, &font_manifest)?;
     build_hap(tools, &project, request.signing_config.as_deref())
@@ -695,12 +803,46 @@ mod tests {
     }
 
     #[test]
-    fn an_ability_without_the_gate_cannot_be_opened() {
-        let own = ABILITY.replace(GATE_CLOSED, "");
-        assert!(with_launch_gate(&own, true).is_err());
-        assert_eq!(with_launch_gate(&own, false), Ok(None));
+    fn an_ability_whose_gate_is_not_the_templates_is_refused() {
+        assert!(ABILITY.contains(ABILITY_START));
+        let refused = |ability: &str, forward: bool| {
+            let error = with_launch_gate(ability, forward).unwrap_err();
+            assert!(error.contains(ABILITY_FILE), "the error names the file: {error}");
+            error
+        };
+        // An open gate that a hand edit or a reformat changed is still open: a build that
+        // forwards nothing must not leave it as it is.
+        let reformatted = ABILITY.replace(GATE_CLOSED, "const FORWARD_LAUNCH_PARAMETERS = true;");
+        let removed = ABILITY.replace(GATE_CLOSED, "");
         let twice = format!("{ABILITY}\n{GATE_CLOSED}\n");
-        assert!(with_launch_gate(&twice, true).is_err());
+        let both = format!("{ABILITY}\n{GATE_OPEN}\n");
+        for ability in [&reformatted, &removed, &twice, &both] {
+            assert!(refused(ability, false).contains("cannot tell whether launch parameters are forwarded"));
+            refused(ability, true);
+        }
+        // What starts no app has nothing to pass launch parameters to.
+        let no_app = removed.replace(ABILITY_START, "start(");
+        assert_eq!(with_launch_gate(&no_app, false), Ok(None));
+        assert!(with_launch_gate(&no_app, true).is_err());
+    }
+
+    #[test]
+    fn only_a_forwarding_build_compiles_the_library_to_take_launch_parameters() {
+        let signal = |forward: bool| {
+            let command = cargo_command(&[], forward, Path::new("."), &["run"]);
+            let set: Vec<_> = command
+                .get_envs()
+                .filter(|(name, _)| *name == FORWARD_LAUNCH_ENV)
+                .map(|(_, value)| value.map(|value| value.to_owned()))
+                .collect();
+            set
+        };
+        assert_eq!(signal(true), vec![Some("1".into())]);
+        // taken out of what the build inherits, not merely left unset
+        assert_eq!(signal(false), vec![None]);
+        // the library reads this very variable, and takes nothing but "1" for yes
+        let shell = include_str!("../../../../platform/hal/src/backend/ohos/napi.rs");
+        assert!(shell.contains(&format!("option_env!(\"{FORWARD_LAUNCH_ENV}\") == Some(\"1\")")));
     }
 
     #[test]
@@ -738,11 +880,56 @@ mod tests {
         let signed = with_signing_configs(BUILD_PROFILE, configs).unwrap();
         assert!(signed.contains("\"signingConfigs\": [{\"name\": \"default\"}],"));
         assert!(!signed.contains(NO_SIGNING));
-        // a project signed in DevEco Studio keeps its own
+        // a project signed in DevEco Studio keeps its own, and is not told to keep it
         let error = with_signing_configs(&signed, configs).unwrap_err();
-        assert!(error.contains("already has a signing configuration"));
+        assert!(error.contains("has a signing configuration of its own"));
         assert!(!error.contains("default"));
         assert!(with_signing_configs(BUILD_PROFILE, "{\"name\": \"default\"}").is_err());
+    }
+
+    #[test]
+    fn a_signing_configuration_leaves_the_staged_project_on_every_way_out() {
+        let project = std::env::temp_dir().join(format!("makepad-ohos-signing-{}", std::process::id()));
+        fs::create_dir_all(&project).unwrap();
+        let (profile, kept) = (project.join(PROFILE_FILE), project.join(UNSIGNED_PROFILE_FILE));
+        fs::write(&profile, BUILD_PROFILE).unwrap();
+        let configs = "[{\"name\": \"default\"}]";
+        let staged = || fs::read_to_string(&profile).unwrap();
+
+        // while hvigor runs the profile is signed and the unsigned copy marks it
+        let signed = SignedProfile::write(&project, configs).unwrap();
+        assert!(staged().contains("\"name\": \"default\""));
+        assert_eq!(fs::read_to_string(&kept).unwrap(), BUILD_PROFILE);
+        // the build's normal end
+        signed.restore().unwrap();
+        assert_eq!(staged(), BUILD_PROFILE, "restored after the build");
+        assert!(!kept.exists());
+
+        // an early return (the guard is dropped)
+        drop(SignedProfile::write(&project, configs).unwrap());
+        assert_eq!(staged(), BUILD_PROFILE, "restored on an early return");
+
+        // a panic while the profile is signed
+        let panicked = std::panic::catch_unwind(|| {
+            let _signed = SignedProfile::write(&project, configs).unwrap();
+            panic!("hvigor's caller failed");
+        });
+        assert!(panicked.is_err());
+        assert_eq!(staged(), BUILD_PROFILE, "restored on a panic");
+
+        // a killed packager restores nothing: the next build finds the mark and does
+        std::mem::forget(SignedProfile::write(&project, configs).unwrap());
+        assert!(staged().contains("\"name\": \"default\""));
+        assert_eq!(restore_unsigned_profile(&project), Ok(true));
+        assert_eq!(staged(), BUILD_PROFILE, "restored by the next build");
+        assert!(!kept.exists());
+        assert_eq!(restore_unsigned_profile(&project), Ok(false));
+
+        // a profile with a configuration of its own is refused before anything is written
+        fs::write(&profile, staged().replace(NO_SIGNING, "\"signingConfigs\": [{}]")).unwrap();
+        assert!(SignedProfile::write(&project, configs).is_err());
+        assert!(!kept.exists());
+        fs::remove_dir_all(&project).unwrap();
     }
 
     #[test]

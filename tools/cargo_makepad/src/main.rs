@@ -272,13 +272,19 @@ fn show_help() {
         "       --signing-config=<FILE>                   With build/run: a JSON array of DevEco signingConfigs, kept"
     );
     println!(
-        "                                                 outside the checkout; without it sign the project in DevEco Studio"
+        "                                                 outside the checkout and out of the project after the build;"
+    );
+    println!(
+        "                                                 without it sign the project in DevEco Studio"
     );
     println!(
         "       --forward-launch-parameters               Development build: the ability passes makepad.* launch"
     );
     println!(
-        "                                                 parameters on to the app as MAKEPAD_* environment variables"
+        "                                                 parameters on and the library takes them as MAKEPAD_*"
+    );
+    println!(
+        "                                                 environment variables; any other build ignores them"
     );
     println!();
     println!("Desktop commands:");

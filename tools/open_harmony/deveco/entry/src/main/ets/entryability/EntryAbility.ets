@@ -9,7 +9,8 @@ const DOMAIN = 0xCA11;
 
 // Any app can start this exported ability with any parameters, and each `makepad.<NAME>` one
 // would become the app's environment variable MAKEPAD_<NAME>. Only a development build passes
-// them on: `cargo makepad ohos --forward-launch-parameters` stages this file with `true`.
+// them on: `cargo makepad ohos --forward-launch-parameters` stages this file with `true` and
+// builds the library to take them. Any other library ignores them, whatever this line says.
 const FORWARD_LAUNCH_PARAMETERS: boolean = false;
 
 /** The ability shell: the app is libmakepad.so, which draws into the page's XComponent. */
