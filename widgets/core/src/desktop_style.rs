@@ -1136,7 +1136,7 @@ mod tests {
     #[test]
     fn a_hosts_process_style_answers_over_its_startup_sheet() {
         let mut cx=Cx::new(Box::new(|_,_|{}));
-        cx.with_vm(|vm| install(vm,StyleSheet::load(DesktopStyle::Omarchy)));
+        cx.with_vm(|vm| install(vm,StyleSheet::load(DesktopStyle::Omarchy.sheet(false))));
         assert!(!is_macos(&mut cx));
         set_process_style(&mut cx,Some(DesktopStyle::Macos));
         assert!(is_macos(&mut cx));
