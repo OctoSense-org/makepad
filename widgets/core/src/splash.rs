@@ -337,7 +337,7 @@ impl Splash {
         // A fresh isolate is capped further down, once the host is done registering on it.
         let (cap_now, cap_when_registered) = if fresh { (None, self.memory_bytes) } else { (self.memory_bytes, None) };
         if let Some(bytes) = cap_now {
-            cx.with_script_vm_id(self.vm_id, |vm| vm.bx.heap.set_max_heap_bytes(Some(bytes)));
+            cx.with_script_vm_id(self.vm_id, |vm| set_running_isolate_cap(vm, Some(bytes)));
         }
         cx.set_splash_vm_time_budget(self.vm_id, self.time_budget);
         self.apply_policy(heap_key);
@@ -652,6 +652,16 @@ fn stop_script_timers(cx: &mut Cx, ids: &[LiveId]) {
         cx.stop_timer(timer);
         cx.script_data.timers.timers.retain(|t| t.id != id);
     }
+}
+
+/// Sets the memory cap of an isolate that already runs. Whatever the host still has to
+/// register on it lazily is registered first, as the host's: under an armed cap a lazy
+/// registration is charged to the app like the app's own code (`ScriptVm::expand_all_lazy`).
+fn set_running_isolate_cap(vm: &mut ScriptVm, bytes: Option<usize>) {
+    if bytes.is_some() {
+        vm.expand_all_lazy();
+    }
+    vm.bx.heap.set_max_heap_bytes(bytes);
 }
 
 /// The entries of the isolate's `mod` namespace.
@@ -1091,7 +1101,7 @@ impl Splash {
     pub fn set_memory_bytes(&mut self, cx: &mut Cx, bytes: Option<usize>) {
         self.memory_bytes = bytes;
         if self.vm_id != MAIN_SPLASH_VM_ID {
-            cx.with_script_vm_id(self.vm_id, |vm| vm.bx.heap.set_max_heap_bytes(bytes));
+            cx.with_script_vm_id(self.vm_id, |vm| set_running_isolate_cap(vm, bytes));
         }
     }
 

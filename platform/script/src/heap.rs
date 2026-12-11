@@ -827,13 +827,14 @@ impl ScriptHeap {
     /// `replaces == false` is a first registration (the expansion of lazy
     /// modules). What it puts in use is the host's for good, as far as the
     /// heap grew for it or it filled capacity the host had left unused:
-    /// other capacity that was there before stays the guest's. It runs
-    /// without the cap, like the host code it is. The caller vouches that it
-    /// calls nothing a guest could have replaced: nothing here bounds it.
-    /// The heap knows no size a first registration should stay within (a
-    /// library declared lazily is not there to be measured when the heap is
-    /// adopted), and one cut short at a wrong guess would leave a partial
-    /// module behind a running guest.
+    /// other capacity that was there before stays the guest's. Nothing here
+    /// bounds it: the heap knows no size a first registration should stay
+    /// within (a library declared lazily is not there to be measured when
+    /// the heap is adopted). So it is for a heap with no cap armed, where
+    /// nothing is bounded anyway. The VM opens none for a lazy expansion
+    /// under an armed cap, which is charged to the guest like its own code;
+    /// any other caller vouches that it calls nothing a guest could have
+    /// replaced.
     ///
     /// `replaces == true` is a registration made again (a restyle, a live
     /// edit). The host's share then holds the latest one only. The one it
@@ -2881,7 +2882,36 @@ mod tests {
     }
 
     #[test]
-    fn lazy_expansion_under_a_cap_is_the_hosts_and_gives_the_guest_nothing() {
+    fn lazy_expansion_before_the_cap_is_armed_is_the_hosts() {
+        let mut host = ScriptVmHost::new((), ());
+        let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+        vm.bx.captured_errors = Some(Vec::new());
+        vm.declare_lazy_modules("library", &[id!(lib)], expand_library);
+        vm.gc();
+        vm.bx.heap.adopt_heap_as_host();
+        let adopted = vm.bx.heap.host_heap_bytes();
+
+        // A host that caps a heap registers its library first, the lazy part of it too.
+        vm.expand_all_lazy();
+        vm.gc();
+        let library = vm.bx.heap.host_heap_bytes() - adopted;
+        assert!(library > ALLOWANCE, "the library is larger than the cap it is left out of: {library}");
+        vm.bx.heap.set_max_heap_bytes(Some(ALLOWANCE));
+        eval(&mut vm, "guest-start.octoscript", "mod.app = {kept: []}");
+        assert_eq!(eval(&mut vm, "guest-touch.octoscript", "mod.lib.items.len()").as_number(), Some(400.0));
+        assert_eq!(errors(&mut vm), Vec::<String>::new());
+        assert!(!vm.bx.heap.take_heap_limit_exceeded());
+
+        // The guest has its whole allowance, and no more than that.
+        assert_eq!(guest_keeps(&mut vm, 60).as_number(), Some(60.0));
+        let result = guest_keeps(&mut vm, 4096);
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(cap_errors(&mut vm), 1);
+        assert!(vm.bx.heap.accounted_heap_bytes() <= ALLOWANCE);
+    }
+
+    #[test]
+    fn lazy_expansion_under_an_armed_cap_is_the_guests_to_pay_for() {
         let mut host = ScriptVmHost::new((), ());
         let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
         vm.bx.captured_errors = Some(Vec::new());
@@ -2890,34 +2920,21 @@ mod tests {
         vm.bx.heap.adopt_heap_as_host();
         vm.bx.heap.set_max_heap_bytes(Some(ALLOWANCE));
         let adopted = vm.bx.heap.host_heap_bytes();
-
-        // The guest takes most of its allowance, frees half of it, and only then touches the
-        // library: the expansion finds capacity the guest paid for.
         eval(&mut vm, "guest-start.octoscript", "mod.app = {kept: []}");
-        assert_eq!(guest_keeps(&mut vm, 60).as_number(), Some(60.0));
-        eval(&mut vm, "guest-frees.octoscript", "let index = 0\nwhile (index < 30) { mod.app.kept.pop()\nindex += 1 }");
-        vm.gc();
-        let before = vm.bx.heap.accounted_heap_bytes();
-        assert!(before >= 60 * KEPT, "freed capacity stays the guest's: {before}");
+        assert_eq!(errors(&mut vm), Vec::<String>::new());
 
-        assert_eq!(eval(&mut vm, "guest-touch.octoscript", "mod.lib.items.len()").as_number(), Some(400.0));
-        assert_eq!(errors(&mut vm), Vec::<String>::new(), "the expansion is not refused");
-        assert!(!vm.bx.heap.take_heap_limit_exceeded());
-        let library = vm.bx.heap.host_heap_bytes() - adopted;
-        assert!(library > ALLOWANCE, "the library is larger than the cap it was registered under: {library}");
-        let table = vm.bx.heap.collector_bytes();
-        vm.gc();
-        // An expansion happens mid-instruction and cannot collect, so the growth of the
-        // collector's table for the library shows at the next collection, as the guest's.
-        let table = vm.bx.heap.collector_bytes() - table;
-        let after = vm.bx.heap.accounted_heap_bytes();
-        assert!(after >= 30 * KEPT, "the guest still pays for what it keeps: {after}");
-        assert!(after <= before + table + KEPT, "and for nothing of the library: {before} -> {after}, table {table}");
-        // What it can still add is what its allowance leaves, not what the library brought.
-        let result = guest_keeps(&mut vm, 4096);
-        assert!(result.is_err(), "{result:?}");
-        assert_eq!(cap_errors(&mut vm), 1);
-        assert!(vm.bx.heap.accounted_heap_bytes() <= ALLOWANCE);
+        // The host armed the cap with a library still to register, one larger than the cap.
+        // The registration runs at the guest's first touch, with the guest's code already in
+        // the heap for it to call: it has the guest's allowance and no room of the host's.
+        let estimated = vm.bx.heap.estimated_heap_bytes();
+        let touched = eval(&mut vm, "guest-touch.octoscript", "mod.lib.items.len()");
+        assert_ne!(touched.as_number(), Some(400.0), "the library does not fit the guest's allowance");
+        let _ = errors(&mut vm);
+        assert!(vm.bx.heap.take_heap_limit_exceeded(), "the registration was refused memory");
+        assert_eq!(vm.bx.heap.host_heap_bytes(), adopted, "nothing of it joined the host's share");
+        assert!(vm.bx.heap.accounted_heap_bytes() <= ALLOWANCE, "{} charged", vm.bx.heap.accounted_heap_bytes());
+        let grown = vm.bx.heap.estimated_heap_bytes() - estimated;
+        assert!(grown <= 2 * ALLOWANCE, "the heap grew {grown} bytes under a cap of {ALLOWANCE}");
     }
 
     #[test]
