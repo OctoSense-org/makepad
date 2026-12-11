@@ -813,7 +813,7 @@ fn detect_machine_topology(logical: usize) -> MachineTopology {
     .limited_to(logical)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_env = "ohos"))]
 fn detect_machine_topology(logical: usize) -> MachineTopology {
     use std::{
         collections::{BTreeMap, BTreeSet},
@@ -973,7 +973,7 @@ fn detect_machine_topology(logical: usize) -> MachineTopology {
 #[cfg(not(any(
     target_vendor = "apple",
     target_os = "linux",
-    target_os = "android",
+    target_os = "android", target_env = "ohos",
     target_os = "windows"
 )))]
 fn detect_machine_topology(logical: usize) -> MachineTopology {
@@ -1658,14 +1658,14 @@ impl PoolInner {
             ((Cx::monotonic_now() - job.submitted_at).max(0.0) * 1e9) as u64,
             label,
         );
-        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+        #[cfg(any(target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"))))]
         let traced = ui_hang::relax_timeline::hooks()
             .inspect(|h| (h.begin)(label.as_ptr(), label.len()))
             .is_some();
         if let Err(panic) = catch_unwind(AssertUnwindSafe(|| job.run())) {
             crate::error!("pool job cleanup panicked: {}", panic_report(panic).message);
         }
-        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+        #[cfg(any(target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"))))]
         if traced {
             if let Some(h) = ui_hang::relax_timeline::hooks() {
                 (h.end)(label.as_ptr(), label.len());

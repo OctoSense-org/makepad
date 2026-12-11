@@ -78,6 +78,7 @@ pub const MAX_EXTENSION_NAME_SIZE: u32 = 256;
 pub const MAX_MEMORY_HEAPS: u32 = 16;
 pub const MAX_MEMORY_TYPES: u32 = 32;
 pub const MAX_PHYSICAL_DEVICE_NAME_SIZE: u32 = 256;
+pub const OHOS_SURFACE_NAME: &CStr = c"VK_OHOS_surface";
 pub const QUEUE_FAMILY_EXTERNAL: u32 = u32::MAX - 1;
 pub const QUEUE_FAMILY_FOREIGN_EXT: u32 = u32::MAX - 2;
 pub const QUEUE_FAMILY_IGNORED: u32 = u32::MAX;
@@ -89,6 +90,7 @@ pub const UUID_SIZE: u32 = 16;
 pub const WHOLE_SIZE: u64 = u64::MAX;
 pub type AHardwareBuffer = core::ffi::c_void;
 pub type ANativeWindow = core::ffi::c_void;
+pub type OHNativeWindow = core::ffi::c_void;
 pub type PfnAllocationFunction = Option<unsafe extern "system" fn(*mut core::ffi::c_void, usize, usize, SystemAllocationScope) -> *mut core::ffi::c_void>;
 pub type PfnDebugUtilsMessengerCallbackEXT = Option<unsafe extern "system" fn(DebugUtilsMessageSeverityFlagsEXT, DebugUtilsMessageTypeFlagsEXT, *const DebugUtilsMessengerCallbackDataEXT, *mut core::ffi::c_void) -> Bool32>;
 pub type PfnFreeFunction = Option<unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> ()>;
@@ -12938,6 +12940,7 @@ impl StructureType {
     pub const SUBPASS_DEPENDENCY_2: Self = Self(1000109003 as i32);
     pub const SUBPASS_DESCRIPTION_2: Self = Self(1000109002 as i32);
     pub const SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE: Self = Self(1000199001 as i32);
+    pub const SURFACE_CREATE_INFO_OHOS: Self = Self(1000685000 as i32);
     pub const SWAPCHAIN_CREATE_INFO_KHR: Self = Self(1000001000 as i32);
     pub const TIMELINE_SEMAPHORE_SUBMIT_INFO: Self = Self(1000207003 as i32);
     pub const VIDEO_BEGIN_CODING_INFO_KHR: Self = Self(1000023008 as i32);
@@ -13143,6 +13146,7 @@ match self.0 {
     1000553005 => f.write_str("VIDEO_ENCODE_QUANTIZATION_MAP_SESSION_PARAMETERS_CREATE_INFO_KHR"),
     1000553006 => f.write_str("VIDEO_FORMAT_H265_QUANTIZATION_MAP_PROPERTIES_KHR"),
     1000553009 => f.write_str("PHYSICAL_DEVICE_VIDEO_ENCODE_QUANTIZATION_MAP_FEATURES_KHR"),
+    1000685000 => f.write_str("SURFACE_CREATE_INFO_OHOS"),
     11 => f.write_str("QUERY_POOL_CREATE_INFO"),
     12 => f.write_str("BUFFER_CREATE_INFO"),
     14 => f.write_str("IMAGE_CREATE_INFO"),
@@ -13588,6 +13592,61 @@ impl SurfaceCapabilitiesKHR {
     pub fn supported_composite_alpha(mut self, value: CompositeAlphaFlagsKHR) -> Self { self.supported_composite_alpha = value; self }
     #[inline]
     pub fn supported_usage_flags(mut self, value: ImageUsageFlags) -> Self { self.supported_usage_flags = value; self }
+}
+#[repr(transparent)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SurfaceCreateFlagsOHOS(pub u32);
+impl SurfaceCreateFlagsOHOS {
+    pub const fn from_raw(value: u32) -> Self { Self(value) }
+    pub const fn as_raw(self) -> u32 { self.0 }
+    #[inline]
+    pub const fn from_bits_retain(value: u32) -> Self { Self(value) }
+    #[inline]
+    pub const fn bits(self) -> u32 { self.0 }
+    #[inline]
+    pub const fn empty() -> Self { Self(0) }
+    #[inline]
+    pub const fn all() -> Self { Self(!0) }
+    #[inline]
+    pub const fn is_empty(self) -> bool { self.0 == 0 }
+    #[inline]
+    pub const fn is_all(self) -> bool { self.0 == !0 }
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool { self.0 & other.0 == other.0 }
+    #[inline]
+    pub const fn intersects(self, other: Self) -> bool { self.0 & other.0 != 0 }
+}
+impl core::ops::BitOr for SurfaceCreateFlagsOHOS { type Output = Self; #[inline] fn bitor(self, other: Self) -> Self { Self(self.0 | other.0) } }
+impl core::ops::BitOrAssign for SurfaceCreateFlagsOHOS { #[inline] fn bitor_assign(&mut self, other: Self) { self.0 |= other.0 } }
+impl core::ops::BitAnd for SurfaceCreateFlagsOHOS { type Output = Self; #[inline] fn bitand(self, other: Self) -> Self { Self(self.0 & other.0) } }
+impl core::ops::BitAndAssign for SurfaceCreateFlagsOHOS { #[inline] fn bitand_assign(&mut self, other: Self) { self.0 &= other.0 } }
+impl core::ops::BitXor for SurfaceCreateFlagsOHOS { type Output = Self; #[inline] fn bitxor(self, other: Self) -> Self { Self(self.0 ^ other.0) } }
+impl core::ops::BitXorAssign for SurfaceCreateFlagsOHOS { #[inline] fn bitxor_assign(&mut self, other: Self) { self.0 ^= other.0 } }
+impl core::ops::Not for SurfaceCreateFlagsOHOS { type Output = Self; #[inline] fn not(self) -> Self { Self(!self.0) } }
+impl core::fmt::Debug for SurfaceCreateFlagsOHOS { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+debug_flags(f, self.0 as u64, &[
+])
+} }
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SurfaceCreateInfoOHOS {
+    pub s_type: StructureType,
+    pub p_next: *const core::ffi::c_void,
+    pub flags: SurfaceCreateFlagsOHOS,
+    pub window: *mut OHNativeWindow,
+}
+impl Default for SurfaceCreateInfoOHOS { fn default() -> Self {
+    let mut value: Self = unsafe { core::mem::zeroed() };
+    value.s_type = StructureType(1000685000);
+    value
+} }
+unsafe impl Send for SurfaceCreateInfoOHOS {}
+unsafe impl Sync for SurfaceCreateInfoOHOS {}
+impl SurfaceCreateInfoOHOS {
+    #[inline]
+    pub fn flags(mut self, value: SurfaceCreateFlagsOHOS) -> Self { self.flags = value; self }
+    #[inline]
+    pub fn window(mut self, value: *mut OHNativeWindow) -> Self { self.window = value; self }
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]

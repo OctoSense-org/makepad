@@ -867,3 +867,8 @@ value VkBufferUsageFlags INDIRECT_BUFFER
 value VkImageUsageFlags STORAGE
 value VkFormatFeatureFlags STORAGE_IMAGE
 device vkCmdDispatchIndirect
+
+# OpenHarmony: the XComponent's OHNativeWindow as a Vulkan surface (platform/hal/src/backend/ohos).
+const VK_OHOS_SURFACE_EXTENSION_NAME
+type VkSurfaceCreateInfoOHOS
+instance vkCreateSurfaceOHOS

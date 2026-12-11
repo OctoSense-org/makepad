@@ -14,7 +14,7 @@
 //! /usr/share/vulkan/registry/vk.xml tools/vulkan_codegen/apis.txt libs/vulkan/src
 //! /usr/share/vulkan/registry/video.xml` (video.xml: the codec Std types of Vulkan Video).
 //! The checked-in output uses registry 1.4.357. API roots include the Linux,
-//! direct-display and Android/OpenXR backends, not the entire Vulkan registry.
+//! direct-display, Android/OpenXR and OpenHarmony backends, not the entire Vulkan registry.
 pub mod vk;
 pub mod commands;
 use core::ffi::{c_char, c_void, CStr};
@@ -97,11 +97,12 @@ impl Entry {
     /// # Safety
     /// The system loader and ICDs must implement the Vulkan C ABI.
     pub unsafe fn load() -> Result<Self, String> {
-        #[cfg(target_os = "android")]
+        // (the NDK's unversioned name on Android and OpenHarmony)
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
         let name = c"libvulkan.so";
         #[cfg(windows)]
         let name = c"vulkan-1.dll";
-        #[cfg(not(any(target_os = "android", windows)))]
+        #[cfg(not(any(target_os = "android", target_env = "ohos", windows)))]
         let name = c"libvulkan.so.1";
         static LIBRARY: std::sync::Mutex<Option<Arc<Library>>> = std::sync::Mutex::new(None);
         let library = {

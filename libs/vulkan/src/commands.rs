@@ -65,6 +65,7 @@ pub type PfnCreateSampler = unsafe extern "system" fn(Device, *const SamplerCrea
 pub type PfnCreateSamplerYcbcrConversion = unsafe extern "system" fn(Device, *const SamplerYcbcrConversionCreateInfo, *const AllocationCallbacks, *mut SamplerYcbcrConversion) -> Result;
 pub type PfnCreateSemaphore = unsafe extern "system" fn(Device, *const SemaphoreCreateInfo, *const AllocationCallbacks, *mut Semaphore) -> Result;
 pub type PfnCreateShaderModule = unsafe extern "system" fn(Device, *const ShaderModuleCreateInfo, *const AllocationCallbacks, *mut ShaderModule) -> Result;
+pub type PfnCreateSurfaceOHOS = unsafe extern "system" fn(Instance, *const SurfaceCreateInfoOHOS, *const AllocationCallbacks, *mut SurfaceKHR) -> Result;
 pub type PfnCreateSwapchainKHR = unsafe extern "system" fn(Device, *const SwapchainCreateInfoKHR, *const AllocationCallbacks, *mut SwapchainKHR) -> Result;
 pub type PfnCreateVideoSessionKHR = unsafe extern "system" fn(Device, *const VideoSessionCreateInfoKHR, *const AllocationCallbacks, *mut VideoSessionKHR) -> Result;
 pub type PfnCreateVideoSessionParametersKHR = unsafe extern "system" fn(Device, *const VideoSessionParametersCreateInfoKHR, *const AllocationCallbacks, *mut VideoSessionParametersKHR) -> Result;
@@ -189,6 +190,7 @@ pub struct InstanceTable {
     pub create_debug_utils_messenger_ext: Option<PfnCreateDebugUtilsMessengerEXT>,
     pub create_device: Option<PfnCreateDevice>,
     pub create_display_plane_surface_khr: Option<PfnCreateDisplayPlaneSurfaceKHR>,
+    pub create_surface_ohos: Option<PfnCreateSurfaceOHOS>,
     pub create_wayland_surface_khr: Option<PfnCreateWaylandSurfaceKHR>,
     pub create_xlib_surface_khr: Option<PfnCreateXlibSurfaceKHR>,
     pub destroy_debug_utils_messenger_ext: Option<PfnDestroyDebugUtilsMessengerEXT>,
@@ -235,6 +237,7 @@ impl InstanceTable { pub unsafe fn load(handle: Instance, get: PfnGetInstancePro
         create_debug_utils_messenger_ext: core::mem::transmute::<PfnVoidFunction, Option<PfnCreateDebugUtilsMessengerEXT>>(lookup(c"vkCreateDebugUtilsMessengerEXT")),
         create_device: core::mem::transmute::<PfnVoidFunction, Option<PfnCreateDevice>>(lookup(c"vkCreateDevice")),
         create_display_plane_surface_khr: core::mem::transmute::<PfnVoidFunction, Option<PfnCreateDisplayPlaneSurfaceKHR>>(lookup(c"vkCreateDisplayPlaneSurfaceKHR")),
+        create_surface_ohos: core::mem::transmute::<PfnVoidFunction, Option<PfnCreateSurfaceOHOS>>(lookup(c"vkCreateSurfaceOHOS")),
         create_wayland_surface_khr: core::mem::transmute::<PfnVoidFunction, Option<PfnCreateWaylandSurfaceKHR>>(lookup(c"vkCreateWaylandSurfaceKHR")),
         create_xlib_surface_khr: core::mem::transmute::<PfnVoidFunction, Option<PfnCreateXlibSurfaceKHR>>(lookup(c"vkCreateXlibSurfaceKHR")),
         destroy_debug_utils_messenger_ext: core::mem::transmute::<PfnVoidFunction, Option<PfnDestroyDebugUtilsMessengerEXT>>(lookup(c"vkDestroyDebugUtilsMessengerEXT")),
@@ -1066,6 +1069,15 @@ impl crate::Device {
     pub unsafe fn create_shader_module(&self, create_info: &ShaderModuleCreateInfo, allocator: Option<&AllocationCallbacks>) -> std::result::Result<ShaderModule, Result> {
         let call = self.table.create_shader_module.expect("vkCreateShaderModule is unavailable");
         let mut value: ShaderModule = ShaderModule::default();
+        call(self.handle, create_info, allocator.map_or(core::ptr::null(), |v| v as *const AllocationCallbacks), &mut value).result()?;
+        Ok(value)
+    }
+}
+impl crate::Instance {
+    #[inline]
+    pub unsafe fn create_surface_ohos(&self, create_info: &SurfaceCreateInfoOHOS, allocator: Option<&AllocationCallbacks>) -> std::result::Result<SurfaceKHR, Result> {
+        let call = self.table.create_surface_ohos.expect("vkCreateSurfaceOHOS is unavailable");
+        let mut value: SurfaceKHR = SurfaceKHR::default();
         call(self.handle, create_info, allocator.map_or(core::ptr::null(), |v| v as *const AllocationCallbacks), &mut value).result()?;
         Ok(value)
     }

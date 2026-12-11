@@ -17,7 +17,7 @@ pub const DEFAULT_VIRTUAL_FILE_SIZE_LIMIT: u64 = 512 * 1024 * 1024;
 pub fn native_file_bytes_supported() -> bool {
     // The HAL's pickers return paths on macOS, Windows and Linux. Android's return
     // `content://` URIs, which the byte adapter below cannot read yet.
-    cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"))
+    cfg!(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))
 }
 
 /// Write only to a destination returned by a native save dialog. This is a

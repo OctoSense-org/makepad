@@ -261,7 +261,7 @@ impl StorageHandle {
         #[cfg(all(
             not(target_arch = "wasm32"),
             any(
-                target_os = "android",
+                target_os = "android", target_env = "ohos",
                 target_os = "linux",
                 target_os = "macos",
                 target_os = "ios",
@@ -274,7 +274,7 @@ impl StorageHandle {
         #[cfg(all(
             not(target_arch = "wasm32"),
             not(any(
-                target_os = "android",
+                target_os = "android", target_env = "ohos",
                 target_os = "linux",
                 target_os = "macos",
                 target_os = "ios",
@@ -1385,7 +1385,7 @@ mod tests {
 
     /// What an app asked to write before it ended is on disk after its `Event::Shutdown`, though
     /// the pool cancels what no worker took: a close that saves and then ends keeps the save.
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos")), target_os = "macos", target_os = "windows"))]
     #[test]
     fn what_an_app_asked_to_write_is_on_disk_after_its_shutdown() {
         let root = std::env::temp_dir().join(format!("makepad-storage-shutdown-{}", std::process::id()));

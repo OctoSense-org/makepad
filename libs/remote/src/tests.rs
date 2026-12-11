@@ -755,14 +755,14 @@ fn a_request_past_its_timeout_is_closed_and_the_connection_goes_on() {
 }
 
 /// The fds this process holds now (Linux).
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 fn open_fds() -> usize {
     std::fs::read_dir("/proc/self/fd").map(|d| d.count()).unwrap_or(0)
 }
 
 /// The master's control socket serves thousands of short requests (a lease client's beat, the
 /// CLI): every connection's descriptors must go when the client does.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 #[test]
 fn served_connections_release_their_descriptors() {
     let (_, _) = shared();

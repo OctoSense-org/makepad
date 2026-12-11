@@ -291,7 +291,7 @@ pub fn process_footprint_bytes() -> Option<u64> {
         }
         None
     }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_env = "ohos"))]
     {
         let status = std::fs::read_to_string("/proc/self/status").ok()?;
         for line in status.lines() {
@@ -307,7 +307,7 @@ pub fn process_footprint_bytes() -> Option<u64> {
         target_os = "ios",
         target_os = "tvos",
         target_os = "linux",
-        target_os = "android"
+        target_os = "android", target_env = "ohos"
     )))]
     {
         None
