@@ -296,6 +296,17 @@ impl Splash {
 
     fn eval_body(&mut self, cx: &mut Cx) {self.eval_styled_body(cx,false);}
 
+    /// Stops an app whose isolate the host could not register again (a theme change, a
+    /// live edit) in the room the app's memory cap leaves for that: the isolate's library
+    /// is partial, and a body run on it would fail in ways that name anything but the cap.
+    /// The app's errors say why it stopped.
+    fn stop_cut_short(&mut self, cx: &mut Cx) {
+        let error = "script heap allocation limit exceeded: the app is too far over its memory cap for the host to register its library again, and was stopped".to_string();
+        log!("splash: {}", error);
+        self.stop(cx);
+        self.last_errors = vec![error];
+    }
+
     fn eval_styled_body(&mut self,cx:&mut Cx,preserve:bool) {
         let body = self.body.as_ref();
         if body.is_empty() {
@@ -303,7 +314,9 @@ impl Splash {
         }
         self.reloaded_at = cx.reload_generation;
 
-        if self.vm_id == MAIN_SPLASH_VM_ID {
+        // No guest code has run on an isolate allocated here until the body does, below.
+        let fresh = self.vm_id == MAIN_SPLASH_VM_ID;
+        if fresh {
             self.host_io_only |= cx.script_data.std.host_io_only();
             self.styled = self.current_style();
             self.vm_id = cx.alloc_splash_vm_with_theme(self.allow_net, self.host_io_only, self.theme);
@@ -311,12 +324,19 @@ impl Splash {
         // (Re)bind this isolate's storage jail and host-bridge identity.
         // Keyed by heap so the script can neither read nor retarget them.
         let heap_key = cx.with_script_vm_id(self.vm_id, |vm| vm.heap_key());
+        // A restyle before this, or the reload pass a live edit ran on the entry above.
+        if crate::widget_async::isolate_registration_cut_short(cx, heap_key) {
+            self.stop_cut_short(cx);
+            return;
+        }
         crate::splash_storage::set_root_for_heap(heap_key, self.sandbox_dir.clone());
         crate::splash_host::set_tag_for_heap(heap_key, self.host_tag.clone());
         crate::splash_host::set_caps_for_heap(heap_key, self.host_caps.clone());
         crate::splash_host::set_prompts_for_heap(heap_key, self.host_prompts);
         crate::splash_storage::set_quota_for_heap(heap_key, self.storage_quota);
-        if let Some(bytes) = self.memory_bytes {
+        // A fresh isolate is capped further down, once the host is done registering on it.
+        let (cap_now, cap_when_registered) = if fresh { (None, self.memory_bytes) } else { (self.memory_bytes, None) };
+        if let Some(bytes) = cap_now {
             cx.with_script_vm_id(self.vm_id, |vm| vm.bx.heap.set_max_heap_bytes(Some(bytes)));
         }
         cx.set_splash_vm_time_budget(self.vm_id, self.time_budget);
@@ -357,6 +377,8 @@ impl Splash {
         let mut new_view = None;
         let mut body_modules_out = Vec::new();
         let mut errors_out = vec!["the script crashed its isolate".to_string()];
+        let mut cut_short = false;
+        let mut rerun_cap = None;
         crate::widget_async::contain_isolate_panic("app source eval", || {
             // An isolate whose library is not registered yet takes the sheet into the
             // registration itself: once, styled, instead of the stock library and then this.
@@ -371,16 +393,44 @@ impl Splash {
                         crate::widget_async::restyle_isolate(vm, theme, script, loader.as_ref());
                     }
                 });
+                if crate::widget_async::isolate_registration_cut_short(cx, heap_key) {
+                    cut_short = true;
+                    return;
+                }
             }
             let (view, body_modules, errors) = cx.with_script_vm_id(vm_id, |vm| {
                 // Vocabulary this app's grants entitle it to, now that its policy is seated
                 // (see `register_splash_isolate_mod_for`).
                 crate::widget_async::apply_granted_isolate_mods(vm);
+                if let Some(bytes) = cap_when_registered {
+                    // The cap is the app's allowance, not the library's: the library is
+                    // registered before the app's first statement rather than by it, while
+                    // nothing of the app's can be in its way, and with the sheet and the
+                    // granted mods above it is the host's share of the heap. The collection
+                    // sizes the collector's table for all of it.
+                    vm.expand_all_lazy();
+                    vm.gc();
+                    vm.bx.heap.adopt_heap_as_host();
+                    vm.bx.heap.set_max_heap_bytes(Some(bytes));
+                }
                 // Everything on `mod` that is not the body's own; whatever the run
                 // adds beyond this is the body's.
                 let mut known = module_keys(vm);
                 known.retain(|key| !body_modules.contains(key));
                 let saved = if preserve { snapshot_modules(vm, &body_modules) } else { Vec::new() };
+                // What the body's last run built is held until this run's has taken its place,
+                // and with it the registration that run was built on, which the host has
+                // replaced since. An app near its cap would be refused this run, keep both
+                // for good, and be charged for the replaced registration from the next
+                // collection on. So the run the host asked for has room for as much again
+                // as the app holds, at most its cap again, until the collection after it
+                // has freed what the run replaced.
+                let registered_again = crate::widget_async::take_isolate_registered_again(vm);
+                rerun_cap = cap_now.filter(|_| preserve && registered_again);
+                if let Some(bytes) = rerun_cap {
+                    let held = vm.bx.heap.accounted_heap_bytes().min(bytes);
+                    vm.bx.heap.set_max_heap_bytes(Some(bytes.saturating_add(held)));
+                }
                 vm.capture_errors();
                 let value = vm.with_instruction_limit(SPLASH_EVAL_INSTRUCTION_LIMIT as u64, |vm| {
                     if preserve {
@@ -430,6 +480,18 @@ impl Splash {
             body_modules_out = body_modules;
             errors_out = errors;
         });
+        if let Some(bytes) = rerun_cap {
+            // The cap is the app's allowance again, whether the run ended or crashed. An app
+            // the run left over it is found over here, and is told so where it next runs.
+            cx.with_script_vm_id(vm_id, |vm| {
+                vm.gc();
+                vm.bx.heap.set_max_heap_bytes(Some(bytes));
+            });
+        }
+        if cut_short {
+            self.stop_cut_short(cx);
+            return;
+        }
         self.last_errors = errors_out;
         self.body_modules = body_modules_out;
         self.startup_timers = isolate_timer_ids(cx, heap_key)
@@ -1010,6 +1072,14 @@ impl Splash {
 
     /// Caps this isolate's retained script heap. Applied now when the isolate
     /// exists, and on every evaluation. None removes the cap.
+    ///
+    /// The cap is the app's allowance: the library the host registers on the
+    /// isolate is left out of it. When the host registers that library again
+    /// (a theme change, a live edit), the app's body runs again with room for
+    /// as much again as the app holds, at most the cap again, and the app is
+    /// held to the cap from the end of that run. An app so far over its cap
+    /// that the library cannot be registered again is stopped, and
+    /// `last_errors` says so.
     pub fn set_memory_bytes(&mut self, cx: &mut Cx, bytes: Option<usize>) {
         self.memory_bytes = bytes;
         if self.vm_id != MAIN_SPLASH_VM_ID {
@@ -1574,6 +1644,278 @@ mod theme_tests {
         let field = splash.view.children.iter().find(|(id, _)| *id == id!(field)).unwrap().1.clone();
         assert_eq!(field.widget_uid(), uid);
         assert_eq!(field.text(), "edited");
+        splash.stop(&mut cx);
+    }
+
+    #[test]
+    fn a_memory_cap_is_the_apps_allowance_through_theme_changes() {
+        // Far less than the library the host registers on the isolate.
+        const CAP: usize = 1 << 20;
+        set_splash_theme(SplashTheme::Light);
+        set_splash_theme_script(host_script("#x112233"));
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut splash = new_splash(&mut cx);
+        splash.set_memory_bytes(&mut cx, Some(CAP));
+        splash.set_text(&mut cx, BODY);
+        assert_eq!(splash.last_errors, Vec::<String>::new());
+        assert_eq!(seen_token(&mut cx, &mut splash), Some(0x112233ff));
+        let accounts = |cx: &mut Cx, splash: &Splash| {
+            cx.with_script_vm_id(splash.vm_id, |vm| {
+                vm.gc();
+                (vm.bx.heap.host_heap_bytes(), vm.bx.heap.accounted_heap_bytes())
+            })
+        };
+        let (library, app) = accounts(&mut cx, &splash);
+        assert!(library > 4 * CAP, "the library alone is over the cap: {library}");
+        assert!(app < CAP / 4, "the app is charged for its own: {app}");
+
+        let mut shares = Vec::new();
+        for round in 0..6 {
+            set_splash_theme(if round % 2 == 0 { SplashTheme::Dark } else { SplashTheme::Light });
+            assert_eq!(restyle(&mut cx, &mut splash), Vec::<String>::new(), "round {round}");
+            assert_eq!(splash.last_errors, Vec::<String>::new(), "round {round}");
+            assert_eq!(seen_token(&mut cx, &mut splash), Some(0x112233ff), "round {round}");
+            let (library, app) = accounts(&mut cx, &splash);
+            assert!(app < CAP / 4, "round {round}: the registration made again is not the app's: {app}");
+            shares.push(library);
+        }
+        assert!(shares[5] <= shares[3] + shares[3] / 64, "what a theme change replaced stayed in the host's share: {library} then {shares:?}");
+
+        // A second isolate on this thread declares its library lazily. Under a cap the
+        // library is registered before the app's first statement all the same, and is
+        // no more the app's than the first one's.
+        let mut second = new_splash(&mut cx);
+        second.set_memory_bytes(&mut cx, Some(CAP));
+        second.set_text(&mut cx, BODY);
+        assert_eq!(second.last_errors, Vec::<String>::new());
+        let (library, app) = accounts(&mut cx, &second);
+        assert!(library > 4 * CAP, "{library}");
+        assert!(app < CAP / 4, "the app is charged for its own: {app}");
+        second.stop(&mut cx);
+
+        // An app found over a cap is told so, once, instead of running on allocations
+        // that are refused without a word.
+        splash.set_text(&mut cx, &format!("mod.hoard = []\nmod.hoard[40000] = 1\n{BODY}"));
+        assert_eq!(splash.last_errors, Vec::<String>::new());
+        splash.set_memory_bytes(&mut cx, Some(CAP / 16));
+        splash.set_text(&mut cx, BODY);
+        assert_eq!(splash.last_errors.len(), 1, "{:?}", splash.last_errors);
+        assert!(splash.last_errors[0].contains("script heap allocation limit exceeded: "), "{:?}", splash.last_errors);
+        assert!(splash.last_errors[0].contains(&format!("bytes retained, {} allowed", CAP / 16)), "{:?}", splash.last_errors);
+        splash.stop(&mut cx);
+    }
+
+    /// An app that keeps arrays in `mod.state`, and whose state says which theme its body last
+    /// ran on without the app being called: at its cap an app is refused the call.
+    const KEEPING_BODY: &str = "try { mod.state.ran_on = theme.test_title }\n\
+        mod.state = {ran_on: theme.test_title, kept: []}\n\
+        fn keep(count) { let index = 0 while (index < count) { let kept = [] kept[63] = index mod.state.kept.push(kept) index += 1 } }\n\
+        label := Label{text: \"x\" draw_text +: {color: theme.test_title}}";
+
+    /// Hoards whenever its body runs again: `mod.state` is the last run's then, which a
+    /// restyle keeps.
+    const HOARDING_BODY: &str = "fn keep(count) { let index = 0 while (index < count) { let kept = [] kept[4095] = index mod.state.kept.push(kept) index += 1 } }\n\
+        try { keep(100000) }\n\
+        mod.state = {kept: []}\n\
+        label := Label{text: \"x\"}";
+
+    /// What the isolate's cap holds against its app, after a collection.
+    fn charged(cx: &mut Cx, splash: &Splash) -> usize {
+        cx.with_script_vm_id(splash.vm_id, |vm| {
+            vm.gc();
+            vm.bx.heap.accounted_heap_bytes()
+        })
+    }
+
+    /// How many arrays the app keeps, read without running it.
+    fn kept(cx: &mut Cx, splash: &Splash) -> usize {
+        let kept = module_value(cx, splash, id!(state), id!(kept)).as_array().unwrap();
+        cx.with_script_vm_id(splash.vm_id, |vm| vm.bx.heap.array_len(kept))
+    }
+
+    /// The app of [`KEEPING_BODY`] keeps arrays until it is charged `upto` bytes, less than
+    /// two arrays short of it. Returns what one array is charged.
+    fn keep_upto(cx: &mut Cx, splash: &mut Splash, upto: usize) -> usize {
+        let (before, count) = (charged(cx, splash), kept(cx, splash));
+        assert!(splash.call_script_fn(cx, id!(keep), &[ScriptValue::from_f64(8.0)]));
+        assert_eq!(kept(cx, splash), count + 8);
+        let one = (charged(cx, splash) - before) / 8;
+        loop {
+            let room = upto.saturating_sub(charged(cx, splash));
+            if room < 2 * one {
+                return one;
+            }
+            // Half of what fits: the array of arrays grows too.
+            splash.call_script_fn(cx, id!(keep), &[ScriptValue::from_f64((room / one / 2).max(1) as f64)]);
+        }
+    }
+
+    #[test]
+    fn a_theme_change_is_not_charged_to_an_app_at_its_cap() {
+        const CAP: usize = 1 << 20;
+        set_splash_theme(SplashTheme::Light);
+        set_splash_theme_script(host_script("#x112233"));
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        // Boxed: a body is named after its Splash's address.
+        let mut splash = Box::new(new_splash(&mut cx));
+        splash.set_memory_bytes(&mut cx, Some(CAP));
+        splash.set_text(&mut cx, KEEPING_BODY);
+        assert_eq!(splash.last_errors, Vec::<String>::new());
+
+        // The first theme change finds the app with room to spare, the later ones at its brim.
+        keep_upto(&mut cx, &mut splash, CAP * 85 / 100);
+        set_splash_theme_script(host_script("#x445566"));
+        assert_eq!(restyle(&mut cx, &mut splash), Vec::<String>::new());
+        assert_eq!(splash.last_errors, Vec::<String>::new());
+        let one = keep_upto(&mut cx, &mut splash, CAP);
+        let (brim, kept_at_brim) = (charged(&mut cx, &splash), kept(&mut cx, &splash));
+        assert!(brim <= CAP && CAP - brim < 4 * one, "the app is at its cap of {CAP}, not over it: {brim}");
+
+        for (round, (title, color)) in [("#x778899", 0x778899ff), ("#xaabbcc", 0xaabbccff), ("#xddeeff", 0xddeeffff)].into_iter().enumerate() {
+            set_splash_theme(if round % 2 == 0 { SplashTheme::Dark } else { SplashTheme::Light });
+            set_splash_theme_script(host_script(title));
+            assert_eq!(restyle(&mut cx, &mut splash), Vec::<String>::new(), "round {round}");
+            assert_ne!(splash.vm_id, MAIN_SPLASH_VM_ID, "round {round}: the app was stopped: {:?}", splash.last_errors);
+            assert_eq!(splash.last_errors, Vec::<String>::new(), "round {round}");
+            assert_eq!(module_value(&mut cx, &splash, id!(state), id!(ran_on)).as_color(), Some(color), "round {round}: the body must run again on the new theme");
+            assert_eq!(kept(&mut cx, &splash), kept_at_brim, "round {round}");
+            // Refused its run for want of room, the body would keep the registration the host
+            // replaced, and the app would be charged for that: megabytes, against the little
+            // its own run leaves behind.
+            let now = charged(&mut cx, &splash);
+            assert!(now <= brim + CAP / 8, "round {round}: charged {brim} at its cap, {now} after the theme change");
+        }
+        splash.stop(&mut cx);
+    }
+
+    #[test]
+    fn an_app_that_hoards_when_its_body_runs_again_is_bound_and_then_stopped() {
+        // More than the host registers again on a theme change: an app that far over leaves
+        // that registration no room.
+        const CAP: usize = 8 << 20;
+        set_splash_theme(SplashTheme::Light);
+        set_splash_theme_script(host_script("#x112233"));
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut splash = Box::new(new_splash(&mut cx));
+        splash.set_memory_bytes(&mut cx, Some(CAP));
+        splash.set_text(&mut cx, HOARDING_BODY);
+        assert_eq!(splash.last_errors, Vec::<String>::new());
+        let library = cx.with_script_vm_id(splash.vm_id, |vm| vm.bx.heap.host_heap_bytes());
+
+        let mut held = Vec::new();
+        for round in 0..4 {
+            set_splash_theme(if round % 2 == 0 { SplashTheme::Dark } else { SplashTheme::Light });
+            assert!(splash.needs_restyle());
+            splash.restyle_theme(&mut cx);
+            if splash.vm_id == MAIN_SPLASH_VM_ID {
+                break;
+            }
+            // The room a body has to run again is at most its cap again. A run refused for
+            // want of it keeps the registration the host replaced, which is no more than
+            // the library.
+            let now = charged(&mut cx, &splash);
+            assert!(now <= 2 * CAP + library, "round {round}: charged {now} under a cap of {CAP}, after {held:?}");
+            held.push(now);
+        }
+        assert!(held.last().is_some_and(|held| *held > CAP + CAP / 2), "the app hoards past its cap: {held:?}");
+        assert_eq!(splash.vm_id, MAIN_SPLASH_VM_ID, "the app is stopped where the host cannot register again: {held:?}");
+        let stopped = splash.last_errors.clone();
+        assert_eq!(stopped.len(), 1, "{stopped:?}");
+        assert!(stopped[0].contains("too far over its memory cap for the host to register its library again"), "{stopped:?}");
+
+        // It stays stopped: a draw restyles and runs only a Splash that has an isolate, and
+        // the host handing over the same text again starts nothing.
+        set_splash_theme(SplashTheme::Light);
+        set_splash_theme_script(host_script("#x445566"));
+        splash.set_text(&mut cx, HOARDING_BODY);
+        assert_eq!(splash.vm_id, MAIN_SPLASH_VM_ID);
+        assert!(!splash.animating);
+        assert_eq!(splash.last_errors, stopped);
+    }
+
+    #[test]
+    fn a_capped_app_is_given_the_text_a_host_native_builds() {
+        const CAP: usize = 1 << 20;
+        let dir = std::env::temp_dir().join(format!("mp-capped-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("news.json"), r#"{"items": [1, 2, 3]}"#).unwrap();
+        std::fs::write(dir.join("large.txt"), "x".repeat(2 * CAP)).unwrap();
+        set_splash_theme(SplashTheme::Light);
+        set_splash_theme_script(host_script("#x112233"));
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut splash = Box::new(new_splash(&mut cx));
+        splash.set_memory_bytes(&mut cx, Some(CAP));
+        splash.set_sandbox_dir(&mut cx, Some(dir.clone()));
+        // The file read builds its text in a `String` of the host's, as most natives do.
+        splash.set_text(
+            &mut cx,
+            "mod.state = {items: nil, said: nil, large: nil}\n\
+            fn load() { mod.state.items = fs.read(\"/news.json\").parse_json().items.len() }\n\
+            fn hear(text) { mod.state.said = text }\n\
+            fn load_large() { mod.state.large = fs.read(\"/large.txt\") }\n\
+            load()\n\
+            label := Label{text: \"x\"}",
+        );
+        assert_eq!(splash.last_errors, Vec::<String>::new());
+        assert_eq!(module_value(&mut cx, &splash, id!(state), id!(items)).as_number(), Some(3.0));
+        assert!(splash.call_script_fn(&mut cx, id!(load), &[]));
+        assert_eq!(module_value(&mut cx, &splash, id!(state), id!(items)).as_number(), Some(3.0));
+        // So does a delivery from the host that carries text.
+        assert!(splash.call_script_fn_with_strings(&mut cx, id!(hear), &["a message from the host"]));
+        let said = module_value(&mut cx, &splash, id!(state), id!(said));
+        let said = cx.with_script_vm_id(splash.vm_id, |vm| vm.bx.heap.string_with(said, |_, text| text.to_owned()));
+        assert_eq!(said.as_deref(), Some("a message from the host"));
+
+        // A scoped allocation budget in the same isolate refuses such a native as before.
+        let (built, exceeded) = cx.with_script_vm_id(splash.vm_id, |vm| {
+            let mut built = false;
+            let (_, report) = vm.with_heap_allocation_limit(CAP, |vm| {
+                let _ = vm.new_string_with(|_, out| {
+                    built = true;
+                    out.push_str("unbounded");
+                });
+            });
+            let _ = vm.take_errors();
+            (built, report.exceeded)
+        });
+        assert!(!built && exceeded);
+
+        // A file the cap has no room for is refused on its length.
+        cx.with_script_vm_id(splash.vm_id, |vm| vm.capture_errors());
+        splash.call_script_fn(&mut cx, id!(load_large), &[]);
+        let errors = cx.with_script_vm_id(splash.vm_id, |vm| vm.take_errors());
+        assert!(errors.iter().any(|error| error.contains("script heap allocation limit exceeded while interning a string")), "{errors:?}");
+        assert!(!errors.iter().any(|error| error.contains("without an allocation preflight")), "{errors:?}");
+        assert!(module_value(&mut cx, &splash, id!(state), id!(large)).is_nil());
+        splash.stop(&mut cx);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_theme_change_after_an_app_was_refused_memory_registers_whole() {
+        const CAP: usize = 1 << 20;
+        set_splash_theme(SplashTheme::Light);
+        set_splash_theme_script(host_script("#x112233"));
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut splash = Box::new(new_splash(&mut cx));
+        splash.set_memory_bytes(&mut cx, Some(CAP));
+        splash.set_text(&mut cx, &format!("fn burst() {{ let big = [] big[{CAP}] = 1 }}\n{BODY}"));
+        assert_eq!(splash.last_errors, Vec::<String>::new());
+
+        // The app asks for more than its cap. From the refusal on the cap is closed to
+        // it, and no collection comes to open it again before the theme changes.
+        cx.with_script_vm_id(splash.vm_id, |vm| vm.capture_errors());
+        splash.call_script_fn(&mut cx, id!(burst), &[]);
+        let errors = cx.with_script_vm_id(splash.vm_id, |vm| vm.take_errors());
+        assert!(errors.iter().any(|error| error.contains("script heap allocation limit exceeded")), "{errors:?}");
+
+        // The registration is the host's, whatever the app's standing.
+        set_splash_theme_script(host_script("#x445566"));
+        assert_eq!(restyle(&mut cx, &mut splash), Vec::<String>::new());
+        assert_ne!(splash.vm_id, MAIN_SPLASH_VM_ID, "{:?}", splash.last_errors);
+        assert_eq!(splash.last_errors, Vec::<String>::new());
+        assert_eq!(theme_token(&mut cx, &splash), Some(0x445566ff));
+        assert_eq!(seen_token(&mut cx, &mut splash), Some(0x445566ff), "the app runs on, on the new theme");
         splash.stop(&mut cx);
     }
 

@@ -2244,6 +2244,26 @@ impl<'a> ScriptVm<'a> {
                 self.drain_errors();
                 return;
             }
+            // An opcode that worked on a refused allocation raises what the
+            // refusal broke. The run ends on the refusal itself, as the poll
+            // in `run_core` would have ended it one opcode later, and nothing
+            // stays pending for the next run to bail on. The opcode's own
+            // errors are dropped, not reported next to the refusal: they
+            // cannot be told from its consequences, so one of that opcode
+            // that had another cause is lost with them. This holds for every
+            // pending refusal (scoped budget, retained cap, string ceiling)
+            // of a run that bails outside a `try`.
+            if let Some(message) = self.bx.heap.take_allocation_error() {
+                self.bx.threads.cur().trap.err_clear();
+                let error = script_err_limit!(self.bx.threads.cur_ref().trap, "{}", message);
+                self.drain_errors();
+                self.bx
+                    .threads
+                    .cur()
+                    .trap
+                    .set_on(Some(ScriptTrapOn::Bail(error)));
+                return;
+            }
             let error = self
                 .bx
                 .threads

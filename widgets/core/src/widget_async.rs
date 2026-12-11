@@ -168,6 +168,9 @@ pub(crate) fn restyle_isolate(
     // isolate was stripped of), and the restriction is back before any guest code runs again.
     let restricted = vm.cx_mut().script_data.std.set_host_io_only_for_host_code(false);
     let bail = std::mem::replace(&mut vm.bx.bail_on_uncaught_error, false);
+    // Nor is the registration the guest's to pay for: it replaces the one before it in the
+    // host's share of the heap, which a memory cap leaves out (`ScriptHeap::host_heap_bytes`).
+    vm.bx.heap.begin_host_registration(true);
     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         vm.with_reload(|vm| {
             with_loader(vm, loader, |vm| {
@@ -180,11 +183,49 @@ pub(crate) fn restyle_isolate(
             })
         })
     }));
+    let whole = vm.bx.heap.end_host_registration(out.is_ok());
     vm.cx_mut().script_data.std.set_host_io_only_for_host_code(restricted);
     vm.bx.bail_on_uncaught_error = bail;
     if let Err(payload) = out {
         std::panic::resume_unwind(payload);
     }
+    note_registration_made_again(vm, whole, "restyle");
+}
+
+/// Records, for the Splash that owns the isolate, how a registration the host made again on
+/// it (a restyle, a live edit's reload pass) ended.
+///
+/// Whole, the app's body is still built on the registration this one replaced until the
+/// Splash runs it again ([`take_isolate_registered_again`]).
+///
+/// Not whole, it ran out of the room the isolate's memory cap leaves it
+/// (`ScriptHeap::begin_host_registration`), which takes an app that is well over its
+/// allowance by then. The library it leaves is partial and nothing may run on it, so the
+/// Splash stops the app ([`isolate_registration_cut_short`]).
+fn note_registration_made_again(vm: &mut ScriptVm, whole: bool, what: &str) {
+    if !whole {
+        error!("splash: the {what} of an isolate was refused memory under the app's cap, and its library is partial");
+    }
+    let heap_key = vm.heap_key();
+    if let Some(ui) = vm.cx_mut().global::<CxWidgetAsync>().isolate_ui.get_mut(&heap_key) {
+        ui.registered_again = whole;
+        ui.cut_short |= !whole;
+    }
+}
+
+/// Whether a registration the host made again on the isolate of heap `heap_key` (a restyle,
+/// a live edit's reload pass) was cut short by the isolate's memory cap. The isolate's
+/// library is partial from then on: its owner must stop it rather than run anything on it.
+pub(crate) fn isolate_registration_cut_short(cx: &mut Cx, heap_key: usize) -> bool {
+    cx.global::<CxWidgetAsync>().isolate_ui.get(&heap_key).is_some_and(|ui| ui.cut_short)
+}
+
+/// Whether the host registered this isolate's library again since this was last asked. Asked
+/// where the app's body is about to run: a body run before that is built on the registration
+/// the host replaced, and holds on to it until this run has taken its place.
+pub(crate) fn take_isolate_registered_again(vm: &mut ScriptVm) -> bool {
+    let heap_key = vm.heap_key();
+    vm.cx_mut().global::<CxWidgetAsync>().isolate_ui.get_mut(&heap_key).is_some_and(|ui| std::mem::take(&mut ui.registered_again))
 }
 
 fn eval_theme_script(vm: &mut ScriptVm, phase: &str, code: &str) {
@@ -552,6 +593,12 @@ struct IsolateUi {
     custom: Option<std::rc::Rc<dyn Fn(&mut ScriptVm)>>,
     /// the sheet was set by a restyle before the expansion: its widget half goes over the library
     apply_sheet_widgets: bool,
+    /// a registration made again on the running isolate was cut short by the isolate's memory
+    /// cap ([`isolate_registration_cut_short`])
+    cut_short: bool,
+    /// the library was registered again and the app's body has not run on it yet
+    /// ([`take_isolate_registered_again`])
+    registered_again: bool,
 }
 
 /// A Splash restyling an isolate whose UI modules are still lazy: the sheet is what the coming
@@ -683,6 +730,8 @@ fn reload_isolate(vm: &mut ScriptVm) {
     let ui = vm.cx_mut().global::<CxWidgetAsync>().isolate_ui.get(&heap_key).map(|ui| (ui.host_io_only, ui.theme, ui.script.clone(), ui.loader.clone(), ui.host_mods.clone(), ui.custom.clone()));
     let restricted = vm.cx_mut().script_data.std.set_host_io_only_for_host_code(false);
     let bail = std::mem::replace(&mut vm.bx.bail_on_uncaught_error, false);
+    // As a restyle's, this registration replaces the one before it in the host's share of the heap.
+    vm.bx.heap.begin_host_registration(true);
     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         vm.with_reload(|vm| {
             if let Some((host_io_only, theme, script, loader, host_mods, custom)) = ui.filter(|_| !lazy) {
@@ -703,11 +752,13 @@ fn reload_isolate(vm: &mut ScriptVm) {
             vm.run_kept_for_reload();
         })
     }));
+    let whole = vm.bx.heap.end_host_registration(out.is_ok());
     vm.cx_mut().script_data.std.set_host_io_only_for_host_code(restricted);
     vm.bx.bail_on_uncaught_error = bail;
     if let Err(payload) = out {
         std::panic::resume_unwind(payload);
     }
+    note_registration_made_again(vm, whole, "live edit reload");
 }
 
 struct IsolatedSplashVm {
@@ -1017,7 +1068,7 @@ fn alloc_splash_vm_impl(cx: &mut Cx, network_enabled: bool, host_io_only: bool, 
         // owned this one may pass for this isolate's own (see the expansion).
         crate::desktop_style::gc_heaps(vm.cx_mut(), &[heap_key]);
         let script = if pin.is_none() { splash_theme_script() } else { None };
-        vm.cx_mut().global::<CxWidgetAsync>().isolate_ui.insert(heap_key, IsolateUi { sheet: inherited, host_io_only, theme: pin.unwrap_or_else(splash_theme), script: script.clone(), loader: None, host_mods: HOST_ISOLATE_MODS.with(|g| g.borrow().clone()), custom: None, apply_sheet_widgets: false });
+        vm.cx_mut().global::<CxWidgetAsync>().isolate_ui.insert(heap_key, IsolateUi { sheet: inherited, host_io_only, theme: pin.unwrap_or_else(splash_theme), script: script.clone(), loader: None, host_mods: HOST_ISOLATE_MODS.with(|g| g.borrow().clone()), custom: None, apply_sheet_widgets: false, cut_short: false, registered_again: false });
         let shape: Vec<usize> = {
             let families = vm.cx_mut().global::<crate::widget_hooks::IsolateFamilies>().0.clone();
             let mut shape: Vec<usize> = families.iter().map(|f| *f as usize).collect();
@@ -1077,6 +1128,15 @@ fn alloc_splash_vm_impl(cx: &mut Cx, network_enabled: bool, host_io_only: bool, 
         // clipboard, IPC, ...); requests queue for the embedding host to
         // answer, and no host = nothing resolves. See splash_host.rs.
         crate::splash_host::script_mod(&mut vm);
+        // What the heap holds now is the host's own registration: a memory cap on the isolate
+        // bounds what a guest adds to it (`ScriptHeap::host_heap_bytes`). The collection sizes
+        // the collector's table for the registration, which makes the table the host's too.
+        vm.gc();
+        vm.bx.heap.adopt_heap_as_host();
+        // An app lives on the host's natives (its files, the host's services), and those build
+        // the strings they hand it: under a memory cap they are charged for what they stored
+        // rather than refused, every one, at any cap.
+        vm.bx.heap.set_native_strings_charged_when_stored(true);
         // From here on the isolate runs guest script: see `set_splash_bail_on_uncaught_error`.
         vm.bx.bail_on_uncaught_error = SPLASH_BAIL_ON_UNCAUGHT_ERROR.with(|on| on.get());
         (vm.bx, loader)
