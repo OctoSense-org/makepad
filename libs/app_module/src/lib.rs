@@ -25,7 +25,10 @@
 //! Hosting one is the host's job (the WM's `module_host.rs`): allocate the
 //! isolate, apply the theme, `register`, `create`, seat the root in a tile,
 //! bridge the executor onto the AI bus, and tear the instance down in the
-//! order §3 lists. A module is trusted native code: the isolate bounds its
+//! order §3 lists. Before a teardown the person asked for (a tile closed, the
+//! host quitting) the host asks [`AppModule::close_requested`] and keeps the
+//! instance on a [`CloseDecision::Veto`] until its root emits
+//! [`ModuleCloseAction::Confirmed`]. A module is trusted native code: the isolate bounds its
 //! SCRIPT, the host's grant bounds its capabilities, and the rule that it
 //! never touches the filesystem, processes, sockets or threads directly is
 //! what makes one module run in every host, the web included.
@@ -65,6 +68,143 @@ pub trait AppModule: Sync + 'static {
     /// `location`, `clipboard`, `net`… A trusted-code declaration the
     /// host's grant checks; the isolate does not enforce it.
     fn capabilities(&self) -> &'static [&'static str];
+    /// The host is about to close the instance whose root is `root`: its
+    /// tile is being closed, its window dismissed, or the host is quitting.
+    /// Ask BEFORE dropping anything; the default allows every close, so a
+    /// module with nothing to lose needs no code.
+    ///
+    /// [`CloseDecision::Veto`] means the instance holds something a close
+    /// would destroy (a terminal's running job, an unsaved draft) and is now
+    /// showing its own confirmation in `root`. The host then keeps the
+    /// instance, its tile and its isolate exactly as they are, and:
+    ///
+    /// - when the person confirms, the root emits
+    ///   [`ModuleCloseAction::Confirmed`] (a widget action from
+    ///   `root.widget_uid()`); the host closes the instance then, without
+    ///   asking again (asking again is harmless: a confirmed instance
+    ///   answers `Allow`);
+    /// - when the person cancels, nothing is emitted and nothing closes.
+    ///
+    /// A host that must end the instance anyway (the process is being
+    /// killed) may skip the question; a host quitting as a whole asks every
+    /// instance and waits while any of them vetoes.
+    ///
+    /// Called on the UI thread, outside the isolate's script entry, like
+    /// [`ServiceExecutor::execute`].
+    fn close_requested(&self, _cx: &mut Cx, _root: &WidgetRef) -> CloseDecision {
+        CloseDecision::Allow
+    }
+
+    /// What the instance whose root is `root` adds to a Mac's menu bar while
+    /// it is in front, as a script app's `app_menus()` answers it
+    /// ([`menu_rows_json`]). The bar asks each time, so a row can say what is
+    /// true now: Hide Sidebar or Show Sidebar, the mode in use ticked. `None`
+    /// leaves the host's own rows for the app.
+    ///
+    /// Called on the UI thread, outside the isolate's script entry, like
+    /// [`AppModule::close_requested`].
+    fn menu_rows(&self, _cx: &mut Cx, _root: &WidgetRef) -> Option<String> {
+        None
+    }
+
+    /// The person chose a row of [`AppModule::menu_rows`] that has its own
+    /// command ([`MenuRow::command`]) rather than a key: act on it in `root`.
+    /// False when the instance doesn't know it.
+    ///
+    /// Called on the UI thread inside the instance's isolate, as its events are.
+    fn menu_command(&self, _cx: &mut Cx, _root: &WidgetRef, _command: &str) -> bool {
+        false
+    }
+}
+
+/// A row of a Mac's menu bar, for [`AppModule::menu_rows`]: choosing it sends
+/// the app its key (`cmd+N`, `ctrl+cmd+S`), as the host's own rows for a
+/// native app do, or its own command to [`AppModule::menu_command`] (a
+/// submenu's folders, which have no keys). A row with no title is a rule
+/// between groups.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MenuRow {
+    pub menu: &'static str,
+    pub title: String,
+    pub key: &'static str,
+    pub enabled: bool,
+    pub checked: bool,
+    /// The submenu of `menu` the row is in (Format > Font), or empty.
+    pub submenu: &'static str,
+    /// What [`AppModule::menu_command`] gets when the row is chosen; empty
+    /// sends the key instead.
+    pub command: String,
+}
+
+impl MenuRow {
+    pub fn keyed(menu: &'static str, title: impl Into<String>, key: &'static str) -> Self {
+        Self { menu, title: title.into(), key, enabled: true, checked: false, submenu: "", command: String::new() }
+    }
+
+    /// A row with no key that sends `command` to [`AppModule::menu_command`].
+    pub fn command(menu: &'static str, title: impl Into<String>, command: impl Into<String>) -> Self {
+        Self { command: command.into(), ..Self::keyed(menu, title, "") }
+    }
+
+    /// A rule between two groups of `menu`'s rows.
+    pub fn rule(menu: &'static str) -> Self {
+        Self { menu, title: String::new(), key: "", enabled: true, checked: false, submenu: "", command: String::new() }
+    }
+
+    /// The row, in `submenu` of its menu.
+    pub fn within(self, submenu: &'static str) -> Self {
+        Self { submenu, ..self }
+    }
+
+    pub fn enabled(self, enabled: bool) -> Self {
+        Self { enabled, ..self }
+    }
+
+    pub fn checked(self, checked: bool) -> Self {
+        Self { checked, ..self }
+    }
+}
+
+/// Rows as a script app's `app_menus()` answers them.
+pub fn menu_rows_json(rows: &[MenuRow]) -> String {
+    let rows = rows
+        .iter()
+        .map(|row| {
+            let mut fields = vec![
+                ("menu", json::s(row.menu)),
+                ("title", json::s(row.title.clone())),
+                ("key", json::s(row.key)),
+                ("command", json::s(if row.command.is_empty() { format!("key:{}", row.key) } else { row.command.clone() })),
+                ("enabled", json::Value::Bool(row.enabled)),
+                ("checked", json::Value::Bool(row.checked)),
+            ];
+            if !row.submenu.is_empty() {
+                fields.push(("submenu", json::s(row.submenu)));
+            }
+            json::obj(fields)
+        })
+        .collect();
+    json::Value::Arr(rows).to_json()
+}
+
+/// A module's answer to [`AppModule::close_requested`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CloseDecision {
+    /// Close now.
+    #[default]
+    Allow,
+    /// Keep the instance: it is asking the person first and emits
+    /// [`ModuleCloseAction::Confirmed`] if they agree.
+    Veto,
+}
+
+/// What a module's root emits about a close it vetoed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ModuleCloseAction {
+    #[default]
+    None,
+    /// The person confirmed the close the module vetoed: close it now.
+    Confirmed,
 }
 
 /// The owner token of one instance. Every lease the host opens for the
@@ -166,6 +306,12 @@ pub enum WindowRequest {
     Open { key: LiveId, title: String, root: WidgetRef, size: Option<DVec2> },
     /// Close the instance's window `key`, if it is open.
     Close { key: LiveId },
+    /// Grow or shrink the instance's own window by `by` points, as a Mac app
+    /// does when a view opens a sidebar. Relative, because an instance knows
+    /// its content and not the host's title bar. The host ignores it where a
+    /// window fills something (maximized, full screen, snapped) or there is
+    /// no window (a phone).
+    Resize { by: DVec2 },
 }
 
 #[derive(Default)]
@@ -208,6 +354,11 @@ impl ModuleWindows {
     }
     pub fn close(&self, key: LiveId) {
         self.0.borrow_mut().requests.push(WindowRequest::Close { key });
+    }
+    /// Ask for the instance's own window to change size (see
+    /// [`WindowRequest::Resize`]).
+    pub fn resize_by(&self, dx: f64, dy: f64) {
+        self.0.borrow_mut().requests.push(WindowRequest::Resize { by: DVec2 { x: dx, y: dy } });
     }
     /// Windows the person closed since the last call (instance side).
     pub fn take_closed(&self) -> Vec<LiveId> {
@@ -421,6 +572,36 @@ mod tests {
             .arg("sheet", OpenArgKind::Text, false)
             .arg("row", OpenArgKind::Number, false)
             .arg("readonly", OpenArgKind::Bool, false)
+    }
+
+    struct Plain;
+
+    impl AppModule for Plain {
+        fn id(&self) -> &'static str {
+            "plain"
+        }
+        fn label(&self) -> &'static str {
+            "Plain"
+        }
+        fn register(&self, _vm: &mut ScriptVm) {}
+        fn open_schema(&self) -> OpenSchema {
+            OpenSchema::new(1)
+        }
+        fn create(&self, _vm: &mut ScriptVm, _open: ValidatedOpen, _handles: InstanceHandles) -> InstanceParts {
+            unreachable!("not hosted in this test")
+        }
+        fn capabilities(&self) -> &'static [&'static str] {
+            &[]
+        }
+    }
+
+    #[test]
+    fn a_module_that_says_nothing_allows_every_close() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let module: &dyn AppModule = &Plain;
+        assert_eq!(module.close_requested(&mut cx, &WidgetRef::empty()), CloseDecision::Allow);
+        assert_eq!(CloseDecision::default(), CloseDecision::Allow);
+        assert_eq!(ModuleCloseAction::default(), ModuleCloseAction::None);
     }
 
     #[test]

@@ -523,7 +523,7 @@ impl Cx {
                     image: (!png.is_empty()).then(|| ClipboardImage::Png(std::sync::Arc::new(png))),
                     files: Vec::new(),
                 };
-                self.call_event_handler(&Event::Clipboard(ClipboardEvent { request: request_id, content: std::sync::Arc::new(content) }));
+                self.deliver_clipboard(ClipboardEvent { request: request_id, content: std::sync::Arc::new(content) });
             }
             HostRelay::TrayMenu { tray, item } => {
                 self.call_event_handler(&Event::TrayMenu(crate::tray::TrayMenuEvent { tray: LiveId(tray), item: LiveId(item) }));

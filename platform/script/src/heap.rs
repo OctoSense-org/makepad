@@ -67,6 +67,54 @@ impl ScriptAllocationBudget {
     }
 }
 
+/// What the host's own registrations hold of a heap, which the retained-heap
+/// cap leaves out ([`ScriptHeap::host_heap_bytes`]). The amounts are set
+/// while the host registers and settled by the collection that follows.
+/// Otherwise they only go down, or move from one to another, so nothing a
+/// guest does adds to them.
+#[relax_api(handle)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ScriptHostShare {
+    /// Bytes in use that the host registered for good.
+    used: usize,
+    /// Bytes the latest re-registration put in use. The next one replaces
+    /// them, so they are counted once however often the host registers again.
+    renewed: usize,
+    /// What re-registrations replaced since the last collection, and what a
+    /// registration that was given up or cut short left behind: garbage,
+    /// which is the guest's to answer for only once a collection could have
+    /// freed it.
+    retired: usize,
+    /// A re-registration ended and no collection has run since.
+    replaced: bool,
+    /// Capacity with no value in it that the host's registrations added, or
+    /// that held what they lost.
+    unused: usize,
+    /// The collector's own storage (`collector_bytes`) as far as it is the
+    /// host's: what the adopting collection left of it, and what the first
+    /// collection after a re-registration found, up to `collector_limit`.
+    collector: usize,
+    /// Twice what the collector needs for the heap as adopted. A
+    /// re-registration at most doubles what the host has in use
+    /// (`reference`), and what it replaced is at most that many freed slots.
+    collector_limit: usize,
+    /// What the host had in use when no guest code had run: the most one
+    /// re-registration is taken to hold.
+    reference: usize,
+}
+
+/// A host registration in progress ([`ScriptHeap::begin_host_registration`]):
+/// the heap as it was when the registration started.
+#[relax_api(handle)]
+pub(crate) struct ScriptHostWindow {
+    in_use: usize,
+    total: usize,
+    replaces: bool,
+    /// A refusal recorded for the guest that it has not read yet. It is not
+    /// the registration's to bail on, and is back when the registration ends.
+    unread: Option<String>,
+}
+
 // heap_walk kinds
 pub const HEAP_WALK_TYPE_ROOTS: u32 = 0;
 pub const HEAP_WALK_ALLOCED: u32 = 1;
@@ -212,10 +260,16 @@ pub struct ScriptHeap {
     /// scope. `None` preserves the inherited unrestricted VM behavior.
     pub(crate) heap_cap: Option<ScriptAllocationBudget>,
     pub(crate) max_heap_bytes: Option<usize>,
-    /// Retained-capacity estimate taken at the last reconcile; live accounting
-    /// adds the bytes charged to `heap_cap` since then.
+    /// Retained-capacity estimate taken at the last reconcile, less the
+    /// host's share of it; live accounting adds the bytes charged to
+    /// `heap_cap` since then.
     pub(crate) heap_baseline_bytes: usize,
     pub(crate) heap_limit_exceeded: bool,
+    /// The part of the estimate that is the host's own registration, which
+    /// the cap does not charge to the guest.
+    pub(crate) host_share: ScriptHostShare,
+    /// Host registrations in progress, innermost last.
+    pub(crate) host_windows: Vec<ScriptHostWindow>,
     /// Per-string construction ceiling (logical bytes of one script string).
     pub(crate) max_string_bytes: Option<usize>,
     pub(crate) string_limit_exceeded: bool,
@@ -230,6 +284,9 @@ pub struct ScriptHeap {
     /// string without a preflight build it and charge its length after,
     /// instead of being refused. Off for Octoscript, which refuses them.
     pub(crate) charge_native_strings_after: bool,
+    /// The same under the retained-heap cap, where no scoped budget asks for
+    /// the refusal ([`ScriptHeap::set_native_strings_charged_when_stored`]).
+    pub(crate) cap_charges_native_strings_after: bool,
     /// The module registrations, while a collect run records them
     /// (makepad-script-census; `census`).
     pub census: Option<Box<dyn crate::census::ScriptCensus>>,
@@ -423,6 +480,17 @@ impl ScriptHeap {
         self.allocation_budget.is_some() || self.heap_cap.is_some()
     }
 
+    /// Whether a native that builds a string without a preflight is refused
+    /// outright: the text it would build is bounded by nothing before it
+    /// exists. A scoped budget always asks for that outside `eval_bounded`;
+    /// the retained cap does unless its host chose the charge on storing.
+    #[inline]
+    pub(crate) fn refuses_native_strings_without_preflight(&self) -> bool {
+        !self.charge_native_strings_after
+            && (self.allocation_budget.is_some()
+                || (self.heap_cap.is_some() && !self.cap_charges_native_strings_after))
+    }
+
     pub(crate) fn allocation_remaining(&self) -> usize {
         let scoped = self
             .allocation_budget
@@ -497,6 +565,14 @@ impl ScriptHeap {
     /// retained capacity of script strings, arrays, objects, slots, and intern
     /// tables; it intentionally cannot account for opaque host handles,
     /// adapter-owned Rust allocations, or the process allocator's metadata.
+    ///
+    /// The cap bounds what the heap retains beyond the host's own
+    /// registrations ([`Self::host_heap_bytes`]): on a heap the host adopted,
+    /// `maximum_bytes` is the guest's allowance alone. A heap that is over
+    /// the cap when it is armed, or found over it by a later reconcile,
+    /// records the refusal as an allocation error, so the next run ends at
+    /// its first instruction with that error instead of running on refused
+    /// allocations.
     #[relax_api]
     pub fn set_max_heap_bytes(&mut self, maximum_bytes: Option<usize>) {
         self.max_heap_bytes = maximum_bytes;
@@ -514,9 +590,32 @@ impl ScriptHeap {
         self.max_heap_bytes
     }
 
-    /// Returns the retained-capacity estimate at the last reconcile plus the
-    /// logical bytes charged against the cap since. Without a cap this is the
-    /// last reconciled estimate only.
+    /// Chooses what the retained-heap cap does with a host native that
+    /// builds a string without a preflight (`ScriptVm::new_string_with`).
+    ///
+    /// Off, the default, the native is refused whatever it would have built,
+    /// as a scoped allocation budget refuses it: nothing bounds its text
+    /// before it exists. That suits a heap whose guest should reach no such
+    /// native.
+    ///
+    /// On, the native builds its text and the cap charges the string's real
+    /// length when it is stored, refusing a string that does not fit, as
+    /// `eval_bounded` does. What the heap retains stays within the cap; the
+    /// text a native holds while it builds is the host's own to bound. That
+    /// suits a heap whose guest lives on the host's natives (file and service
+    /// reads), every one of which is otherwise refused at any cap.
+    ///
+    /// A scoped allocation budget on the same heap still refuses these
+    /// natives, whatever is chosen here.
+    #[relax_api]
+    pub fn set_native_strings_charged_when_stored(&mut self, on: bool) {
+        self.cap_charges_native_strings_after = on;
+    }
+
+    /// Returns the bytes accounted against the cap: the retained-capacity
+    /// estimate at the last reconcile, less the host's share
+    /// ([`Self::host_heap_bytes`]), plus the logical bytes charged against
+    /// the cap since. Without a cap this is the last reconciled amount only.
     #[relax_api]
     pub fn accounted_heap_bytes(&self) -> usize {
         let charged = self.heap_cap.as_ref().map_or(0, |cap| cap.allocated);
@@ -530,7 +629,18 @@ impl ScriptHeap {
     /// time instead of scanning the heap on every instruction.
     #[relax_api]
     pub fn reconcile_heap_bytes(&mut self) {
-        self.heap_baseline_bytes = self.estimated_heap_bytes();
+        self.reconcile_heap(false);
+    }
+
+    fn reconcile_heap(&mut self, collected: bool) {
+        // A host registration in progress re-derives the cap when it ends:
+        // until then the heap holds bytes that are nobody's yet.
+        if !self.host_windows.is_empty() {
+            return;
+        }
+        let total = self.estimated_heap_bytes();
+        let host = self.settle_host_share(total, collected);
+        self.heap_baseline_bytes = total.saturating_sub(host);
         let Some(maximum) = self.max_heap_bytes else {
             return;
         };
@@ -538,6 +648,14 @@ impl ScriptHeap {
         if self.heap_baseline_bytes > maximum {
             self.heap_limit_exceeded = true;
             cap.exceeded = true;
+            // From here every allocation is refused without a word (`charge`),
+            // and a run on refused allocations fails in ways that name
+            // anything but the cap: say why, once, where the bail reads it.
+            cap.error = Some(format!(
+                "script heap allocation limit exceeded: {} bytes retained, {maximum} allowed",
+                self.heap_baseline_bytes
+            ));
+            self.allocation_error_pending = true;
         }
         self.heap_cap = Some(cap);
     }
@@ -548,6 +666,301 @@ impl ScriptHeap {
         if self.max_heap_bytes.is_some() {
             self.reconcile_heap_bytes();
         }
+    }
+
+    /// The reconcile a collection ends with. A collection is where the
+    /// host's share is brought back to what exists (`settle_host_share`).
+    pub(crate) fn reconcile_heap_after_collection(&mut self) {
+        // Without a cap there is nothing to re-derive, and the scan is worth
+        // it only where a re-registration is to be settled, for a cap armed
+        // later.
+        if self.max_heap_bytes.is_some() || self.host_share.replaced || self.host_share.retired != 0 {
+            self.reconcile_heap(true);
+        }
+    }
+
+    /// The bytes of the retained-heap estimate that are the host's own
+    /// registrations, which the cap of [`Self::set_max_heap_bytes`] leaves
+    /// out: the heap is held to this amount plus the cap.
+    ///
+    /// The amount is set by [`Self::adopt_heap_as_host`], by a registration
+    /// between [`Self::begin_host_registration`] and
+    /// [`Self::end_host_registration`], and by the first collection after a
+    /// registration made again, which may add the collector's own storage as
+    /// it then is, up to twice what the heap needed of it when adopted. From
+    /// one of these to the next it never goes above what it was: allocating,
+    /// freeing, collecting or unlinking what the host registered adds
+    /// nothing to it, and capacity the host left unused is the guest's from
+    /// the reconcile after the guest filled it.
+    ///
+    /// It is a bound on the host's bytes, not a count of them, and after a
+    /// registration made again it is above them, so a guest then holds more
+    /// than its cap. A collection takes what such a registration replaced
+    /// or dropped out of the in-use part only as far as it finds less in
+    /// use than the part says: bytes a guest has in use by then are covered
+    /// in their place. Empty capacity and collector storage that the heap
+    /// grew by for the guest's values count as the host's too, up to what
+    /// the registrations left empty and up to the collector's limit above.
+    /// What holds the excess: after a collection the in-use part is at most
+    /// twice what the host had in use at adoption, the collector's part is
+    /// at most its limit, and empty capacity is charged to the guest once
+    /// it stores into it.
+    ///
+    /// Measured with a widget library adopted at 5.6 MB in use: under a cap
+    /// of 8 MiB, a guest that filled its allowance around one theme change
+    /// held 12.7 MB (4.3 MB over: 1.8 MB in use, 1.0 MB empty capacity,
+    /// 1.6 MB collector storage); under a cap of 1 MiB, a guest with 0.9 MB
+    /// in use was charged nothing after one.
+    #[relax_api]
+    pub fn host_heap_bytes(&self) -> usize {
+        let total = self.estimated_heap_bytes();
+        self.host_share_of(total, self.unused_heap_bytes())
+    }
+
+    fn host_share_is_empty(&self) -> bool {
+        let host = &self.host_share;
+        host.used == 0 && host.renewed == 0 && host.retired == 0 && host.unused == 0 && host.collector == 0
+    }
+
+    /// The host's share of an estimate of `total` bytes with `unused` of them
+    /// holding no value. In-use bytes, unused capacity and the collector's
+    /// storage are each the host's only as far as they exist, so a claim on
+    /// one never hides what the guest holds of another.
+    fn host_share_of(&self, total: usize, unused: usize) -> usize {
+        let host = &self.host_share;
+        let collector = self.collector_bytes();
+        let in_use = total.saturating_sub(unused).saturating_sub(collector);
+        host.used
+            .saturating_add(host.renewed)
+            .saturating_add(host.retired)
+            .min(in_use)
+            .saturating_add(host.unused.min(unused))
+            .saturating_add(host.collector.min(collector))
+    }
+
+    /// A collection after re-registrations: what they replaced has had its
+    /// chance to be freed, and the collector's storage is sized for walking
+    /// the registration and listing the slots of the one it replaced.
+    /// Returns the bytes retired.
+    fn retire_replaced_host_registrations(&mut self) -> usize {
+        let collector = self.collector_bytes();
+        let host = &mut self.host_share;
+        if std::mem::take(&mut host.replaced) {
+            host.collector = host.collector.max(collector.min(host.collector_limit));
+        }
+        std::mem::take(&mut host.retired)
+    }
+
+    /// Brings the host's share back to what exists and returns it. The share
+    /// never grows here.
+    fn settle_host_share(&mut self, total: usize, collected: bool) -> usize {
+        if self.host_share_is_empty() {
+            return 0;
+        }
+        let unused = self.unused_heap_bytes();
+        let in_use = total
+            .saturating_sub(unused)
+            .saturating_sub(self.collector_bytes());
+        // What re-registrations replaced was this collection's to free: a
+        // guest that still holds it holds it as its own from here on.
+        let retired = if collected { self.retire_replaced_host_registrations() } else { 0 };
+        let host = &mut self.host_share;
+        if collected {
+            // The host holds no more than is in use. What its registrations
+            // lost -- to a re-registration, or to a guest that unlinked them
+            // -- has left its share for good, so the guest cannot free the
+            // host's values to fill their room with its own.
+            let lost = host.used.saturating_add(host.renewed).saturating_sub(in_use);
+            let from_used = lost.min(host.used);
+            host.used -= from_used;
+            host.renewed -= (lost - from_used).min(host.renewed);
+            // The capacity both left behind is the host's while it is empty,
+            // for the next re-registration to fill.
+            host.unused = host.unused.saturating_add(retired).saturating_add(lost);
+        }
+        // Capacity the guest put values in is no longer the host's.
+        host.unused = host.unused.min(unused);
+        self.host_share_of(total, unused)
+    }
+
+    /// In-use bytes and the whole estimate.
+    fn host_window_measure(&self) -> (usize, usize) {
+        let total = self.estimated_heap_bytes();
+        let in_use = total
+            .saturating_sub(self.unused_heap_bytes())
+            .saturating_sub(self.collector_bytes());
+        (in_use, total)
+    }
+
+    /// Makes everything the heap holds now the host's own registration, so a
+    /// cap bounds only what is added to it.
+    ///
+    /// The caller vouches that no guest code has run on this heap: whatever
+    /// a guest had allocated by now would be the host's from here on. Run a
+    /// collection first. It sizes the collector's own storage for what the
+    /// host registered, and that storage is the host's as it is now.
+    #[relax_api]
+    pub fn adopt_heap_as_host(&mut self) {
+        let (in_use, total) = self.host_window_measure();
+        let unused = self.unused_heap_bytes();
+        let collector = self.collector_bytes();
+        let collector_limit = self.collector_bytes_for_every_slot().saturating_mul(2);
+        let host = &mut self.host_share;
+        // A re-registration made before this stays the one the next replaces.
+        host.renewed = host.renewed.min(in_use);
+        host.used = in_use - host.renewed;
+        host.retired = 0;
+        host.replaced = false;
+        host.unused = unused.min(total);
+        host.collector = collector;
+        host.collector_limit = collector_limit.max(collector);
+        host.reference = in_use;
+        self.reconcile_heap_bytes_if_limited();
+    }
+
+    /// Starts a registration by the host on a heap a guest may already run
+    /// on, to be closed by [`Self::end_host_registration`]: what the
+    /// registration holds when it ends joins the host's share
+    /// ([`Self::host_heap_bytes`]) instead of being charged to the guest.
+    /// Registrations nest; each accounts for what it did itself.
+    ///
+    /// `replaces == false` is a first registration (the expansion of lazy
+    /// modules). What it puts in use is the host's for good, as far as the
+    /// heap grew for it or it filled capacity the host had left unused:
+    /// other capacity that was there before stays the guest's. Nothing here
+    /// bounds it: the heap knows no size a first registration should stay
+    /// within (a library declared lazily is not there to be measured when
+    /// the heap is adopted). So it is for a heap with no cap armed, where
+    /// nothing is bounded anyway. The VM opens none for a lazy expansion
+    /// under an armed cap, which is charged to the guest like its own code;
+    /// any other caller vouches that it calls nothing a guest could have
+    /// replaced.
+    ///
+    /// `replaces == true` is a registration made again (a restyle, a live
+    /// edit). The host's share then holds the latest one only. The one it
+    /// replaces leaves the share at the next collection, whether the guest
+    /// let go of it or not: a guest that keeps it alive pays for its room
+    /// from then on. No more is taken as the host's than the host had in use
+    /// when it adopted the heap. Because such a registration reads modules
+    /// the guest could write to, it keeps a limit while it runs: the guest's
+    /// headroom plus as much as the host had in use at adoption, less what
+    /// the guest is over its cap by already, so that registering again and
+    /// again adds up to no more than that. A registration that runs out of
+    /// it is reported when it ends.
+    ///
+    /// No collection runs while a registration is open; one asked for then
+    /// is left to the next request. A registration is counted by what it has
+    /// put in use when it ends, and a collection before that would free what
+    /// it replaces from under the count.
+    #[relax_api]
+    pub fn begin_host_registration(&mut self, replaces: bool) {
+        let (in_use, total) = self.host_window_measure();
+        let mut unread = None;
+        if self.host_windows.is_empty() {
+            let over = self
+                .accounted_heap_bytes()
+                .saturating_sub(self.max_heap_bytes.unwrap_or(usize::MAX));
+            let room = if replaces {
+                self.host_share.reference.saturating_sub(over)
+            } else {
+                usize::MAX
+            };
+            if let Some(cap) = self.heap_cap.as_mut() {
+                unread = cap.error.take();
+                // The host registers whatever the guest's standing is: a cap
+                // the guest exhausted is the guest's to answer for when the
+                // registration ends.
+                cap.exceeded = false;
+                cap.remaining = cap.remaining.saturating_add(room);
+            }
+        }
+        self.host_windows.push(ScriptHostWindow { in_use, total, replaces, unread });
+    }
+
+    /// Whether the registration that is open has been refused memory: it ran
+    /// out of the room [`Self::begin_host_registration`] gave it. False with
+    /// none open. For a caller that is about to give its registration up (it
+    /// panicked) and must tell one the cap cut short from any other failure:
+    /// [`Self::end_host_registration`] answers false for both.
+    #[relax_api]
+    pub fn host_registration_ran_out(&self) -> bool {
+        !self.host_windows.is_empty() && self.heap_cap.as_ref().is_some_and(|cap| cap.exceeded)
+    }
+
+    /// Ends the registration the last [`Self::begin_host_registration`]
+    /// started, re-derives the cap, and returns whether what was registered
+    /// is whole and has joined the host's share.
+    ///
+    /// False for a registration that ran out of the room it had. What it
+    /// registered is partial, so the caller must not go on to run a guest on
+    /// it. Nothing of it joins the host's share: what it allocated is charged
+    /// like any other allocation, and the refusal that stopped it is the
+    /// next run's to read.
+    ///
+    /// False as well with `registered == false`, a registration the caller
+    /// gave up (it panicked). What that one leaves behind is garbage of the
+    /// host's making, taken as a registration replaced at once: the guest is
+    /// not charged for it before a collection has had its chance to free it,
+    /// nor for its room afterwards.
+    #[relax_api]
+    pub fn end_host_registration(&mut self, registered: bool) -> bool {
+        let Some(window) = self.host_windows.pop() else {
+            return false;
+        };
+        let ran_out = self.heap_cap.as_ref().is_some_and(|cap| cap.exceeded);
+        let (in_use, total) = self.host_window_measure();
+        let put_in_use = in_use.saturating_sub(window.in_use);
+        let grown = total.saturating_sub(window.total);
+        let host = &mut self.host_share;
+        // Empty capacity the registration filled was the host's before it
+        // was anyone else's. Otherwise the host's claim on empty capacity
+        // would move on, registration after registration, to what a guest
+        // grew and left empty, and the guest would have that for nothing.
+        let refilled = put_in_use.saturating_sub(grown).min(host.unused);
+        host.unused -= refilled;
+        if ran_out {
+            // Whatever filled it, that capacity is the host's again once a
+            // collection finds it empty: a registration cut short costs the
+            // host none of the room it had.
+            host.retired = host.retired.saturating_add(refilled);
+        } else {
+            let held = if window.replaces {
+                put_in_use.min(host.reference)
+            } else {
+                // Values put into other capacity that was there before sit
+                // in bytes the guest is already charged for.
+                put_in_use.min(grown).saturating_add(refilled)
+            };
+            if !registered {
+                host.retired = host.retired.saturating_add(held);
+            } else if window.replaces {
+                host.retired = host.retired.saturating_add(host.renewed);
+                host.renewed = held;
+                host.replaced = true;
+            } else {
+                host.used = host.used.saturating_add(held);
+                host.reference = host.reference.saturating_add(held);
+            }
+            // Capacity the registration added and left empty.
+            host.unused = host.unused.saturating_add(grown.saturating_sub(put_in_use));
+        }
+        // An enclosing registration accounts only for what it did itself.
+        for outer in &mut self.host_windows {
+            outer.in_use = outer.in_use.saturating_add(put_in_use);
+            outer.total = outer.total.saturating_add(grown);
+        }
+        if self.host_windows.is_empty() {
+            // A refusal still to be read stands for an allocation a script
+            // did not get: the guest's from before the registration, or the
+            // registration's own. It outlives the budget it was recorded in.
+            let own = self.heap_cap.as_mut().and_then(|cap| cap.error.take());
+            self.reconcile_heap_bytes_if_limited();
+            if let (Some(cap), Some(unread)) = (self.heap_cap.as_mut(), window.unread.or(own)) {
+                cap.error = Some(unread);
+                self.allocation_error_pending = true;
+            }
+        }
+        registered && !ran_out
     }
 
     /// Returns and clears an aggregate heap-cap failure raised by a script
@@ -648,6 +1061,76 @@ impl ScriptHeap {
         }
 
         bytes
+    }
+
+    /// The part of [`Self::estimated_heap_bytes`] that no value occupies:
+    /// spare and freed slots, the storage a freed slot keeps for its next
+    /// use, and pooled string buffers. An allocation takes from here before
+    /// it grows the heap, and a collection adds to it rather than shrink the
+    /// estimate.
+    fn unused_heap_bytes(&self) -> usize {
+        fn slot_bytes<T>(slots: &GenVec<T>, free: usize) -> usize {
+            slots
+                .capacity()
+                .saturating_sub(slots.len())
+                .saturating_add(free)
+                .saturating_mul(size_of::<GenSlot<T>>())
+        }
+
+        let mut bytes = slot_bytes(&self.objects, self.objects_free.len());
+        for object in &self.objects_free {
+            bytes = bytes.saturating_add(self.objects[*object].retained_bytes());
+        }
+        bytes = bytes.saturating_add(slot_bytes(&self.strings, self.strings_free.len()));
+        for string in &self.strings_reuse {
+            bytes = bytes.saturating_add(string.capacity());
+        }
+        bytes = bytes.saturating_add(slot_bytes(&self.arrays, self.arrays_free.len()));
+        for array in &self.arrays_free {
+            bytes = bytes.saturating_add(self.arrays[*array].storage.retained_bytes());
+        }
+        bytes = bytes.saturating_add(slot_bytes(&self.pods, self.pods_free.len()));
+        for pod in &self.pods_free {
+            bytes = bytes
+                .saturating_add(self.pods[*pod].data.capacity().saturating_mul(size_of::<u32>()));
+        }
+        bytes = bytes.saturating_add(slot_bytes(&self.handles, self.handles_free.len()));
+        bytes.saturating_add(slot_bytes(&self.regexes, self.regexes_free.len()))
+    }
+
+    /// The collector's own storage in [`Self::estimated_heap_bytes`]: its
+    /// worklist, and the lists of the slots and string buffers it freed. A
+    /// collection sizes them for the heap it walks, and they never shrink.
+    fn collector_bytes(&self) -> usize {
+        fn list_bytes<T>(list: &Vec<T>) -> usize {
+            list.capacity().saturating_mul(size_of::<T>())
+        }
+
+        list_bytes(&self.mark_vec)
+            .saturating_add(list_bytes(&self.objects_free))
+            .saturating_add(list_bytes(&self.strings_free))
+            .saturating_add(list_bytes(&self.strings_reuse))
+            .saturating_add(list_bytes(&self.arrays_free))
+            .saturating_add(list_bytes(&self.pods_free))
+            .saturating_add(list_bytes(&self.handles_free))
+            .saturating_add(list_bytes(&self.regexes_free))
+    }
+
+    /// [`Self::collector_bytes`] with the worklist as it is and a place in
+    /// the lists for every slot the heap has.
+    fn collector_bytes_for_every_slot(&self) -> usize {
+        fn list_bytes<T>(slots: usize) -> usize {
+            slots.saturating_mul(size_of::<T>())
+        }
+
+        list_bytes::<ScriptGcMark>(self.mark_vec.capacity())
+            .saturating_add(list_bytes::<ScriptObject>(self.objects.len()))
+            .saturating_add(list_bytes::<ScriptString>(self.strings.len()))
+            .saturating_add(list_bytes::<String>(self.strings.len()))
+            .saturating_add(list_bytes::<ScriptArray>(self.arrays.len()))
+            .saturating_add(list_bytes::<ScriptPod>(self.pods.len()))
+            .saturating_add(list_bytes::<ScriptHandle>(self.handles.len()))
+            .saturating_add(list_bytes::<ScriptRegex>(self.regexes.len()))
     }
 
     #[inline]
@@ -1551,7 +2034,8 @@ impl ScriptHeap {
             let mut len = 0usize;
             for ch in value.chars() {
                 let additional = match ch {
-                    '\x08' | '\x0c' | '\n' | '\r' | '"' | '\\' => 2,
+                    '\x08' | '\x0c' | '\n' | '\r' | '\t' | '"' | '\\' => 2,
+                    ch if (ch as u32) < 0x20 => 6,
                     ch => ch.len_utf8(),
                 };
                 add(&mut len, additional, cap)?;
@@ -1559,7 +2043,7 @@ impl ScriptHeap {
             Some(len)
         }
 
-        if recur.len() >= 128 || recur.contains(&value) {
+        if cap == 0 || recur.len() >= 128 || recur.contains(&value) {
             return None;
         }
         if let Some(obj) = value.as_object() {
@@ -1569,7 +2053,7 @@ impl ScriptHeap {
             let mut ptr = obj;
             let mut proto_seen = Vec::new();
             loop {
-                if proto_seen.contains(&ptr) {
+                if proto_seen.len() >= 128 || proto_seen.contains(&ptr) {
                     return None;
                 }
                 proto_seen.push(ptr);
@@ -1653,6 +2137,16 @@ impl ScriptHeap {
             return (len <= cap).then_some(len);
         }
         (4 <= cap).then_some(4) // null
+    }
+
+    /// Serialize at a native boundary only after proving a byte ceiling and
+    /// refusing cycles. Shared subgraphs count every expanded occurrence;
+    /// a small script heap cannot allocate an exponential native String.
+    pub fn to_json_string_bounded(&self, value: ScriptValue, max_bytes: usize) -> Option<String> {
+        let size = self.to_json_len_bounded(value, &mut Vec::new(), max_bytes)?;
+        let mut out = String::with_capacity(size);
+        self.to_json_inner(value, &mut out);
+        (out.len() <= max_bytes).then_some(out)
     }
 
     pub fn to_json_inner(&self, value: ScriptValue, out: &mut String) {
@@ -1819,6 +2313,33 @@ mod tests {
 
     fn string_of(vm: &ScriptVm, value: ScriptValue) -> Option<String> {
         vm.bx.heap.string_with(value, |_, text| text.to_owned())
+    }
+
+    #[test]
+    fn native_json_boundary_bounds_shared_graphs_cycles_and_escaped_controls() {
+        let mut heap = ScriptHeap::empty();
+        let control = heap.new_string_from_str("\u{1}");
+        assert_eq!(heap.to_json_string_bounded(control, 8).as_deref(), Some("\"\\u0001\""));
+        assert!(heap.to_json_string_bounded(control, 7).is_none());
+        let array = heap.new_array();
+        assert!(heap.to_json_string_bounded(array.into(), 0).is_none());
+        assert!(heap.to_json_string_bounded(array.into(), 1).is_none());
+        assert_eq!(heap.to_json_string_bounded(array.into(), 2).as_deref(), Some("[]"));
+        heap.array_push(array, array.into(), ScriptTrap::NoTrap);
+        assert!(heap.to_json_string_bounded(array.into(), 1024).is_none());
+
+        let object = heap.new_object();
+        heap.objects[object].proto = object.into();
+        assert!(heap.to_json_string_bounded(object.into(), 1024).is_none());
+
+        let mut value = heap.new_string_from_str("shared");
+        for _ in 0..24 {
+            let pair = heap.new_array();
+            heap.array_push(pair, value, ScriptTrap::NoTrap);
+            heap.array_push(pair, value, ScriptTrap::NoTrap);
+            value = pair.into();
+        }
+        assert!(heap.to_json_string_bounded(value, 1024).is_none());
     }
 
     #[test]
@@ -2200,6 +2721,704 @@ mod tests {
         let result = eval(&mut vm, "byte-array-json.octoscript", "bytes.parse_json().value");
         assert_eq!(result.as_number(), Some(12345.0));
         assert!(!vm.bx.heap.take_string_limit_exceeded());
+    }
+
+    /// A stand-in for a host's library: `mod.lib`, some hundreds of objects
+    /// and arrays. Evaluated again it replaces itself, as a restyle does.
+    const LIBRARY: &str = "mod.lib = {items: []}\nlet index = 0\nwhile (index < 400) { mod.lib.items.push({a: index, b: [index, 2, 3, 4], c: {d: index}}) index += 1 }";
+    /// What a guest may retain beyond the library in these tests; less than
+    /// the library itself.
+    const ALLOWANCE: usize = 64 * 1024;
+    /// Payload bytes of one array a guest keeps with [`guest_keeps`].
+    const KEPT: usize = 64 * std::mem::size_of::<ScriptValue>();
+
+    fn register_library(vm: &mut ScriptVm) {
+        eval(vm, "host-library.octoscript", LIBRARY);
+    }
+
+    /// Guest script keeping `count` more arrays of [`KEPT`] bytes each in `mod.app.kept`.
+    fn guest_keeps(vm: &mut ScriptVm, count: usize) -> ScriptValue {
+        eval(
+            vm,
+            "guest-keeps.octoscript",
+            &format!("let index = 0\nwhile (index < {count}) {{ let kept = []\nkept[63] = index\nmod.app.kept.push(kept)\nindex += 1 }}\nmod.app.kept.len()"),
+        )
+    }
+
+    /// Sets up a VM whose host registered [`LIBRARY`], collected, adopted
+    /// the heap and capped the guest at [`ALLOWANCE`], and whose guest has
+    /// `mod.app`. Returns the host's share as adopted.
+    fn capped_vm_with_library(vm: &mut ScriptVm) -> usize {
+        vm.bx.captured_errors = Some(Vec::new());
+        register_library(vm);
+        vm.gc();
+        vm.bx.heap.adopt_heap_as_host();
+        vm.bx.heap.set_max_heap_bytes(Some(ALLOWANCE));
+        let adopted = vm.bx.heap.host_heap_bytes();
+        eval(vm, "guest-start.octoscript", "mod.app = {kept: []}");
+        assert_eq!(errors(vm), Vec::<String>::new());
+        adopted
+    }
+
+    /// The errors raised since the last call. Taking them ends the capture, so start it again.
+    fn errors(vm: &mut ScriptVm) -> Vec<String> {
+        let errors = vm.take_errors();
+        vm.bx.captured_errors = Some(Vec::new());
+        errors
+    }
+
+    /// How many arrays the guest keeps, read without running script (at its
+    /// allowance the guest cannot run any).
+    fn kept(vm: &mut ScriptVm) -> usize {
+        let app = vm.module(id!(app));
+        let kept = vm.bx.heap.value(app, id!(kept).into(), NoTrap).as_array().unwrap();
+        vm.bx.heap.array_len(kept)
+    }
+
+    fn cap_errors(vm: &mut ScriptVm) -> usize {
+        errors(vm)
+            .iter()
+            .filter(|diagnostic| diagnostic.contains("script heap allocation limit exceeded"))
+            .count()
+    }
+
+    #[test]
+    fn host_registration_is_left_out_of_the_cap_and_the_guest_held_to_its_allowance() {
+        let mut host = ScriptVmHost::new((), ());
+        let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+        vm.bx.captured_errors = Some(Vec::new());
+        register_library(&mut vm);
+        vm.gc();
+
+        // Not adopted, the library is the guest's: it alone is over a cap smaller than it.
+        vm.bx.heap.set_max_heap_bytes(Some(ALLOWANCE));
+        assert!(vm.bx.heap.accounted_heap_bytes() > ALLOWANCE);
+        assert!(vm.bx.heap.take_heap_limit_exceeded());
+        assert_eq!(vm.bx.heap.host_heap_bytes(), 0);
+        vm.bx.heap.set_max_heap_bytes(None);
+
+        // Adopted, it is the host's, and the cap is the guest's allowance alone.
+        vm.bx.heap.adopt_heap_as_host();
+        vm.bx.heap.set_max_heap_bytes(Some(ALLOWANCE));
+        let adopted = vm.bx.heap.host_heap_bytes();
+        assert_eq!(adopted, vm.bx.heap.estimated_heap_bytes());
+        assert_eq!(vm.bx.heap.accounted_heap_bytes(), 0);
+        assert!(!vm.bx.heap.take_heap_limit_exceeded());
+
+        // The guest runs within its allowance and is charged for what it keeps.
+        eval(&mut vm, "guest-start.octoscript", "mod.app = {kept: []}");
+        assert_eq!(guest_keeps(&mut vm, 16).as_number(), Some(16.0));
+        assert_eq!(errors(&mut vm), Vec::<String>::new());
+        assert!(vm.bx.heap.accounted_heap_bytes() >= 16 * KEPT);
+        vm.gc();
+        assert!(vm.bx.heap.accounted_heap_bytes() >= 16 * KEPT, "a collection moves nothing to the host");
+        assert!(vm.bx.heap.host_heap_bytes() <= adopted);
+
+        // And it is refused at the allowance, not at the library's size on top of it.
+        let result = guest_keeps(&mut vm, 4096);
+        assert!(result.is_err(), "the cap refusal is uncatchable: {result:?}");
+        assert_eq!(cap_errors(&mut vm), 1);
+        assert!(vm.bx.heap.take_heap_limit_exceeded());
+        assert!(vm.bx.heap.accounted_heap_bytes() <= ALLOWANCE);
+        let kept = kept(&mut vm);
+        assert!(kept > 16 && kept * KEPT <= ALLOWANCE, "{kept} arrays do not fit the allowance");
+        vm.gc();
+        assert!(vm.bx.heap.host_heap_bytes() <= adopted);
+        assert!(vm.bx.heap.estimated_heap_bytes() <= adopted + ALLOWANCE + ALLOWANCE / 2, "the heap is held to the host's share plus the cap");
+    }
+
+    #[test]
+    fn a_cap_exceeded_when_armed_is_an_error_not_a_silent_refusal() {
+        let mut heap = ScriptHeap::empty();
+        heap.reconcile_heap_bytes();
+        let baseline = heap.accounted_heap_bytes();
+        heap.set_max_heap_bytes(Some(baseline - 1));
+        let error = heap.take_allocation_error().expect("the refusal is recorded where the bail reads it");
+        assert_eq!(error, format!("script heap allocation limit exceeded: {baseline} bytes retained, {} allowed", baseline - 1));
+        assert_eq!(heap.take_allocation_error(), None, "once");
+        // Still over at the next reconcile: said again, for the run that follows it.
+        heap.reconcile_heap_bytes();
+        assert!(heap.take_allocation_error().is_some());
+
+        // A run under such a cap ends at its first instruction with that error and no other.
+        let mut host = ScriptVmHost::new((), ());
+        let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+        vm.bx.captured_errors = Some(Vec::new());
+        vm.bx.heap.reconcile_heap_bytes();
+        let baseline = vm.bx.heap.accounted_heap_bytes();
+        vm.bx.heap.set_max_heap_bytes(Some(baseline / 2));
+        let result = eval(&mut vm, "over-the-cap.octoscript", "let values = [1, 2, 3]\nvalues.len()");
+        assert!(result.is_err(), "{result:?}");
+        let errors = vm.take_errors();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("script heap allocation limit exceeded"), "{errors:?}");
+        assert!(vm.bx.heap.take_heap_limit_exceeded());
+    }
+
+    #[test]
+    fn a_refusal_ends_a_bailing_run_as_the_refusal_whatever_its_opcode_went_on_to_raise() {
+        // A few bytes more or less of headroom move the refusal from one allocation of
+        // the loop to another, and some of them leave their opcode with an error of its
+        // own (a call on the array that was not made).
+        for extra in (0..256).step_by(8) {
+            let mut host = ScriptVmHost::new((), ());
+            let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+            vm.bx.captured_errors = Some(Vec::new());
+            vm.bx.bail_on_uncaught_error = true;
+            vm.bx.heap.reconcile_heap_bytes();
+            let baseline = vm.bx.heap.accounted_heap_bytes();
+            vm.bx.heap.set_max_heap_bytes(Some(baseline + 64 * 1024 + extra));
+            let result = eval(&mut vm, "heap-bomb.octoscript", "fn run() { var a = [] loop { a.push([1, 2, 3, 4, 5, 6, 7, 8]) } }\nrun()");
+            assert!(result.is_err(), "{extra}: {result:?}");
+            let errors = vm.take_errors();
+            assert_eq!(errors.len(), 1, "{extra}: {errors:?}");
+            assert!(errors[0].contains("script heap allocation limit exceeded"), "{extra}: {errors:?}");
+            assert_eq!(vm.bx.heap.take_allocation_error(), None, "{extra}: nothing is left for the next run to bail on");
+        }
+    }
+
+    unsafe extern "C-unwind" fn expand_library(vm: *mut ScriptVm) {
+        register_library(&mut *vm);
+    }
+
+    #[test]
+    fn lazy_expansion_before_the_cap_is_armed_is_the_hosts() {
+        let mut host = ScriptVmHost::new((), ());
+        let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+        vm.bx.captured_errors = Some(Vec::new());
+        vm.declare_lazy_modules("library", &[id!(lib)], expand_library);
+        vm.gc();
+        vm.bx.heap.adopt_heap_as_host();
+        let adopted = vm.bx.heap.host_heap_bytes();
+
+        // A host that caps a heap registers its library first, the lazy part of it too.
+        vm.expand_all_lazy();
+        vm.gc();
+        let library = vm.bx.heap.host_heap_bytes() - adopted;
+        assert!(library > ALLOWANCE, "the library is larger than the cap it is left out of: {library}");
+        vm.bx.heap.set_max_heap_bytes(Some(ALLOWANCE));
+        eval(&mut vm, "guest-start.octoscript", "mod.app = {kept: []}");
+        assert_eq!(eval(&mut vm, "guest-touch.octoscript", "mod.lib.items.len()").as_number(), Some(400.0));
+        assert_eq!(errors(&mut vm), Vec::<String>::new());
+        assert!(!vm.bx.heap.take_heap_limit_exceeded());
+
+        // The guest has its whole allowance, and no more than that.
+        assert_eq!(guest_keeps(&mut vm, 60).as_number(), Some(60.0));
+        let result = guest_keeps(&mut vm, 4096);
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(cap_errors(&mut vm), 1);
+        assert!(vm.bx.heap.accounted_heap_bytes() <= ALLOWANCE);
+    }
+
+    #[test]
+    fn lazy_expansion_under_an_armed_cap_is_the_guests_to_pay_for() {
+        let mut host = ScriptVmHost::new((), ());
+        let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+        vm.bx.captured_errors = Some(Vec::new());
+        vm.declare_lazy_modules("library", &[id!(lib)], expand_library);
+        vm.gc();
+        vm.bx.heap.adopt_heap_as_host();
+        vm.bx.heap.set_max_heap_bytes(Some(ALLOWANCE));
+        let adopted = vm.bx.heap.host_heap_bytes();
+        eval(&mut vm, "guest-start.octoscript", "mod.app = {kept: []}");
+        assert_eq!(errors(&mut vm), Vec::<String>::new());
+
+        // The host armed the cap with a library still to register, one larger than the cap.
+        // The registration runs at the guest's first touch, with the guest's code already in
+        // the heap for it to call: it has the guest's allowance and no room of the host's.
+        let estimated = vm.bx.heap.estimated_heap_bytes();
+        let touched = eval(&mut vm, "guest-touch.octoscript", "mod.lib.items.len()");
+        assert_ne!(touched.as_number(), Some(400.0), "the library does not fit the guest's allowance");
+        let _ = errors(&mut vm);
+        assert!(vm.bx.heap.take_heap_limit_exceeded(), "the registration was refused memory");
+        assert_eq!(vm.bx.heap.host_heap_bytes(), adopted, "nothing of it joined the host's share");
+        assert!(vm.bx.heap.accounted_heap_bytes() <= ALLOWANCE, "{} charged", vm.bx.heap.accounted_heap_bytes());
+        let grown = vm.bx.heap.estimated_heap_bytes() - estimated;
+        assert!(grown <= 2 * ALLOWANCE, "the heap grew {grown} bytes under a cap of {ALLOWANCE}");
+    }
+
+    #[test]
+    fn a_registration_made_again_replaces_the_one_before_it_in_the_host_share() {
+        let mut host = ScriptVmHost::new((), ());
+        let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+        let adopted = capped_vm_with_library(&mut vm);
+        assert_eq!(guest_keeps(&mut vm, 16).as_number(), Some(16.0));
+        vm.gc();
+        let guest = vm.bx.heap.accounted_heap_bytes();
+
+        let mut shares = Vec::new();
+        for round in 0..8 {
+            vm.bx.heap.begin_host_registration(true);
+            register_library(&mut vm);
+            vm.bx.heap.end_host_registration(true);
+            assert_eq!(errors(&mut vm), Vec::<String>::new(), "round {round}: registering again is not refused");
+            assert!(!vm.bx.heap.take_heap_limit_exceeded(), "round {round}: nor charged before a collection");
+            assert!(vm.bx.heap.accounted_heap_bytes() <= guest + KEPT, "round {round}: {guest} -> {} {:?}", vm.bx.heap.accounted_heap_bytes(), vm.bx.heap.host_share);
+            vm.gc();
+            assert!(!vm.bx.heap.take_heap_limit_exceeded(), "round {round}: nor after it");
+            assert!(vm.bx.heap.accounted_heap_bytes() <= guest + KEPT, "round {round}: {guest} -> {} {:?}", vm.bx.heap.accounted_heap_bytes(), vm.bx.heap.host_share);
+            shares.push(vm.bx.heap.host_heap_bytes());
+        }
+        // The replaced registrations are garbage, not the host's: the share settles.
+        assert!(shares[7] <= shares[1] + shares[1] / 8, "the share grew with every round: {adopted} then {shares:?}");
+        assert!(shares[7] <= 2 * adopted, "{adopted} then {shares:?}");
+    }
+
+    #[test]
+    fn what_a_registration_made_again_replaced_of_the_adopted_heap_covers_guest_bytes_up_to_its_size() {
+        const CAP: usize = 1 << 20;
+        // The host's share, as adopted and after `rounds` registrations made again, what
+        // it may still take of the collector's storage, and the arrays a guest holds by
+        // then that started with `hoard` of them and took all it could get after every
+        // registration.
+        fn shares(hoard: usize, rounds: usize) -> (usize, usize, usize, usize) {
+            let mut host = ScriptVmHost::new((), ());
+            let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+            vm.bx.captured_errors = Some(Vec::new());
+            register_library(&mut vm);
+            vm.gc();
+            vm.bx.heap.adopt_heap_as_host();
+            vm.bx.heap.set_max_heap_bytes(Some(CAP));
+            let adopted = vm.bx.heap.host_heap_bytes();
+            eval(&mut vm, "guest-start.octoscript", "mod.app = {kept: []}");
+            if hoard != 0 {
+                assert_eq!(guest_keeps(&mut vm, hoard).as_number(), Some(hoard as f64));
+            }
+            for _ in 0..rounds {
+                vm.bx.heap.begin_host_registration(true);
+                register_library(&mut vm);
+                vm.bx.heap.end_host_registration(true);
+                vm.gc();
+                if hoard != 0 {
+                    let _ = guest_keeps(&mut vm, 4096);
+                    let _ = errors(&mut vm);
+                    vm.gc();
+                    let _ = vm.bx.heap.take_heap_limit_exceeded();
+                }
+            }
+            let host = vm.bx.heap.host_share;
+            (adopted, vm.bx.heap.host_heap_bytes(), host.collector_limit - host.collector, kept(&mut vm))
+        }
+
+        let (adopted, alone, _, _) = shares(0, 6);
+        // A guest that holds more than the whole library when the host registers again
+        // for the first time: a collection cannot tell the part of the adopted library
+        // that was replaced from as many bytes in use of the guest's, so the host's share
+        // goes on covering them.
+        let (_, crowded, collector_left, kept) = shares(1000, 6);
+        let covered = crowded.saturating_sub(alone);
+        let (_, later, _, kept_later) = shares(1000, 12);
+        assert!(covered <= adopted, "{covered} covered, {adopted} adopted");
+        assert!(kept * KEPT <= CAP + covered, "{kept} arrays against {CAP} and {covered} covered");
+        // It does not add up. More registrations add no more to the share than the
+        // collector's storage may still grow to, and nothing to what this guest holds.
+        assert!(later <= crowded + collector_left + KEPT, "{crowded} -> {later}, {collector_left} left");
+        assert!(kept_later <= kept + 1, "{kept} -> {kept_later}");
+    }
+
+    #[test]
+    fn a_cap_armed_late_finds_registrations_made_again_settled() {
+        let mut host = ScriptVmHost::new((), ());
+        let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+        vm.bx.captured_errors = Some(Vec::new());
+        register_library(&mut vm);
+        vm.gc();
+        vm.bx.heap.adopt_heap_as_host();
+        eval(&mut vm, "guest-start.octoscript", "mod.app = {kept: []}");
+        assert_eq!(guest_keeps(&mut vm, 16).as_number(), Some(16.0));
+        for _ in 0..3 {
+            vm.bx.heap.begin_host_registration(true);
+            register_library(&mut vm);
+            vm.bx.heap.end_host_registration(true);
+            vm.gc();
+        }
+        assert_eq!(errors(&mut vm), Vec::<String>::new());
+        // Neither what the registrations hold nor the room of what they replaced is the guest's.
+        vm.bx.heap.set_max_heap_bytes(Some(ALLOWANCE));
+        assert!(!vm.bx.heap.take_heap_limit_exceeded());
+        assert!(vm.bx.heap.accounted_heap_bytes() <= ALLOWANCE / 2, "{}", vm.bx.heap.accounted_heap_bytes());
+        assert_eq!(guest_keeps(&mut vm, 16).as_number(), Some(32.0));
+        assert_eq!(errors(&mut vm), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_guest_cannot_raise_the_host_share() {
+        let mut host = ScriptVmHost::new((), ());
+        let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+        capped_vm_with_library(&mut vm);
+        // One registration made again with next to nothing of the guest's on the heap: the share is
+        // then exactly what the host holds.
+        vm.bx.heap.begin_host_registration(true);
+        register_library(&mut vm);
+        vm.bx.heap.end_host_registration(true);
+        vm.gc();
+        let settled = vm.bx.heap.host_heap_bytes();
+        assert_eq!(vm.bx.heap.accounted_heap_bytes() + settled, vm.bx.heap.estimated_heap_bytes());
+
+        // Allocating, freeing and collecting never add to it.
+        assert_eq!(guest_keeps(&mut vm, 60).as_number(), Some(60.0));
+        assert!(vm.bx.heap.host_heap_bytes() <= settled);
+        eval(&mut vm, "guest-frees.octoscript", "let index = 0\nwhile (index < 30) { mod.app.kept.pop()\nindex += 1 }");
+        // The guest collects by itself, in the middle of a run.
+        eval(&mut vm, "guest-collects.octoscript", "mod.gc.run()\nmod.gc.run()\nmod.app.kept.len()");
+        assert_eq!(errors(&mut vm), Vec::<String>::new());
+        assert!(vm.bx.heap.host_heap_bytes() <= settled);
+        assert!(vm.bx.heap.accounted_heap_bytes() >= 30 * KEPT);
+
+        // Filling the capacity a replaced registration left, so the next one has to grow
+        // the heap: the growth is not the host's, round after round.
+        let mut shares = Vec::new();
+        for _ in 0..4 {
+            let _ = guest_keeps(&mut vm, 4096);
+            let _ = errors(&mut vm);
+            let _ = vm.bx.heap.take_heap_limit_exceeded();
+            vm.bx.heap.begin_host_registration(true);
+            register_library(&mut vm);
+            vm.bx.heap.end_host_registration(true);
+            vm.gc();
+            shares.push(vm.bx.heap.host_heap_bytes());
+            let kept = kept(&mut vm);
+            assert!(kept * KEPT <= ALLOWANCE, "{kept} arrays do not fit the allowance");
+        }
+        assert!(shares[3] <= settled + settled / 8, "{settled} then {shares:?}");
+
+        // Unlinking what the host registered frees its room, and the heap stays held to
+        // the share the host had plus the cap.
+        let held = vm.bx.heap.host_heap_bytes();
+        vm.bx.heap.set_max_heap_bytes(None);
+        eval(&mut vm, "guest-unlinks.octoscript", "mod.lib = nil");
+        vm.bx.heap.set_max_heap_bytes(Some(ALLOWANCE));
+        vm.gc();
+        let _ = guest_keeps(&mut vm, 4096);
+        vm.gc();
+        assert!(vm.bx.heap.host_heap_bytes() <= held, "{held} -> {}", vm.bx.heap.host_heap_bytes());
+        assert!(vm.bx.heap.estimated_heap_bytes() <= held + ALLOWANCE + ALLOWANCE / 2, "{held}: {}", vm.bx.heap.estimated_heap_bytes());
+    }
+
+    #[test]
+    fn a_guest_that_keeps_a_replaced_registration_alive_pays_for_its_room() {
+        let mut host = ScriptVmHost::new((), ());
+        let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+        capped_vm_with_library(&mut vm);
+        vm.bx.heap.begin_host_registration(true);
+        register_library(&mut vm);
+        vm.bx.heap.end_host_registration(true);
+        vm.gc();
+        let settled = vm.bx.heap.host_heap_bytes();
+
+        eval(&mut vm, "guest-holds.octoscript", "mod.app.old = mod.lib");
+        vm.bx.heap.begin_host_registration(true);
+        register_library(&mut vm);
+        vm.bx.heap.end_host_registration(true);
+        assert_eq!(errors(&mut vm), Vec::<String>::new());
+        assert!(!vm.bx.heap.take_heap_limit_exceeded(), "until a collection could have freed it, what was replaced is nobody's");
+        vm.gc();
+        // From then on it is the guest's, and here more than its allowance.
+        assert!(vm.bx.heap.host_heap_bytes() <= settled + KEPT, "{settled} -> {}", vm.bx.heap.host_heap_bytes());
+        let error = vm.bx.heap.take_allocation_error().expect("the collection that found it says so");
+        assert!(error.starts_with("script heap allocation limit exceeded: "), "{error}");
+        assert!(vm.bx.heap.take_heap_limit_exceeded());
+
+        // Letting go of it later gives nothing back: the heap is larger by that room for
+        // good, and the host registering again does not make the room the host's.
+        // (Over its cap the guest can run nothing, so the cap is lifted for it to let go.)
+        vm.bx.heap.set_max_heap_bytes(None);
+        eval(&mut vm, "guest-lets-go.octoscript", "mod.app.old = nil");
+        vm.gc();
+        vm.bx.heap.set_max_heap_bytes(Some(ALLOWANCE));
+        assert!(vm.bx.heap.host_heap_bytes() <= settled + KEPT, "{settled} -> {}", vm.bx.heap.host_heap_bytes());
+        assert!(vm.bx.heap.take_heap_limit_exceeded());
+        for _ in 0..3 {
+            vm.bx.heap.begin_host_registration(true);
+            register_library(&mut vm);
+            vm.bx.heap.end_host_registration(true);
+            vm.gc();
+            assert!(vm.bx.heap.host_heap_bytes() <= settled + KEPT, "{settled} -> {}", vm.bx.heap.host_heap_bytes());
+            assert!(vm.bx.heap.take_heap_limit_exceeded());
+        }
+    }
+
+    #[test]
+    fn capacity_a_guest_left_empty_stays_the_guests_however_often_the_host_registers_again() {
+        let mut host = ScriptVmHost::new((), ());
+        let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+        capped_vm_with_library(&mut vm);
+        // Strings, which the library has none of: no registration moves into the room they leave.
+        eval(
+            &mut vm,
+            "guest-strings.octoscript",
+            "let index = 0\nwhile (index < 200) { mod.app.kept.push(\"a string the guest keeps for a while, number \" + index)\nindex += 1 }",
+        );
+        eval(&mut vm, "guest-drops.octoscript", "mod.app.kept = []");
+        assert_eq!(errors(&mut vm), Vec::<String>::new());
+        let register_again = |vm: &mut ScriptVm| {
+            vm.bx.heap.begin_host_registration(true);
+            register_library(vm);
+            vm.bx.heap.end_host_registration(true);
+            vm.gc();
+            (vm.bx.heap.host_heap_bytes(), vm.bx.heap.accounted_heap_bytes())
+        };
+        // The first collection after a registration made again settles what of the
+        // collector's storage is the host's.
+        register_again(&mut vm);
+        let (_, empty) = register_again(&mut vm);
+        assert!(empty >= 200 * 40, "capacity the guest grew and left empty is the guest's: {empty}");
+
+        let rounds: Vec<_> = (0..8).map(|_| register_again(&mut vm)).collect();
+        assert_eq!(errors(&mut vm), Vec::<String>::new());
+        let (share, charged) = rounds[7];
+        assert!(charged + KEPT >= empty, "the host's share crept over it: {empty} then {rounds:?}");
+        assert_eq!(share + charged, vm.bx.heap.estimated_heap_bytes());
+    }
+
+    #[test]
+    fn a_collection_asked_for_inside_a_registration_waits_and_moves_no_charge() {
+        let mut host = ScriptVmHost::new((), ());
+        let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+        capped_vm_with_library(&mut vm);
+        assert_eq!(guest_keeps(&mut vm, 16).as_number(), Some(16.0));
+        vm.gc();
+        vm.bx.heap.begin_host_registration(true);
+        register_library(&mut vm);
+        assert!(vm.bx.heap.end_host_registration(true));
+        vm.gc();
+        let before = vm.bx.heap.accounted_heap_bytes();
+        // Guest code that a registration ends up calling can ask for a collection. Run
+        // there, it would free what the registration replaces before the registration is
+        // counted, and the new one would be taken for the guest's.
+        vm.bx.heap.begin_host_registration(true);
+        register_library(&mut vm);
+        let in_use = vm.bx.heap.host_window_measure().0;
+        vm.gc();
+        assert_eq!(vm.bx.heap.host_window_measure().0, in_use, "nothing is collected while the host registers");
+        assert!(vm.bx.heap.end_host_registration(true));
+        vm.gc();
+        assert!(vm.bx.heap.host_window_measure().0 < in_use, "the collection after it frees what was replaced");
+        let after = vm.bx.heap.accounted_heap_bytes();
+        let refusal = vm.bx.heap.take_allocation_error();
+        assert_eq!(kept(&mut vm), 16, "the guest kept nothing more");
+        assert!(
+            after <= before + KEPT,
+            "the guest kept nothing more and is charged {after} where it was charged {before} (cap {ALLOWANCE}); refusal: {refusal:?}"
+        );
+        // Nor does the guest gain by it: it still fills up at its allowance.
+        let _ = guest_keeps(&mut vm, 4096);
+        let _ = errors(&mut vm);
+        let kept = kept(&mut vm);
+        assert!(kept * KEPT <= ALLOWANCE, "{kept} arrays do not fit the allowance");
+    }
+
+    #[test]
+    fn a_registration_made_again_keeps_a_limit_and_joins_nothing_when_it_runs_out() {
+        let mut host = ScriptVmHost::new((), ());
+        let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+        let adopted = capped_vm_with_library(&mut vm);
+        // Guest code that a registration ends up calling allocates under the registration's
+        // limit, not without one: here it stands in for the whole registration.
+        let mut estimates = Vec::new();
+        for _ in 0..4 {
+            vm.bx.heap.begin_host_registration(true);
+            let result = guest_keeps(&mut vm, 1 << 20);
+            assert!(!vm.bx.heap.end_host_registration(true), "a registration that ran out of room is not whole");
+            assert!(result.is_err(), "{result:?}");
+            assert!(vm.bx.heap.take_heap_limit_exceeded());
+            let _ = errors(&mut vm);
+            vm.gc();
+            assert!(vm.bx.heap.host_heap_bytes() <= adopted, "a refused registration joins nothing: {adopted} -> {} {:?}", vm.bx.heap.host_heap_bytes(), vm.bx.heap.host_share);
+            estimates.push(vm.bx.heap.estimated_heap_bytes());
+        }
+        assert!(estimates[3] <= 2 * adopted + 2 * ALLOWANCE, "{adopted} then {estimates:?}");
+        assert!(estimates[3] <= estimates[0] + ALLOWANCE, "it does not add up: {estimates:?}");
+    }
+
+    #[test]
+    fn an_abandoned_registration_leaves_the_guest_charged_no_more() {
+        let mut host = ScriptVmHost::new((), ());
+        let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+        capped_vm_with_library(&mut vm);
+        assert_eq!(guest_keeps(&mut vm, 16).as_number(), Some(16.0));
+        vm.gc();
+        let register_again = |vm: &mut ScriptVm, registered: bool| {
+            vm.bx.heap.begin_host_registration(true);
+            register_library(vm);
+            assert_eq!(vm.bx.heap.end_host_registration(registered), registered);
+            vm.gc();
+            let _ = vm.bx.heap.take_heap_limit_exceeded();
+            vm.bx.heap.accounted_heap_bytes()
+        };
+        let before = register_again(&mut vm, true);
+        assert!(before < ALLOWANCE / 2);
+        // One registration made again is abandoned: it panicked.
+        let abandoned = register_again(&mut vm, false);
+        // The host then registers again three times, each settled by a collection.
+        let charged: Vec<usize> = (0..3).map(|_| register_again(&mut vm, true)).collect();
+        assert_eq!(kept(&mut vm), 16, "the guest kept nothing more");
+        assert!(
+            charged[2] <= before + KEPT,
+            "the guest is charged {before} before, {abandoned} after the abandoned registration, then {charged:?} after three good ones (cap {ALLOWANCE})"
+        );
+    }
+
+    #[test]
+    fn the_stand_in_for_a_refused_allocation_is_not_freed_as_a_temporary() {
+        let mut host = ScriptVmHost::new((), ());
+        let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+        capped_vm_with_library(&mut vm);
+        let stand_in = vm.bx.heap.allocation_poison_object;
+        assert!(vm.bx.heap.is_allocation_poison_object(stand_in), "a capped heap has its stand-in");
+        assert!(vm.bx.heap.objects.is_valid(stand_in));
+        // Code that frees the temporaries it made (a call's arguments, a loop's scope) does
+        // not know that one of them was refused and is the stand-in. Freed, its handle would
+        // go stale under every check made against it afterwards.
+        vm.bx.heap.free_object_if_unreffed(stand_in);
+        vm.bx.heap.free_value_if_unreffed(stand_in.into());
+        assert!(vm.bx.heap.objects.is_valid(stand_in), "the stand-in outlives a temporary's free");
+        // A registration that runs out of room goes on running, refusal after refusal.
+        vm.bx.heap.begin_host_registration(true);
+        let result = guest_keeps(&mut vm, 1 << 20);
+        assert!(result.is_err(), "{result:?}");
+        register_library(&mut vm);
+        assert!(!vm.bx.heap.end_host_registration(true));
+        assert!(vm.bx.heap.objects.is_valid(stand_in), "and a registration that ran out of room");
+    }
+
+    #[test]
+    fn a_guest_holds_more_than_its_cap_after_the_host_registers_again_within_a_bound() {
+        // A library several times the cap, as a widget library is to an app's.
+        const LARGE_LIBRARY: &str = "mod.lib = {items: []}\nlet index = 0\nwhile (index < 4000) { mod.lib.items.push({a: index, b: [index, 2, 3, 4], c: {d: index}}) index += 1 }";
+        const CAP: usize = 512 * 1024;
+        fn start(vm: &mut ScriptVm) {
+            vm.bx.captured_errors = Some(Vec::new());
+            eval(vm, "host-library.octoscript", LARGE_LIBRARY);
+            vm.gc();
+            vm.bx.heap.adopt_heap_as_host();
+            vm.bx.heap.set_max_heap_bytes(Some(CAP));
+            eval(vm, "guest-start.octoscript", "mod.app = {kept: []}");
+            assert_eq!(errors(vm), Vec::<String>::new());
+        }
+        // The guest keeps `chunks` more chunks of 50 library-shaped items each.
+        fn takes(vm: &mut ScriptVm, chunks: usize) -> ScriptValue {
+            eval(
+                vm,
+                "guest-chunks.octoscript",
+                &format!("let c = 0\nwhile (c < {chunks}) {{ let chunk = []\nlet index = 0\nwhile (index < 50) {{ chunk.push({{a: index, b: [index, 2, 3, 4], c: {{d: index}}}}) index += 1 }}\nmod.app.kept.push(chunk)\nc += 1 }}\nmod.app.kept.len()"),
+            )
+        }
+        // The guest takes all it gets, a chunk a run and a collection after each. The
+        // cap is never opened again for it.
+        fn fills(vm: &mut ScriptVm) -> usize {
+            for _ in 0..400 {
+                let before = kept(vm);
+                let _ = takes(vm, 1);
+                let _ = errors(vm);
+                vm.gc();
+                if kept(vm) == before {
+                    break;
+                }
+            }
+            kept(vm)
+        }
+
+        let alone = {
+            let mut host = ScriptVmHost::new((), ());
+            let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+            start(&mut vm);
+            fills(&mut vm)
+        };
+        let mut results = Vec::new();
+        for held in [4usize, 10, 16] {
+            let mut host = ScriptVmHost::new((), ());
+            let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+            start(&mut vm);
+            assert_eq!(takes(&mut vm, held).as_number(), Some(held as f64));
+            assert_eq!(errors(&mut vm), Vec::<String>::new());
+            vm.gc();
+            let mut series = Vec::new();
+            for round in 0..6 {
+                vm.bx.heap.begin_host_registration(true);
+                eval(&mut vm, "host-library.octoscript", LARGE_LIBRARY);
+                assert!(vm.bx.heap.end_host_registration(true));
+                assert_eq!(errors(&mut vm), Vec::<String>::new());
+                vm.gc();
+                series.push(fills(&mut vm));
+                // What holds the amount a guest is covered for: in use the host claims
+                // no more than twice what it adopted, of the collector's storage no more
+                // than the limit set then, and of empty capacity no more than there is.
+                let share = vm.bx.heap.host_share;
+                assert!(share.used <= share.reference && share.renewed <= share.reference, "round {round}: {share:?}");
+                assert!(share.collector <= share.collector_limit, "round {round}: {share:?}");
+                assert!(share.unused <= vm.bx.heap.unused_heap_bytes(), "round {round}: {share:?}");
+            }
+            results.push((held, series));
+        }
+        // A collection cannot tell bytes the guest has in use from as many the host's
+        // registration replaced or dropped, so the host's share goes on covering them,
+        // and the guest keeps more than its cap alone lets it. Measured here: 26 to 30
+        // chunks against 19. Not a bound that follows from the amounts above, which
+        // allow more: what is pinned is that it stays near what was measured, and stops.
+        for (held, series) in &results {
+            let worst = series.iter().copied().max().unwrap();
+            assert!(worst <= 2 * alone, "a cap of {CAP} alone lets a guest keep {alone} chunks; one holding {held} when the host first registered again kept {series:?}");
+            assert!(series[5] <= series[2], "holding {held}: it does not go on rising: {series:?}");
+        }
+        assert!(results.iter().any(|(_, series)| series[5] > alone), "the guest is covered for nothing here, and the amounts above can be tightened: {alone} then {results:?}");
+    }
+
+    /// A host native written as most are: it builds its text in a `String`
+    /// that nothing bounds before it exists.
+    fn register_text_native(vm: &mut ScriptVm) {
+        let host = vm.new_module(id!(host));
+        vm.add_method(host, id_lut!(text), crate::script_args_def!(len = NIL), |vm, args| {
+            let len = crate::script_value!(vm, args.len).as_number().unwrap_or(0.0) as usize;
+            vm.new_string_with(|_vm, out| out.extend(std::iter::repeat('x').take(len)))
+        });
+    }
+
+    #[test]
+    fn a_cap_charges_a_native_string_when_stored_only_where_its_host_chose_that() {
+        let mut host = ScriptVmHost::new((), ());
+        let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+        register_text_native(&mut vm);
+        capped_vm_with_library(&mut vm);
+        // Guest code, in no bounded evaluation, keeps what the native returns.
+        fn reads(vm: &mut ScriptVm, len: usize) -> Option<usize> {
+            let text = eval(vm, "guest-reads.octoscript", &format!("mod.app.text = mod.host.text({len})\nmod.app.text"));
+            string_of(vm, text).map(|text| text.len())
+        }
+
+        // As the cap comes, the native is refused whatever it would build.
+        assert_eq!(reads(&mut vm, 300), None);
+        let refused = errors(&mut vm);
+        assert!(refused.iter().any(|error| error.contains("without an allocation preflight") && error.contains(&format!("requested {} bytes", usize::MAX))), "{refused:?}");
+        assert!(vm.bx.heap.take_heap_limit_exceeded());
+        assert!(vm.bx.heap.new_string_with(|_, out| out.push_str("a text built in the heap's own builder")).is_nil());
+        let _ = errors(&mut vm);
+        assert!(vm.bx.heap.take_heap_limit_exceeded());
+
+        // Where the host chose it, the text is built and charged on its length.
+        vm.bx.heap.set_native_strings_charged_when_stored(true);
+        vm.gc();
+        let before = vm.bx.heap.accounted_heap_bytes();
+        assert_eq!(reads(&mut vm, 300), Some(300));
+        assert_eq!(errors(&mut vm), Vec::<String>::new());
+        assert!(vm.bx.heap.accounted_heap_bytes() >= before + 300, "{before} -> {}", vm.bx.heap.accounted_heap_bytes());
+        let built = vm.bx.heap.new_string_with(|_, out| out.push_str("a text built in the heap's own builder"));
+        assert_eq!(string_of(&vm, built).as_deref(), Some("a text built in the heap's own builder"));
+        assert!(!vm.bx.heap.take_heap_limit_exceeded());
+
+        // A text the cap has no room for is refused on that length, not as unbounded.
+        assert_eq!(reads(&mut vm, 2 * ALLOWANCE), None);
+        let refused = errors(&mut vm);
+        assert!(refused.iter().any(|error| error.contains("script heap allocation limit exceeded while interning a string")), "{refused:?}");
+        assert!(!refused.iter().any(|error| error.contains("without an allocation preflight")), "{refused:?}");
+        assert!(vm.bx.heap.take_heap_limit_exceeded());
+
+        // A scoped budget on the same heap asks for the refusal as before.
+        let (read, report) = vm.with_heap_allocation_limit(ALLOWANCE, |vm| reads(vm, 300));
+        assert_eq!(read, None);
+        assert!(report.exceeded);
+        let refused = errors(&mut vm);
+        assert!(refused.iter().any(|error| error.contains("without an allocation preflight")), "{refused:?}");
     }
 }
 

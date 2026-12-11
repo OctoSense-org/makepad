@@ -1317,7 +1317,9 @@ impl World {
         if !self.is_child(parent, child) {
             return false;
         }
-        let Some((mut e, payload)) = unpack_forward(packed) else { return false };
+        let Some((e, payload)) = unpack_forward(packed) else { return false };
+        // the parent's bytes, not the OS's: a forwarded press is never trusted
+        let mut e = e.untrusted();
         e.window = window;
         let now = self.clock.now();
         let Some(s) = self.sessions.get_mut(&child) else { return false };

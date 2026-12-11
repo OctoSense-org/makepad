@@ -112,6 +112,9 @@ pub use makepad_widgets_maps::{
     map,
     map::overlay::{MapMarker, MapPuck, MapRouteOverlay},
     map::view::*,
+    // A host that decides which Splash isolates may have the map
+    // (`widget_async::register_splash_isolate_mod_for`) registers this.
+    maps_mod,
 };
 
 #[cfg(feature = "pdf")]

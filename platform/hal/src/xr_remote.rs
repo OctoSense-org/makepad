@@ -140,7 +140,8 @@ pub(crate) fn drain_events(sid: u32, world: &mut World) {
         if sid == crate::session::HOST { std::mem::take(&mut s.inbox) } else { s.inbox.remove(&sid).map(|q| HashMap::from([(sid, q)])).unwrap_or_default() }
     };
     for (recipient, mut q) in queues {
-        q.drain_with(|e, p| world.window_event(recipient, e, p));
+        // a remote headset's input, not this machine's OS: never trusted
+        q.drain_with(|e, p| world.window_event(recipient, e.untrusted(), p));
     }
 }
 

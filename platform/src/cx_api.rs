@@ -105,6 +105,22 @@ thread_local! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HapticFeedback { Click, VirtualKey, Tick }
 
+/// An address a person chose, checked before the system opens it: an absolute URL
+/// (a scheme, then something), with no control characters and no surrounding space.
+pub fn normalize_external_url(value: &str) -> Result<String, &'static str> {
+    if value.chars().any(char::is_control) || value.trim() != value {
+        return Err("URL contains control characters or surrounding whitespace");
+    }
+    let (scheme, rest) = value.split_once(':').ok_or("expected an absolute URL")?;
+    let mut chars = scheme.chars();
+    let scheme_ok = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if !scheme_ok || rest.is_empty() || (rest.starts_with("//") && rest.len() == 2) {
+        return Err("expected an absolute URL");
+    }
+    Ok(value.to_string())
+}
+
 pub trait CxOsApi {
     fn init_cx_os(&mut self);
 
@@ -373,6 +389,8 @@ pub enum CxOsOp {
     HideClipboardActions,
     CopyToClipboard(String),
     ShareText(String),
+    /// The clipboard's text, as a paste into whatever holds the keyboard. A Mac's for now.
+    PasteClipboard,
     SetPrimarySelection(String),
     ShowSelectionHandles {
         start: Vec2d,
@@ -396,6 +414,7 @@ pub enum CxOsOp {
     },
 
     StartLocationUpdates,
+    StartLocationUpdatesNoPrompt,
     StopLocationUpdates,
 
     /// A system haptic (Android under the HAL).
@@ -464,6 +483,13 @@ pub enum CxOsOp {
     XrAdvertiseAnchor(XrAnchor),
     XrDiscoverAnchor(u8),
     XrStopPresenting,
+
+    /// Open the native full-screen QR scanner. Only the Android backend
+    /// handles it; `Cx::show_qr_scanner` never queues it elsewhere.
+    ShowQrScanner,
+    /// A command for the application's Android extension
+    /// (`Cx::android_integration`); every other backend ignores it.
+    AndroidIntegration { channel: String, payload: String },
 }
 
 impl CxOsOp {
@@ -539,6 +565,7 @@ impl CxOsOp {
             Self::HideClipboardActions => "HideClipboardActions",
             Self::CopyToClipboard(..) => "CopyToClipboard",
             Self::ShareText(..) => "ShareText",
+            Self::PasteClipboard => "PasteClipboard",
             Self::SetPrimarySelection(..) => "SetPrimarySelection",
             Self::ShowSelectionHandles { .. } => "ShowSelectionHandles",
             Self::UpdateSelectionHandles { .. } => "UpdateSelectionHandles",
@@ -549,6 +576,7 @@ impl CxOsOp {
             Self::CheckPermission { .. } => "CheckPermission",
             Self::RequestPermission { .. } => "RequestPermission",
             Self::StartLocationUpdates => "StartLocationUpdates",
+            Self::StartLocationUpdatesNoPrompt => "StartLocationUpdatesNoPrompt",
             Self::StopLocationUpdates => "StopLocationUpdates",
             #[cfg(target_os = "android")]
             Self::HapticFeedback(..) => "HapticFeedback",
@@ -586,6 +614,8 @@ impl CxOsOp {
             Self::XrStartPresenting => "XrStartPresenting",
             Self::XrSetRenderScale(_) => "XrSetRenderScale",
             Self::XrStopPresenting => "XrStopPresenting",
+            Self::ShowQrScanner => "ShowQrScanner",
+            Self::AndroidIntegration { .. } => "AndroidIntegration",
             Self::XrAdvertiseAnchor(_) => "XrAdvertiseAnchor",
             Self::XrSetLocalAnchor(_) => "XrSetLocalAnchor",
             Self::XrSetLocalFloor(_) => "XrSetLocalFloor",
@@ -1465,6 +1495,41 @@ impl Cx {
         self.platform_ops.push_back(CxOsOp::XrDiscoverAnchor(id));
     }
 
+    /// Open the native full-screen QR scanner.
+    ///
+    /// Exactly one bare action follows every call (handle it in
+    /// `handle_actions` with `action.downcast_ref::<T>()`):
+    /// - [`NativeQrScanned`](crate::event::NativeQrScanned) with the full
+    ///   decoded text when a code is read (the scanner then closes), or
+    /// - [`NativeQrCancelled`](crate::event::NativeQrCancelled) with a
+    ///   `reason` when it closes without a result: `"cancelled"` (back button
+    ///   or tap), `"interrupted"` (the app went to the background),
+    ///   `"permission_denied"` (CAMERA refused), `"camera_error"` (no camera,
+    ///   or it failed / was taken by another app) or `"unsupported"`.
+    ///
+    /// Android only. Every other platform immediately posts
+    /// `NativeQrCancelled { reason: "unsupported" }` so callers never wait
+    /// forever. A call while the scanner is already open is ignored; the
+    /// pending result still arrives once.
+    pub fn show_qr_scanner(&mut self) {
+        #[cfg(target_os = "android")]
+        self.platform_ops.push_back(CxOsOp::ShowQrScanner);
+        #[cfg(not(target_os = "android"))]
+        Cx::post_action(crate::event::NativeQrCancelled {
+            reason: "unsupported".to_string(),
+        });
+    }
+
+    /// Queue a command for the application's Android extension. Android invokes
+    /// the Java client asynchronously; other backends ignore this operation.
+    /// Its answers arrive as [`Event::AndroidIntegration`](crate::event::Event::AndroidIntegration).
+    pub fn android_integration(&mut self, channel: &str, payload: &str) {
+        self.platform_ops.push_back(CxOsOp::AndroidIntegration {
+            channel: channel.to_owned(),
+            payload: payload.to_owned(),
+        });
+    }
+
     #[cfg_attr(target_os = "linux", track_caller)]
     pub fn quit(&mut self) {
         #[cfg(target_os = "linux")]
@@ -1700,6 +1765,7 @@ impl Cx {
 
     pub fn hide_text_ime(&mut self) {
         self.publish_hosted_ime(crate::ime::HostedImeState::default());
+        self.publish_hosted_edit(crate::ime::HostedEdit::default());
         self.keyboard.reset_text_ime_dismissed();
         self.platform_ops.push_back(CxOsOp::HideTextIME);
     }
@@ -1715,6 +1781,7 @@ impl Cx {
 
     pub fn text_ime_was_dismissed(&mut self) {
         self.publish_hosted_ime(crate::ime::HostedImeState::default());
+        self.publish_hosted_edit(crate::ime::HostedEdit::default());
         self.keyboard.set_text_ime_dismissed();
         // A focused TextInput re-pushes ShowTextIME on every draw, so a show op
         // queued by a frame drawn just before this dismissal landed can still be
@@ -1730,6 +1797,24 @@ impl Cx {
         self.get_global_ref::<crate::ime::HostedImeState>()
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// What the field with the keyboard says it can do (`HostedEdit`).
+    pub fn hosted_edit(&self) -> crate::ime::HostedEdit {
+        self.get_global_ref::<crate::ime::HostedEdit>()
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// A field with the keyboard says so as it draws; losing the keyboard takes it back.
+    pub fn publish_hosted_edit(&mut self, state: crate::ime::HostedEdit) {
+        if self.get_global_ref::<crate::ime::HostedEdit>() == Some(&state) {
+            return;
+        }
+        if self.in_makepad_studio {
+            Self::send_studio_message(crate::studio::AppToStudio::Custom(state.to_json()));
+        }
+        *self.global::<crate::ime::HostedEdit>() = state;
     }
 
     fn publish_hosted_ime(&mut self, state: crate::ime::HostedImeState) {
@@ -1858,6 +1943,19 @@ impl Cx {
             .push_back(CxOsOp::ShareText(content.to_owned()));
     }
 
+    /// Share text with an observable result: the fork's Android chooser reported
+    /// `makepad.share_text.result` with `opened` or `error` for `request_id`. No
+    /// backend here reports a result yet, so after checking the arguments this
+    /// refuses, rather than claiming a handoff it cannot observe.
+    pub fn share_text_request(&mut self, request_id: &str, content: &str) -> Result<(), &'static str> {
+        if request_id.len() != 16 || !request_id.bytes().all(|b| b.is_ascii_hexdigit())
+            || content.is_empty() || content.len() > 8192
+        {
+            return Err("invalid_arguments: Invalid share id or text size");
+        }
+        Err("unsupported_platform: Text sharing with a result is not available on this runtime")
+    }
+
     /// Sets the primary selection (Linux middle-click paste).
     /// No-op on non-Linux platforms.
     pub fn set_primary_selection(&mut self, content: &str) {
@@ -1945,6 +2043,7 @@ impl Cx {
 
     pub fn set_cursor(&mut self, cursor: MouseCursor) {
         self.mouse_cursor = cursor;
+        self.mouse_cursor_event = self.event_id;
         // down cursor overrides the hover cursor
         if let Some(p) = self.platform_ops.iter_mut().find(|p| match p {
             CxOsOp::SetCursor(_) => true,
@@ -1958,6 +2057,26 @@ impl Cx {
 
     pub fn mouse_cursor(&self) -> MouseCursor {
         self.mouse_cursor
+    }
+
+    /// The pointer left a widget that showed its own cursor. One event visits
+    /// the whole tree, so what the pointer moved onto may have set its cursor
+    /// already; that one stands. Overwriting it hides the control from a Mac
+    /// window's toolbar band, which then takes the next press as a window drag.
+    pub fn leave_cursor(&mut self) {
+        if self.mouse_cursor_event != self.event_id && self.mouse_cursor != MouseCursor::Default {
+            self.set_cursor(MouseCursor::Default);
+        }
+    }
+
+    /// The mouse's hover moved to another area in this event, with no button down.
+    pub fn mouse_hover_moved(&self) -> bool {
+        self.fingers.mouse_hover_moved()
+    }
+
+    /// A menu opening takes the lock from one closing on the same press.
+    pub fn sweep_take(&mut self, value: Area) {
+        self.fingers.sweep_take(value);
     }
 
     pub fn sweep_lock(&mut self, value: Area) {
@@ -2201,12 +2320,35 @@ impl Cx {
     /// platform, failures arrive as [`Event::LocationError`]. Platforms
     /// without a location service log an error and stay silent.
     pub fn start_location_updates(&mut self) {
+        self.location_updates_requested = true;
         self.platform_ops.push_back(CxOsOp::StartLocationUpdates);
     }
 
-    /// Stop streaming position fixes.
+    /// Start foreground position updates only if the OS already authorized location:
+    /// no dialog is raised, and denial arrives as [`Event::LocationError`]. The host
+    /// obtains the app's consent itself. This owner is independent of
+    /// [`Cx::start_location_updates`]; repeated starts are idempotent. Release it with
+    /// [`Cx::stop_location_updates_no_prompt`].
+    pub fn start_location_updates_no_prompt(&mut self) {
+        self.location_updates_no_prompt_requested = true;
+        self.platform_ops.push_back(CxOsOp::StartLocationUpdatesNoPrompt);
+    }
+
+    /// Release the app's streaming request. A host no-prompt request keeps the feed
+    /// alive until its own owner releases it.
     pub fn stop_location_updates(&mut self) {
-        self.platform_ops.push_back(CxOsOp::StopLocationUpdates);
+        self.location_updates_requested = false;
+        if !self.location_updates_no_prompt_requested {
+            self.platform_ops.push_back(CxOsOp::StopLocationUpdates);
+        }
+    }
+
+    /// Release the host's no-prompt request without stopping the app's own updates.
+    pub fn stop_location_updates_no_prompt(&mut self) {
+        self.location_updates_no_prompt_requested = false;
+        if !self.location_updates_requested {
+            self.platform_ops.push_back(CxOsOp::StopLocationUpdates);
+        }
     }
 
     pub fn get_dpi_factor_of(&mut self, area: &Area) -> f64 {
@@ -2653,8 +2795,79 @@ impl Cx {
         self.keyboard.key_focus()
     }
 
+    /// As `set_key_focus`, for Tab: a field that gets the keyboard this way selects its words.
+    pub fn set_key_focus_by_tab(&mut self, focus_area: Area) {
+        self.keyboard.set_key_focus_by_tab(focus_area);
+    }
+
+    /// Whether `area` just got the keyboard from Tab; asked once.
+    pub fn take_tabbed_to(&mut self, area: Area) -> bool {
+        self.keyboard.take_tabbed_to(area)
+    }
+
     pub fn revert_key_focus(&mut self) {
         self.keyboard.revert_key_focus();
+    }
+
+    /// Who gets the keyboard once this event is over.
+    pub fn next_key_focus(&self) -> Area {
+        self.keyboard.next_key_focus()
+    }
+
+    /// For a view that reads keys: a press on a control leaves the keyboard with it.
+    pub fn keep_key_focus(&mut self, focus_area: Area) {
+        self.keyboard.keep_key_focus(focus_area);
+    }
+
+    /// Whether the keyboard is with a view a control's press must not take it from.
+    pub fn key_focus_kept(&self) -> bool {
+        self.keyboard.key_focus_kept()
+    }
+
+    /// For a view a press gives the keyboard to: a view with a cursor, which reads no text.
+    pub fn set_key_focus_on_press(&mut self, focus_area: Area) {
+        self.keyboard.set_key_focus_on_press(focus_area);
+    }
+
+    /// Whether the keyboard is with a view only because it was pressed, with no field or
+    /// editor asking for it. A Mac's Edit menu acts on the window's document then.
+    pub fn key_focus_pressed(&self) -> bool {
+        self.keyboard.key_focus_pressed()
+    }
+
+    /// Gives `focus_area` the keyboard back as it had it: a view a press gave it to stays one.
+    pub fn restore_key_focus(&mut self, focus_area: Area, pressed: bool) {
+        if pressed {
+            self.keyboard.set_key_focus_on_press(focus_area);
+        } else {
+            self.keyboard.set_key_focus(focus_area);
+        }
+    }
+
+    /// Pastes the clipboard's text into whatever holds the keyboard, as a Mac's Paste does
+    /// (`Event::TextInput` with `was_paste`), once the clipboard's read comes back.
+    pub fn paste_clipboard(&mut self) {
+        self.platform_ops.push_back(CxOsOp::PasteClipboard);
+    }
+
+    /// A sheet came up in `host`: what has the keyboard lets go until the sheet leaves. A
+    /// field that asked for it in this same draw is the sheet's own, and keeps it.
+    pub fn sheet_takes_keyboard(&mut self, host: u64) {
+        let under = self.keyboard.key_focus();
+        let pressed = self.keyboard.key_focus_pressed();
+        self.keyboard.under_sheets.retain(|(other, _, _)| *other != host);
+        self.keyboard.under_sheets.push((host, under, pressed));
+        if self.keyboard.next_key_focus() == under {
+            self.keyboard.set_key_focus(Area::Empty);
+        }
+    }
+
+    /// The sheet in `host` left: what it took the keyboard from, as that is drawn now, and
+    /// whether a press alone had given it the keyboard (`restore_key_focus`).
+    pub fn sheet_left_keyboard(&mut self, host: u64) -> Option<(Area, bool)> {
+        let at = self.keyboard.under_sheets.iter().position(|(other, _, _)| *other == host)?;
+        let (_, under, pressed) = self.keyboard.under_sheets.swap_remove(at);
+        Some((under, pressed))
     }
 
     pub fn has_key_focus(&self, focus_area: Area) -> bool {
@@ -3064,6 +3277,34 @@ impl Cx {
         self.platform_ops.push_back(CxOsOp::SaveFileDialog(dialog));
     }
 
+    /// Read a file the person chose in a file panel (`FileDialogAction::FileSelected`).
+    /// A hosted child asks its host, which reads it only when its own panel gave this
+    /// child that file: a sandboxed child can't reach it itself. Standalone the app
+    /// reads it. The answer is a [`crate::file_dialogs::ChosenFileAction`] with `id`;
+    /// at most [`crate::file_dialogs::CHOSEN_FILE_MAX_BYTES`].
+    pub fn read_chosen_file(&mut self, id: LiveId, path: &std::path::Path) {
+        self.chosen_file(id, path, None);
+    }
+
+    /// Replace, whole, a file the person chose (`FileDialogAction::FileSelected` or
+    /// `SaveFileSelected`), as [`Self::read_chosen_file`] reads one. A failure leaves
+    /// the old file as it was.
+    pub fn write_chosen_file(&mut self, id: LiveId, path: &std::path::Path, data: Vec<u8>) {
+        self.chosen_file(id, path, Some(data));
+    }
+
+    fn chosen_file(&mut self, id: LiveId, path: &std::path::Path, data: Option<Vec<u8>>) {
+        if self.in_makepad_studio() {
+            Cx::send_studio_message(makepad_studio_protocol::AppToStudio::ChosenFile {
+                id: id.0,
+                path: path.to_string_lossy().into_owned(),
+                data,
+            });
+            return;
+        }
+        Cx::post_action(crate::file_dialogs::chosen_file_locally(id, path, data));
+    }
+
     pub fn open_system_savefolder_dialog(&mut self) {
         if self.script_data.std.host_io_only() { return; }
         self.platform_ops
@@ -3098,9 +3339,104 @@ pub fn can_play_type(mime: &str) -> &'static str {
 }
 
 #[cfg(test)]
+mod key_focus_tests {
+    use super::*;
+    use crate::{area::RectArea, draw_list::DrawList};
+
+    fn two_views(cx: &mut Cx) -> (Area, Area) {
+        let draw_list_id = DrawList::new(cx).id();
+        let view = |rect_id| Area::Rect(RectArea { draw_list_id, rect_id, redraw_id: 0 });
+        (view(1), view(2))
+    }
+
+    /// The end of an event: the keyboard goes where it was asked to.
+    fn end_event(cx: &mut Cx) {
+        cx.keyboard.cycle_key_focus_changed();
+    }
+
+    #[test]
+    fn a_press_alone_marks_the_keyboard_and_asking_for_it_clears_the_mark() {
+        let mut cx = Cx::new(Box::new(|_cx: &mut Cx, _event: &Event| {}));
+        let (canvas, field) = two_views(&mut cx);
+        assert!(!cx.key_focus_pressed());
+        cx.set_key_focus_on_press(canvas);
+        end_event(&mut cx);
+        assert_eq!(cx.key_focus(), canvas);
+        assert!(cx.key_focus_pressed());
+        // Pressed again, it is still a view a press gave the keyboard to.
+        cx.set_key_focus_on_press(canvas);
+        end_event(&mut cx);
+        assert!(cx.key_focus_pressed());
+        // The same view asks for it: now it reads keys.
+        cx.set_key_focus(canvas);
+        end_event(&mut cx);
+        assert_eq!(cx.key_focus(), canvas);
+        assert!(!cx.key_focus_pressed());
+        // A field that asked for it earlier in the event keeps its standing when its press follows.
+        cx.set_key_focus(field);
+        cx.set_key_focus_on_press(field);
+        end_event(&mut cx);
+        assert_eq!(cx.key_focus(), field);
+        assert!(!cx.key_focus_pressed());
+    }
+
+    #[test]
+    fn the_mark_goes_back_with_the_keyboard_and_comes_back_after_a_sheet() {
+        let mut cx = Cx::new(Box::new(|_cx: &mut Cx, _event: &Event| {}));
+        let (canvas, field) = two_views(&mut cx);
+        cx.set_key_focus_on_press(canvas);
+        end_event(&mut cx);
+        cx.set_key_focus(field);
+        end_event(&mut cx);
+        assert!(!cx.key_focus_pressed());
+        // A press that takes the keyboard back gives the canvas its mark too.
+        cx.revert_key_focus();
+        end_event(&mut cx);
+        assert_eq!(cx.key_focus(), canvas);
+        assert!(cx.key_focus_pressed());
+        // A sheet comes up over the canvas and leaves.
+        cx.sheet_takes_keyboard(7);
+        end_event(&mut cx);
+        assert!(cx.key_focus().is_empty());
+        assert!(!cx.key_focus_pressed());
+        assert_eq!(cx.sheet_left_keyboard(7), Some((canvas, true)));
+        assert_eq!(cx.sheet_left_keyboard(7), None);
+        cx.restore_key_focus(canvas, true);
+        end_event(&mut cx);
+        assert_eq!(cx.key_focus(), canvas);
+        assert!(cx.key_focus_pressed());
+        // A field under a sheet comes back a field.
+        cx.set_key_focus(field);
+        end_event(&mut cx);
+        cx.sheet_takes_keyboard(7);
+        end_event(&mut cx);
+        assert_eq!(cx.sheet_left_keyboard(7), Some((field, false)));
+        cx.restore_key_focus(field, false);
+        end_event(&mut cx);
+        assert_eq!(cx.key_focus(), field);
+        assert!(!cx.key_focus_pressed());
+    }
+}
+
+#[cfg(test)]
 mod stale_window_tests {
     use super::*;
     use crate::window::WindowHandle;
+
+    #[test]
+    fn leaving_a_widget_keeps_the_cursor_set_in_the_same_event() {
+        let mut cx = Cx::new(Box::new(|_cx: &mut Cx, _event: &Event| {}));
+        cx.set_cursor(MouseCursor::Text);
+        // One pointer jump: the control's hover-in runs before the field's hover-out.
+        cx.event_id += 1;
+        cx.set_cursor(MouseCursor::Arrow);
+        cx.leave_cursor();
+        assert_eq!(cx.mouse_cursor(), MouseCursor::Arrow);
+        // A jump onto nothing: only the hover-out runs.
+        cx.event_id += 1;
+        cx.leave_cursor();
+        assert_eq!(cx.mouse_cursor(), MouseCursor::Default);
+    }
 
     #[test]
     fn immutable_global_accessor_is_optional_and_preserves_the_value() {

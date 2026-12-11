@@ -55,6 +55,20 @@ impl NavControl {
     /// A focus that is no stop, such as an open menu that took itself out
     /// of the stops, keeps the keyboard: Tab leaves it where it is.
     pub fn handle_event(&mut self, cx: &mut Cx, event: &Event, root: DrawListId) {
+        if let Event::KeyDown(ke) = event {
+            if ke.key_code == KeyCode::Tab && !ke.modifiers.logo && !ke.modifiers.control && !ke.modifiers.alt {
+                // From a text field, Tab goes to the next field of its group, as on a Mac.
+                if let Some(target) = CxDraw::next_field(cx, root, ke.modifiers.shift) {
+                    Self::send_trigger_to_scroll_stack(cx, target.scroll_stack);
+                    if target.field {
+                        cx.set_key_focus_by_tab(target.area);
+                    } else {
+                        cx.set_key_focus(target.area);
+                    }
+                    return;
+                }
+            }
+        }
         let Event::KeyDown(ke) = event else { return };
         if ke.key_code != KeyCode::Tab || ke.modifiers.control || ke.modifiers.logo || ke.modifiers.alt {
             return;

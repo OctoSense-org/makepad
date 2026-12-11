@@ -378,6 +378,42 @@ pub enum AppToStudio {
     /// timer). APPENDED LAST (ordinal tags).
     WakeIn(f64),
     NativeApp(crate::NativeAppRequest),
+    /// The host's clipboard, please, as a paste (`StudioToApp::TextInput`). A sandboxed
+    /// child can't read it, and only asks for it on a person's choice.
+    PasteClipboard,
+    /// The host's own file panel, please: a child has no window of its own to hang one
+    /// from. The host always answers, with `StudioToApp::OpenPanelAnswer`.
+    OpenPanel {
+        id: u64,
+        title: String,
+        location: String,
+        extensions: Vec<String>,
+        multiple: bool,
+    },
+    /// The host's own save panel, please, as `OpenPanel`: `name` fills its name field.
+    /// The host always answers, with `StudioToApp::SavePanelAnswer`.
+    SavePanel {
+        id: u64,
+        title: String,
+        location: String,
+        name: String,
+        extensions: Vec<String>,
+    },
+    /// Read (`data: None`) or replace (`Some`) a file the person chose for this child in
+    /// the host's own panel: a sandboxed child can't reach it itself. The host refuses
+    /// any other path, and always answers, with `StudioToApp::ChosenFileAnswer`.
+    ChosenFile {
+        id: u64,
+        path: String,
+        data: Option<Vec<u8>>,
+    },
+    /// A pop-up menu of the child's is on its surface (`true`), or none is any more.
+    /// While one is up, the host spends a press off the child's window on closing it,
+    /// as a Mac spends the press that dismisses a menu, and nothing under it hears it.
+    MenuUp(bool),
+    /// What `StudioToApp::WidgetSnapshot` asked for: this app's widgets, where they are
+    /// and what they show. APPENDED LAST (ordinal tags).
+    WidgetSnapshot(WidgetSnapshotResponse),
 }
 
 #[derive(SerBin, DeBin, SerJson, DeJson, Debug, Clone)]
@@ -435,6 +471,36 @@ pub struct AppToStudioVec(pub Vec<AppToStudio>);
 pub struct ScreenshotRequest {
     pub request_id: u64,
     pub kind_id: u32,
+}
+
+/// One widget of an app, as `AppToStudio::WidgetSnapshot` reports it.
+#[derive(Debug, Default, SerBin, DeBin, SerJson, DeJson, Clone, PartialEq, Eq)]
+pub struct WidgetSnapshot {
+    pub id: String,
+    pub widget_type: String,
+    pub window_id: String,
+    pub window_index: usize,
+    pub visible: bool,
+    pub enabled: bool,
+    pub x: i64,
+    pub y: i64,
+    pub width: i64,
+    pub height: i64,
+    pub text: Option<String>,
+    pub value: Option<String>,
+    pub checked: Option<bool>,
+    pub selected: Option<String>,
+}
+
+#[derive(Debug, Default, SerBin, DeBin, SerJson, DeJson, Clone)]
+pub struct WidgetSnapshotRequest {
+    pub request_id: u64,
+}
+
+#[derive(Debug, Default, SerBin, DeBin, SerJson, DeJson, Clone)]
+pub struct WidgetSnapshotResponse {
+    pub request_id: u64,
+    pub widgets: Vec<WidgetSnapshot>,
 }
 
 #[derive(Debug, Default, SerBin, DeBin, SerJson, DeJson, Clone)]
@@ -500,6 +566,28 @@ pub enum StudioToApp {
     /// Activation of one hosted window. Appended to preserve existing wire tags.
     WindowFocus { window_id: usize, focused: bool },
     NativeApp(crate::NativeAppEvent),
+    /// What the person chose in the panel `AppToStudio::OpenPanel` asked for; nothing if
+    /// they cancelled.
+    OpenPanelAnswer {
+        id: u64,
+        paths: Vec<String>,
+    },
+    /// Where the person chose to save, in the panel `AppToStudio::SavePanel` asked for;
+    /// empty if they cancelled.
+    SavePanelAnswer {
+        id: u64,
+        path: String,
+    },
+    /// What `AppToStudio::ChosenFile` came to: the bytes read (nothing for a write), or
+    /// why it was refused or failed, in a person's words (`error` not empty).
+    ChosenFileAnswer {
+        id: u64,
+        data: Vec<u8>,
+        error: String,
+    },
+    /// Report this app's widgets (`AppToStudio::WidgetSnapshot`), once one is shown with
+    /// a size. A host's instrument asks it of an app it can't reach itself. APPENDED LAST.
+    WidgetSnapshot(WidgetSnapshotRequest),
 }
 
 /// A batch of host messages. On the wire every message is framed with its

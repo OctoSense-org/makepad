@@ -79,6 +79,12 @@ fn domain_status(state: u32) -> DomainStatus {
     }
 }
 
+/// A press or release the native backend read from the OS's hardware event source, and that
+/// no remote endpoint injected (`input::MOD_TRUSTED`, `input::MOD_INJECTED`).
+fn pointer_trusted(mods: u32) -> bool {
+    mods & input::MOD_TRUSTED != 0 && mods & input::MOD_INJECTED == 0
+}
+
 fn touch_state(phase: u32) -> TouchState {
     match phase {
         input::touch::START => TouchState::Start,
@@ -94,7 +100,7 @@ impl Cx {
         let time = self.hal.secs(time_ns);
         #[cfg(not(target_arch = "wasm32"))]
         let _origin = matches!(event, HalEvent::MouseDown { mods, .. } | HalEvent::MouseMove { mods, .. } | HalEvent::MouseUp { mods, .. } if mods & input::MOD_INJECTED != 0)
-            .then(|| crate::remote::remote_input_scope(self));
+            .then(|| (crate::remote::remote_input_scope(self), crate::input_provenance::UntrustedInputGuard::enter()));
         if matches!(
             event,
             HalEvent::MouseDown { .. } | HalEvent::MouseMove { .. } | HalEvent::MouseUp { .. } | HalEvent::Scroll { .. } | HalEvent::Pinch { .. } | HalEvent::Touch { .. } | HalEvent::KeyDown { .. } | HalEvent::KeyUp { .. } | HalEvent::Text { .. } | HalEvent::Ime { .. }
@@ -135,14 +141,14 @@ impl Cx {
                 self.fingers.process_tap_count(abs, time);
                 let button = MouseButton::from_bits_retain(button);
                 self.fingers.mouse_down(button, window_id);
-                self.call_event_handler(&Event::MouseDown(MouseDownEvent {
+                self.call_event_handler_with_input_trust(&Event::MouseDown(MouseDownEvent {
                     abs,
                     button,
                     window_id,
                     modifiers: key_modifiers(mods),
                     handled: Cell::new(Default::default()),
                     time,
-                }));
+                }), pointer_trusted(mods));
                 self.update_pointer_capture_pacing();
             }
             HalEvent::MouseMove { window, x, y, dx, dy, mods } => {
@@ -194,7 +200,7 @@ impl Cx {
                 self.dpi_override_scale(&mut abs, window_id);
                 let button = MouseButton::from_bits_retain(button);
                 let modifiers = key_modifiers(mods);
-                self.call_event_handler(&Event::MouseUp(MouseUpEvent { abs, button, window_id, modifiers, time }));
+                self.call_event_handler_with_input_trust(&Event::MouseUp(MouseUpEvent { abs, button, window_id, modifiers, time }), pointer_trusted(mods));
                 self.fingers.mouse_up(button);
                 self.fingers.cycle_hover_area(live_id!(mouse).into());
                 self.update_pointer_capture_pacing();
@@ -409,7 +415,7 @@ impl Cx {
                     },
                     _ => ClipboardContent::default(),
                 };
-                self.call_event_handler(&Event::Clipboard(ClipboardEvent { request: req, content: Arc::new(content) }));
+                self.deliver_clipboard(ClipboardEvent { request: req, content: Arc::new(content) });
             }
             HalEvent::ImeState { window: _, sel_start, sel_end, comp_start, comp_end, text } => {
                 // the editor's full state; offsets are UTF-16 code units, u32::MAX is no composition
@@ -1319,5 +1325,16 @@ mod tests {
         assert_eq!(touch_state(99), TouchState::Move);
         assert_eq!(pinch_phase(input::pinch::BEGIN), PinchPhase::Begin);
         assert_eq!(pinch_phase(7), PinchPhase::Update);
+    }
+
+    #[test]
+    fn only_a_native_uninjected_press_is_trusted() {
+        assert!(pointer_trusted(input::MOD_TRUSTED | input::MOD_SHIFT));
+        assert!(!pointer_trusted(0));
+        assert!(!pointer_trusted(input::MOD_SHIFT | input::MOD_LOGO));
+        assert!(!pointer_trusted(input::MOD_TRUSTED | input::MOD_INJECTED));
+        assert!(!pointer_trusted(input::MOD_INJECTED));
+        // the trust bit is not a key modifier
+        assert_eq!(key_modifiers(input::MOD_TRUSTED), KeyModifiers::default());
     }
 }

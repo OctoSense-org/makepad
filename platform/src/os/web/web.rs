@@ -1201,6 +1201,7 @@ impl Cx {
                     self.os.from_wasm(FromWasmXrStartPresenting {});
                 }
                 CxOsOp::XrSetRenderScale(_) => {}
+                CxOsOp::ShowQrScanner | CxOsOp::AndroidIntegration { .. } => {}
                 CxOsOp::XrStopPresenting => {
                     self.os.from_wasm(FromWasmXrStopPresenting {});
                 }
@@ -1272,6 +1273,10 @@ impl Cx {
                 }
                 CxOsOp::StartLocationUpdates => {
                     self.os.from_wasm(FromWasmStartLocationUpdates {});
+                }
+                // The browser asks for its own permission; the web has no prompt-free start.
+                CxOsOp::StartLocationUpdatesNoPrompt => {
+                    self.call_event_handler(&Event::LocationError(crate::event::LocationErrorEvent::PermissionDenied));
                 }
                 CxOsOp::StopLocationUpdates => {
                     self.os.from_wasm(FromWasmStopLocationUpdates {});

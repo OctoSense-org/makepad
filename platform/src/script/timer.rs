@@ -80,6 +80,34 @@ pub fn script_local_utc_offset_secs() -> i64 {
     SCRIPT_LOCAL_UTC_OFFSET_SECS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The day a week starts on here, counted as `weekday` counts them (0 = Sunday). A Mac says
+/// so in its own settings, read once. Elsewhere nothing says, and it's Monday.
+fn week_start() -> i64 {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::c_void;
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            fn CFCalendarCopyCurrent() -> *const c_void;
+            // 1 is Sunday.
+            fn CFCalendarGetFirstWeekday(calendar: *const c_void) -> isize;
+            fn CFRelease(object: *const c_void);
+        }
+        static START: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        return *START.get_or_init(|| unsafe {
+            let calendar = CFCalendarCopyCurrent();
+            if calendar.is_null() {
+                return 1;
+            }
+            let first = CFCalendarGetFirstWeekday(calendar);
+            CFRelease(calendar);
+            (first as i64 - 1).rem_euclid(7)
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    1
+}
+
 /// Days-since-epoch to (year, month, day), Howard Hinnant's civil_from_days algorithm.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719468;
@@ -199,6 +227,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
             vm.set_value_trap(obj, id!(minute), (secs_of_day / 60 % 60) as f64);
             vm.set_value_trap(obj, id!(second), (secs_of_day % 60) as f64);
             vm.set_value_trap(obj, id!(weekday), weekday as f64);
+            vm.set_value_trap(obj, id!(week_start), week_start() as f64);
             obj.into()
         },
     );

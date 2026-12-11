@@ -392,7 +392,7 @@ impl ScriptHeap {
     }
 
     pub fn new_string_with<F: FnOnce(&mut Self, &mut String)>(&mut self, cb: F) -> ScriptValue {
-        if self.has_allocation_budget() && self.charge_native_strings_after {
+        if self.has_allocation_budget() && !self.refuses_native_strings_without_preflight() {
             // Charged on its real length when it is stored.
             let mut out = String::new();
             cb(self, &mut out);

@@ -682,6 +682,12 @@ pub struct CxFingers {
     /// The presses something outside a drag scroller already held when it got them, which it never joins.
     presses_held_outside: Vec<(DigitId, Area)>,
     is_mouse_drag_scrolling_disabled: bool,
+    /// What the mouse was over as the sweep lock began. It hears no move while
+    /// the lock holds, so when the lock ends it is the mouse's again, and the
+    /// next move tells it whether the pointer left. Otherwise it stays lit.
+    hover_under_lock: Option<Area>,
+    /// The mouse's up is being dispatched: what holds its press lets go right after.
+    mouse_up_dispatching: bool,
 }
 
 impl CxFingers {
@@ -703,6 +709,12 @@ impl CxFingers {
             0.0
         }
     }*/
+
+    /// Every area that captured the digit `digit_id`: a parent asks whether a
+    /// child already owns a press.
+    pub fn digit_capture_areas(&self, digit_id: DigitId) -> Vec<Area> {
+        self.captures.iter().filter(|v| v.digit_id == digit_id).map(|v| v.area).collect()
+    }
 
     /// The digit that `area` holds, if any.
     pub fn find_digit_for_captured_area(&self, area: Area) -> Option<DigitId> {
@@ -755,6 +767,9 @@ impl CxFingers {
                 *area = new_area;
             }
         }
+        if self.hover_under_lock == Some(old_area) {
+            self.hover_under_lock = Some(new_area);
+        }
     }
 
     pub(crate) fn new_hover_area(&mut self, digit_id: DigitId, new_area: Area) {
@@ -771,6 +786,13 @@ impl CxFingers {
         })
     }
 
+    pub(crate) fn first_hover_area(&mut self, digit_id: DigitId, new_area: Area) {
+        if self.hovers.iter().any(|hover| hover.digit_id == digit_id && !hover.new_area.is_empty()) {
+            return;
+        }
+        self.new_hover_area(digit_id, new_area);
+    }
+
     pub(crate) fn find_hover_area(&self, digit: DigitId) -> Area {
         for hover in &self.hovers {
             if hover.digit_id == digit {
@@ -783,6 +805,13 @@ impl CxFingers {
     /// Whether a pointer is currently over `area`.
     pub fn is_area_hovered(&self, area: Area) -> bool {
         area != Area::Empty && self.hovers.iter().any(|hover| hover.area == area)
+    }
+
+    /// The mouse's hover moved to another area in this event, with no button down.
+    pub(crate) fn mouse_hover_moved(&self) -> bool {
+        let mouse: DigitId = live_id!(mouse).into();
+        self.first_mouse_button.is_none()
+            && self.hovers.iter().any(|hover| hover.digit_id == mouse && hover.area != hover.new_area)
     }
 
     pub(crate) fn cycle_hover_area(&mut self, digit_id: DigitId) {
@@ -1409,10 +1438,61 @@ impl CxFingers {
     /// until it unlocks.
     pub fn sweep_lock(&mut self, area: Area) {
         self.clear_expired_sweep_locks();
+        if self.sweep_lock_area().is_none() {
+            self.keep_hover_under_lock();
+        }
         match self.sweep_locks.iter_mut().find(|lock| same_owner(**lock, area)) {
             Some(lock) => *lock = area,
             None => self.sweep_locks.push(area),
         }
+    }
+
+    /// A menu opening takes the lock from one closing on the same press: it goes
+    /// on top, and what the mouse was over before any lock is kept for after.
+    pub fn sweep_take(&mut self, area: Area) {
+        self.sweep_lock(area);
+    }
+
+    fn keep_hover_under_lock(&mut self) {
+        self.hover_under_lock = Some(self.find_hover_area(live_id!(mouse).into()));
+    }
+
+    /// Give the mouse back what it was over as the first lock began, once no lock holds.
+    fn restore_hover_under_lock(&mut self) {
+        if self.sweep_lock_area().is_some() {
+            return;
+        }
+        let mouse: DigitId = live_id!(mouse).into();
+        if let Some(under) = self.hover_under_lock.take().filter(|under| !under.is_empty()) {
+            if let Some(hover) = self.hovers.iter_mut().find(|hover| hover.digit_id == mouse) {
+                hover.area = under;
+                hover.new_area = under;
+            }
+        }
+    }
+
+    pub(crate) fn held_sweep_lock(&self) -> Option<Area> {
+        self.sweep_lock_area()
+    }
+
+    pub(crate) fn set_mouse_up_dispatching(&mut self, on: bool) {
+        self.mouse_up_dispatching = on;
+    }
+
+    /// The areas holding the mouse's press, for whoever is about to rebuild
+    /// them. None while its up is being dispatched: that press has ended, and
+    /// the up's own handlers may redraw anything. Only the mouse: on a touch
+    /// screen a script's rows hold no capture, and nothing waits for a finger.
+    pub fn mouse_press_areas(&self) -> Vec<Area> {
+        if self.mouse_up_dispatching {
+            return Vec::new();
+        }
+        self.digit_capture_areas(live_id!(mouse).into())
+    }
+
+    /// The owner of the menu that is open now, if one is.
+    pub fn open_menu_area(&self) -> Option<Area> {
+        self.sweep_lock_area()
     }
 
     /// Take a scoped lock above existing owners, unless this area already owns one.
@@ -1452,6 +1532,7 @@ impl CxFingers {
     /// top; an area that holds no lock is a no-op.
     pub fn sweep_unlock(&mut self, area: Area) {
         self.sweep_locks.retain(|lock| !same_owner(*lock, area));
+        self.restore_hover_under_lock();
     }
 
     /// Returns the excepted area in which scrolling is currently allowed:
@@ -2499,7 +2580,7 @@ impl Event {
                 cx.fingers
                     .capture_digit(digit_id, area, options.sweep_area, e.time, e.abs);
                 e.handled.set(area);
-                cx.fingers.new_hover_area(digit_id, area);
+                cx.fingers.first_hover_area(digit_id, area);
                 return Hit::FingerDown(FingerDownEvent {
                     window_id: e.window_id,
                     abs: e.abs,
@@ -2547,7 +2628,10 @@ impl Event {
                         cancelled: capture.cancelled,
                     });
                     if is_over {
-                        cx.fingers.new_hover_area(digit_id, area);
+                        // A list co-captures a press in it, and hears of it after
+                        // the row: the hover stays the row's, or a pointer that
+                        // leaves it in one move leaves it lit.
+                        cx.fingers.first_hover_area(digit_id, area);
                     }
                     return event;
                 }
@@ -3642,5 +3726,77 @@ mod lock_nest_tests {
         nest.are_scrollable.set([true, true]);
         assert_eq!(nest.scroll_by(ScrollPhase::Began, dvec2(8.0, 0.0)), (Some(INNER), Some(INNER)));
         assert_eq!(nest.scroll_by(ScrollPhase::Changed, dvec2(0.0, 20.0)), (Some(INNER), Some(INNER)));
+    }
+}
+
+#[cfg(test)]
+mod hover_tests {
+    use super::*;
+    use crate::{area::RectArea, draw_list::CxDrawListPool};
+
+    fn with_areas(test: impl FnOnce(&[Area; 3])) {
+        let mut pool = CxDrawListPool::default();
+        let list = pool.alloc();
+        let rect = |rect_id| Area::Rect(RectArea { draw_list_id: list.id(), rect_id, redraw_id: 1 });
+        test(&[rect(1), rect(2), rect(3)]);
+    }
+
+    #[test]
+    fn a_press_a_list_co_captures_leaves_the_hover_on_what_it_landed_on() {
+        with_areas(|&[row, list, _]| {
+            let mouse: DigitId = live_id!(mouse).into();
+            let mut fingers = CxFingers::default();
+            // The press and the release, each as the row and then its list hear them.
+            fingers.first_hover_area(mouse, row);
+            fingers.first_hover_area(mouse, list);
+            fingers.first_hover_area(mouse, row);
+            fingers.first_hover_area(mouse, list);
+            fingers.cycle_hover_area(mouse);
+            assert_eq!(fingers.find_hover_area(mouse), row);
+        });
+    }
+
+    #[test]
+    fn what_the_mouse_was_over_as_a_lock_began_is_the_hover_when_it_ends() {
+        with_areas(|&[row, menu, menu_row]| {
+            let mouse: DigitId = live_id!(mouse).into();
+            let mut fingers = CxFingers::default();
+            fingers.new_hover_area(mouse, row);
+            fingers.cycle_hover_area(mouse);
+            fingers.sweep_take(menu);
+            // The menu has the pointer, then it leaves the menu's rows too.
+            fingers.new_hover_area(mouse, menu_row);
+            fingers.cycle_hover_area(mouse);
+            fingers.cycle_hover_area(mouse);
+            assert_eq!(fingers.find_hover_area(mouse), Area::Empty);
+            // A release ends it, and the event's own cycle follows.
+            fingers.sweep_unlock(menu);
+            assert_eq!(fingers.find_hover_area(mouse), row);
+            fingers.cycle_hover_area(mouse);
+            assert_eq!(fingers.find_hover_area(mouse), row);
+            // Another menu takes over a closing one's lock: the first hover stands.
+            fingers.sweep_take(menu);
+            fingers.sweep_take(menu_row);
+            fingers.cycle_hover_area(mouse);
+            fingers.sweep_unlock(menu);
+            assert_eq!(fingers.find_hover_area(mouse), Area::Empty);
+            fingers.sweep_unlock(menu_row);
+            assert_eq!(fingers.find_hover_area(mouse), row);
+        });
+    }
+
+    #[test]
+    fn a_hover_kept_under_a_lock_follows_a_redraw() {
+        with_areas(|&[row, menu, redrawn]| {
+            let mouse: DigitId = live_id!(mouse).into();
+            let mut fingers = CxFingers::default();
+            fingers.new_hover_area(mouse, row);
+            fingers.cycle_hover_area(mouse);
+            fingers.sweep_lock(menu);
+            fingers.cycle_hover_area(mouse);
+            fingers.update_area(row, redrawn);
+            fingers.sweep_unlock(menu);
+            assert_eq!(fingers.find_hover_area(mouse), redrawn);
+        });
     }
 }
