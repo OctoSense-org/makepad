@@ -83,6 +83,10 @@ pub(super) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         redirect_stdio();
+        // A development build says so in the log, where one that was shipped can be seen.
+        if super::napi::forwards_launch_parameters() {
+            log("development build: makepad.* launch parameters set the app's MAKEPAD_* environment");
+        }
         std::panic::set_hook(Box::new(|info| {
             log(&format!("panic: {info}"));
             log(&format!("{}", std::backtrace::Backtrace::force_capture()));

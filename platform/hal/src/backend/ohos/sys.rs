@@ -8,6 +8,7 @@ pub type napi_env = *mut c_void;
 pub type napi_value = *mut c_void;
 pub type napi_callback_info = *mut c_void;
 pub type napi_threadsafe_function = *mut c_void;
+pub type napi_ref = *mut c_void;
 pub type napi_status = c_int;
 pub type napi_callback = unsafe extern "C" fn(env: napi_env, info: napi_callback_info) -> napi_value;
 pub type napi_threadsafe_function_call_js = unsafe extern "C" fn(env: napi_env, js_callback: napi_value, context: *mut c_void, data: *mut c_void);
@@ -55,6 +56,9 @@ extern "C" {
     pub fn napi_get_boolean(env: napi_env, value: bool, out: *mut napi_value) -> napi_status;
     pub fn napi_create_string_utf8(env: napi_env, text: *const c_char, len: usize, out: *mut napi_value) -> napi_status;
     pub fn napi_call_function(env: napi_env, this: napi_value, function: napi_value, argc: usize, argv: *const napi_value, out: *mut napi_value) -> napi_status;
+    pub fn napi_create_reference(env: napi_env, value: napi_value, count: u32, out: *mut napi_ref) -> napi_status;
+    pub fn napi_get_reference_value(env: napi_env, reference: napi_ref, out: *mut napi_value) -> napi_status;
+    pub fn napi_delete_reference(env: napi_env, reference: napi_ref) -> napi_status;
     pub fn napi_create_threadsafe_function(env: napi_env, function: napi_value, resource: napi_value, resource_name: napi_value, max_queue: usize, threads: usize,
         finalize_data: *mut c_void, finalize: *mut c_void, context: *mut c_void, call_js: Option<napi_threadsafe_function_call_js>, out: *mut napi_threadsafe_function) -> napi_status;
     pub fn napi_call_threadsafe_function(function: napi_threadsafe_function, data: *mut c_void, mode: c_int) -> napi_status;

@@ -8,10 +8,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 static VSYNC: AtomicUsize = AtomicUsize::new(0);
 static FRAME_POSTED: AtomicBool = AtomicBool::new(false);
-/// ArkTS's `(name, value, data)` function as a thread-safe one: how the shell asks the ability
+/// The thread-safe function the shell reaches the UI thread through: how it asks the ability
 /// for what only ArkTS can do (system bars, the clipboard, TLS sockets), and how it gets onto
-/// the UI thread itself (`on_ui`).
+/// that thread itself (`on_ui`). One for the process; what it calls is `ABILITY`.
 static CALL: AtomicUsize = AtomicUsize::new(0);
+/// A reference to the `(name, value, data)` function of the ability instance there is now. The
+/// system can make the ability again in a live process, and a call must not go on reaching the
+/// instance before (its window and its context). Only the UI thread touches it.
+static ABILITY: AtomicUsize = AtomicUsize::new(0);
 /// What waits in the thread-safe function's queue.
 enum Job {
     /// `name`, `value` and bytes (an ArrayBuffer) for ArkTS
@@ -104,40 +108,76 @@ unsafe fn undefined(env: napi_env) -> napi_value {
     out
 }
 
-/// `start(filesDir, cacheDir, density, osVersion, appBuild, nightMode, resourceManager, call, launch)`:
-/// the ability's `onCreate`. The app starts here, on a thread of its own.
+/// Whether this library takes launch parameters. Only `cargo makepad ohos
+/// --forward-launch-parameters` compiles it with the variable set, for a development build. The
+/// ability's own gate (its `FORWARD_LAUNCH_PARAMETERS`) is a line of staged ArkTS that an edit
+/// or an earlier build can leave open, so a library built any other way ignores what it is passed.
+pub(super) fn forwards_launch_parameters() -> bool {
+    option_env!("MAKEPAD_OHOS_FORWARD_LAUNCH_PARAMETERS") == Some("1")
+}
+
+/// The process's environment, of which an ability gets none that is the app's. Set by the
+/// first `start` only, before the app's thread exists: a later one (the ability made again in
+/// a live process) would write it under threads that read it.
 ///
-/// `launch` is the Want's `makepad.*` parameters as `NAME=value` lines, which become the app's
-/// environment (an ability gets none of its own): `aa start ... --ps makepad.HAL_LOG 1` sets
-/// `MAKEPAD_HAL_LOG=1`, as `cargo makepad android run` passes its extras. Whether a build forwards
-/// them is the ability's decision (its `FORWARD_LAUNCH_PARAMETERS`): a released one passes none.
-unsafe extern "C" fn start(env: napi_env, info: napi_callback_info) -> napi_value {
-    let a = args::<9>(env, info);
-    for line in string(env, a[8]).lines() {
-        if let Some((name, value)) = line.split_once('=').filter(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) {
+/// `HOME` and `TMPDIR` are the ability's own directories whatever the process inherited: the
+/// app's storage follows `HOME`, and one the system set need not be private to the app.
+///
+/// `launch` is the Want's `makepad.*` parameters as `NAME=value` lines. In a development build
+/// each becomes `MAKEPAD_<NAME>`: `aa start ... --ps makepad.HAL_LOG 1` sets `MAKEPAD_HAL_LOG=1`,
+/// as `cargo makepad android run` passes its extras. Any other build ignores them: every app on
+/// the device can start the ability with parameters of its choice.
+fn set_environment(params: &OhosParams, launch: &str) {
+    std::env::set_var("HOME", &params.data_path);
+    std::env::set_var("TMPDIR", &params.cache_path);
+    if !forwards_launch_parameters() { return; }
+    for line in launch.lines() {
+        let Some((name, value)) = line.split_once('=') else { continue };
+        // (a value with a NUL in it would make set_var panic)
+        if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !value.contains('\0') {
             std::env::set_var(format!("MAKEPAD_{name}"), value);
         }
     }
+}
+
+/// The shell's calls reach `function`, this ability instance's, from now on. The thread-safe
+/// function they travel through is made once, with the first instance's: one is needed to make
+/// it, and it is what a call falls back to.
+unsafe fn follow_ability(env: napi_env, function: napi_value) {
+    if CALL.load(Ordering::Acquire) == 0 {
+        let (mut name, mut call) = (null_mut(), null_mut());
+        napi_create_string_utf8(env, c"makepad".as_ptr(), NAPI_AUTO_LENGTH, &mut name);
+        if napi_create_threadsafe_function(env, function, null_mut(), name, 0, 1, null_mut(), null_mut(), null_mut(), Some(call_js), &mut call) == NAPI_OK {
+            CALL.store(call as usize, Ordering::Release);
+        }
+    }
+    let mut reference = null_mut();
+    // (an instance whose function cannot be kept leaves the calls with the one before)
+    if napi_create_reference(env, function, 1, &mut reference) != NAPI_OK || reference.is_null() { return; }
+    let before = ABILITY.swap(reference as usize, Ordering::AcqRel);
+    if before != 0 { napi_delete_reference(env, before as _); }
+}
+
+/// `start(filesDir, cacheDir, density, osVersion, appBuild, nightMode, resourceManager, call, launch)`:
+/// the ability's `onCreate`. The app starts here, on a thread of its own, the first time; a
+/// later call is the ability made again while the app runs on.
+unsafe extern "C" fn start(env: napi_env, info: napi_callback_info) -> napi_value {
+    let a = args::<9>(env, info);
     let density = number(env, a[2]) as f32;
     let params = OhosParams {
         data_path: string(env, a[0]), cache_path: string(env, a[1]), density: if density.is_finite() && density > 0. { density } else { 1. },
         os_version: string(env, a[3]), app_build: string(env, a[4]), night_mode: boolean(env, a[5]),
     };
-    // The process starts without a usable HOME or TMPDIR: the ability's own directories are both.
-    if std::env::var_os("HOME").is_none_or(|home| home.is_empty() || home == "/") { std::env::set_var("HOME", &params.data_path); }
-    if std::env::var_os("TMPDIR").is_none_or(|dir| dir.is_empty()) { std::env::set_var("TMPDIR", &params.cache_path); }
+    // (before anything reads the environment: `log_enabled` keeps its first answer)
+    static ENVIRONMENT: std::sync::Once = std::sync::Once::new();
+    let launch = string(env, a[8]);
+    ENVIRONMENT.call_once(|| set_environment(&params, &launch));
     if crate::backend::log_enabled() { eprintln!("[hal-ohos] start: {params:?}"); }
     lock(&Shared::global().state).params = params;
     let manager = OH_ResourceManager_InitNativeResourceManager(env, a[6]);
     if manager.is_null() { eprintln!("[hal-ohos] no native resource manager: the HAP's raw files cannot be read"); }
     else { super::assets::set_manager(manager); }
-    if CALL.load(Ordering::Acquire) == 0 {
-        let (mut name, mut function) = (null_mut(), null_mut());
-        napi_create_string_utf8(env, c"makepad".as_ptr(), NAPI_AUTO_LENGTH, &mut name);
-        if napi_create_threadsafe_function(env, a[7], null_mut(), name, 0, 1, null_mut(), null_mut(), null_mut(), Some(call_js), &mut function) == NAPI_OK {
-            CALL.store(function as usize, Ordering::Release);
-        }
-    }
+    follow_ability(env, a[7]);
     if VSYNC.load(Ordering::Acquire) == 0 {
         let vsync = OH_NativeVSync_Create(c"makepad".as_ptr(), 7);
         VSYNC.store(vsync as usize, Ordering::Release);
@@ -148,12 +188,17 @@ unsafe extern "C" fn start(env: napi_env, info: napi_callback_info) -> napi_valu
     undefined(env)
 }
 
-unsafe extern "C" fn call_js(env: napi_env, function: napi_value, _: *mut c_void, data: *mut c_void) {
+/// What `CALL` runs on the UI thread for each job. `made_with` is the function it was made
+/// with, null (as `env` is) when the queue is only being emptied.
+unsafe extern "C" fn call_js(env: napi_env, made_with: napi_value, _: *mut c_void, data: *mut c_void) {
     let job = Box::from_raw(data as *mut Job);
-    if env.is_null() || function.is_null() { return; }
+    if env.is_null() || made_with.is_null() { return; }
     match *job {
         Job::Run(f) => f(),
         Job::Call(name, value, data) => {
+            let (mut function, mut current) = (made_with, null_mut());
+            let ability = ABILITY.load(Ordering::Acquire);
+            if ability != 0 && napi_get_reference_value(env, ability as _, &mut current) == NAPI_OK && !current.is_null() { function = current; }
             let mut argv = [null_mut(); 3];
             napi_create_string_utf8(env, name.as_ptr(), NAPI_AUTO_LENGTH, &mut argv[0]);
             napi_create_string_utf8(env, value.as_ptr(), NAPI_AUTO_LENGTH, &mut argv[1]);
