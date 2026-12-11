@@ -34,6 +34,9 @@ use std::path::{Path, PathBuf};
 use crate::makepad_draw::makepad_platform::makepad_script;
 use makepad_script::*;
 
+mod commits;
+pub use commits::{jail_writes, PrivateStage};
+
 /// Largest single file the jail accepts (write or append result).
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 /// Largest file a native host may stage into a jail
@@ -50,6 +53,11 @@ const MAX_DEPTH: usize = 16;
 const MAX_NAME: usize = 128;
 
 std::thread_local! {
+    /// Only the UI thread holds the strong reference. Worker-held lifetime
+    /// handles expire together when the app tag, root or quota changes.
+    static SCOPE_LIFETIMES: std::cell::RefCell<HashMap<usize, std::sync::Arc<()>>> =
+        std::cell::RefCell::new(HashMap::new());
+
     /// heap-key → sandbox root for every live isolate that has one. Thread
     /// local like the isolate registry itself (isolates are UI-thread-owned).
     static SANDBOX_ROOTS: std::cell::RefCell<HashMap<usize, PathBuf>> =
@@ -68,6 +76,9 @@ std::thread_local! {
 pub(crate) fn set_quota_for_heap(heap_key: usize, total_bytes: Option<u64>) {
     JAIL_QUOTAS.with(|q| {
         let mut q = q.borrow_mut();
+        if q.get(&heap_key).copied().unwrap_or(MAX_TOTAL_BYTES) != total_bytes.unwrap_or(MAX_TOTAL_BYTES) {
+            invalidate_scope(heap_key);
+        }
         match total_bytes {
             Some(bytes) => {
                 q.insert(heap_key, bytes);
@@ -89,6 +100,9 @@ fn quota_for_vm(vm: &ScriptVm) -> u64 {
 pub(crate) fn set_root_for_heap(heap_key: usize, root: Option<PathBuf>) {
     SANDBOX_ROOTS.with(|r| {
         let mut r = r.borrow_mut();
+        if r.get(&heap_key) != root.as_ref() {
+            invalidate_scope(heap_key);
+        }
         match root {
             Some(root) => {
                 r.insert(heap_key, root);
@@ -102,6 +116,7 @@ pub(crate) fn set_root_for_heap(heap_key: usize, root: Option<PathBuf>) {
 
 /// Drops roots for reclaimed isolates (called from the isolate GC).
 pub(crate) fn gc_roots(dead_heaps: &[usize]) {
+    for heap in dead_heaps { invalidate_scope(*heap); }
     SANDBOX_ROOTS.with(|r| {
         let mut r = r.borrow_mut();
         for heap in dead_heaps {
@@ -175,6 +190,27 @@ impl StorageSnapshot {
     }
 }
 
+/// A worker may check whether the originating isolate still owns the same
+/// storage. Only the thread that owns the isolate can mint a lifetime.
+#[derive(Clone)]
+pub struct StorageLifetime(std::sync::Weak<()>);
+
+impl StorageLifetime {
+    pub fn is_live(&self) -> bool { self.0.strong_count() != 0 }
+}
+
+pub fn storage_lifetime_for_heap(heap_key: usize, app_id: &str) -> Option<StorageLifetime> {
+    storage_for_heap(heap_key, app_id)?;
+    SCOPE_LIFETIMES.with(|scopes| {
+        let mut scopes = scopes.borrow_mut();
+        Some(StorageLifetime(std::sync::Arc::downgrade(scopes.entry(heap_key).or_default())))
+    })
+}
+
+pub(crate) fn invalidate_scope(heap_key: usize) {
+    SCOPE_LIFETIMES.with(|scopes| scopes.borrow_mut().remove(&heap_key));
+}
+
 pub fn storage_for_heap(heap_key: usize, app_id: &str) -> Option<StorageAccess> {
     if crate::splash_host::app_tag_for_heap(heap_key).as_deref() != Some(app_id) { return None; }
     Some(StorageAccess {
@@ -196,6 +232,10 @@ impl StorageAccess {
     /// and an atomic no-overwrite link run between script turns. Staging is on
     /// this same filesystem, never copied across it on the UI thread.
     pub fn commit_import(&self, staged:PreparedStorageImport)->Result<(),String>{
+        jail_writes(&self.root).change(|| self.commit_import_locked(staged))
+    }
+
+    fn commit_import_locked(&self, staged:PreparedStorageImport)->Result<(),String>{
         if self.root!=staged.scope.root||self.quota!=staged.scope.quota{return Err("app storage scope changed".into());}
         let real=self.target(&staged.path)?;
         if std::fs::symlink_metadata(&real).is_ok(){return Err("destination already exists".into());}
@@ -255,6 +295,9 @@ pub fn resolve_jailed(root: &Path, virtual_path: &str) -> Result<PathBuf, String
                 }
             }
             name => {
+                // The host creates these temporary directories for root-confined
+                // engines. A script must not change a result during publication.
+                if engine_stage_name(name) { return Err("private storage path".into()); }
                 // A drive prefix or NTFS alternate stream is never a jail
                 // component. Refuse Windows device names on every host too.
                 let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
@@ -281,6 +324,12 @@ pub fn resolve_jailed(root: &Path, virtual_path: &str) -> Result<PathBuf, String
     Ok(real)
 }
 
+fn engine_stage_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some((pid, sequence)) = lower.strip_prefix(".engine-staging-").and_then(|s| s.split_once('-')) else { return false };
+    !pid.is_empty() && !sequence.is_empty() && pid.bytes().chain(sequence.bytes()).all(|c| c.is_ascii_digit())
+}
+
 /// Symlink defense: every EXISTING component from `root` down to `real` must
 /// be a plain file/dir. The API can't create links, but if one ever appears
 /// in the jail (a bug elsewhere, a hostile unpacker later), it must not
@@ -305,13 +354,14 @@ pub(crate) fn verify_no_symlinks(root: &Path, real: &Path) -> Result<(), String>
 /// Current jail usage: (total bytes, entry count). Small trees by
 /// construction (entry cap), so a full walk per write is fine.
 fn jail_usage(root: &Path) -> (u64, usize) {
-    fn walk(dir: &Path, bytes: &mut u64, entries: &mut usize, depth: usize) {
+    fn walk(root: &Path, dir: &Path, private: &std::collections::HashSet<PathBuf>, bytes: &mut u64, entries: &mut usize, depth: usize) {
         if depth > MAX_DEPTH { *entries = MAX_ENTRIES + 1; return; }
         let Ok(read) = std::fs::read_dir(dir) else {
             if dir.exists() { *entries = MAX_ENTRIES + 1; }
             return;
         };
         for entry in read.flatten() {
+            if entry.path().strip_prefix(root).is_ok_and(|relative| private.contains(relative)) { continue; }
             *entries += 1;
             if *entries > MAX_ENTRIES { return; }
             let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
@@ -319,7 +369,7 @@ fn jail_usage(root: &Path) -> (u64, usize) {
             };
             if meta.file_type().is_symlink() { *entries = MAX_ENTRIES + 1; return; }
             if meta.is_dir() {
-                walk(&entry.path(), bytes, entries, depth + 1);
+                walk(root, &entry.path(), private, bytes, entries, depth + 1);
             } else {
                 *bytes = bytes.saturating_add(meta.len());
             }
@@ -327,7 +377,7 @@ fn jail_usage(root: &Path) -> (u64, usize) {
     }
     let mut bytes = 0;
     let mut entries = 0;
-    walk(root, &mut bytes, &mut entries, 0);
+    walk(root, root, &jail_writes(root).private_dirs(), &mut bytes, &mut entries, 0);
     (bytes, entries)
 }
 
@@ -370,6 +420,10 @@ fn read_script_bytes(real: &Path) -> Result<Vec<u8>, String> {
 }
 
 fn write_storage_bytes(root: &Path, real: &Path, quota: u64, bytes: &[u8], append: bool, create_new: bool) -> Result<(), String> {
+    jail_writes(root).change(|| write_storage_bytes_locked(root, real, quota, bytes, append, create_new))
+}
+
+fn write_storage_bytes_locked(root: &Path, real: &Path, quota: u64, bytes: &[u8], append: bool, create_new: bool) -> Result<(), String> {
     use std::io::Write;
     if real == root { return Err("cannot write the storage root".into()); }
     verify_no_symlinks(root, real)?;
@@ -525,11 +579,11 @@ pub fn script_mod(vm: &mut ScriptVm) {
                 if real == root {
                     return script_err_io!(vm.trap(), "cannot remove the storage root");
                 }
-                let result = match std::fs::metadata(&real) {
+                let result = jail_writes(&root).change(|| match std::fs::metadata(&real) {
                     Ok(m) if m.is_dir() => std::fs::remove_dir(&real),
                     Ok(_) => std::fs::remove_file(&real),
                     Err(e) => Err(e),
-                };
+                });
                 match result {
                     Ok(()) => NIL,
                     Err(_) => script_err_io!(vm.trap(), "remove failed"),
@@ -572,6 +626,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
                     Ok(read) => {
                         for entry in read.flatten() {
                             let mut name = entry.file_name().to_string_lossy().into_owned();
+                            if engine_stage_name(&name) { continue; }
                             if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                                 name.push('/');
                             }

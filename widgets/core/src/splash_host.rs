@@ -86,6 +86,9 @@ std::thread_local! {
 pub(crate) fn set_tag_for_heap(heap_key: usize, tag: Option<String>) {
     BRIDGE.with(|b| {
         let mut b = b.borrow_mut();
+        if b.tags.get(&heap_key) != tag.as_ref() {
+            crate::splash_storage::invalidate_scope(heap_key);
+        }
         match tag {
             Some(tag) => {
                 b.tags.insert(heap_key, tag);
@@ -149,6 +152,7 @@ pub(crate) fn gc_bridge(dead_heaps: &[usize]) {
     BRIDGE.with(|b| {
         let mut b = b.borrow_mut();
         for heap in dead_heaps {
+            crate::splash_storage::invalidate_scope(*heap);
             b.tags.remove(heap);
             b.caps.remove(heap);
             b.no_prompt.remove(heap);
