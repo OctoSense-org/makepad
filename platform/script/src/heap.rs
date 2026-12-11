@@ -3233,6 +3233,29 @@ mod tests {
     }
 
     #[test]
+    fn the_stand_in_for_a_refused_allocation_is_not_freed_as_a_temporary() {
+        let mut host = ScriptVmHost::new((), ());
+        let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+        capped_vm_with_library(&mut vm);
+        let stand_in = vm.bx.heap.allocation_poison_object;
+        assert!(vm.bx.heap.is_allocation_poison_object(stand_in), "a capped heap has its stand-in");
+        assert!(vm.bx.heap.objects.is_valid(stand_in));
+        // Code that frees the temporaries it made (a call's arguments, a loop's scope) does
+        // not know that one of them was refused and is the stand-in. Freed, its handle would
+        // go stale under every check made against it afterwards.
+        vm.bx.heap.free_object_if_unreffed(stand_in);
+        vm.bx.heap.free_value_if_unreffed(stand_in.into());
+        assert!(vm.bx.heap.objects.is_valid(stand_in), "the stand-in outlives a temporary's free");
+        // A registration that runs out of room goes on running, refusal after refusal.
+        vm.bx.heap.begin_host_registration(true);
+        let result = guest_keeps(&mut vm, 1 << 20);
+        assert!(result.is_err(), "{result:?}");
+        register_library(&mut vm);
+        assert!(!vm.bx.heap.end_host_registration(true));
+        assert!(vm.bx.heap.objects.is_valid(stand_in), "and a registration that ran out of room");
+    }
+
+    #[test]
     fn a_guest_holds_more_than_its_cap_after_the_host_registers_again_within_a_bound() {
         // A library several times the cap, as a widget library is to an app's.
         const LARGE_LIBRARY: &str = "mod.lib = {items: []}\nlet index = 0\nwhile (index < 4000) { mod.lib.items.push({a: index, b: [index, 2, 3, 4], c: {d: index}}) index += 1 }";

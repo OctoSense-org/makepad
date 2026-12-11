@@ -1131,6 +1131,12 @@ impl ScriptHeap {
         if !self.objects.is_valid(ptr) {
             return;
         }
+        // The stand-in a refused allocation hands out is static and never reffed, and it is
+        // nobody's temporary: every later refusal hands out the same handle, which is
+        // checked against for as long as the heap lives.
+        if self.is_allocation_poison_object(ptr) {
+            return;
+        }
         let obj = &mut self.objects[ptr];
         // Must check is_alloced to avoid double-freeing
         if obj.tag.is_alloced() && !obj.tag.is_reffed() {
