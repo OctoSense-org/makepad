@@ -1080,6 +1080,14 @@ impl Splash {
     /// held to the cap from the end of that run. An app so far over its cap
     /// that the library cannot be registered again is stopped, and
     /// `last_errors` says so.
+    ///
+    /// The cap bounds what an app allocates, not everything it can keep
+    /// alive. An app that holds on to registrations the host has replaced is
+    /// charged for them from the next collection, and can stand up to about
+    /// one registration of the library over its cap, whatever the cap,
+    /// before the next registration finds no room and the app is stopped.
+    /// Over its cap by less than that, it is not stopped: it runs nothing
+    /// but the body runs the host asks for, and keeps what it holds.
     pub fn set_memory_bytes(&mut self, cx: &mut Cx, bytes: Option<usize>) {
         self.memory_bytes = bytes;
         if self.vm_id != MAIN_SPLASH_VM_ID {
@@ -1831,6 +1839,110 @@ mod theme_tests {
         assert_eq!(splash.vm_id, MAIN_SPLASH_VM_ID);
         assert!(!splash.animating);
         assert_eq!(splash.last_errors, stopped);
+    }
+
+    /// Pins what the host registers each time its body runs, in arrays it sized up front: the
+    /// app allocates next to nothing of its own.
+    const PINNING_BODY: &str = "try { mod.state.pins[mod.state.next] = mod.widgets mod.state.more[mod.state.next] = mod.theme mod.state.next += 1 }\n\
+        mod.state = {next: 0, pins: [], more: []}\n\
+        mod.state.pins[63] = 0\n\
+        mod.state.more[63] = 0\n\
+        label := Label{text: \"x\"}";
+
+    #[test]
+    fn an_app_that_pins_the_hosts_registrations_is_stopped_under_a_small_cap() {
+        // A registration the app pins is the app's to pay for once the host has replaced it,
+        // and one is many times this cap: the next registration has no room left.
+        const CAP: usize = 256 << 10;
+        set_splash_theme(SplashTheme::Light);
+        set_splash_theme_script(host_script("#x112233"));
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut splash = Box::new(new_splash(&mut cx));
+        splash.set_memory_bytes(&mut cx, Some(CAP));
+        splash.set_text(&mut cx, PINNING_BODY);
+        assert_eq!(splash.last_errors, Vec::<String>::new());
+
+        let mut held = Vec::new();
+        for round in 0..8 {
+            set_splash_theme(if round % 2 == 0 { SplashTheme::Dark } else { SplashTheme::Light });
+            assert!(splash.needs_restyle());
+            splash.restyle_theme(&mut cx);
+            if splash.vm_id == MAIN_SPLASH_VM_ID {
+                break;
+            }
+            held.push(charged(&mut cx, &splash));
+        }
+        assert_eq!(splash.vm_id, MAIN_SPLASH_VM_ID, "the app is stopped, not left to run on a library cut short: charged {held:?} under a cap of {CAP}");
+        assert!(held.len() <= 3, "it is stopped at the first registration it leaves no room: {held:?}");
+        let stopped = splash.last_errors.clone();
+        assert_eq!(stopped.len(), 1, "{stopped:?}");
+        assert!(stopped[0].contains("too far over its memory cap for the host to register its library again"), "{stopped:?}");
+    }
+
+    #[derive(Clone, Copy)]
+    enum HostModFailure {
+        None,
+        Panics,
+        RunsOutThenPanics,
+    }
+
+    thread_local! {
+        /// What [`failing_host_mod`] does the next time the host installs it.
+        static HOST_MOD_FAILURE: std::cell::Cell<HostModFailure> = const { std::cell::Cell::new(HostModFailure::None) };
+    }
+
+    /// A host mod, installed last in every registration of the isolates allocated after it
+    /// was registered.
+    fn failing_host_mod(vm: &mut ScriptVm) {
+        match HOST_MOD_FAILURE.get() {
+            HostModFailure::None => {}
+            HostModFailure::Panics => panic!("a host mod failed"),
+            HostModFailure::RunsOutThenPanics => {
+                // More than any registration is given room for.
+                vm.eval(ScriptMod::new("", "failing_host_mod", "test/failing_host_mod.splash", 0, 0, "let big = []\nbig[67108864] = 0\n;", &[]));
+                panic!("a host mod failed after it was refused memory");
+            }
+        }
+    }
+
+    /// A capped app on an isolate that has [`failing_host_mod`], after one theme change in
+    /// which that mod failed as told.
+    fn restyled_with_a_failing_host_mod(cx: &mut Cx, cap: Option<usize>, failure: HostModFailure) -> Box<Splash> {
+        crate::widget_async::register_splash_isolate_mod(failing_host_mod);
+        set_splash_theme(SplashTheme::Light);
+        set_splash_theme_script(host_script("#x112233"));
+        let mut splash = Box::new(new_splash(cx));
+        if cap.is_some() {
+            splash.set_memory_bytes(cx, cap);
+        }
+        splash.set_text(cx, KEEPING_BODY);
+        assert_eq!(splash.last_errors, Vec::<String>::new());
+        HOST_MOD_FAILURE.set(failure);
+        set_splash_theme(SplashTheme::Dark);
+        assert!(splash.needs_restyle());
+        splash.restyle_theme(cx);
+        HOST_MOD_FAILURE.set(HostModFailure::None);
+        splash
+    }
+
+    #[test]
+    fn a_registration_that_runs_out_of_room_and_then_panics_stops_the_app() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let splash = restyled_with_a_failing_host_mod(&mut cx, Some(1 << 20), HostModFailure::RunsOutThenPanics);
+        assert_eq!(splash.vm_id, MAIN_SPLASH_VM_ID, "a registration cut short is recorded before its panic goes on: {:?}", splash.last_errors);
+        assert_eq!(splash.last_errors.len(), 1, "{:?}", splash.last_errors);
+        assert!(splash.last_errors[0].contains("too far over its memory cap"), "{:?}", splash.last_errors);
+    }
+
+    #[test]
+    fn a_registration_that_panics_with_room_to_spare_is_not_the_caps_to_stop() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        for cap in [None, Some(1 << 20)] {
+            let mut splash = restyled_with_a_failing_host_mod(&mut cx, cap, HostModFailure::Panics);
+            assert_ne!(splash.vm_id, MAIN_SPLASH_VM_ID, "cap {cap:?}: {:?}", splash.last_errors);
+            assert!(!splash.last_errors.iter().any(|error| error.contains("memory cap")), "cap {cap:?}: {:?}", splash.last_errors);
+            splash.stop(&mut cx);
+        }
     }
 
     #[test]

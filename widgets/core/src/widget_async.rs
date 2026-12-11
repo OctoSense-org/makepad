@@ -183,10 +183,12 @@ pub(crate) fn restyle_isolate(
             })
         })
     }));
+    let ran_out = vm.bx.heap.host_registration_ran_out();
     let whole = vm.bx.heap.end_host_registration(out.is_ok());
     vm.cx_mut().script_data.std.set_host_io_only_for_host_code(restricted);
     vm.bx.bail_on_uncaught_error = bail;
     if let Err(payload) = out {
+        note_registration_given_up(vm, ran_out, "restyle");
         std::panic::resume_unwind(payload);
     }
     note_registration_made_again(vm, whole, "restyle");
@@ -210,6 +212,19 @@ fn note_registration_made_again(vm: &mut ScriptVm, whole: bool, what: &str) {
     if let Some(ui) = vm.cx_mut().global::<CxWidgetAsync>().isolate_ui.get_mut(&heap_key) {
         ui.registered_again = whole;
         ui.cut_short |= !whole;
+    }
+}
+
+/// Records a registration made again that panicked, before its panic goes on to whoever
+/// contains it.
+///
+/// One that had run out of its room by then (`ran_out`, asked of the heap while the
+/// registration was still open) is cut short like one that ran out and returned: left
+/// unrecorded, its owner would run the app on a partial library, over its cap and never
+/// stopped. A panic with room to spare is not the cap's doing, and is left as it was.
+fn note_registration_given_up(vm: &mut ScriptVm, ran_out: bool, what: &str) {
+    if ran_out {
+        note_registration_made_again(vm, false, what);
     }
 }
 
@@ -752,10 +767,12 @@ fn reload_isolate(vm: &mut ScriptVm) {
             vm.run_kept_for_reload();
         })
     }));
+    let ran_out = vm.bx.heap.host_registration_ran_out();
     let whole = vm.bx.heap.end_host_registration(out.is_ok());
     vm.cx_mut().script_data.std.set_host_io_only_for_host_code(restricted);
     vm.bx.bail_on_uncaught_error = bail;
     if let Err(payload) = out {
+        note_registration_given_up(vm, ran_out, "live edit reload");
         std::panic::resume_unwind(payload);
     }
     note_registration_made_again(vm, whole, "live edit reload");

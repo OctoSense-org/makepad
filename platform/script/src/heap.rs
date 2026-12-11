@@ -876,6 +876,16 @@ impl ScriptHeap {
         self.host_windows.push(ScriptHostWindow { in_use, total, replaces, unread });
     }
 
+    /// Whether the registration that is open has been refused memory: it ran
+    /// out of the room [`Self::begin_host_registration`] gave it. False with
+    /// none open. For a caller that is about to give its registration up (it
+    /// panicked) and must tell one the cap cut short from any other failure:
+    /// [`Self::end_host_registration`] answers false for both.
+    #[relax_api]
+    pub fn host_registration_ran_out(&self) -> bool {
+        !self.host_windows.is_empty() && self.heap_cap.as_ref().is_some_and(|cap| cap.exceeded)
+    }
+
     /// Ends the registration the last [`Self::begin_host_registration`]
     /// started, re-derives the cap, and returns whether what was registered
     /// is whole and has joined the host's share.
