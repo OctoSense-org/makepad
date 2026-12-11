@@ -24,6 +24,10 @@ A site in those files that is JNI's own after all (it names the Activity, logcat
 service) is written by hand as `all(target_os = "android", not(target_env = "ohos"))`, and
 what stands against it as `not(all(target_os = "android", not(target_env = "ohos")))`. Both
 passes leave these alone, so the marking can be run again after such a fix.
+
+A Linux site that is OpenHarmony's too (the kernel's own interface, such as `prctl`, with
+nothing of the desktop in it) is written by hand as
+`any(target_os = "linux", target_env = "ohos")`, which the marking leaves alone as well.
 """
 import os
 import re
