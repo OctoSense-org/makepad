@@ -1,6 +1,12 @@
 mod compile;
 mod sdk;
 
+// (the OpenHarmony packager builds an app's library the same way)
+pub(crate) use compile::{
+    generate_wrapper_manifest, is_supported_font_asset, normalize_toml_path,
+    strip_generated_wrapper_args,
+};
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum HostOs {
     WindowsX64,

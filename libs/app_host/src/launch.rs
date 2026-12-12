@@ -200,7 +200,8 @@ pub fn lower_priority(cmd: &mut Command, nice: i32) {
 /// to. Checks the parent once more after arming it, for a host that died
 /// between fork and exec. The child's own process group goes with it through
 /// the child's handling (CEF's subprocesses end with their browser process).
-#[cfg(target_os = "linux")]
+/// OpenHarmony's too: `prctl` is the kernel's, not the desktop's.
+#[cfg(any(target_os = "linux", target_env = "ohos"))]
 pub fn exit_with_parent(cmd: &mut Command) {
     extern "C" {
         fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
@@ -519,7 +520,7 @@ mod tests {
     /// A hosted child dies with its host: the spawning thread ends (as the
     /// host's UI thread does when the host goes) and the child is gone,
     /// with no shutdown message and no kill from the host.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     #[test]
     fn a_child_ends_when_its_host_goes() {
         extern "C" {

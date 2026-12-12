@@ -404,20 +404,22 @@ impl OpenReq {
         let (backend, flags) = match std::env::var("MAKEPAD_HAL_BACKEND").as_deref() {
             Ok("headless") => (backend_id::HEADLESS, 0),
             Ok("offscreen") if cfg!(target_vendor = "apple") => (backend_id::METAL, open_flags::OFFSCREEN_WINDOWS),
-            Ok("offscreen") if cfg!(target_os = "linux") => (backend_id::AUTO, open_flags::OFFSCREEN_WINDOWS),
+            Ok("offscreen") if cfg!(all(target_os = "linux", not(target_env = "ohos"))) => (backend_id::AUTO, open_flags::OFFSCREEN_WINDOWS),
             Ok("offscreen") if cfg!(windows) => (backend_id::D3D11, open_flags::OFFSCREEN_WINDOWS),
             // An explicit native backend keeps OS windows for accessibility/automation.
             // MAKEPAD_HIDE_WINDOWS hides the Win32 HWNDs; "offscreen" creates none.
             Ok("d3d11") if cfg!(windows) => (backend_id::D3D11, window_flags),
             Ok("offscreen") => (backend_id::HEADLESS, 0),
             Ok("metal") => (backend_id::METAL, window_flags),
-            Ok("gl") if cfg!(target_os = "linux") => (backend_id::GL, window_flags | if hidden { open_flags::OFFSCREEN_WINDOWS } else { 0 }),
-            Ok("vulkan") if cfg!(target_os = "linux") && !hidden => (backend_id::VULKAN, window_flags),
+            Ok("gl") if cfg!(all(target_os = "linux", not(target_env = "ohos"))) => (backend_id::GL, window_flags | if hidden { open_flags::OFFSCREEN_WINDOWS } else { 0 }),
+            Ok("vulkan") if cfg!(all(target_os = "linux", not(target_env = "ohos"))) && !hidden => (backend_id::VULKAN, window_flags),
+            Ok("vulkan") if cfg!(target_env = "ohos") => (backend_id::VULKAN, window_flags),
             Ok("vulkan") => (backend_id::VULKAN, window_flags | open_flags::OFFSCREEN_WINDOWS),
             _ if cfg!(target_vendor = "apple") && hidden => (backend_id::METAL, open_flags::OFFSCREEN_WINDOWS),
             _ if cfg!(target_vendor = "apple") => (backend_id::METAL, window_flags),
-            _ if cfg!(target_os = "linux") => (backend_id::AUTO, if hidden { window_flags | open_flags::OFFSCREEN_WINDOWS } else { window_flags }),
-            _ if cfg!(target_os = "android") => (backend_id::VULKAN, window_flags),
+            _ if cfg!(all(target_os = "linux", not(target_env = "ohos"))) => (backend_id::AUTO, if hidden { window_flags | open_flags::OFFSCREEN_WINDOWS } else { window_flags }),
+            // (OpenHarmony draws with the Vulkan core too, on the XComponent's surface)
+            _ if cfg!(any(target_os = "android", target_env = "ohos")) => (backend_id::VULKAN, window_flags),
             _ if cfg!(windows) => (backend_id::D3D11, if hidden { window_flags | open_flags::OFFSCREEN_WINDOWS } else { window_flags }),
             _ => (backend_id::HEADLESS, 0),
         };

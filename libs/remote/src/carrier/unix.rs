@@ -21,14 +21,14 @@ pub fn paths(pid: u32) -> (PathBuf, PathBuf) {
 /// (0700, made by the first endpoint that listens). A phone's app writes only in its own temp
 /// dir, and that one is short.
 pub fn socket_dir() -> PathBuf {
-    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    #[cfg(all(unix, not(any(target_os = "android", target_env = "ohos", target_os = "ios"))))]
     {
         extern "C" {
             fn getuid() -> u32;
         }
         PathBuf::from(format!("/tmp/makepad-{}", unsafe { getuid() }))
     }
-    #[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios")))))]
+    #[cfg(not(all(unix, not(any(target_os = "android", target_env = "ohos", target_os = "ios")))))]
     std::env::temp_dir()
 }
 
@@ -66,7 +66,7 @@ mod imp {
 
     /// Makes `dir` this user's own directory (0700). In /tmp anyone may make one: a directory (or
     /// link) that is not this user's is refused, never used.
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(not(any(target_os = "android", target_env = "ohos", target_os = "ios")))]
     pub(super) fn make_own(dir: &Path) -> io::Result<()> {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
         extern "C" {
@@ -87,7 +87,7 @@ mod imp {
     }
 
     /// A phone's app temp dir is its own already.
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(any(target_os = "android", target_env = "ohos", target_os = "ios"))]
     pub(super) fn make_own(_: &Path) -> io::Result<()> {
         Ok(())
     }

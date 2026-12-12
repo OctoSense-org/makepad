@@ -10,17 +10,17 @@
 //! the child's socket after every call, and reads the frame through
 //! `presented()` / `texture()`.
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 use std::collections::HashMap;
 
 use crate::hub::ClientId;
 use makepad_platform::makepad_micro_serde::SerBin;
 use makepad_platform::shared_framebuf::HostSwapchain;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
 use makepad_platform::shared_framebuf::shared_swapchain_from_host_swapchain;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 use makepad_platform::shared_framebuf::{export_host_swapchain, ExportedHostSwapchain, LinuxSwapchainSender};
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 use makepad_platform::shared_framebuf::aux_chan::ExternalEndpointListener;
 use makepad_platform::*;
 use makepad_studio_protocol::{
@@ -99,7 +99,7 @@ fn tick_gap_open(last_sent: Option<f64>, now: f64, period: f64) -> bool {
 /// Linux frames are the window's exact size, except during a live resize: then any frames
 /// that hold the size are kept (the child draws into their top-left), and new ones are
 /// made with room to grow, so a drag replaces them a few times instead of every step.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(target_os = "linux", not(target_env = "ohos")), test))]
 fn swapchain_size_holds(live: bool, need: [u32; 2], alloc: [u32; 2]) -> bool {
     if live {
         need[0] <= alloc[0] && need[1] <= alloc[1]
@@ -110,7 +110,7 @@ fn swapchain_size_holds(live: bool, need: [u32; 2], alloc: [u32; 2]) -> bool {
 
 /// The frame size made for `need` (see `swapchain_size_holds`): a quarter more, at least
 /// 256 px, rounded up to 64, while resizing live.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(target_os = "linux", not(target_env = "ohos")), test))]
 fn swapchain_alloc(live: bool, need: [u32; 2]) -> [u32; 2] {
     let grow = |n: u32| if live { (n + (n / 4).max(256)).div_ceil(64) * 64 } else { n.max(1) };
     [grow(need[0]), grow(need[1])]
@@ -229,22 +229,22 @@ pub struct HostedApp {
 
     /// The child's GPU descriptor channel: one per child process, shared by the views of its
     /// windows (its first window's view makes it; a later window's view borrows it).
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     outbox: Option<SharedOutbox>,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     aux_chan_listener: Option<ExternalEndpointListener>,
     /// A view of one of the child's later windows: the client whose channel it borrows.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     borrows_outbox_of: Option<ClientId>,
     /// In-flight descriptor batch tag.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     inflight: Option<u64>,
     /// `try_send` Full: the same batch, retried by ownership.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     pending: Option<(u64, ExportedHostSwapchain)>,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     transport_error: Option<String>,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     outbox_full_logged: bool,
 }
 
@@ -292,19 +292,19 @@ impl HostedApp {
             outgoing: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             a11y: Default::default(),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             outbox: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             aux_chan_listener: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             borrows_outbox_of: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             inflight: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             pending: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             transport_error: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             outbox_full_logged: false,
         }
     }
@@ -446,7 +446,7 @@ impl HostedApp {
         local + self.window_origin
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     fn transport_busy(&self) -> bool {
         self.aux_chan_listener.is_some()
             || self.inflight.is_some()
@@ -457,7 +457,7 @@ impl HostedApp {
             })
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
     fn transport_busy(&self) -> bool {
         false
     }
@@ -465,7 +465,7 @@ impl HostedApp {
     /// How often a busy transport is polled: every frame during a handoff,
     /// every other frame while only waiting for the child to connect.
     fn transport_poll(&self) -> f64 {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         if self.inflight.is_none() && self.pending.is_none() && self.aux_chan_listener.is_some() {
             return self.tick_period * 2.0;
         }
@@ -897,7 +897,7 @@ impl HostedApp {
     /// transport poll) when a frame has passed since the last one.
     fn send_beat(&mut self, cx: &mut Cx, target: RunTarget, framed: bool) {
         let mut msgs = Vec::new();
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         {
             self.poll_aux_chan(cx);
             msgs.extend(self.take_outbox_msgs());
@@ -971,7 +971,7 @@ impl HostedApp {
         }
         self.ticks_sent = 0;
         self.ticks_done = 0;
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         {
             // The descriptor channel is the client's, not its window's: another window of the
             // same client (a service whose only window is a tray dropdown, with an id after its
@@ -1020,7 +1020,7 @@ impl HostedApp {
     /// channel (the GPU descriptor transport). True when the target changed.
     pub fn set_run_target(&mut self, cx: &mut Cx, client: ClientId, window_id: usize, _hub_port: u16) -> bool {
         let changed = self.set_target(cx, Some(RunTarget { client, window_id }));
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         self.setup_aux_chan(cx, _hub_port, client);
         changed
     }
@@ -1032,7 +1032,7 @@ impl HostedApp {
         let changed = self.set_target(cx, Some(RunTarget { client, window_id }));
         // The app's first window paces it; this one carries its own geometry, frames and input.
         self.set_paces_ticks(cx, false);
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         {
             self.borrows_outbox_of = Some(_owner);
         }
@@ -1113,18 +1113,18 @@ impl HostedApp {
         }
         // the window's pixels, as the app's frames size them
         let [min_width, min_height] = makepad_platform::makepad_hal::window_pixels([rect.size.x, rect.size.y], dpi_factor);
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         let live = self.live_resize;
         let needs_new_swapchain = self
             .swapchain
             .as_ref()
             .map(|swapchain| {
-                #[cfg(target_os = "linux")]
+                #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
                 {
                     swapchain.window_id != target.window_id
                         || !swapchain_size_holds(live, [min_width, min_height], [swapchain.alloc_width, swapchain.alloc_height])
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
                 {
                     min_width > swapchain.alloc_width
                         || min_height > swapchain.alloc_height
@@ -1143,9 +1143,9 @@ impl HostedApp {
                 self.swapchain = None;
             }
 
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             let [alloc_width, alloc_height] = swapchain_alloc(live, [min_width, min_height]);
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
             let (alloc_width, alloc_height) = (
                 min_width.max(64).next_power_of_two(),
                 min_height.max(64).next_power_of_two(),
@@ -1183,7 +1183,7 @@ impl HostedApp {
             return outbound;
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         {
             self.poll_aux_chan(cx);
             outbound.extend(self.take_outbox_msgs());
@@ -1206,7 +1206,7 @@ impl HostedApp {
             }
             outbound.extend(self.take_outbox_msgs());
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
         {
             if let Some(swapchain) = self.swapchain.as_ref() {
                 if let Some(shared) = shared_swapchain_from_host_swapchain(swapchain, cx) {
@@ -1287,9 +1287,9 @@ impl HostedApp {
         // (see the studio RunView note).
         // macOS children always draw with sequence 0 and carry no header:
         // reading that as "in band" made every macOS frame a placeholder.
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
         let packed_header = 0.0f32;
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         let packed_header = if presentable_draw.sequence == 0 { 1.0f32 } else { 0.0f32 };
         Some(Presented {
             texture,
@@ -1379,7 +1379,7 @@ impl HostedApp {
 
     // ---- Linux aux channel and GPU transitions ---------------------------
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     fn setup_aux_chan(&mut self, _cx: &mut Cx, hub_port: u16, client: ClientId) {
         if self.outbox.is_some() || self.aux_chan_listener.is_some() {
             return;
@@ -1400,7 +1400,7 @@ impl HostedApp {
         self.aux_chan_listener = Some(listener);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     fn poll_aux_chan(&mut self, cx: &mut Cx) {
         if self.outbox.is_none() {
             if let Some(owner) = self.borrows_outbox_of {
@@ -1431,14 +1431,14 @@ impl HostedApp {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     fn export_busy(&self) -> bool {
         self.pending.is_some() || self.inflight.is_some()
     }
 
     /// Queue one exported batch. One transaction at a time: the caller must
     /// not export while `export_busy`. Full retains the batch for retry.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     fn queue_exported(&mut self, batch: ExportedHostSwapchain) -> Result<(), String> {
         let Some(outbox) = self.outbox.as_ref() else {
             return Err("GPU descriptor outbox is not ready".into());
@@ -1468,7 +1468,7 @@ impl HostedApp {
 
     /// Retry a Full batch and collect completed descriptor metadata. Always
     /// emit completed tags: the FDs are already in the child's ordered stream.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     fn take_outbox_msgs(&mut self) -> Vec<StudioToApp> {
         let mut msgs = Vec::new();
         let Some(shared) = self.outbox.clone() else {
@@ -1526,11 +1526,11 @@ impl HostedApp {
 
 /// A child process's GPU descriptor channel, shared by the views of its windows (the
 /// channel's descriptor stream is ordered: one sender, tags allocated here).
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 #[derive(Clone)]
 struct SharedOutbox(std::rc::Rc<std::cell::RefCell<OutboxState>>);
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 struct OutboxState {
     sender: LinuxSwapchainSender,
     next_tag: u64,
@@ -1542,7 +1542,7 @@ struct OutboxState {
     discarded: std::collections::HashSet<u64>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 impl OutboxState {
     fn receive_native(&mut self) {
         for (id, fd) in self.sender.receive() {
@@ -1551,14 +1551,14 @@ impl OutboxState {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 thread_local! {
     /// The channel of each child, by the client its first window's view shows: what the
     /// views of its later windows borrow.
     static OUTBOXES: std::cell::RefCell<HashMap<ClientId, std::rc::Weak<std::cell::RefCell<OutboxState>>>> = Default::default();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 impl SharedOutbox {
     fn new(client: ClientId, sender: LinuxSwapchainSender) -> SharedOutbox {
         let shared = SharedOutbox(std::rc::Rc::new(std::cell::RefCell::new(OutboxState { sender, next_tag: 0, done_tags: Vec::new(), native: Default::default(), native_inflight: 0, received: Default::default(), discarded: Default::default() })));
@@ -1753,7 +1753,7 @@ mod pacing_tests {
 
 /// Queue descriptors on the hosted child's existing ordered channel. False means its channel
 /// has not connected yet; the caller retains and retries the whole transaction.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub fn native_descriptors(client: ClientId, batch: makepad_platform::shared_framebuf::NativeDescriptors)
     -> Result<(), makepad_platform::shared_framebuf::NativeDescriptors> {
     let Some(outbox) = SharedOutbox::of(client) else { return Err(batch); };
@@ -1764,7 +1764,7 @@ pub fn native_descriptors(client: ClientId, batch: makepad_platform::shared_fram
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub fn native_release_fence(client: ClientId, buffer: u64) -> Option<std::os::fd::OwnedFd> {
     let outbox = SharedOutbox::of(client)?;
     let mut outbox = outbox.0.borrow_mut();
@@ -1773,7 +1773,7 @@ pub fn native_release_fence(client: ClientId, buffer: u64) -> Option<std::os::fd
 }
 
 /// A layer closed while its release descriptor was in transit. Consume it without retaining it.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub fn native_discard_release_fence(client: ClientId, buffer: u64) {
     if let Some(outbox) = SharedOutbox::of(client) {
         let mut outbox = outbox.0.borrow_mut();

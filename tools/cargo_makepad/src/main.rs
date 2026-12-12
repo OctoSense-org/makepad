@@ -14,6 +14,8 @@ mod desktop_bundle;
 #[cfg(not(target_arch = "wasm32"))]
 mod font_assets;
 #[cfg(not(target_arch = "wasm32"))]
+mod open_harmony;
+#[cfg(not(target_arch = "wasm32"))]
 mod server_manager;
 #[cfg(not(target_arch = "wasm32"))]
 mod tunnel;
@@ -39,6 +41,8 @@ pub use makepad_network;
 pub use makepad_shell;
 #[cfg(not(target_arch = "wasm32"))]
 pub use makepad_wasm_strip;
+#[cfg(not(target_arch = "wasm32"))]
+use open_harmony::*;
 #[cfg(not(target_arch = "wasm32"))]
 use tunnel::*;
 #[cfg(not(target_arch = "wasm32"))]
@@ -227,6 +231,62 @@ fn show_help() {
     println!("    android [options] expand-sdk");
     println!("    android [options] remove-sdk-sources");
     println!();
+    println!("OpenHarmony commands:");
+    println!();
+    println!(
+        "    ohos [options] install-toolchain             Add the OpenHarmony Rust targets with rustup"
+    );
+    println!(
+        "    ohos [options] deveco <cargo args>           Build the app's library and create its DevEco project anew"
+    );
+    println!(
+        "                                                 (target/makepad-open-harmony/<crate>)"
+    );
+    println!(
+        "    ohos [options] build <cargo args>            Build, stage the library and resources, assemble the HAP"
+    );
+    println!(
+        "    ohos [options] run <cargo args>              Build, then install and start the signed HAP on a device via hdc"
+    );
+    println!(
+        "    ohos [options] hilog                         Show the device's log via hdc (the app's tag is makepad)"
+    );
+    println!("    ohos [options] cdylib <cargo args>           Build the app's library only");
+    println!();
+    println!("    [options]:");
+    println!();
+    println!(
+        "       --deveco-home=<PATH>                      DevEco Studio's home (on macOS the app's Contents), or DEVECO_HOME"
+    );
+    println!(
+        "       --arch=aarch64,x86_64                     The targets (default is aarch64; x86_64 is the emulator's)"
+    );
+    println!(
+        "       --remote=<HOST:PORT>                      The hdc server to reach the device through, or HDC_REMOTE"
+    );
+    println!(
+        "       --bundle-name='BUNDLE_NAME'               With deveco: the bundle name (default dev.makepad.<crate>)"
+    );
+    println!("       --app-label='APP_LABEL'                   With deveco: the app name/label");
+    println!(
+        "       --signing-config=<FILE>                   With build/run: a JSON array of DevEco signingConfigs, kept"
+    );
+    println!(
+        "                                                 outside the checkout and out of the project after the build;"
+    );
+    println!(
+        "                                                 without it sign the project in DevEco Studio"
+    );
+    println!(
+        "       --forward-launch-parameters               Development build: the ability passes makepad.* launch"
+    );
+    println!(
+        "                                                 parameters on and the library takes them as MAKEPAD_*"
+    );
+    println!(
+        "                                                 environment variables; any other build ignores them"
+    );
+    println!();
     println!("Desktop commands:");
     println!();
     println!(
@@ -321,7 +381,7 @@ fn main() -> Result<(), Cow<'static, str>> {
     // rebuilds; packaged builds are shipped, so they are built whole
     // (every cargo this process spawns inherits the override). An explicit
     // CARGO_PROFILE_RELEASE_INCREMENTAL in the environment still wins.
-    let packaging = matches!(args[0].as_str(), "android" | "apple" | "wasm")
+    let packaging = matches!(args[0].as_str(), "android" | "apple" | "ohos" | "wasm")
         || (args[0] == "desktop" && args.get(1).map(String::as_str) == Some("build"));
     if packaging && std::env::var_os("CARGO_PROFILE_RELEASE_INCREMENTAL").is_none() {
         std::env::set_var("CARGO_PROFILE_RELEASE_INCREMENTAL", "false");
@@ -332,6 +392,7 @@ fn main() -> Result<(), Cow<'static, str>> {
         "desktop" => handle_desktop(&args[1..]),
         "wasm" => handle_wasm(&args[1..]),
         "apple" => handle_apple(&args[1..]),
+        "ohos" => handle_open_harmony(&args[1..]),
         "check" => handle_check(&args[1..]),
         "tunnel" => handle_tunnel(&args[1..]),
         unsupported => {

@@ -1,4 +1,4 @@
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_env = "ohos")))]
 use std::{fs::File, io::Read};
 use {
     crate::cx::Cx,
@@ -76,7 +76,7 @@ pub(crate) fn load_package_paths() -> std::collections::HashMap<String, PathBuf>
 }
 
 /// `crate_name/rest` resolved through the package map, when the crate is in it.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_env = "ohos")))]
 fn source_resource_path(
     packages: &std::collections::HashMap<String, PathBuf>,
     path: &Path,
@@ -98,19 +98,19 @@ pub fn read_file_cwd_or_exe_relative(
     packages: &std::collections::HashMap<String, PathBuf>,
     path: impl AsRef<Path>,
 ) -> Option<Vec<u8>> {
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
     fn read(path: &Path) -> Option<Vec<u8>> {
         let mut buffer = Vec::<u8>::new();
         File::open(path).ok()?.read_to_end(&mut buffer).ok()?;
         Some(buffer)
     }
     let path = path.as_ref();
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     {
         let _ = packages;
         return crate::os::hal::read_asset(path.to_str()?);
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
     source_resource_path(packages, path).and_then(|p| read(&p))
         .or_else(|| read(path)).or_else(|| read(&exe_relative_path(path)?))
 }

@@ -831,7 +831,7 @@ fn spawn_process(
         }
         launch::configure(&mut command, port, client, bin);
         // A hosted child never outlives this host (quit, crash or kill).
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_env = "ohos"))]
         launch::exit_with_parent(&mut command);
     }
     let mut child = command.spawn().map_err(|error| format!("launch {bin}: {error}"))?;

@@ -233,7 +233,7 @@ fn list_processes_impl() -> io::Result<Vec<Proc>> {
     Ok(out)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_env = "ohos"))]
 fn list_processes_impl() -> io::Result<Vec<Proc>> {
     let mut out = Vec::new();
     let proc_dir = std::fs::read_dir("/proc")?;
@@ -270,7 +270,7 @@ fn list_processes_impl() -> io::Result<Vec<Proc>> {
     Ok(out)
 }
 
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android", target_os = "macos"))))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android", target_env = "ohos", target_os = "macos"))))]
 fn list_processes_impl() -> io::Result<Vec<Proc>> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "no process list on this platform"))
 }

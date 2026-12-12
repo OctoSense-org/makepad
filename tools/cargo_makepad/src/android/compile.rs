@@ -449,7 +449,7 @@ fn has_explicit_lib_target(cargo_toml: &str, crate_dir: &Path) -> bool {
 /// are for Win32 APIs (bypass MAX_PATH); Cargo/TOML `path = "..."` does not
 /// accept them. Strip the prefix (any drive letter is left intact), keep UNC as
 /// `\\server\...`, then use forward slashes.
-fn normalize_toml_path(path: &Path) -> String {
+pub(crate) fn normalize_toml_path(path: &Path) -> String {
     let lossy = path.to_string_lossy();
     let path = if let Some(rest) = lossy.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{rest}")
@@ -570,7 +570,7 @@ pub(crate) fn extract_workspace_patch_sections(workspace_manifest: &str) -> Stri
     out
 }
 
-fn strip_generated_wrapper_args(args: &[String], build_crate: &str) -> Vec<String> {
+pub(crate) fn strip_generated_wrapper_args(args: &[String], build_crate: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut skip_next = false;
     let mut removed_positional = false;
@@ -629,9 +629,13 @@ fn strip_generated_wrapper_args(args: &[String], build_crate: &str) -> Vec<Strin
     out
 }
 
-fn generate_android_wrapper_manifest(
+/// A package with no library target is built through a generated manifest that names its
+/// `src/main.rs` as the library (the app's cdylib). `platform` names the wrapper's directory
+/// under the target root, so the Android and OpenHarmony packagers never share one.
+pub(crate) fn generate_wrapper_manifest(
     build_crate: &str,
     target_root: &Path,
+    platform: &str,
 ) -> Result<Option<PathBuf>, String> {
     let workspace_root = std::env::current_dir().unwrap();
     let crate_dir = get_crate_dir(build_crate)?;
@@ -646,12 +650,12 @@ fn generate_android_wrapper_manifest(
     let main_rs = crate_dir.join("src/main.rs");
     if !main_rs.is_file() {
         return Err(format!(
-            "Package {build_crate} has no library target and no src/main.rs to wrap for Android"
+            "Package {build_crate} has no library target and no src/main.rs to wrap for {platform}"
         ));
     }
 
     let wrapper_dir = target_root
-        .join("makepad-android-wrapper")
+        .join(format!("makepad-{platform}-wrapper"))
         .join(build_crate.replace('-', "_"));
     let _ = rmdir(&wrapper_dir);
     mkdir(&wrapper_dir)?;
@@ -814,7 +818,7 @@ fn rust_build(
     let target_root = cargo_target_root(&cwd);
     let target_dir = cargo_target_dir(&cwd);
     let target_dir_str = target_dir.to_string_lossy().to_string();
-    let wrapper_manifest = generate_android_wrapper_manifest(build_crate, &target_root)?;
+    let wrapper_manifest = generate_wrapper_manifest(build_crate, &target_root, "android")?;
     let cargo_cwd = wrapper_manifest
         .as_ref()
         .and_then(|path| path.parent())
@@ -1984,7 +1988,7 @@ fn add_resources(
 
 // resources/ios is iOS-only; resources/android ships as runtime assets minus
 // the packaging inputs (manifest template, res/) already compiled into the package
-fn is_supported_font_asset(path: &Path) -> bool {
+pub(crate) fn is_supported_font_asset(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .map(|extension| {
