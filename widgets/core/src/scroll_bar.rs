@@ -1496,7 +1496,6 @@ impl ScrollBar {
         match step {
             None => {}
             Some((None, ..)) => {
-                // First fling frame: time baseline established, no movement yet.
                 if let ScrollState::Flick { next_frame, .. } = &mut self.scroll_state {
                     *next_frame = cx.new_next_frame();
                 }

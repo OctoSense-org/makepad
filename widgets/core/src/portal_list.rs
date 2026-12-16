@@ -3908,7 +3908,6 @@ impl Widget for PortalList {
                     // self-decay; they differ only in decay rate and edge behavior.
                     match fling.step(ne.time) {
                         None => {
-                            // First fling frame: time baseline established, no movement yet.
                             *next_frame = cx.new_next_frame();
                         }
                         Some(displacement) => {

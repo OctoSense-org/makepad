@@ -632,7 +632,7 @@ pub struct Fling {
     /// Whether this fling may overscroll into the pulldown bounce (touch-drag) or clips at the
     /// edges (trackpad tail).
     overscroll: bool,
-    /// Wall-clock time of the previous step (0.0 = not yet started).
+    /// Wall-clock time of the previous step, once the fling has advanced.
     last_time: f64,
     /// Total animated time (seconds) since launch, driving the Android spline lookup.
     age: f64,
@@ -692,28 +692,27 @@ impl Fling {
 
     /// Advance the fling to wall-clock time `now` (the NextFrame event time).
     ///
-    /// Returns `None` on the first frame, which only establishes the time base. Afterwards
-    /// returns `Some(displacement)` in pixels, with `velocity` decayed for the next step.
+    /// Returns the displacement in pixels. The first frame advances by a nominal
+    /// interval, and the next frame establishes the measured refresh interval.
     ///
     /// Frame delivery is not perfectly vsync-uniform (e.g. Windows `Present(1,0)` can return
     /// early or span more than one vblank), so the raw inter-frame dt jitters. We track an EMA
     /// of the interval and clamp the dt used to a tight band around it, so a single late or
     /// early frame can't produce a visible jump or stall.
     pub fn step(&mut self, now: f64) -> Option<f64> {
-        if self.last_time <= 0.0 {
-            self.last_time = now;
-            self.dt_ema = 0.0;
-            return None;
-        }
-        let raw_dt = (now - self.last_time).clamp(0.0, FLING_MAX_DT);
-        self.last_time = now;
-        if self.dt_ema <= 0.0 {
-            self.dt_ema = raw_dt;
+        let dt = if self.age == 0.0 {
+            FRAME_CLOCK_FIRST_STEP
         } else {
-            self.dt_ema =
-                self.dt_ema * (1.0 - FLING_DT_EMA_ALPHA) + raw_dt * FLING_DT_EMA_ALPHA;
-        }
-        let dt = raw_dt.clamp(self.dt_ema * FLING_DT_BAND.0, self.dt_ema * FLING_DT_BAND.1);
+            let raw_dt = (now - self.last_time).clamp(0.0, FLING_MAX_DT);
+            if self.dt_ema <= 0.0 {
+                self.dt_ema = raw_dt;
+            } else {
+                self.dt_ema =
+                    self.dt_ema * (1.0 - FLING_DT_EMA_ALPHA) + raw_dt * FLING_DT_EMA_ALPHA;
+            }
+            raw_dt.clamp(self.dt_ema * FLING_DT_BAND.0, self.dt_ema * FLING_DT_BAND.1)
+        };
+        self.last_time = now;
         if USE_ANDROID_FLING_SPLINE {
             self.age += dt;
             return Some(self.step_android_spline());
@@ -769,6 +768,16 @@ impl Fling {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fling_moves_on_its_first_frame() {
+        let mut fling = Fling::new(1000.0, FLING_DECEL_RATE_PER_MS);
+        assert!(fling.step(0.0).unwrap() > 0.0, "release stalled for a frame");
+
+        let interval = 1.0 / 120.0;
+        assert!(fling.step(interval).unwrap() > 0.0);
+        assert_eq!(fling.age, FRAME_CLOCK_FIRST_STEP + interval);
+    }
 
     #[test]
     fn a_widget_that_never_scrolled_never_settles_a_press() {
