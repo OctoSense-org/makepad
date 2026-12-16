@@ -36,6 +36,20 @@ pub const DRAW_CALL_TEXTURE_SLOTS: usize = 17;
 pub const DRAW_CALL_UNIFORM_BUFFER_SLOTS: usize = 2;
 pub const DRAW_CALL_DYN_INSTANCES: usize = 32;
 
+/// Slots can hold packed integer bits, including distinct NaN payloads.
+pub(crate) fn copy_changed_slots(target: &mut [f32], value: &[f32]) -> bool {
+    debug_assert_eq!(target.len(), value.len());
+    if target
+        .iter()
+        .zip(value)
+        .all(|(a, b)| a.to_bits() == b.to_bits())
+    {
+        return false;
+    }
+    target.copy_from_slice(value);
+    true
+}
+
 /// f32 lanes placed before `dyn_instances` so the array ends exactly where
 /// `DrawVars` ends. The instance data a draw call uploads is the tail of
 /// `dyn_instances` followed directly by the `#[live]` fields of the shader
@@ -448,13 +462,14 @@ impl DrawVars {
                 for input in &sh.mapping.instances.inputs {
                     let key: ScriptValue = input.id.into();
                     if heap.map_own_value(io_self, key).is_some() {
+                        let value = &inst_slice[input.offset..input.offset + input.slots];
                         for j in 0..repeat {
-                            for i in 0..input.slots {
-                                instances[input.offset + i + j * stride] =
-                                    inst_slice[input.offset + i]
-                            }
+                            let offset = input.offset + j * stride;
+                            any_updated |= copy_changed_slots(
+                                &mut instances[offset..offset + input.slots],
+                                value,
+                            );
                         }
-                        any_updated = true;
                     }
                 }
 
@@ -477,38 +492,26 @@ impl DrawVars {
         io_self: ScriptObject,
     ) {
         if let Some(draw_shader_id) = self.draw_shader_id {
-            if let Some(inst) = self.area.valid_instance(cx) {
-                let uniforms_gen = cx.next_uniform_gen();
+            if let Some(inst) = self.area.valid_instance(cx).copied() {
                 let sh = &cx.draw_shaders[draw_shader_id.index];
+                self.fit_dyn_uniforms(sh.mapping.dyn_uniforms.total_slots);
                 let draw_list = &mut cx.draw_lists[inst.draw_list_id];
-                let draw_item = &mut draw_list.draw_items[inst.draw_item_id];
-                // A stale area: the item its instance points at has since become
-                // a sub-list or a text run. Nothing to write into; the next
-                // draw re-emits the call with the values this `DrawVars` holds.
-                let Some(draw_call) = draw_item.kind.draw_call_mut() else {
-                    return;
-                };
-
-                // A call of another shader (the shader changed under this area, e.g. a theme
-                // swap): its slot layout is not the one this `DrawVars` writes. Stale too.
-                if draw_call.draw_shader_id != draw_shader_id {
-                    return;
-                }
                 let mut any_updated = false;
 
                 for input in &sh.mapping.dyn_uniforms.inputs {
                     let key: ScriptValue = input.id.into();
                     if heap.map_own_value(io_self, key).is_some() {
-                        for i in 0..input.slots {
-                            draw_call.dyn_uniforms[input.offset + i] =
-                                self.dyn_uniforms.get(input.offset + i).copied().unwrap_or(0.0)
-                        }
-                        any_updated = true;
+                        any_updated |= draw_list.draw_items.set_dyn_uniform(
+                            inst.draw_item_id,
+                            draw_shader_id,
+                            input.offset,
+                            &self.dyn_uniforms[input.offset..input.offset + input.slots],
+                            &mut cx.uniform_gen,
+                        );
                     }
                 }
 
                 if any_updated {
-                    draw_call.mark_uniforms_dirty(uniforms_gen);
                     if let Some(pass_id) = draw_list.draw_pass_id {
                         cx.passes[pass_id].paint_dirty = true;
                     }
@@ -737,35 +740,22 @@ impl DrawVars {
                 let slots = input.slots.min(value.len());
                 let offset = input.offset;
 
-                // Update local dyn_uniforms
-                for i in 0..slots {
-                    self.dyn_uniforms[offset + i] = value[i];
-                }
+                let value = &value[..slots];
+                self.dyn_uniforms[offset..offset + slots].copy_from_slice(value);
 
                 // Update the draw call if we have a valid area
                 if let Some(inst) = self.area.valid_instance(cx) {
-                    let uniforms_gen = cx.next_uniform_gen();
                     let draw_list = &mut cx.draw_lists[inst.draw_list_id];
-                    let draw_item = &mut draw_list.draw_items[inst.draw_item_id];
-                    // A stale area: the item its instance points at has since become
-                // a sub-list or a text run. Nothing to write into; the next
-                // draw re-emits the call with the values this `DrawVars` holds.
-                let Some(draw_call) = draw_item.kind.draw_call_mut() else {
-                    return;
-                };
-
-                // A call of another shader (the shader changed under this area, e.g. a theme
-                // swap): its slot layout is not the one this `DrawVars` writes. Stale too.
-                if draw_call.draw_shader_id != draw_shader_id {
-                    return;
-                }
-
-                    for i in 0..slots {
-                        draw_call.dyn_uniforms[offset + i] = value[i];
-                    }
-                    draw_call.mark_uniforms_dirty(uniforms_gen);
-                    if let Some(pass_id) = draw_list.draw_pass_id {
-                        cx.passes[pass_id].paint_dirty = true;
+                    if draw_list.draw_items.set_dyn_uniform(
+                        inst.draw_item_id,
+                        draw_shader_id,
+                        offset,
+                        value,
+                        &mut cx.uniform_gen,
+                    ) {
+                        if let Some(pass_id) = draw_list.draw_pass_id {
+                            cx.passes[pass_id].paint_dirty = true;
+                        }
                     }
                 }
             }
@@ -897,18 +887,13 @@ impl DrawVars {
                     let slots = input.slots.min(value.len());
                     let draw_list = &mut cx.draw_lists[inst.draw_list_id];
                     let draw_item = &mut draw_list.draw_items[inst.draw_item_id];
-                    // A stale area: the item its instance points at has since become
-                // a sub-list or a text run. Nothing to write into; the next
-                // draw re-emits the call with the values this `DrawVars` holds.
-                let Some(draw_call) = draw_item.kind.draw_call_mut() else {
-                    return;
-                };
-
-                // A call of another shader (the shader changed under this area, e.g. a theme
-                // swap): its slot layout is not the one this `DrawVars` writes. Stale too.
-                if draw_call.draw_shader_id != draw_shader_id {
-                    return;
-                }
+                    // A stale area can point to a sub-list, text run, or another shader.
+                    let Some(draw_call) = draw_item.kind.draw_call_mut() else {
+                        return;
+                    };
+                    if draw_call.draw_shader_id != draw_shader_id {
+                        return;
+                    }
 
                     let stride = sh.mapping.instances.total_slots;
                     let all_instances = draw_item.instances.as_mut().unwrap();
@@ -929,11 +914,16 @@ impl DrawVars {
 
                     let instances = &mut all_instances[inst.instance_offset..];
 
-                    // Update all instances in this area
+                    let mut changed = false;
                     for j in 0..inst.instance_count {
-                        for i in 0..slots {
-                            instances[input.offset + i + j * stride] = value[i];
-                        }
+                        let offset = input.offset + j * stride;
+                        changed |= copy_changed_slots(
+                            &mut instances[offset..offset + slots],
+                            &value[..slots],
+                        );
+                    }
+                    if !changed {
+                        return;
                     }
 
                     draw_call.instance_dirty = true;
@@ -1748,6 +1738,90 @@ mod tests {
         let call = cx.draw_lists[list.id()].draw_items[0].draw_call().unwrap();
         assert_eq!(call.dyn_uniforms, vec![0.0; 4], "the old call is left for the next draw");
         assert!(!call.uniforms_dirty);
+    }
+
+    #[test]
+    fn area_writes_repaint_only_when_stored_bits_change() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let uniform = live_id!(tint);
+        let instance = live_id!(amount);
+        let shader = shader_with_uniform(&mut cx, uniform, 4);
+        let mapping = &mut cx.draw_shaders.shaders[shader.index].mapping;
+        mapping.instances.push_placed(DrawShaderInput {
+            id: instance,
+            offset: 1,
+            slots: 1,
+            attr_format: DrawShaderAttrFormat::F32x1,
+            byte_offset: 4,
+            byte_size: 4,
+        });
+        mapping.instances.total_slots = 2;
+        let mut vars = cx.with_vm(DrawVars::script_new);
+        vars.draw_shader_id = Some(shader);
+        vars.dyn_instance_slots = 2;
+        vars.dyn_instance_start = 0;
+        vars.fit_dyn_uniforms(4);
+        let list = DrawList::new(&mut cx);
+        let pass = crate::draw_pass::DrawPass::new(&mut cx);
+        let pass_id = pass.draw_pass_id();
+        let call = CxDrawCall::new(&cx.draw_shaders[shader.index].mapping, &vars, 0.0, 1);
+        let draw_list = &mut cx.draw_lists[list.id()];
+        draw_list.draw_pass_id = Some(pass_id);
+        let item = draw_list.draw_items.push_item(draw_list.redraw_id, CxDrawKind::DrawCall(call));
+        item.instances = Some(vec![42.0, 0.0, 42.0, 0.0].into());
+        vars.area = Area::Instance(InstanceArea {
+            draw_list_id: list.id(),
+            draw_item_id: 0,
+            instance_offset: 0,
+            instance_count: 2,
+            redraw_id: draw_list.redraw_id,
+        });
+
+        let nan = f32::from_bits(0x7fc0_0001);
+        let other_nan = f32::from_bits(0x7fc0_0002);
+        for animated in [false, true] {
+            for (u, i, uniform_changed, instance_changed) in [
+                (nan, 0.0, true, false),
+                (nan, -0.0, false, true),
+                (nan, -0.0, false, false),
+                (other_nan, -0.0, true, false),
+                (-0.0, nan, true, true),
+                (-0.0, nan, false, false),
+                (0.0, 0.0, true, true),
+            ] {
+                let call = cx.draw_lists[list.id()].draw_items[0].kind.draw_call_mut().unwrap();
+                call.uniforms_dirty = false;
+                call.instance_dirty = false;
+                let generation = call.uniforms_gen;
+                cx.passes[pass_id].paint_dirty = false;
+                if animated {
+                    vars.dyn_uniforms[0] = u;
+                    vars.dyn_instances[1] = i;
+                    cx.with_vm(|vm| {
+                        let obj = vm.heap_mut().new_object();
+                        vm.heap_mut().set_value_def(obj, uniform.into(), u.into());
+                        vm.heap_mut().set_value_def(obj, instance.into(), i.into());
+                        let (mut host, heap) = vm.host_heap();
+                        vars.update_uniform_areas_when_in_object(host.cx_mut(), heap, obj);
+                        vars.update_instance_areas_when_in_object(host.cx_mut(), heap, obj);
+                    });
+                } else {
+                    vars.set_uniform_on_area(&mut cx, uniform, &[u]);
+                    vars.set_instance_on_area(&mut cx, instance, &[i]);
+                }
+                let item = &cx.draw_lists[list.id()].draw_items[0];
+                let call = item.draw_call().unwrap();
+                assert_eq!(call.uniforms_dirty, uniform_changed);
+                assert_eq!(call.uniforms_gen != generation, uniform_changed);
+                assert_eq!(call.instance_dirty, instance_changed);
+                assert_eq!(cx.passes[pass_id].paint_dirty, uniform_changed || instance_changed);
+                assert_eq!(call.dyn_uniforms[0].to_bits(), u.to_bits());
+                for row in item.instances.as_ref().unwrap().chunks_exact(2) {
+                    assert_eq!(row[0], 42.0, "write touched a neighboring slot");
+                    assert_eq!(row[1].to_bits(), i.to_bits());
+                }
+            }
+        }
     }
 
     /// A shader rebuilt for an object held outside the reloaded tree keeps the holder's data

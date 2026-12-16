@@ -2251,17 +2251,12 @@ impl CxDrawItems {
         }
         // A stale mapping (shader re-bound since the caller looked it up) must
         // not panic the UI thread; it is simply not applied.
-        let Some(dest) = call.dyn_uniforms.get(offset..offset + value.len()) else {
+        let Some(dest) = call.dyn_uniforms.get_mut(offset..offset + value.len()) else {
             return false;
         };
-        let unchanged = dest
-            .iter()
-            .zip(value.iter())
-            .all(|(stored, new)| stored.to_bits() == new.to_bits());
-        if unchanged {
+        if !crate::draw_vars::copy_changed_slots(dest, value) {
             return false;
         }
-        call.dyn_uniforms[offset..offset + value.len()].copy_from_slice(value);
         call.mark_uniforms_dirty(Cx::next_uniform_gen_from(uniform_gen));
         true
     }
