@@ -838,6 +838,11 @@ impl WidgetTree {
         inner.dirty.insert(uid);
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_dirty(&self, uid: WidgetUid) -> bool {
+        self.inner.borrow().dirty.contains(&uid)
+    }
+
     pub fn seed_from_widget(&self, widget: WidgetRef) {
         if widget.is_empty() {
             return;

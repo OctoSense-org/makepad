@@ -1553,6 +1553,7 @@ impl PortalList {
             for (_, digit) in leaving {
                 cx.fingers.cancel_digit_except(digit, area);
             }
+            let previous_item_count = self.items.len();
             if self.reuse_items {
                 let reusable_items = &mut self.reusable_items;
                 self.items.retain_visible_with(|v: WidgetItem| {
@@ -1566,7 +1567,9 @@ impl PortalList {
             } else {
                 self.items.retain_visible();
             }
-            cx.widget_tree_mark_dirty(self.uid);
+            if self.items.len() != previous_item_count {
+                cx.widget_tree_mark_dirty(self.uid);
+            }
         }
 
         cx.end_turtle_with_area(&mut self.area);
@@ -6566,6 +6569,25 @@ mod skipped_ranges_draw_tests {
         fn drew_filler(&self, cx: &Cx) -> bool {
             self.list(cx).borrow().unwrap().filler.draw_super.draw_vars.area.is_valid(cx)
         }
+    }
+
+    #[test]
+    fn retention_dirties_the_widget_tree_only_when_a_row_leaves() {
+        crate::on_test_cx(|| {
+            let mut cx = crate::checkout_test_cx();
+            let mut rows = Rows::new(&mut cx, 4, vec![]);
+            let uid = rows.list(&cx).borrow().unwrap().uid;
+            let last = [LiveId(3)];
+            assert!(!cx.widget_tree().find_within(uid, &last).is_empty());
+
+            rows.draw(&mut cx);
+            assert!(!cx.widget_tree().is_dirty(uid), "redrawing the same rows dirtied the list");
+
+            rows.len = 3;
+            rows.draw(&mut cx);
+            assert!(cx.widget_tree().is_dirty(uid), "eviction did not dirty the list");
+            assert!(cx.widget_tree().find_within(uid, &last).is_empty());
+        });
     }
 
     /// Asking to keep a row that's already showing holds the list still, even past skipped items,
