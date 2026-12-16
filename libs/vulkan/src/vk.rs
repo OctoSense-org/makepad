@@ -11205,6 +11205,7 @@ impl PresentModeKHR {
     pub const fn from_raw(value: i32) -> Self { Self(value) }
     pub const fn as_raw(self) -> i32 { self.0 }
     pub const FIFO: Self = Self(2 as i32);
+    pub const MAILBOX: Self = Self(1 as i32);
 }
 impl core::fmt::Debug for PresentModeKHR { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
 match self.0 {

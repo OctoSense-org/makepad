@@ -404,9 +404,13 @@ impl Windows {
         if log_enabled() {
             eprintln!("[hal-vulkan] surface key={key:?} queue_family={} present_supported=true caps={caps:?} formats={formats:?} present_modes={modes:?}", dev.family);
         }
-        if !modes.contains(&vk::PresentModeKHR::FIFO) {
-            return Err(format!("surface does not advertise required FIFO present mode: {modes:?}"));
-        }
+        let present_mode = if cfg!(target_os = "linux") && modes.contains(&vk::PresentModeKHR::MAILBOX) {
+            vk::PresentModeKHR::MAILBOX
+        } else if modes.contains(&vk::PresentModeKHR::FIFO) {
+            vk::PresentModeKHR::FIFO
+        } else {
+            return Err(format!("surface does not advertise a supported present mode: {modes:?}"));
+        };
         if !caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_DST) {
             return Err(format!("surface lacks TRANSFER_DST usage needed for window blits; supported={:?}", caps.supported_usage_flags));
         }
@@ -443,13 +447,13 @@ impl Windows {
             .find(|a| caps.supported_composite_alpha.contains(*a))
             .ok_or_else(|| format!("surface has no usable composite alpha mode: {:?}", caps.supported_composite_alpha))?;
         if log_enabled() {
-            eprintln!("[hal-vulkan] vkCreateSwapchainKHR key={key:?} size={extent:?} images={count} format={:?} color_space={:?} alpha={alpha:?} present_mode=FIFO old={old:?}", fmt.format, fmt.color_space);
+            eprintln!("[hal-vulkan] vkCreateSwapchainKHR key={key:?} size={extent:?} images={count} format={:?} color_space={:?} alpha={alpha:?} present_mode={present_mode:?} old={old:?}", fmt.format, fmt.color_space);
         }
         let raw = unsafe { dev.raw.create_swapchain(&vk::SwapchainCreateInfoKHR::default().surface(surface.native.handle)
             .min_image_count(count).image_format(fmt.format).image_color_space(fmt.color_space).image_extent(extent)
             .image_array_layers(1).image_usage(vk::ImageUsageFlags::TRANSFER_DST).image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .pre_transform(pre_transform).composite_alpha(alpha).present_mode(vk::PresentModeKHR::FIFO).clipped(true).old_swapchain(old), None) }
-            .map_err(|e| format!("vkCreateSwapchainKHR size={extent:?} format={:?} color_space={:?} alpha={alpha:?} present_mode=FIFO: {e:?}", fmt.format, fmt.color_space))?;
+            .pre_transform(pre_transform).composite_alpha(alpha).present_mode(present_mode).clipped(true).old_swapchain(old), None) }
+            .map_err(|e| format!("vkCreateSwapchainKHR size={extent:?} format={:?} color_space={:?} alpha={alpha:?} present_mode={present_mode:?}: {e:?}", fmt.format, fmt.color_space))?;
         let mut out = Swapchain { dev, surface, raw, images: Vec::new(), ready: Vec::new(), size: [extent.width, extent.height],
             host: Mutex::new(()), key, logged_acquire: AtomicBool::new(false), logged_present: AtomicBool::new(false), generation, requested, transparent, dirty: AtomicBool::new(false), lost: AtomicBool::new(false),
             retired: AtomicBool::new(false), latest: AtomicU64::new(0), pending: Mutex::new(None), blits: Mutex::new(Vec::new()) };

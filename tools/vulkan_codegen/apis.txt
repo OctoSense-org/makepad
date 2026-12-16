@@ -437,6 +437,7 @@ value VkPipelineStageFlags VERTEX_SHADER
 value VkPolygonMode FILL
 value VkPolygonMode LINE
 value VkPresentModeKHR FIFO
+value VkPresentModeKHR MAILBOX
 value VkPrimitiveTopology TRIANGLE_LIST
 value VkQueryResultFlags TYPE_64
 value VkQueryType TIMESTAMP
