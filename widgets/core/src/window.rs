@@ -3398,20 +3398,28 @@ impl Widget for Window {
             Event::Scroll(ev) => ev.window_id != self.window.window_id(),
             Event::WindowGotFocus(window_id) => {
                 if *window_id == self.window.window_id() {
+                    let changed = !self.focus_known || !self.has_focus;
                     self.has_focus = true;
                     self.focus_known = true;
                     cx.unpark_key_focus(*window_id);
-                    self.redraw(cx);
+                    if changed {
+                        self.main_draw_list.redraw(cx);
+                        self.view(cx, ids!(caption_bar)).redraw(cx);
+                    }
                 }
 
                 *window_id != self.window.window_id()
             }
             Event::WindowLostFocus(window_id) => {
                 if *window_id == self.window.window_id() {
+                    let changed = !self.focus_known || self.has_focus;
                     self.has_focus = false;
                     self.focus_known = true;
                     cx.park_key_focus(*window_id);
-                    self.redraw(cx);
+                    if changed {
+                        self.main_draw_list.redraw(cx);
+                        self.view(cx, ids!(caption_bar)).redraw(cx);
+                    }
                 }
 
                 *window_id != self.window.window_id()

@@ -6,9 +6,9 @@
 //! ([`makepad_font_core::system_fonts::find_family`]); until it answers, the
 //! face is pending, the family draws with its other members and is completed
 //! on the redraw the answer brings (the pool raises the UI signal, a signal
-//! hook redraws). After the first frame the index of installed fonts is
-//! built in the background ([`makepad_font_core::system_fonts::prewarm`]),
-//! so neither a by-name lookup nor the OS fallback waits for the scan.
+//! hook redraws). Once a glyph misses, the index of installed fonts is built
+//! in the background ([`makepad_font_core::system_fonts::prewarm`]), so the
+//! OS fallback never waits for the scan.
 
 use {
     crate::makepad_platform::{
@@ -97,8 +97,7 @@ impl SystemFaces {
         }
     }
 
-    /// Starts the background build of the installed-font index, once (after
-    /// the first frame).
+    /// Starts the background build of the installed-font index, once.
     pub fn start_prewarm(&mut self, pool: &TaskPool) {
         if self.prewarm_started {
             return;

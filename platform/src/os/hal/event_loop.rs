@@ -495,8 +495,12 @@ impl Cx {
                 for id in ids {
                     self.hal.frames.w.frame_request(hal_window_id(id));
                 }
-                requested = Some(std::time::Instant::now());
-                if asked { loop_watch::requested(requested.unwrap()); }
+                // With no window ready yet nothing was asked, so the first one to get ready asks right away.
+                if asked {
+                    let now = std::time::Instant::now();
+                    requested = Some(now);
+                    loop_watch::requested(now);
+                }
             }
             self.hal_run_tasks();
             self.hal_submit_batch();
@@ -846,9 +850,10 @@ impl Cx {
                     }
                 }
             }
-            // Rebuild even on timeout, so every glyph that arrived within the budget is used.
+            // Rebuild even on timeout, so every glyph that arrived within the budget is used. Only
+            // the lists that drew glyphs blank draw again, the rest keep what they recorded.
             self.frame_drawn_again();
-            self.redraw_all();
+            self.hal_redraw_lists_awaiting_glyphs();
         }
         self.hal.beat_phases[2] = [walk_start, makepad_hal::clock_ns()];
         let build_start = draw_start.map(|start| {

@@ -469,12 +469,21 @@ impl ScriptHook for DrawText {}
 
 /// The glyphs looked up since the last call go to the draw list being recorded: while that list
 /// is alive (painted again from its kept instances or not) they stay in use (`CxDrawList::glyph_uses`).
+/// One still on its way redraws that list once it arrives.
 fn note_glyph_uses(cx: &mut Cx2d) {
     let Some(list) = cx.draw_list_stack.last().copied() else { return };
     let fonts = cx.fonts.clone();
     let fonts = fonts.borrow();
     let mut rasterizer = fonts.rasterizer().borrow_mut();
-    rasterizer.take_glyph_uses(&mut cx.cx.draw_lists[list].glyph_uses);
+    let before = cx.cx.draw_lists[list].glyph_uses.len();
+    let awaited = rasterizer.take_glyph_uses(&mut cx.cx.draw_lists[list].glyph_uses);
+    if cx.cx.draw_lists[list].glyph_uses.len() != before {
+        cx.cx.draw_lists[list].glyph_uses_deduped = false;
+    }
+    if awaited {
+        #[cfg(not(target_arch = "wasm32"))]
+        cx.hal_redraw_list_after_glyphs(list);
+    }
 }
 
 /// How a laid-out glyph draws at `dpxs_per_em`: slug curves for outline glyphs (unless the
@@ -1476,34 +1485,44 @@ impl DrawText {
         // (Devanagari, Arabic, Thai, ... in a Latin theme; with a `System`
         // set also CJK and emoji, before the bundled faces). Laid out again
         // at once, the text shows the real glyph on this very frame.
-        let system_first = cx.font_set().prefers_system_fonts();
-        // Under a `System` set the OS is asked first: while its font index is
-        // still being built (Linux, started with the fonts, some ms) the
-        // glyph waits for it instead of opening a bundled face it may not need.
-        if system_first && !crate::text::system_fonts::index_ready() {
+        let extract_missing = |laidout: &LaidoutText| -> String {
+            laidout
+                .rows
+                .iter()
+                .flat_map(|row| {
+                    row.glyphs
+                        .iter()
+                        .filter(|glyph| glyph.id == 0)
+                        .filter_map(|glyph| row.text.get(glyph.cluster..).and_then(|rest| rest.chars().next()))
+                })
+                .collect()
+        };
+        let mut missing = extract_missing(&laidout);
+        if missing.is_empty() {
             return laidout;
         }
+        let system_first = cx.font_set().prefers_system_fonts();
         for system in [system_first, !system_first] {
+            // Under a `System` set, what the OS missed waits for its font
+            // index instead of opening a bundled face it may not need.
+            if !system && system_first {
+                let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
+                if !fonts.borrow_mut().system_index_ready() {
+                    break;
+                }
+            }
             let started = Cx::time_now();
             let found = if system {
                 let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
+                // Pass only the uncovered characters so already-covered CJK/emoji runs
+                // do not get re-scanned with ttf_parser on every frame.
                 let found = fonts
                     .borrow_mut()
-                    .request_system_fallback(self.text_style.font_family.to_font_family_id(), text);
+                    .request_system_fallback(self.text_style.font_family.to_font_family_id(), &missing);
                 found
             } else {
                 // Only what is still missing: an emoji the OS already drew
                 // does not bring in the bundled emoji face.
-                let missing: String = laidout
-                    .rows
-                    .iter()
-                    .flat_map(|row| {
-                        row.glyphs
-                            .iter()
-                            .filter(|glyph| glyph.id == 0)
-                            .filter_map(|glyph| row.text.get(glyph.cluster..).and_then(|rest| rest.chars().next()))
-                    })
-                    .collect();
                 self.text_style.font_family.request_lazy_fonts_for_glyph_miss(cx, &missing)
             };
             if !found {
@@ -1518,6 +1537,10 @@ impl DrawText {
             }
             cx.redraw_all();
             if !has_missing_glyph(&laidout) {
+                break;
+            }
+            missing = extract_missing(&laidout);
+            if missing.is_empty() {
                 break;
             }
         }
