@@ -37,9 +37,9 @@ pub struct WindowGeom {
     pub dpi_factor: f64,
     pub can_fullscreen: bool,
     pub xr_is_presenting: bool,
-    /// Maximize-or-fullscreen, not true fullscreen: only macOS reports real
-    /// fullscreen here, Windows and X11 report maximized, Wayland reports
-    /// either. Don't hide window chrome off this without checking the platform.
+    /// Maximized to the work area, with the caption still available.
+    pub is_maximized: bool,
+    /// Fullscreen as reported by the platform or host window manager.
     pub is_fullscreen: bool,
     pub is_topmost: bool,
     pub position: Vec2d,
@@ -74,6 +74,13 @@ pub struct WindowGeom {
     /// Windows / Wayland it is on the right.  A zero rect means there are no
     /// chrome buttons to avoid.
     pub window_chrome_buttons: Rect,
+}
+
+impl WindowGeom {
+    /// Whether the caption's maximize button should offer Restore.
+    pub fn can_restore(&self) -> bool {
+        self.is_maximized || self.is_fullscreen
+    }
 }
 
 #[derive(Clone, Debug)]

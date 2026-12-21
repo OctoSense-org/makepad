@@ -1856,6 +1856,8 @@ impl Window {
             return Redrawing::no();
         }
 
+        let restore = cx.windows[self.window.window_id()].window_geom.can_restore();
+        self.desktop_button(cx, ids!(windows_buttons.max)).set_restore_icon(cx, restore);
         let focus = if self.has_focus || !self.focus_known { 1.0 } else { 0.0 };
         if let Some(mut bar) = self.view(cx, ids!(caption_bar)).borrow_mut() {
             bar.draw_bg.draw_vars.set_dyn_instance(cx, id!(window_focus), &[focus]);
@@ -2887,8 +2889,7 @@ impl WindowRef {
     /// Unlike `fullscreen()`/`disable_fullscreen()` (which push
     /// `FullscreenWindow`/`NormalizeWindow` — not handled by every
     /// backend), `maximize`/`restore` push the ops the Windows backend
-    /// actually implements, and `is_fullscreen()` reflects this state
-    /// there too (`window_geom.is_fullscreen` mirrors `get_is_maximized`).
+    /// actually implements. Windows reports maximization in `window_geom.is_maximized`.
     pub fn maximize(&self, cx: &mut Cx) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.window.handle.maximize(cx);
@@ -3479,7 +3480,7 @@ impl Widget for Window {
                 .desktop_button(cx, ids!(windows_buttons.max))
                 .clicked(&actions)
             {
-                if self.window.handle.is_fullscreen(cx) {
+                if cx.windows[self.window.window_id()].window_geom.can_restore() {
                     self.window.handle.restore(cx);
                 } else {
                     self.window.handle.maximize(cx);
