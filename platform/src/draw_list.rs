@@ -1234,6 +1234,7 @@ impl CxDrawListPool {
         self[id].owner = crate::gpu_ledger::innermost_owner();
         self[id].gpu_eviction_distance = f64::INFINITY;
         self[id].glyph_uses.clear();
+        self[id].glyph_uses_deduped = true;
         #[cfg(target_arch = "wasm32")]
         self[id].reset_draw_item_uniform_caches();
     }
@@ -2418,6 +2419,8 @@ pub struct CxDrawList {
     /// glyph's curves or pixels live in the host's store: while this list is alive (painted
     /// again from its kept instances or not) its glyphs stay in use.
     pub glyph_uses: Vec<[u32; 3]>,
+    /// True when `glyph_uses` is already sorted and deduplicated.
+    pub glyph_uses_deduped: bool,
 
     /// Depth floor for this draw list and everything drawn under it, in
     /// `world.z` units. `0.0` — every ordinary list — costs one compare and
@@ -2893,6 +2896,17 @@ impl CxDrawList {
         self.rect_area_count = 0;
         self.find_appendable_draw_shader_check.clear();
         self.glyph_uses.clear();
+        self.glyph_uses_deduped = true;
+    }
+
+    /// Collapses duplicate glyph-use records once per draw-list recording so periodic
+    /// atlas-retention sweeps visit each unique glyph once instead of once per character.
+    pub fn dedup_glyph_uses(&mut self) {
+        if !self.glyph_uses_deduped {
+            self.glyph_uses.sort_unstable();
+            self.glyph_uses.dedup();
+            self.glyph_uses_deduped = true;
+        }
     }
 
     /// Record a rect area for the current record and return its id: the

@@ -740,6 +740,12 @@ impl Gpu for Metal {
         if ready { PipeStatus::Ready } else { PipeStatus::Pending }
     }
 
+    fn pipeline_wanted(&mut self, sid: u32, id: Id) {
+        if let Some(pipe) = self.pipe.get(&(sid, id.index)).filter(|p| p.gen == id.gen) {
+            self.dev.compiles.hurry(Arc::as_ptr(&pipe.state) as usize);
+        }
+    }
+
     fn pipeline_destroy(&mut self, sid: u32, id: Id) -> bool {
         if self.compute.get(&(sid, id.index)).is_some_and(|p| p.gen <= id.gen) {
             return self.compute.remove(&(sid, id.index)).is_some_and(|p| !p.announced);

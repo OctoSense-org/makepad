@@ -361,6 +361,17 @@ impl Fonts {
         self.system_fallback.request(&mut self.layouter, id, text)
     }
 
+    /// Whether the OS installed-font index is ready; when not, marks that a draw waited for it
+    /// and requests its background build.
+    pub(crate) fn system_index_ready(&mut self) -> bool {
+        self.system_fallback.index_ready()
+    }
+
+    /// Whether a lookup asked for the installed-font index since the last call.
+    pub(crate) fn take_system_index_request(&mut self) -> bool {
+        std::mem::take(&mut self.system_fallback.index_wanted)
+    }
+
     pub fn is_font_family_complete(
         &self,
         id: FontFamilyId,
@@ -474,7 +485,10 @@ impl Fonts {
             let client = rasterizer.client_mut();
             if client.sweep_due() {
                 // what the live draw lists show is in use, redrawn or not
-                for list in cx.draw_lists.iter_live() {
+                let ids: Vec<_> = cx.draw_lists.id_iter().collect();
+                for id in ids {
+                    let list = &mut cx.draw_lists[id];
+                    list.dedup_glyph_uses();
                     for glyph in &list.glyph_uses {
                         client.retained(*glyph);
                     }
@@ -491,6 +505,9 @@ impl Fonts {
             cx.hal_glyph_request(*local, *kind, glyphs);
         }
         cx.hal_glyphs_pending(&outbox.pending);
+        if outbox.awaited_without_list {
+            cx.hal_redraw_all_after_glyphs();
+        }
         if !outbox.releases.is_empty() {
             cx.hal_glyph_release(&outbox.releases);
         }

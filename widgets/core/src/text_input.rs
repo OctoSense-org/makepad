@@ -2394,13 +2394,12 @@ impl TextInput {
             return;
         }
 
-        let sel_start_chars = self.text[..self.selection.start().index].chars().count();
-        let sel_end_chars = self.text[..self.selection.end().index].chars().count();
-
         if self.text != self.last_sent_ime_text
             || self.selection.start().index != self.last_sent_ime_sel_start
             || self.selection.end().index != self.last_sent_ime_sel_end
         {
+            let sel_start_chars = self.text[..self.selection.start().index].chars().count();
+            let sel_end_chars = self.text[..self.selection.end().index].chars().count();
             self.last_sent_ime_text = self.text.clone();
             self.last_sent_ime_sel_start = self.selection.start().index;
             self.last_sent_ime_sel_end = self.selection.end().index;
@@ -3046,7 +3045,10 @@ impl Widget for TextInput {
         // The selection band's call goes in now, before the text: the band is
         // drawn after the text and caret (it needs their layout) and lands here
         // through its own draw_call_group, so it stays behind the glyphs.
-        self.draw_selection.new_draw_call(cx);
+        let has_selection = self.selection.start().index != self.selection.end().index;
+        if has_selection {
+            self.draw_selection.new_draw_call(cx);
+        }
         // Push an inner clip rect to prevent scrolled text from bleeding into
         // the padding area. For multiline, this clips vertically-scrolled content.
         // For single-line, this clips horizontally-scrolled content that overflows.
@@ -3059,7 +3061,9 @@ impl Widget for TextInput {
         self.layout_text(cx);
         let text_rect = self.draw_text(cx);
         let cursor_rect = self.draw_cursor(cx, text_rect);
-        self.draw_selection(cx, text_rect);
+        if has_selection {
+            self.draw_selection(cx, text_rect);
+        }
         self.draw_composition_underline(cx, text_rect);
         self.draw_marks(cx, text_rect);
         self.scroll_to_cursor(cx, content_clip_index);

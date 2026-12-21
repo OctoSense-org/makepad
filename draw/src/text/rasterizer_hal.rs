@@ -62,11 +62,13 @@ pub struct Outbox {
     /// Requests referenced by this draw, including ones sent by an earlier draw.
     /// (font, glyph, kind, size bits); the Cx client decides which must precede presentation.
     pub pending: Vec<(u32, u32, u32, u32)>,
+    /// This draw looked up a glyph still on its way that no draw list took (`GlyphClient::take_uses`).
+    pub awaited_without_list: bool,
 }
 
 impl Outbox {
     pub fn is_empty(&self) -> bool {
-        self.opens.is_empty() && self.requests.is_empty() && self.releases.is_empty() && self.touches.is_empty() && self.pending.is_empty()
+        self.opens.is_empty() && self.requests.is_empty() && self.releases.is_empty() && self.touches.is_empty() && self.pending.is_empty() && !self.awaited_without_list
     }
 }
 
@@ -129,6 +131,11 @@ pub struct GlyphClient {
     /// Glyphs looked up since they were last handed to a draw list (`take_uses`): the keys
     /// the list that is drawing records, so a list kept on screen keeps its glyphs.
     uses: Vec<GlyphUse>,
+    /// Deduplicates repeated glyphs within a single `DrawText` call before handing them to a list.
+    uses_seen: FxHashSet<GlyphUse>,
+    /// One of `uses` is still on its way (drawn blank or with a stand-in).
+    uses_awaited: bool,
+    out_awaited_without_list: bool,
     out_touches: Vec<(u32, u32)>,
     frame: u64,
 }
@@ -199,7 +206,10 @@ impl GlyphClient {
         let sizeless = kind == wire::kind::SLUG;
         let bits = if sizeless { 0 } else { dpxs.to_bits() };
         let key: Key = (local, glyph, kind);
-        self.uses.push([local, glyph as u32, kind]);
+        let use_key = [local, glyph as u32, kind];
+        if self.uses_seen.insert(use_key) {
+            self.uses.push(use_key);
+        }
         let frame = self.frame;
         let mut stand_in = None;
         if let Some(held) = self.ready.get_mut(&key) {
@@ -258,6 +268,7 @@ impl GlyphClient {
         if stand_in.is_none() {
             self.draw_pending.insert((key, bits));
         }
+        self.uses_awaited = true;
         match stand_in {
             Some(entry) => Lookup::Ready(entry),
             None => Lookup::Pending,
@@ -495,9 +506,12 @@ impl GlyphClient {
         }
     }
 
-    /// The glyphs looked up since the last call, for the draw list that drew them.
-    pub fn take_uses(&mut self, into: &mut Vec<GlyphUse>) {
+    /// The glyphs looked up since the last call, for the draw list that drew them. True when one
+    /// of them is still on its way, so that list draws again once it arrives.
+    pub fn take_uses(&mut self, into: &mut Vec<GlyphUse>) -> bool {
+        self.uses_seen.clear();
         into.append(&mut self.uses);
+        std::mem::take(&mut self.uses_awaited)
     }
 
     /// Whether this frame's end sweeps (`sweep`): the caller then names the glyphs its kept
@@ -528,8 +542,11 @@ impl GlyphClient {
     /// drew other glyphs into their slots, and words went blank or garbled ("Re ax").
     pub fn end_frame(&mut self) {
         self.frame += 1;
-        // lookups no draw list took (a measurement) are no one's
+        // lookups no draw list took (a measurement) are no one's, so one still on its way
+        // redraws everything once it arrives
         self.uses.clear();
+        self.uses_seen.clear();
+        self.out_awaited_without_list |= std::mem::take(&mut self.uses_awaited);
         if self.frame % SWEEP_FRAMES != 0 {
             return;
         }
@@ -577,7 +594,8 @@ impl GlyphClient {
         requests.sort_by_key(|r| (r.0, r.1));
         let mut pending = std::mem::take(&mut self.out_pending);
         pending.extend(self.draw_pending.drain().map(|((font, glyph, kind), bits)| (font, glyph as u32, kind, bits)));
-        Outbox { opens: std::mem::take(&mut self.out_opens), requests, releases: std::mem::take(&mut self.out_releases), touches: std::mem::take(&mut self.out_touches), pending }
+        let awaited_without_list = std::mem::take(&mut self.out_awaited_without_list);
+        Outbox { opens: std::mem::take(&mut self.out_opens), requests, releases: std::mem::take(&mut self.out_releases), touches: std::mem::take(&mut self.out_touches), pending, awaited_without_list }
     }
 
     /// Takes back an outbox's pending list once the host has been told, for the next frame's.
@@ -686,7 +704,7 @@ impl Rasterizer {
     }
 
     /// See `GlyphClient::take_uses`.
-    pub fn take_glyph_uses(&mut self, into: &mut Vec<GlyphUse>) {
+    pub fn take_glyph_uses(&mut self, into: &mut Vec<GlyphUse>) -> bool {
         self.client.take_uses(into)
     }
 }
