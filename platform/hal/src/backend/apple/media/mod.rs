@@ -34,6 +34,8 @@ mod util;
 mod video;
 #[cfg(not(target_os = "tvos"))]
 pub(crate) mod web_state;
+#[cfg(not(target_os = "tvos"))]
+mod web_auth;
 pub(crate) mod layers;
 
 #[cfg(target_os = "macos")]
@@ -289,7 +291,7 @@ impl Media {
                 true
             }
             HalCmd::NativeLayerCreate { id, kind, params } => {
-                if !matches!(kind, layer_kind::WEB | layer_kind::CAMERA_PREVIEW) || (cfg!(target_os = "tvos") && kind == layer_kind::WEB) { return false; }
+                if !matches!(kind, layer_kind::WEB | layer_kind::WEB_AUTH | layer_kind::CAMERA_PREVIEW) || (cfg!(target_os = "tvos") && matches!(kind, layer_kind::WEB | layer_kind::WEB_AUTH)) { return false; }
                 let sm = self.sessions.entry(s.id).or_insert_with(|| SessionMedia::new(s.id));
                 if kind == layer_kind::CAMERA_PREVIEW {
                     let ids = read_u64s(params);
@@ -349,6 +351,7 @@ impl Media {
                 let geo = sm.geo.get_or_insert_with(|| geo::Geo::new(sm.system.clone()));
                 match op {
                     location_op::START => geo.start(),
+                    location_op::START_NO_PROMPT => geo.start_no_prompt(),
                     location_op::STOP => geo.stop(),
                     _ => s.bad(),
                 }
@@ -358,7 +361,7 @@ impl Media {
             #[cfg(target_os = "tvos")]
             HalCmd::Location { op } => {
                 match op {
-                    location_op::START => s.events.location(location_kind::UNAVAILABLE, 0.0, 0.0, 0.0, 0.0, f32::NAN, f32::NAN, f32::NAN, b"no location updates on tvOS"),
+                    location_op::START | location_op::START_NO_PROMPT => s.events.location(location_kind::UNAVAILABLE, 0.0, 0.0, 0.0, 0.0, f32::NAN, f32::NAN, f32::NAN, b"no location updates on tvOS"),
                     location_op::STOP => {}
                     _ => s.bad(),
                 }

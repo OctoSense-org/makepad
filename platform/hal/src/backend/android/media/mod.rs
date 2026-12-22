@@ -472,7 +472,7 @@ impl AndroidMedia {
                     }
                 }
                 HalCmd::Location { op } => {
-                    if op > location_op::STOP { return Err("invalid location operation".into()); }
+                    if op > location_op::START_NO_PROMPT { return Err("invalid location operation".into()); }
                     sm.services()?.send(haptics::Command::Location(op));
                 }
                 HalCmd::Permission { op, kind, req } => {

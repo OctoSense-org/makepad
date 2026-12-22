@@ -1257,7 +1257,7 @@ impl CheckBox {
         }
         self.draw_bg.end(cx);
         self.draw_knob_icons(cx);
-        cx.add_nav_stop(self.draw_bg.area(), NavRole::TextInput, Inset::default());
+        cx.add_nav_stop(self.draw_bg.area(), NavRole::Control, Inset::default());
         DrawStep::done()
     }
 
@@ -1688,13 +1688,18 @@ impl Widget for CheckBox {
                 self.draw_bg.redraw(cx);
             }
             Hit::FingerHoverIn(_) => {
-                cx.set_cursor(MouseCursor::Hand);
+                let cursor = crate::desktop_style::control_cursor(cx);
+                cx.set_cursor(cursor);
                 self.animator_play(cx, ids!(hover.on));
             }
             Hit::FingerHoverOut(_) => {
                 self.animator_play(cx, ids!(hover.off));
             }
             Hit::FingerDown(fe) if fe.is_primary_hit() => {
+                if !cx.key_focus_kept() {
+                    // A press gives a control the keyboard: it has no text (`Cx::key_focus_pressed`).
+                    cx.set_key_focus_on_press(self.area());
+                }
                 self.animator_play(cx, ids!(hover.down));
                 self.animator_play(cx, ids!(press.on));
                 if self.draggable {

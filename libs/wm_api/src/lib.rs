@@ -60,6 +60,33 @@ pub enum WmRequest {
     /// same as `Current` / `None`. The WM answers with a fresh
     /// [`WmEvent::Screens`] whose `span` says what it actually did.
     SetFullscreenSpan { span: Option<ScreenSpan> },
+    /// Make this window's content (what the app draws, under the WM's title
+    /// bar) `width` x `height` points, as a Mac's settings window fits each
+    /// pane. Only the asking process's own window, only while it floats on a
+    /// desktop (not maximized, full screen or snapped); the WM keeps it on the
+    /// visible screen and above its smallest window.
+    Resize { width: f64, height: f64 },
+    /// [`WmRequest::Launch`], unless a window of `app` started with exactly
+    /// these `args` is open: that window comes to the front instead (a
+    /// Settings window opened twice is one window). The same checks as Launch.
+    LaunchOrFocus { app: String, args: Vec<String> },
+    /// Remember this window's frame under `name`, as a Mac's
+    /// `setFrameAutosaveName`: a frame saved under the app's id and this name
+    /// is put back now (kept on a visible display), and the window's frame is
+    /// saved under it when the window closes or the WM quits. `name` is 1 to
+    /// 64 letters, digits, `.`, `-` or `_`; the WM keeps it per app.
+    FrameAutosave { name: String },
+    /// Whether the Trash has anything in it, from the app that keeps it (a
+    /// file manager), sent when that changes: a Mac's Dock shows its Trash
+    /// with papers while it does. The WM keeps the last word it heard.
+    TrashFull { full: bool },
+    /// The rows this window adds to a Mac's menu bar, as a script app's
+    /// `app_menus()` answers them: a JSON list of `{menu, title, key, command,
+    /// enabled, checked, submenu}`, sent whenever one of them changes. While
+    /// the window is in front the WM shows the last list it heard in place of
+    /// its own for the app. A chosen row whose `command` is `key:<key>` comes
+    /// back as that key; any other as [`WmEvent::MenuCommand`].
+    MenuRows { rows: String },
 }
 
 /// What the window manager tells an app.
@@ -69,6 +96,9 @@ pub enum WmEvent {
     Hosted { theme_splash: String },
     /// The WM wants the app to shut down gracefully.
     CloseRequested,
+    /// The close requested next is the app quitting, not one window closing:
+    /// the words of a question it asks can say so.
+    Quitting,
     /// Focus moved onto / off this window.
     Focus { focused: bool },
     /// This warm-pool instance was ADOPTED into a real tile: wake up.
@@ -108,6 +138,8 @@ pub enum WmEvent {
         screens: Vec<WmScreen>,
         span: Option<Vec<String>>,
     },
+    /// A row of the app's [`WmRequest::MenuRows`] was chosen: its `command`.
+    MenuCommand { command: String },
 }
 
 // The wire envelope: `{"wm": ...}`. (The derives don't bound generics,
@@ -371,6 +403,50 @@ pub fn open(cx: &Cx, path: &Path) -> bool {
     spawn_sibling(viewer_for(path), &[&path.to_string_lossy()])
 }
 
+/// Ask the WM to make this window's content `width` x `height` points
+/// ([`WmRequest::Resize`]). False standalone: nothing was sent.
+pub fn resize(cx: &Cx, width: f64, height: f64) -> bool {
+    send(cx, &WmRequest::Resize { width, height })
+}
+
+/// Open `app` with `args`, or bring its window started with those `args` to
+/// the front ([`WmRequest::LaunchOrFocus`]). False standalone.
+pub fn launch_or_focus(cx: &Cx, app: &str, args: &[&str]) -> bool {
+    send(
+        cx,
+        &WmRequest::LaunchOrFocus {
+            app: app.to_string(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+        },
+    )
+}
+
+/// Have the WM remember this window's frame under `name`
+/// ([`WmRequest::FrameAutosave`]). False standalone.
+pub fn frame_autosave(cx: &Cx, name: &str) -> bool {
+    send(cx, &WmRequest::FrameAutosave { name: name.to_string() })
+}
+
+/// Tell the WM whether this app's Trash has something in it
+/// ([`WmRequest::TrashFull`]). False standalone: nothing was sent.
+pub fn trash_full(cx: &Cx, full: bool) -> bool {
+    send(cx, &WmRequest::TrashFull { full })
+}
+
+/// Tell the WM the rows this window adds to a Mac's menu bar
+/// ([`WmRequest::MenuRows`]). False standalone: nothing was sent.
+pub fn menu_rows(cx: &Cx, rows: &str) -> bool {
+    send(cx, &WmRequest::MenuRows { rows: rows.to_string() })
+}
+
+/// Whether `name` may name a remembered frame ([`WmRequest::FrameAutosave`]):
+/// 1 to 64 ASCII letters, digits, `.`, `-` or `_`, not starting with a dot.
+pub fn valid_frame_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && !name.starts_with('.')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
 /// Tell the WM the window title (no-op standalone: the app sets its own).
 pub fn set_title(cx: &Cx, title: &str) {
     send(
@@ -525,6 +601,8 @@ mod tests {
         };
         assert_eq!(WmEvent::parse(&ev.to_json()), Some(ev));
         assert_eq!(WmEvent::parse(&WmEvent::CloseRequested.to_json()), Some(WmEvent::CloseRequested));
+        let chosen = WmEvent::MenuCommand { command: "rate:4".into() };
+        assert_eq!(WmEvent::parse(&chosen.to_json()), Some(chosen));
     }
 
     fn screen(name: &str, x: f64, w: f64, primary: bool) -> WmScreen {
@@ -581,6 +659,43 @@ mod tests {
         assert_eq!(partial[0].name, "screen0");
         assert_eq!(partial[1].name, "screen1");
         assert!(standalone_screens(&[], &["DP-1".into()]).is_empty());
+    }
+
+    #[test]
+    fn window_requests_round_trip() {
+        let reqs = [
+            WmRequest::Resize { width: 620.0, height: 412.5 },
+            WmRequest::LaunchOrFocus { app: "terminal".into(), args: vec!["--settings".into()] },
+            WmRequest::LaunchOrFocus { app: "terminal".into(), args: Vec::new() },
+            WmRequest::FrameAutosave { name: "w-1730-42".into() },
+            WmRequest::TrashFull { full: true },
+            WmRequest::TrashFull { full: false },
+            WmRequest::MenuRows { rows: r#"[{"menu":"View","submenu":"Update Frequency","title":"Often (2 sec)","command":"rate:4","checked":true}]"#.into() },
+        ];
+        for req in reqs {
+            assert_eq!(WmRequest::parse(&req.to_json()), Some(req));
+        }
+        // The wire form a WM recognises.
+        assert_eq!(WmRequest::FrameAutosave { name: "main".into() }.to_json(), r#"{"wm":{"FrameAutosave":{"name":"main"}}}"#);
+        assert_eq!(WmRequest::TrashFull { full: true }.to_json(), r#"{"wm":{"TrashFull":{"full":true}}}"#);
+    }
+
+    #[test]
+    fn frame_names_are_short_plain_words() {
+        for good in ["main", "w-1730000000000-42", "settings.window", "A_1"] {
+            assert!(valid_frame_name(good), "{good}");
+        }
+        let long = "x".repeat(65);
+        for bad in ["", ".hidden", "a/b", "a b", "tab\tname", "../up", "é", long.as_str()] {
+            assert!(!valid_frame_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn focus_wire_form() {
+        // `Window` in makepad-widgets recognises these by this exact text.
+        assert_eq!(WmEvent::Focus { focused: true }.to_json(), r#"{"wm":{"Focus":{"focused":true}}}"#);
+        assert_eq!(WmEvent::Focus { focused: false }.to_json(), r#"{"wm":{"Focus":{"focused":false}}}"#);
     }
 
     #[test]

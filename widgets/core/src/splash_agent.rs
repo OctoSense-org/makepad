@@ -4502,7 +4502,7 @@ fn is_cjk(c: char) -> bool {
 /// pass through, everything else (space and Overpass QL's `[]();:,=`) becomes
 /// %XX per UTF-8 byte. Local so the crate needs no url-encoding dependency
 /// (same approach as the sys.photo prompt encoder).
-fn percent_encode_query(s: &str) -> String {
+pub(crate) fn percent_encode_query(s: &str) -> String {
     let mut enc = String::with_capacity(s.len() * 3);
     let mut buf = [0u8; 4];
     for ch in s.chars() {

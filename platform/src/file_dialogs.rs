@@ -12,6 +12,119 @@ use std::{path::PathBuf, sync::Arc};
 
 pub const DEFAULT_VIRTUAL_FILE_SIZE_LIMIT: u64 = 512 * 1024 * 1024;
 
+/// Whether the current host has a native path/URI picker and the byte adapter.
+/// This does not claim that a provider is installed or a dialog was exercised.
+pub fn native_file_bytes_supported() -> bool {
+    // The HAL's pickers return paths on macOS, Windows and Linux. Android's return
+    // `content://` URIs, which the byte adapter below cannot read yet.
+    cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"))
+}
+
+/// Write only to a destination returned by a native save dialog. This is a
+/// trusted host API; a contained script must never supply this path/URI.
+/// Call on a worker: document providers and mounted filesystems can block.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_selected_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    write_selected_file_guarded(path, bytes, || true)
+}
+
+/// As above, with a host authorization check immediately before native IO and
+/// again before a desktop temporary file replaces the selected destination.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_selected_file_guarded(path: &std::path::Path, bytes: &[u8], authorized: impl Fn() -> bool) -> Result<(), String> {
+    if !authorized() { return Err("file transfer cancelled or permission changed".into()); }
+    if path.to_string_lossy().starts_with("content://") {
+        return Err("this platform cannot write a document provider's file yet".into());
+    }
+    use std::io::Write;
+    let parent = path.parent().ok_or("invalid save destination")?.canonicalize().map_err(|_| "save folder unavailable")?;
+    let name = path.file_name().ok_or("invalid save destination")?;
+    let destination = parent.join(name);
+    if let Ok(meta) = std::fs::symlink_metadata(&destination) {
+        if !meta.is_file() || meta.file_type().is_symlink() { return Err("save destination is not a regular file".into()); }
+    }
+    let temporary = parent.join(format!(".makepad-export-{}", LiveId::unique().0));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary).map_err(|_| "cannot create export")?;
+        file.write_all(bytes).map_err(|_| "cannot write export")?;
+        drop(file);
+        if !authorized() { return Err("file transfer cancelled or permission changed"); }
+        std::fs::rename(&temporary, &destination).map_err(|_| "cannot finish export")
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(&temporary); }
+    result.map_err(str::to_string)
+}
+
+/// The most a file the person chose may hold when a host reads or writes it for a
+/// hosted child ([`ChosenFileAction`]): 64 MiB.
+pub const CHOSEN_FILE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// What became of `Cx::read_chosen_file` or `Cx::write_chosen_file`, delivered as a
+/// plain action with the id it was asked with.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum ChosenFileAction {
+    /// Done: the file's bytes for a read, nothing for a write.
+    Done { id: LiveId, data: Vec<u8> },
+    /// Refused or failed: why, in a person's words.
+    Failed { id: LiveId, error: String },
+    #[default]
+    None,
+}
+
+/// A chosen file read or replaced by the app itself: a process nobody hosts reaches
+/// the file the person chose in its own panel.
+pub(crate) fn chosen_file_locally(id: LiveId, path: &std::path::Path, data: Option<Vec<u8>>) -> ChosenFileAction {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (path, data);
+        ChosenFileAction::Failed { id, error: "Files aren\u{2019}t available here.".into() }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let result = match data {
+            Some(bytes) if bytes.len() as u64 > CHOSEN_FILE_MAX_BYTES => Err("The document is larger than 64 MB.".to_string()),
+            Some(bytes) => write_selected_file(path, &bytes).map(|_| Vec::new()),
+            None => (|| {
+                use std::io::Read;
+                let meta = std::fs::metadata(path).map_err(|_| "The file is no longer there.")?;
+                if !meta.is_file() {
+                    return Err("This isn\u{2019}t a file.");
+                }
+                if meta.len() > CHOSEN_FILE_MAX_BYTES {
+                    return Err("The file is larger than 64 MB.");
+                }
+                let mut bytes = Vec::new();
+                let file = std::fs::File::open(path).map_err(|_| "The file can\u{2019}t be read.")?;
+                file.take(CHOSEN_FILE_MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|_| "The file can\u{2019}t be read.")?;
+                if bytes.len() as u64 > CHOSEN_FILE_MAX_BYTES {
+                    return Err("The file is larger than 64 MB.");
+                }
+                Ok(bytes)
+            })()
+            .map_err(str::to_string),
+        };
+        match result {
+            Ok(data) => ChosenFileAction::Done { id, data },
+            Err(error) => ChosenFileAction::Failed { id, error },
+        }
+    }
+}
+
+/// Native-only liveness/admission predicate for loading a selected document.
+/// It runs on the task pool, so it must not access UI-thread-owned state.
+#[derive(Clone)]
+pub struct FileDialogAccessGuard(Arc<dyn Fn() -> bool + Send + Sync>);
+impl FileDialogAccessGuard {
+    pub fn new(authorized: impl Fn() -> bool + Send + Sync + 'static) -> Self { Self(Arc::new(authorized)) }
+    pub(crate) fn authorized(&self) -> bool { (self.0)() }
+}
+impl std::fmt::Debug for FileDialogAccessGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("FileDialogAccessGuard") }
+}
+impl PartialEq for FileDialogAccessGuard {
+    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+}
+
 /// Bytes accepted from a file picker or browser drop before they enter the
 /// application. Both limits default to 512 MiB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,13 +200,18 @@ pub(crate) fn load_virtual_files(
     let mut total = 0u64;
     let mut data = Vec::with_capacity(paths.len());
     for path in paths {
+        if path.to_string_lossy().starts_with("content://") {
+            return Err("this platform cannot read a document provider's file yet".into());
+        }
+        use std::io::Read;
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
-        let size = std::fs::metadata(&path)
-            .map_err(|error| format!("cannot inspect '{}': {error}", path.display()))?
-            .len();
+        let meta = std::fs::symlink_metadata(&path).map_err(|_| "cannot inspect selected file")?;
+        if !meta.is_file() { return Err("selected file is not a regular file".into()); }
+        let file = std::fs::File::open(&path).map_err(|_| "cannot open selected file")?;
+        let size = file.metadata().map_err(|_| "cannot inspect selected file")?.len();
         if size > limits.max_file_size {
             return Err(format!(
                 "file '{}' is {} bytes, exceeding the per-file limit of {} bytes",
@@ -109,8 +227,11 @@ pub(crate) fn load_virtual_files(
                 total, limits.max_total_size
             ));
         }
-        let bytes = std::fs::read(&path)
-            .map_err(|error| format!("cannot read '{}': {error}", path.display()))?;
+        let mut bytes = Vec::new();
+        let limit = limits.max_file_size.min(limits.max_total_size.saturating_sub(total - size));
+        file.take(limit.saturating_add(1)).read_to_end(&mut bytes).map_err(|_| "cannot read selected file")?;
+        if bytes.len() as u64 > limit { return Err("selected file exceeds the byte limit".into()); }
+        total = total - size + bytes.len() as u64;
         data.push(VirtualFileData {
             mime: mime_from_path(&path).to_string(),
             name,
@@ -128,11 +249,18 @@ pub(crate) fn load_virtual_files_action(
 ) -> FileDialogAction {
     match load_virtual_files(paths, limits) {
         Ok(files) => FileDialogAction::FileLoaded { id, files },
-        Err(error) => {
-            crate::error!("file dialog byte load failed: {error}");
-            FileDialogAction::FileCancelled { id }
+        Err(_) => {
+            FileDialogAction::FileLoadFailed { id }
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn load_virtual_files_guarded(id: LiveId, paths: Vec<PathBuf>, limits: VirtualFileLimits, guard: Option<FileDialogAccessGuard>) -> FileDialogAction {
+    let authorized = || guard.as_ref().is_none_or(FileDialogAccessGuard::authorized);
+    if !authorized() { return FileDialogAction::FileLoadFailed { id }; }
+    let result = load_virtual_files_action(id, paths, limits);
+    if authorized() { result } else { FileDialogAction::FileLoadFailed { id } }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -186,6 +314,11 @@ pub struct FileDialog {
     /// Load selected files into [`VirtualFile`] values on a worker instead
     /// of returning filesystem paths. Web always behaves as if this is true.
     pub want_bytes: bool,
+    /// Android document grants normally survive process restarts. A contained
+    /// one-shot import/export must disable persistence.
+    pub persistent_access: bool,
+    /// Rechecked before reading a selected native file and before delivery.
+    pub access_guard: Option<FileDialogAccessGuard>,
 }
 
 impl FileDialog {
@@ -199,12 +332,24 @@ impl FileDialog {
             multiple: false,
             id: LiveId(0),
             want_bytes: false,
+            persistent_access: true,
+            access_guard: None,
         }
     }
 
     /// Sets the window title for the dialog.
     pub fn set_title(mut self, title: String) -> Self {
         self.title = Some(title);
+        self
+    }
+
+    pub fn set_persistent_access(mut self, persistent: bool) -> Self {
+        self.persistent_access = persistent;
+        self
+    }
+
+    pub fn set_access_guard(mut self, guard: FileDialogAccessGuard) -> Self {
+        self.access_guard = Some(guard);
         self
     }
 
@@ -295,6 +440,9 @@ pub enum FileDialogAction {
     FileLoaded { id: LiveId, files: Vec<VirtualFile> },
     /// The user dismissed a file-open dialog without choosing.
     FileCancelled { id: LiveId },
+    /// The selection could not be read within its limits. No host path is
+    /// included in the error passed to a contained caller.
+    FileLoadFailed { id: LiveId },
     /// The user named this file to save to. The file may or may not exist
     /// — the OS has already asked about overwriting.
     SaveFileSelected { id: LiveId, path: PathBuf },
@@ -323,6 +471,7 @@ impl FileDialogAction {
             FileDialogAction::FileSelected { id, .. }
             | FileDialogAction::FileLoaded { id, .. }
             | FileDialogAction::FileCancelled { id }
+            | FileDialogAction::FileLoadFailed { id }
             | FileDialogAction::SaveFileSelected { id, .. }
             | FileDialogAction::SaveFileCancelled { id } => *id,
             _ => LiveId(0),
@@ -345,7 +494,9 @@ pub(crate) struct PendingFileDialog {
     pub id: LiveId,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub want_bytes: bool,
+    pub multiple: bool,
     pub limits: VirtualFileLimits,
+    pub access_guard: Option<FileDialogAccessGuard>,
 }
 
 #[derive(Default)]
@@ -367,7 +518,9 @@ impl FileDialogState {
         self.pending.push(PendingFileDialog {
             id: dialog.id,
             want_bytes: dialog.want_bytes,
+            multiple: dialog.multiple,
             limits: self.limits,
+            access_guard: dialog.access_guard.clone(),
         });
     }
 
@@ -380,6 +533,44 @@ impl FileDialogState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_limits_errors_and_atomic_export_do_not_follow_leaf_links() {
+        let dir = std::env::temp_dir().join(format!("mp-file-dialog-limits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source");
+        std::fs::write(&source, [0, 1, 2, 255]).unwrap();
+        let limits = VirtualFileLimits { max_file_size: 3, max_total_size: 3 };
+        assert_eq!(load_virtual_files_action(LiveId(12), vec![source.clone()], limits), FileDialogAction::FileLoadFailed { id: LiveId(12) });
+        assert!(load_virtual_files(vec![dir.clone()], VirtualFileLimits::default()).is_err());
+        let destination = dir.join("export");
+        write_selected_file(&destination, &[0, 255]).unwrap();
+        write_selected_file(&destination, &[1]).unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), [1]);
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        assert!(write_selected_file_guarded(&destination, &[2], || checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0).is_err());
+        assert_eq!(std::fs::read(&destination).unwrap(), [1], "revocation before rename must preserve destination");
+        assert!(!std::fs::read_dir(&dir).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with(".makepad-export-")));
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let check = checks.clone();
+        let guard = FileDialogAccessGuard::new(move || check.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0);
+        assert_eq!(load_virtual_files_guarded(LiveId(13), vec![source.clone()], VirtualFileLimits::default(), Some(guard)), FileDialogAction::FileLoadFailed { id: LiveId(13) });
+        assert_eq!(checks.load(std::sync::atomic::Ordering::Relaxed), 2, "revocation after load must discard bytes");
+        // A closed request does not even try opening a FIFO. This path need not
+        // exist: the rejected guard is evaluated before inspecting any path.
+        let guard = FileDialogAccessGuard::new(|| false);
+        assert_eq!(load_virtual_files_guarded(LiveId(14), vec![dir.join("never-opened")], VirtualFileLimits::default(), Some(guard)), FileDialogAction::FileLoadFailed { id: LiveId(14) });
+        #[cfg(unix)] {
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&source, &link).unwrap();
+            assert!(load_virtual_files(vec![link.clone()], VirtualFileLimits::default()).is_err());
+            assert!(write_selected_file(&link, &[9]).is_err());
+            assert_eq!(std::fs::read(&source).unwrap(), [0, 1, 2, 255]);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn data(name: &str, bytes: &[u8]) -> VirtualFileData {
         VirtualFileData {

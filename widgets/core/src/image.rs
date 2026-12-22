@@ -30,6 +30,7 @@ script_mod! {
         fit_pan: vec2(0.0, 0.0)
         async_load: 0.0
         rotation: 0.0
+        turns: 0.0
         sample_mode: 0.0
         image_dim_w: 0.0
         image_dim_h: 0.0
@@ -164,6 +165,18 @@ script_mod! {
         }
 
         get_color: fn() {
+            // A picture shown on its side or upside down (`Image.quarter_turns`):
+            // the fitted point, in the turned picture, back into the image's own.
+            if self.turns > 0.5 {
+                let f = self.pos * self.fit_scale + self.fit_pan
+                var t = vec2(1.0 - f.y, f.x)
+                if self.turns < 1.5 {
+                    t = vec2(f.y, 1.0 - f.x)
+                } else if self.turns < 2.5 {
+                    t = vec2(1.0 - f.x, 1.0 - f.y)
+                }
+                return self.image_texture.sample(t * self.image_scale + self.image_pan)
+            }
             // A sliced picture maps every pixel through its nine parts and is never
             // framed: the widget only turns this on with the framing at rest.
             if self.slice_mode.x > 0.0 {
@@ -270,6 +283,9 @@ pub struct DrawImage {
     /// device pixel ratio: reads stay filtered until a texel is drawn more
     /// than four device pixels wide, and snap to whole texels past that, where
     /// filtering reads as blur rather than smoothness.
+    /// Quarter turns clockwise, 0 to 3: what `Image::quarter_turns` asks for.
+    #[live]
+    pub turns: f32,
     #[live]
     pub sample_mode: f32,
     /// When non-zero, `get_color` rotates the image rigidly (aspect-correct):
@@ -415,6 +431,10 @@ pub struct Image {
     /// Whether `slice_scale` counts layout points or device pixels.
     #[live]
     pub slice_units: ImageSliceUnits,
+    /// Quarter turns clockwise the picture is shown at (a negative count turns it the
+    /// other way): on its side, it is laid out and fitted with its sides swapped.
+    #[live]
+    quarter_turns: f64,
     /// Decodes images loaded from data with just enough pixels for the size they're drawn at,
     /// once they're drawn, and again if they're later drawn bigger. So an image that isn't drawn
     /// until it has loaded (e.g., `Media`'s picture) never loads with this on.
@@ -1204,6 +1224,10 @@ impl Image {
             .map(|window| window * points_per_texel)
             .unwrap_or(dvec2(width, height));
 
+        // On its side, the picture is laid out with its sides swapped.
+        let turns = quarter_turns_of(self.quarter_turns);
+        self.draw_bg.turns = turns as f32;
+        let (width, height) = if turns % 2 == 1 { (height, width) } else { (width, height) };
         let aspect = width / height;
         // A Fit height peeks as NaN, so use its effective content-box max
         // (including a Walk-level max) while preserving intrinsic aspect.
@@ -1314,6 +1338,8 @@ impl Image {
         if !(drawn_width >= 1.0 && drawn_height >= 1.0) {
             return DrawStep::done();
         }
+        // The decode is of the image as it is, not as it is turned.
+        let (drawn_width, drawn_height) = if turns % 2 == 1 { (drawn_height, drawn_width) } else { (drawn_width, drawn_height) };
         let (drawn_width, drawn_height) = (drawn_width as usize, drawn_height as usize);
         let Some(encoded_image) = self.encoded_image.as_mut() else { return DrawStep::done() };
         let drawn_size = match encoded_image.drawn_size {
@@ -1528,6 +1554,14 @@ fn texels_of(texture: &Texture, cx: &mut Cx) -> Option<Vec2d> {
 
 /// Returns the `image_pan` that shows the given frame of an animated texture,
 /// which holds its frames left to right in rows.
+/// `quarter_turns` as a whole count of clockwise quarter turns, 0 to 3.
+fn quarter_turns_of(turns: f64) -> i64 {
+    if !turns.is_finite() {
+        return 0;
+    }
+    (turns.round() as i64).rem_euclid(4)
+}
+
 fn get_frame_pan(frame: usize, frame_size: (usize, usize), texture_size: (usize, usize)) -> Vec2f {
     let columns = (texture_size.0 / frame_size.0.max(1)).max(1);
     vec2(
@@ -1900,6 +1934,7 @@ mod flattened_walk_collision_tests {
                 live_id!(aspect),
                 live_id!(placeholder_width),
                 live_id!(placeholder_height),
+                live_id!(quarter_turns),
             ] {
                 assert!(props.contains_key(&field), "missing flattened/reflected field {field:?}");
             }
@@ -2667,5 +2702,15 @@ mod shader_tests {
             assert_eq!(image.slice_units, ImageSliceUnits::Points);
         });
         });
+    }
+
+    #[test]
+    fn quarter_turns_count_clockwise_from_any_whole_number() {
+        assert_eq!(quarter_turns_of(0.0), 0);
+        assert_eq!(quarter_turns_of(1.0), 1);
+        assert_eq!(quarter_turns_of(5.0), 1);
+        assert_eq!(quarter_turns_of(-1.0), 3);
+        assert_eq!(quarter_turns_of(2.4), 2);
+        assert_eq!(quarter_turns_of(f64::NAN), 0);
     }
 }

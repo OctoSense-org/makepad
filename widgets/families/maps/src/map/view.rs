@@ -1,4 +1,7 @@
 use super::archive::*;
+use crate::makepad_script::ScriptFnRef;
+use crate::widget_async::{CxWidgetToScriptCallExt, ScriptAsyncResult};
+use super::nav::*;
 use super::geometry::*;
 use super::icons::icon_mesh_by_slot;
 use super::label::*;
@@ -23,6 +26,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 #[cfg(test)]
 use std::sync::Arc;
+#[cfg(test)]
+use crate::makepad_draw::vector::VECTOR_FLOATS_PER_VERTEX;
 use crate::makepad_draw::text::fonts::{Fonts, FontsMemoryBytes};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2898,6 +2903,8 @@ const ZOOM_SETTLE_SECONDS: f64 = 0.08;
 /// destination's tiles load at the normal rate once the flight lands.
 const FLY_TILE_REQUESTS_PER_FRAME: usize = 1;
 const FLY_TILES_IN_FLIGHT: usize = 4;
+/// How far a script's `set_map_3d(true)` tilts a plain map.
+const PLAIN_MAP_3D_TILT_DEG: f64 = 52.0;
 /// Frames before an archive-absent tile is probed again (~30 s at 60 fps).
 const MISSING_RECHECK_FRAMES: u64 = 1800;
 const ARCHIVE_REQUEST_TIMEOUT_SECONDS: f64 = 10.0;
@@ -3037,6 +3044,9 @@ const WEATHER_TIMELAPSE: f64 = 900.0;
 const RAIN_FRAME_REAL_SECONDS: f64 = 300.0;
 /// Cross-fade duration when a tile's new geometry replaces the old.
 pub(crate) const TILE_FADE_SECONDS: f64 = 0.25;
+/// The longest a style change keeps the style before it on screen while the
+/// tiles in view are built again (see `RestyleHold`).
+const RESTYLE_HOLD_SECONDS: f64 = 10.0;
 /// Hard time budget for one placement pass; labels that don't make it are
 /// picked up by the next re-place.
 const LABEL_PLACE_BUDGET_MS: f64 = 7.0;
@@ -3131,8 +3141,78 @@ pub enum MapViewAction {
     MarkerClicked {
         id: u64,
     },
+    /// A right press, on a map whose script set `on_context`. `x` and `y` are
+    /// from the map's top left; `marker` is the id of the pin under it, or 0.
+    ContextPressed {
+        lon: f64,
+        lat: f64,
+        marker: u64,
+        x: f64,
+        y: f64,
+    },
     #[default]
     None,
+}
+
+/// What a script hears of a map action, latitude first as scripts read
+/// places. The callbacks grant nothing: a tap reports the spot touched, and
+/// the device's own position still comes only from `sys.gps`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MapScriptEvent {
+    Tap { lat: f64, lon: f64 },
+    LongPress { lat: f64, lon: f64 },
+    /// The pin's position among the pins drawn from `route_markers` (see
+    /// `on_marker` on `MapView`).
+    Marker { index: u64 },
+    Viewport { lat: f64, lon: f64, zoom: f64 },
+    /// `pin`: the position among the pins drawn, or -1 off them.
+    Context { lat: f64, lon: f64, pin: f64, x: f64, y: f64 },
+}
+
+impl MapScriptEvent {
+    fn args(&self) -> Vec<f64> {
+        match *self {
+            MapScriptEvent::Tap { lat, lon } | MapScriptEvent::LongPress { lat, lon } => vec![lat, lon],
+            MapScriptEvent::Marker { index } => vec![index as f64],
+            MapScriptEvent::Viewport { lat, lon, zoom } => vec![lat, lon, zoom],
+            MapScriptEvent::Context { lat, lon, pin, x, y } => vec![lat, lon, pin, x, y],
+        }
+    }
+}
+
+fn map_script_event(action: &MapViewAction) -> Option<MapScriptEvent> {
+    match action {
+        MapViewAction::Tapped { lon, lat, .. } => Some(MapScriptEvent::Tap { lat: *lat, lon: *lon }),
+        MapViewAction::LongPressed { lon, lat, .. } => Some(MapScriptEvent::LongPress { lat: *lat, lon: *lon }),
+        // A route pin's id is its 1-based position among the pins drawn from
+        // `route_markers`; a host's `set_markers` ids pass through as id - 1.
+        MapViewAction::MarkerClicked { id } if *id > 0 => Some(MapScriptEvent::Marker { index: *id - 1 }),
+        MapViewAction::ViewportChanged { lon, lat, zoom } => {
+            Some(MapScriptEvent::Viewport { lat: *lat, lon: *lon, zoom: *zoom })
+        }
+        MapViewAction::ContextPressed { lon, lat, marker, x, y } => Some(MapScriptEvent::Context {
+            lat: *lat,
+            lon: *lon,
+            pin: *marker as f64 - 1.0,
+            x: *x,
+            y: *y,
+        }),
+        _ => None,
+    }
+}
+
+/// A style change in progress. Until the tiles in view are all built in the
+/// new style, the map shows the one it had: its tiles, labels, background and
+/// materials. The rebuilt tiles wait unseen and then cross-fade in together.
+/// Tiles turning over one by one under the new style's labels and materials
+/// read as a broken map: dark-haloed labels and dark building fills over the
+/// light tiles still waiting.
+#[derive(Clone, Copy)]
+struct RestyleHold {
+    /// The effective theme on screen until the hold ends, and its flag.
+    theme: u32,
+    dark: bool,
+    since: f64,
 }
 
 /// Animated camera flight (zoom-out-then-in arc when the target is far).
@@ -4366,6 +4446,10 @@ struct LabelLists {
 
 // --- MapView widget ---
 
+/// How many Overpass mirrors a tile request tries before it gives up on the
+/// ones an app's policy does not list.
+const OVERPASS_MIRROR_TRIES: u8 = 8;
+
 #[derive(Script, Widget)]
 pub struct MapView {
     /// The @cam readout in the corner: the exact command to recreate this
@@ -4469,6 +4553,104 @@ pub struct MapView {
     show_labels: bool,
     #[live(false)]
     dark_theme: bool,
+    /// A Mac's map, as its app says (a bundle's `ui_unified`): the route goes
+    /// under the labels, the labels keep clear of the pins, and POI names and
+    /// halos are a Mac's size. The app says so, not the process's style, so
+    /// a map keeps its look in any host.
+    #[live(false)]
+    mac_look: bool,
+    // ---- navigation layer (map/nav.rs): the AppCard nav-card surface ----
+    /// `""` normal map | `"2d"` top-down heading-up | `"3d"` tilted chase |
+    /// `"plan"` static route fit | `"follow"`/`"follow3d"` device-driven.
+    #[live]
+    nav_mode: ArcStringMut,
+    /// The route as a Google/OSRM polyline5 string.
+    #[live]
+    nav_polyline: ArcStringMut,
+    /// Pins: `"lat,lon,kind;…"` (kind 0 origin, 1 stop, 2 destination).
+    #[live]
+    route_markers: ArcStringMut,
+    /// Accepted for card compatibility; not drawn by this layer yet.
+    #[live]
+    route_badge: ArcStringMut,
+    /// Script callbacks, all optional; a map without them behaves as before.
+    /// They work with or without a `nav_mode`.
+    ///
+    /// * `on_tap: |lat, lon|`: a tap on the map, not on a pin.
+    /// * `on_long_press: |lat, lon|`: a long press (a double click with a
+    ///   mouse).
+    /// * `on_marker: |index|`: a tap on a pin, by the pin's position among
+    ///   the pins drawn from `route_markers`; entries without a readable
+    ///   lat,lon, out-of-range ones and 0,0 are skipped and not counted. Pins
+    ///   a Rust host placed with `set_markers` report their id - 1, so don't
+    ///   mix them with `on_marker`.
+    /// * `on_viewport: |lat, lon, zoom|`: the centre and zoom once the camera
+    ///   settles after a gesture or a zoom, when any flight lands (the
+    ///   script's own `fly_to` too), and on a host's `set_center` or
+    ///   `set_map_zoom`. Nothing fires on the first draw (a script seeds its
+    ///   own centre), nor while a nav camera follows the vehicle. A tap or
+    ///   long press that stops a flight reports no viewport: the camera stays
+    ///   where the flight left it, unheard, until something else moves it.
+    ///
+    /// * `on_context: |lat, lon, pin, x, y|`: a right press or Control-click,
+    ///   for a menu of the script's own (`ui.<gesture view>.open_menu(titles,
+    ///   "", x, y)`). `pin` is the pin's position as in `on_marker`, or -1;
+    ///   `x` and `y` are from the map's top left. With it set, a right drag no
+    ///   longer turns the map; an Option drag still does.
+    ///
+    /// A tap on a tile pin (a charger, `PinTapped` to a Rust host) reaches
+    /// neither `on_tap` nor `on_marker`.
+    #[live]
+    on_tap: ScriptFnRef,
+    #[live]
+    on_long_press: ScriptFnRef,
+    #[live]
+    on_marker: ScriptFnRef,
+    #[live]
+    on_viewport: ScriptFnRef,
+    #[live]
+    on_context: ScriptFnRef,
+    /// Sim-clock period (s) a card's DSL overlays cycle on; kept in the DSL
+    /// surface so nav cards apply unchanged.
+    #[live(92.0)]
+    nav_period: f64,
+    /// Simulated vehicle speed for `2d`/`3d`.
+    #[live(34.0)]
+    nav_speed_mph: f64,
+    // The fork's pinhole camera tuning — accepted so existing cards apply;
+    // only the vehicle-row fractions are read by this layer.
+    #[live(56.0)]
+    nav_cam_h: f64,
+    #[live(0.37)]
+    nav_pitch: f64,
+    #[live(0.98)]
+    nav_vfov: f64,
+    #[live(1.30)]
+    nav_hfov: f64,
+    #[live(800.0)]
+    nav_maxg: f64,
+    /// Vehicle screen row in 3D (fraction of height from the top).
+    #[live(0.62)]
+    nav_carv: f64,
+    /// Vehicle screen row in 2D heading-up.
+    #[live(0.60)]
+    nav_carv2d: f64,
+    /// Route ribbon core width, ground metres (the overlay draws its own
+    /// width; kept for the DSL surface).
+    #[live(15.0)]
+    nav_route_width: f64,
+    #[rust]
+    nav: NavState,
+    /// `fit_route()` was called: the next draw that has an area and something
+    /// to frame frames it once.
+    #[rust]
+    fit_route_pending: bool,
+    /// `fit_route(true)`: in the middle of the view, not above a sheet.
+    #[rust]
+    fit_route_centered: bool,
+    /// `fit_points(..)`: these bounds (normalized), on the next draw with an area.
+    #[rust]
+    fit_points_pending: Option<(Vec2d, Vec2d)>,
     /// Active theme: 0 = light, 1 = dark, 2 = circuit city. `dark_theme`
     /// stays as the boolean shorthand for 0/1.
     #[live(0)]
@@ -4493,6 +4675,11 @@ pub struct MapView {
     /// can point its MapView at its own tile archive.
     #[live]
     mbtiles_path: String,
+    /// Hosted `.mkmap` archive root (e.g. `https://makepad.nl/maps/world-20260926.mkmap`).
+    /// When set, tiles come from that archive by range reads instead of the
+    /// Overpass network path, so a script-hosted map gets pre-baked tiles.
+    #[live]
+    archive_url: String,
     /// Geodata overlays share the base archive plane. Hosted/local `.mkmap`
     /// sources use `MapTileArchive`; only native `.mbtiles` development
     /// overrides take the legacy worker-side reader path.
@@ -4595,6 +4782,13 @@ pub struct MapView {
     local_missing_tiles: HashMap<TileKey, u64>,
     #[rust]
     applied_dark_theme: Option<bool>,
+    /// The theme `set_theme` chose. A sheet applied again keeps it: the
+    /// script's `dark_theme` is a default, not a choice, and putting it back
+    /// threw every tile in view away.
+    #[rust]
+    chosen_theme: Option<u32>,
+    #[rust]
+    restyle_hold: Option<RestyleHold>,
     #[rust]
     style_epoch: u64,
     /// Rain radar nowcast: one mercator-aligned RGBA texture per +5 min
@@ -4681,6 +4875,15 @@ pub struct MapView {
     scratch_accepted_centers: HashMap<String, Vec<Vec2d>>,
     #[rust]
     scratch_accepted_bounds: Vec<Rect>,
+    /// The labels the Mac look last placed for (`mac_look`).
+    #[rust]
+    mac_look_placed: bool,
+    /// A Mac's pins as screen boxes, which the labels keep clear of.
+    #[rust]
+    label_keep_out: Vec<Rect>,
+    /// Which pins those are (`marker_sig`): new pins re-place the labels.
+    #[rust]
+    label_keep_out_pins: u64,
     /// The live placement's plans (glyph ranges into `path_glyphs`).
     #[rust]
     scratch_accepted_plans: Vec<LabelPlan>,
@@ -4805,6 +5008,14 @@ pub struct MapView {
     pending_ready_tiles: Vec<(TileKey, TileBuffers)>,
     #[rust]
     last_tile_upload_frame: u64,
+    /// The drawn frame the upload continuation last asked for a frame on.
+    #[rust]
+    continued_at_frame: u64,
+    /// The tile fade timer is running, and the map drew since its last tick.
+    #[rust]
+    fade_armed: bool,
+    #[rust]
+    fade_drawn: bool,
     /// Web-only bounded degradation/retry state. Kept on every target so
     /// native unit tests can exercise the policy without cfg-shaped APIs.
     #[rust]
@@ -4909,6 +5120,11 @@ impl ScriptHook for MapView {
         self.zoom = self.zoom.clamp(min_zoom, max_zoom);
         self.center_norm = lon_lat_to_normalized(self.center_lon, self.center_lat);
         self.wrap_and_clamp_center();
+        if !self.archive_url.is_empty() {
+            // The archive plane is the "local" source path, fed over HTTP.
+            self.use_local_mbtiles = true;
+            self.use_network = false;
+        }
         self.normalize_source_mode();
 
         let previous_light = self.compiled_style_light.clone();
@@ -4922,6 +5138,10 @@ impl ScriptHook for MapView {
             self.style_epoch = 1;
         }
 
+        if let Some(theme) = self.chosen_theme {
+            self.theme_select = theme;
+            self.dark_theme = theme != 0;
+        }
         let theme_changed = self.applied_dark_theme != Some(self.dark_theme);
         if theme_changed || styles_changed {
             self.apply_theme_change();
@@ -5126,6 +5346,10 @@ impl Widget for MapView {
             self.apply_theme_change();
             self.redraw(cx);
         }
+        // Nav layer per-frame pump (a live follow camera, or a glide).
+        if self.nav.next_frame.is_event(event).is_some() {
+            self.redraw(cx);
+        }
         if self.use_local_mbtiles {
             self.ensure_archive_source(cx);
             self.handle_archive_events(cx, event);
@@ -5167,7 +5391,14 @@ impl Widget for MapView {
         self.handle_archive_watch(cx, event);
         if self.tile_fade_timer.is_event(event).is_some() {
             self.redraw(cx);
-            if self.tiles.values().any(|entry| entry.fade.is_some()) {
+            // Fades end in the draw (`ensure_visible_tiles`): tick again only
+            // if the map drew since the last tick. A map that is not drawn
+            // (Maps in the background) would otherwise redraw every 16 ms
+            // forever; its next draw restarts the ticks (`draw_walk`).
+            self.fade_armed = self.fade_drawn
+                && self.tiles.values().any(|entry| entry.fade.is_some());
+            self.fade_drawn = false;
+            if self.fade_armed {
                 self.tile_fade_timer = cx.start_timeout(0.016);
             }
         }
@@ -5250,6 +5481,16 @@ impl Widget for MapView {
         match hit {
             Hit::FingerDown(fe) => {
                 self.note_shimmer_activity(cx);
+                if !fe.is_primary_hit() && self.on_context.as_object() != ScriptObject::ZERO {
+                    let (lon, lat) = self.screen_to_lon_lat(fe.abs);
+                    let marker = self.overlay.marker_at(&self.overlay_camera(), fe.abs).unwrap_or(0);
+                    let at = fe.abs - self.view_rect.pos;
+                    self.fly = None;
+                    // This menu is the script's: a view around the map keeps its own closed.
+                    cx.global::<crate::gesture_view::MenuPressClaim>().time = fe.time;
+                    self.send_action(cx, MapViewAction::ContextPressed { lon, lat, marker, x: at.x, y: at.y });
+                    return;
+                }
                 let rotate_gesture = fe
                     .device
                     .mouse_button()
@@ -5320,7 +5561,7 @@ impl Widget for MapView {
                 self.drag_start_abs = None;
                 self.touch_gesture = TouchGesture::None;
                 let (lon, lat) = self.screen_to_lon_lat(lp.abs);
-                cx.widget_action(self.uid, MapViewAction::LongPressed { lon, lat, abs: lp.abs });
+                self.send_action(cx, MapViewAction::LongPressed { lon, lat, abs: lp.abs });
             }
             Hit::FingerUp(fe) => {
                 self.note_shimmer_activity(cx);
@@ -5351,18 +5592,15 @@ impl Widget for MapView {
                         // Double-click acts as the long-press (mouse holds
                         // don't synthesize FingerLongPress on desktop).
                         let (lon, lat) = self.screen_to_lon_lat(fe.abs);
-                        cx.widget_action(
-                            self.uid,
-                            MapViewAction::LongPressed { lon, lat, abs: fe.abs },
-                        );
+                        self.send_action(cx, MapViewAction::LongPressed { lon, lat, abs: fe.abs });
                     } else if let Some((lon, lat, info)) = self.pin_at(fe.abs) {
                         cx.widget_action(self.uid, MapViewAction::PinTapped { lon, lat, info });
                     } else if let Some(id) = self.overlay.marker_at(&self.overlay_camera(), fe.abs)
                     {
-                        cx.widget_action(self.uid, MapViewAction::MarkerClicked { id });
+                        self.send_action(cx, MapViewAction::MarkerClicked { id });
                     } else {
                         let (lon, lat) = self.screen_to_lon_lat(fe.abs);
-                        cx.widget_action(self.uid, MapViewAction::Tapped { lon, lat, abs: fe.abs });
+                        self.send_action(cx, MapViewAction::Tapped { lon, lat, abs: fe.abs });
                     }
                 } else if self.gesture_panned {
                     self.gesture_panned = false;
@@ -5373,7 +5611,10 @@ impl Widget for MapView {
             Hit::FingerHoverIn(_) => {
                 cx.set_cursor(MouseCursor::Grab);
             }
-            Hit::FingerScroll(fs) => {
+            // A wheel a scroll view already used is not the map's: one drawn over the
+            // map (a list in a floating panel), or one the map sits in (a feed), while
+            // it can still scroll.
+            Hit::FingerScroll(fs) if !scroll_taken(event) => {
                 // Zooming takes the whole gesture, so the page under the map stays put.
                 let is_owner = match event {
                     Event::Scroll(se) => {
@@ -5398,6 +5639,229 @@ impl Widget for MapView {
         }
     }
 
+    /// The script methods: `ui.<map>.set_nav_polyline(s)`,
+    /// `set_route_markers(s)` (nav cards and plain maps), and for nav cards
+    /// `set_nav_recenter(_)`, `nav_zoom_by(delta)`, `nav_center_origin()` —
+    /// see map/nav.rs. A plain map (no `nav_mode`): `fly_to(lat, lon, zoom)`
+    /// (zoom optional; 0,0 and out-of-range points are ignored, and so is a
+    /// call while the person is moving the map), `fit_route()`,
+    /// `clear_route()`. On a map with a `nav_mode`, `fly_to` and `fit_route`
+    /// do nothing: the nav camera owns the view.
+    ///
+    /// A map beside a column rather than under a sheet: `fit_route(true)`
+    /// frames in the middle of the view, keeps the tilt and comes no closer
+    /// than a street; `fit_points("lat,lon;lat,lon")` frames those points the
+    /// same way. `jump_to(lat, lon, zoom)` goes there with no flight.
+    ///
+    /// On any map: `tiles_state()` says how the view's tiles stand ("ready",
+    /// "loading" when more than a tenth are on their way, or "failed" when
+    /// some failed and fewer are), and `retry_tiles()` asks for the failed
+    /// ones now. `set_location(lat, lon,
+    /// accuracy_m)` and `clear_location()` draw the blue dot where a script
+    /// that sampled the device's position says it is. `set_map_theme(0 light,
+    /// 1 dark)` overrides the declared `dark_theme`. `set_map_3d(on)` tilts a
+    /// plain map and raises its buildings.
+    fn script_call(
+        &mut self,
+        vm: &mut ScriptVm,
+        method: LiveId,
+        args: ScriptValue,
+    ) -> ScriptAsyncResult {
+        fn first_string_arg(vm: &mut ScriptVm, args: ScriptValue) -> Option<String> {
+            let args_obj = args.as_object()?;
+            let trap = vm.bx.threads.cur().trap.pass();
+            let value = vm.bx.heap.vec_value(args_obj, 0, trap);
+            if value.is_err() {
+                return None;
+            }
+            vm.bx.heap.cast_to_owned_string(value, "nav method argument")
+        }
+        // `vec_value_if_exist`, not `vec_value`: a left-out optional argument
+        // must not raise an out-of-bounds error on the calling script.
+        fn number_arg(vm: &mut ScriptVm, args: ScriptValue, index: usize) -> Option<f64> {
+            let args_obj = args.as_object()?;
+            let value = vm.bx.heap.vec_value_if_exist(args_obj, index)?;
+            value.as_number().filter(|n| n.is_finite())
+        }
+        if method == live_id!(set_nav_polyline) {
+            if let Some(s) = first_string_arg(vm, args) {
+                if !s.trim().is_empty() && s.as_str() != self.nav_polyline.as_ref() {
+                    self.nav_polyline.as_mut_empty().push_str(&s);
+                    vm.with_cx_mut(|cx| self.redraw(cx));
+                }
+            }
+            return ScriptAsyncResult::Return(NIL);
+        }
+        if method == live_id!(set_route_markers) {
+            if let Some(s) = first_string_arg(vm, args) {
+                if s.as_str() != self.route_markers.as_ref() {
+                    self.route_markers.as_mut_empty().push_str(&s);
+                    vm.with_cx_mut(|cx| self.redraw(cx));
+                }
+            }
+            return ScriptAsyncResult::Return(NIL);
+        }
+        if method == live_id!(set_nav_recenter) {
+            self.nav.pan = dvec2(0.0, 0.0);
+            if self.nav.home_zoom > 0.0 {
+                self.zoom = self.nav.home_zoom;
+            }
+            self.nav.zoom_anim = None;
+            self.nav.pan_anim = None;
+            self.nav.user_adjusted = false;
+            vm.with_cx_mut(|cx| self.redraw(cx));
+            return ScriptAsyncResult::Return(NIL);
+        }
+        if method == live_id!(nav_zoom_by) {
+            // Step the zoom (glide, not snap) and mark the camera
+            // user-adjusted so the follow/fit stops fighting it.
+            if let Some(s) = first_string_arg(vm, args) {
+                let delta: f64 = s.trim().parse().unwrap_or(0.0);
+                let zmin = self.min_zoom.max(3.0);
+                let zmax = self.max_zoom.max(zmin);
+                let base = self.nav.zoom_anim.unwrap_or(self.zoom);
+                self.nav.zoom_anim = Some((base + delta).clamp(zmin, zmax));
+                self.nav.user_adjusted = true;
+                self.nav.last_touch = sim_clock_secs();
+                vm.with_cx_mut(|cx| self.redraw(cx));
+            }
+            return ScriptAsyncResult::Return(NIL);
+        }
+        if method == live_id!(nav_center_origin) {
+            // Glide to the origin pin at street zoom.
+            if let Some(&(lat, lon, _)) = self.nav.markers.first() {
+                let o = lon_lat_to_normalized(lon, lat);
+                let zmin = self.min_zoom.max(3.0);
+                let zmax = self.max_zoom.max(zmin);
+                self.nav.zoom_anim = Some(16.0_f64.clamp(zmin, zmax));
+                self.nav.pan_anim = Some(dvec2(o.x - self.nav.car.x, o.y - self.nav.car.y));
+                self.nav.user_adjusted = true;
+                self.nav.last_touch = sim_clock_secs();
+                vm.with_cx_mut(|cx| self.redraw(cx));
+            }
+            return ScriptAsyncResult::Return(NIL);
+        }
+        if method == live_id!(fly_to) {
+            // The nav camera owns a nav-mode map's view (as in fit_route), and
+            // the person a map they are moving: a flight started mid-drag
+            // would land after the release and undo it.
+            if nav_kind(self.nav_mode.as_ref().trim()) != NavKind::Off || self.gesturing() {
+                return ScriptAsyncResult::Return(NIL);
+            }
+            // Latitude first, as scripts read places; zoom optional. Without
+            // one, mid-flight, keep the zoom the camera is heading to, not
+            // the zoom-out arc's it is passing through.
+            let lat = number_arg(vm, args, 0);
+            let lon = number_arg(vm, args, 1);
+            let zoom = number_arg(vm, args, 2)
+                .unwrap_or_else(|| self.fly.map_or_else(|| self.view_zoom(), |f| f.to_zoom));
+            if let (Some(lat), Some(lon)) = (lat, lon) {
+                if is_a_place(lat, lon) {
+                    vm.with_cx_mut(|cx| self.fly_to(cx, lon, lat, zoom));
+                }
+            }
+            return ScriptAsyncResult::Return(NIL);
+        }
+        if method == live_id!(fit_route) {
+            let centered = args
+                .as_object()
+                .and_then(|args| vm.bx.heap.vec_value_if_exist(args, 0))
+                .is_some_and(|value| value.as_bool().unwrap_or(false));
+            self.fit_route_centered = centered;
+            vm.with_cx_mut(|cx| self.fit_route(cx));
+            return ScriptAsyncResult::Return(NIL);
+        }
+        if method == live_id!(fit_points) {
+            if let Some(s) = first_string_arg(vm, args) {
+                let points: Vec<Vec2d> = s
+                    .split(';')
+                    .filter_map(|point| {
+                        let (lat, lon) = point.split_once(',')?;
+                        let (lat, lon) = (lat.trim().parse::<f64>().ok()?, lon.trim().parse::<f64>().ok()?);
+                        is_a_place(lat, lon).then(|| lon_lat_to_normalized(lon, lat))
+                    })
+                    .collect();
+                if let Some(first) = points.first().copied() {
+                    let bounds = points.iter().fold((first, first), |(low, high), p| {
+                        (dvec2(low.x.min(p.x), low.y.min(p.y)), dvec2(high.x.max(p.x), high.y.max(p.y)))
+                    });
+                    self.fit_points_pending = Some(bounds);
+                    vm.with_cx_mut(|cx| self.redraw(cx));
+                }
+            }
+            return ScriptAsyncResult::Return(NIL);
+        }
+        if method == live_id!(jump_to) {
+            let lat = number_arg(vm, args, 0);
+            let lon = number_arg(vm, args, 1);
+            let zoom = number_arg(vm, args, 2);
+            if let (Some(lat), Some(lon)) = (lat, lon) {
+                if is_a_place(lat, lon) {
+                    vm.with_cx_mut(|cx| {
+                        if let Some(zoom) = zoom {
+                            self.set_map_zoom(cx, zoom);
+                        }
+                        self.set_center(cx, lon, lat);
+                    });
+                }
+            }
+            return ScriptAsyncResult::Return(NIL);
+        }
+        if method == live_id!(tiles_state) {
+            let state = self.visible_tiles_state();
+            return ScriptAsyncResult::Return(vm.bx.heap.new_string_from_str(state).into());
+        }
+        if method == live_id!(retry_tiles) {
+            for entry in self.tiles.values_mut() {
+                if let TileLoadState::Failed { retry_after } = &mut entry.state {
+                    *retry_after = 0;
+                    entry.retry_after = 0;
+                    entry.attempts = 0;
+                }
+            }
+            vm.with_cx_mut(|cx| self.redraw(cx));
+            return ScriptAsyncResult::Return(NIL);
+        }
+        if method == live_id!(set_location) {
+            let lat = number_arg(vm, args, 0);
+            let lon = number_arg(vm, args, 1);
+            let accuracy = number_arg(vm, args, 2).unwrap_or(0.0).max(0.0);
+            if let (Some(lat), Some(lon)) = (lat, lon) {
+                if is_a_place(lat, lon) {
+                    vm.with_cx_mut(|cx| self.set_puck(cx, Some(MapPuck::new(lon, lat, None, accuracy))));
+                }
+            }
+            return ScriptAsyncResult::Return(NIL);
+        }
+        if method == live_id!(clear_location) {
+            vm.with_cx_mut(|cx| self.set_puck(cx, None));
+            return ScriptAsyncResult::Return(NIL);
+        }
+        if method == live_id!(set_map_theme) {
+            if let Some(theme) = number_arg(vm, args, 0) {
+                let theme = theme.clamp(0.0, 1.0) as u32;
+                vm.with_cx_mut(|cx| self.set_theme(cx, theme));
+            }
+            return ScriptAsyncResult::Return(NIL);
+        }
+        if method == live_id!(set_map_3d) {
+            let on = args
+                .as_object()
+                .and_then(|args| vm.bx.heap.vec_value_if_exist(args, 0))
+                .is_some_and(|value| value.as_bool().unwrap_or(false));
+            vm.with_cx_mut(|cx| {
+                self.set_buildings_3d(cx, on);
+                self.set_tilt(cx, if on { PLAIN_MAP_3D_TILT_DEG } else { 0.0 });
+            });
+            return ScriptAsyncResult::Return(NIL);
+        }
+        if method == live_id!(clear_route) {
+            vm.with_cx_mut(|cx| self.clear_route(cx));
+            return ScriptAsyncResult::Return(NIL);
+        }
+        ScriptAsyncResult::MethodNotFound
+    }
+
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
         let perf_start = cx.seconds_since_app_start();
         if !self.memory_report_armed {
@@ -5418,6 +5882,17 @@ impl Widget for MapView {
             }
         }
         self.perf_last_frame = Some(perf_start);
+        // Ready tiles left over while the map was not drawn: continue the
+        // upload now that it is (see the continuation in handle_event).
+        if !self.pending_ready_tiles.is_empty() {
+            cx.new_next_frame();
+        }
+        // Tile fades left waiting while the map was not drawn: tick again.
+        self.fade_drawn = true;
+        if !self.fade_armed && self.tiles.values().any(|entry| entry.fade.is_some()) {
+            self.fade_armed = true;
+            self.tile_fade_timer = cx.start_timeout(0.016);
+        }
 
         // The map's own draw list carries the clip: hosted as a pane beside
         // other content, every tile/terrain/label draw clamps against
@@ -5433,6 +5908,8 @@ impl Widget for MapView {
         );
         let rect = cx.turtle().rect();
         self.view_rect = rect;
+        // Nav layer first: it owns center/rotation/tilt/zoom in a nav mode.
+        self.nav_update(cx.cx, rect);
         self.draw_bg.draw_abs(cx, rect);
         self.write_shimmer_pass_uniform(cx.cx, false);
         self.ensure_visible_tiles(cx, rect);
@@ -5662,7 +6139,7 @@ impl Widget for MapView {
 
         let shadow_mask_live = self.buildings_3d
             && self.tilt > 0.0
-            && self.active_style().shiny.bake_shadows;
+            && self.shown_style().shiny.bake_shadows;
         if shadow_mask_live {
             self.ensure_shadow_mask_pass(cx);
         }
@@ -5695,7 +6172,7 @@ impl Widget for MapView {
             (half_w * half_w + half_h * half_h).sqrt()
         };
         // shiny.md gates + sun for the material dispatch, per active theme.
-        let shiny = self.active_style().shiny;
+        let shiny = self.shown_style().shiny;
         let sun_2d = shiny.sun.dir_2d();
         let len_per_m = shiny.sun.shadow_len_per_m();
         let frame = TileFrame {
@@ -5780,16 +6257,53 @@ impl Widget for MapView {
 
         let geo_ms = (cx.seconds_since_app_start() - perf_start).max(0.0) * 1000.0;
 
+        let overlay_camera = OverlayCamera {
+            world_size,
+            offset: map_offset,
+            rect,
+            meters_per_px: {
+                let (_, lat) = normalized_to_lon_lat(self.center_norm);
+                40_075_016.686 * lat.to_radians().cos() / world_size
+            },
+            rot: (rot_cos, rot_sin),
+            rot_pivot,
+            rotation_deg: self.rotation,
+            tilt_cos: tilt_rad.cos(),
+            warp: self.space_warp_eff,
+        };
+        // A Mac's map keeps its place names over the route line, as Maps
+        // does: the route draws here, under the labels, and the labels keep
+        // clear of the pins, which draw over them at the end with the puck.
+        let mac = self.mac_look;
+        if mac != self.mac_look_placed {
+            self.mac_look_placed = mac;
+            self.label_cache_valid = false;
+        }
+        self.label_keep_out.clear();
+        if mac {
+            if self.overlay.route.is_some() {
+                let mut overlay = std::mem::take(&mut self.overlay);
+                overlay.route_glow = self.shown_style().shiny.route_glow;
+                draw_map_overlay_part(cx, &mut self.draw_overlay, &overlay_camera, &mut overlay, OverlayPart::Route);
+                self.overlay = overlay;
+            }
+            marker_boxes(&overlay_camera, &self.overlay, &mut self.label_keep_out);
+            let pins = marker_sig(&self.overlay);
+            if pins != self.label_keep_out_pins {
+                self.label_keep_out_pins = pins;
+                self.label_cache_valid = false;
+            }
+        }
+
         // Labels place and draw BEFORE the icon pass: charger pins must sit
         // OVER street names (EV navigator), while their own in-bubble kW
-        // text redraws after the pins in draw_pin_label_phase.
-        let labels_start = cx.seconds_since_app_start();
-        let full_place = if self.show_labels {
-            self.place_and_draw_labels(cx, &draw_tiles, view_zoom, map_offset, rect)
-        } else {
-            false
-        };
-        let labels_ms = (cx.seconds_since_app_start() - labels_start).max(0.0) * 1000.0;
+        // text redraws after the pins in draw_pin_label_phase. A Mac's map,
+        // which has no charger pins, draws them after it: a one-way arrow
+        // or a POI's symbol never crosses a name, as in Maps.
+        let (mut full_place, mut labels_ms) = (false, 0.0);
+        if !mac {
+            (full_place, labels_ms) = self.place_and_draw_labels_timed(cx, &draw_tiles, view_zoom, map_offset, rect);
+        }
         let icons_start = cx.seconds_since_app_start();
 
         for phase in [TilePhase::Icon, TilePhase::IconHigh] {
@@ -5806,6 +6320,9 @@ impl Widget for MapView {
                 };
                 ctx.draw_tile(cx, *key, entry, phase);
             }
+        }
+        if mac {
+            (full_place, labels_ms) = self.place_and_draw_labels_timed(cx, &draw_tiles, view_zoom, map_offset, rect);
         }
 
         // Pin-class label text (white kW numbers) over the pins.
@@ -5870,32 +6387,21 @@ impl Widget for MapView {
         self.scratch_draw_tiles = draw_tiles;
 
         // Interaction overlay: route polyline, markers, position puck —
-        // always on top of tiles and labels.
+        // always on top of tiles and labels (a Mac's route went under the
+        // labels above).
         if !self.overlay.is_empty() {
-            let camera = OverlayCamera {
-                world_size,
-                offset: map_offset,
-                rect,
-                meters_per_px: {
-                    let (_, lat) = normalized_to_lon_lat(self.center_norm);
-                    40_075_016.686 * lat.to_radians().cos() / world_size
-                },
-                rot: (rot_cos, rot_sin),
-                rot_pivot,
-                rotation_deg: self.rotation,
-                tilt_cos: tilt_rad.cos(),
-                warp: self.space_warp_eff,
-            };
+            let part = if mac { OverlayPart::Marks } else { OverlayPart::All };
             let mut overlay = std::mem::take(&mut self.overlay);
-            overlay.route_glow = self.active_style().shiny.route_glow;
-            draw_map_overlay(cx, &mut self.draw_overlay, &camera, &mut overlay);
+            overlay.route_glow = self.shown_style().shiny.route_glow;
+            draw_map_overlay_part(cx, &mut self.draw_overlay, &overlay_camera, &mut overlay, part);
             self.overlay = overlay;
         }
 
         let total_ms = (cx.seconds_since_app_start() - perf_start).max(0.0) * 1000.0;
         // icons_ms spans the icon pass through overlays; tail = whatever
         // the section timers do not cover (uniform churn, overhead).
-        let icons_ms = (cx.seconds_since_app_start() - icons_start).max(0.0) * 1000.0;
+        let icons_ms = ((cx.seconds_since_app_start() - icons_start).max(0.0) * 1000.0
+            - if mac { labels_ms } else { 0.0 }).max(0.0);
         self.perf_ms_icons += icons_ms;
         self.perf_ms_tail += (total_ms - geo_ms - labels_ms - icons_ms).max(0.0);
         self.perf_frames += 1;
@@ -6019,6 +6525,9 @@ impl WidgetMatchEvent for MapView {
         let endpoint = pending.endpoint;
 
         if response.status_code != 200 {
+            if overpass_status_marks_mirror_down(response.status_code) {
+                mark_overpass_endpoint_down(&endpoint, cx.seconds_since_app_start() as u64);
+            }
             let preview = response
                 .get_string_body()
                 .unwrap_or_default()
@@ -6092,6 +6601,7 @@ impl WidgetMatchEvent for MapView {
         let Some(pending) = self.request_to_tile.remove(&request_id) else {
             return;
         };
+        mark_overpass_endpoint_down(&pending.endpoint, cx.seconds_since_app_start() as u64);
         self.mark_tile_failed(
             pending.tile_key,
             &format!(
@@ -6273,8 +6783,26 @@ impl MapView {
         }
     }
 
+    /// The theme on screen: while a style change is held, the one before it
+    /// (see `RestyleHold`). What is built follows `active_style`.
+    fn shown_theme(&self) -> u32 {
+        self.restyle_hold.map_or_else(|| self.effective_theme(), |hold| hold.theme)
+    }
+
+    fn shown_dark(&self) -> bool {
+        self.restyle_hold.map_or(self.dark_theme, |hold| hold.dark)
+    }
+
+    fn shown_style(&self) -> &CompiledMapTheme {
+        match self.shown_theme() {
+            2 => &self.compiled_style_circuit,
+            1 => &self.compiled_style_dark,
+            _ => &self.compiled_style_light,
+        }
+    }
+
     fn shimmer_can_animate(&self) -> bool {
-        let shiny = &self.active_style().shiny;
+        let shiny = &self.shown_style().shiny;
         (shiny.water_fx || shiny.foliage_fx) && self.render_bucket() >= 14
     }
 
@@ -6365,13 +6893,16 @@ impl MapView {
     }
 
     /// Switch the active theme (0 light, 1 dark, 2 circuit city) with the
-    /// keep-stale restyle: resident tiles keep drawing in the old palette
-    /// and cross-fade per tile as their rebake lands.
+    /// keep-stale restyle: the map keeps showing the old style, tiles and
+    /// labels and all, until the tiles in view are rebuilt, and then they
+    /// cross-fade in together (see `RestyleHold`).
     pub fn set_theme(&mut self, cx: &mut Cx, theme: u32) {
         let theme = theme.min(2);
+        self.chosen_theme = Some(theme);
         if self.effective_theme() == theme {
             return;
         }
+        self.hold_restyle(cx);
         self.theme_select = theme;
         // Circuit (2) is a dark background too: label classes, halos and
         // the other dark_theme-gated rendering must use the dark palette
@@ -6446,9 +6977,52 @@ impl MapView {
         self.label_cache_valid = false;
     }
 
+    /// A style change keeps what shows until its tiles are in; a second one
+    /// while the first is held keeps the first look.
+    fn hold_restyle(&mut self, cx: &mut Cx) {
+        if self.restyle_hold.is_some() {
+            return;
+        }
+        let shows = self.visible_tiles.iter().any(|key| {
+            self.tiles
+                .get(key)
+                .is_some_and(|entry| matches!(entry.state, TileLoadState::Ready { .. }))
+        });
+        if shows {
+            self.restyle_hold = Some(RestyleHold {
+                theme: self.effective_theme(),
+                dark: self.dark_theme,
+                since: cx.seconds_since_app_start(),
+            });
+        }
+    }
+
+    /// The tiles in view are all rebuilt (or the wait has gone on long
+    /// enough): the new style shows, every waiting tile cross-fading in at
+    /// once. An established 3D scene snaps in whole, as its tiles do.
+    fn release_restyle_hold(&mut self, cx: &mut Cx, now: f64) {
+        let Some(hold) = self.restyle_hold else {
+            return;
+        };
+        if now - hold.since < RESTYLE_HOLD_SECONDS && self.rebuilding() {
+            return;
+        }
+        self.restyle_hold = None;
+        let started = if self.baked_3d_mode { now - TILE_FADE_SECONDS } else { now };
+        for entry in self.tiles.values_mut() {
+            if let Some(fade) = entry.fade.as_mut() {
+                if fade.started.is_infinite() {
+                    fade.started = started;
+                }
+            }
+        }
+        self.apply_theme_palette();
+        self.redraw(cx);
+    }
+
     fn apply_theme_palette(&mut self) {
         let (background, label) = {
-            let style = self.active_style();
+            let style = self.shown_style();
             (style.background, style.label)
         };
         self.draw_bg.color = background;
@@ -6816,6 +7390,28 @@ impl MapView {
             old_icon_instances,
             old_road_lift_mask,
         ) = match old_entry {
+            // Built again while a style change is held: what shows is still
+            // the generation from before the change, not the one that waited.
+            Some(TileEntry {
+                state: TileLoadState::Ready { feature_count, road_lift_mask, .. },
+                baked_3d,
+                fade: Some(shown),
+                ..
+            }) if shown.started.is_infinite() && !reuse_road_core => (
+                shown.bucket,
+                baked_3d,
+                shown.fill_geometry,
+                shown.fill_misc_geometry,
+                shown.fill_outline_geometry,
+                shown.face_geometry,
+                shown.casing_geometry,
+                shown.stroke_geometry,
+                shown.icon_geometry,
+                feature_count,
+                shown.bytes,
+                shown.icon_instances,
+                road_lift_mask,
+            ),
             Some(TileEntry {
                 state:
                     TileLoadState::Ready {
@@ -6829,14 +7425,16 @@ impl MapView {
                         icon_instances,
                         road_lift_mask,
                 feature_count,
+                baked_bucket,
                 ..
             },
                 bytes,
-                bucket,
                 baked_3d,
                 ..
             }) => (
-                bucket,
+                // The bucket it was baked at: a tile waiting for this build
+                // is marked u32::MAX, which no width can be drawn at.
+                baked_bucket,
                 baked_3d,
                 fill_geometry,
                 fill_misc_geometry,
@@ -6991,6 +7589,13 @@ impl MapView {
                 .tiles
                 .values()
                 .any(|entry| entry.baked_3d && matches!(entry.state, TileLoadState::Ready { .. }));
+        // While a style change is held the new generation waits unseen; the
+        // hold's end starts every waiting fade at once.
+        let fade_start = if self.restyle_hold.is_some() {
+            f64::INFINITY
+        } else {
+            cx.seconds_since_app_start()
+        };
         let fade = if !old_fill.is_empty()
             || old_fill_misc.is_some()
             || !old_fill_outline.is_empty()
@@ -7001,7 +7606,7 @@ impl MapView {
             || !fade_stroke_geometry.is_empty()
         {
             Some(TileFade {
-                started: cx.seconds_since_app_start(),
+                started: fade_start,
                 bucket: old_bucket,
                 grow_heights: new_baked_3d && !old_baked_3d && !three_d_established,
                 reuse_road_core,
@@ -7019,7 +7624,7 @@ impl MapView {
             })
         } else {
             Some(TileFade {
-                started: cx.seconds_since_app_start(),
+                started: fade_start,
                 bucket: buffers.render_zoom,
                 grow_heights: new_baked_3d && !three_d_established,
                 reuse_road_core: false,
@@ -7037,7 +7642,7 @@ impl MapView {
         // In an established 3D scene tiles snap in whole: any fade of
         // opaque 3D reads as a flash (user call — fades are for 2D and
         // for the one flat->3D mode reveal).
-        let mut fade = if three_d_established { None } else { fade };
+        let mut fade = if three_d_established && self.restyle_hold.is_none() { None } else { fade };
         if cfg!(target_arch = "wasm32") && fade.is_some() {
             let budgets = MapMemoryBudgets::from_cx(cx);
             let resident_budget = if matches!(
@@ -7063,6 +7668,7 @@ impl MapView {
         }
         cx.stop_timer(self.tile_fade_timer);
         self.tile_fade_timer = cx.start_timeout(0.016);
+        self.fade_armed = true;
 
         self.tiles.insert(
             tile_key,
@@ -7102,6 +7708,7 @@ impl MapView {
                     labels: buffers.labels,
                     pin_hits: buffers.pin_hits,
                     road_lift_mask,
+                    baked_bucket: buffers.render_zoom,
                 },
                 last_used: self.frame_counter,
                 attempts: 0,
@@ -7622,10 +8229,17 @@ impl MapView {
             }
             redraw = true;
         }
-        if !self.pending_ready_tiles.is_empty() {
+        if !self.pending_ready_tiles.is_empty()
+            && self.continued_at_frame != self.frame_counter
+        {
             // A pass runs once per frame, and a draw alone never re-enters
             // handle_event: the continuation has to be an event that arrives
             // after the next frame, or the queue waits for an unrelated timer.
+            // Only while the map draws: uploads wait for a drawn frame, so a
+            // map that is not drawn (a hosted app sent to the background)
+            // would otherwise ask for a frame and a full redraw every frame
+            // forever. Its draw re-arms the continuation (`draw_walk`).
+            self.continued_at_frame = self.frame_counter;
             cx.new_next_frame();
             cx.redraw_all();
             redraw = true;
@@ -7647,6 +8261,16 @@ impl MapView {
     }
 
     fn ensure_archive_source(&mut self, cx: &mut Cx) {
+        if !self.archive_url.is_empty() {
+            let current = matches!(
+                &self.tile_source_config,
+                Some(TileSourceConfig::HttpArchive { root_url, .. }) if *root_url == self.archive_url
+            );
+            if !current {
+                self.set_source_config(cx, TileSourceConfig::http_archive(self.archive_url.clone()));
+            }
+            return;
+        }
         if self.tile_source_config.is_some() {
             return;
         }
@@ -7722,7 +8346,8 @@ impl MapView {
             .overlays
             .iter()
             .map(|overlay| {
-                let (archive, local_mbtiles_path, filter) = match &overlay.source {
+                let source = self.jailed_tile_source(overlay.source.clone());
+                let (archive, local_mbtiles_path, filter) = match &source {
                     TileSourceConfig::LocalArchive { mbtiles_path, .. } => {
                         let (path, filter) = split_overlay_option(mbtiles_path);
                         if is_mkmap_path_shape(path) {
@@ -7738,7 +8363,7 @@ impl MapView {
                     TileSourceConfig::HttpArchive { root_url, .. } => {
                         let (root_url, filter) = split_overlay_option(root_url);
                         (
-                            Some(MapTileArchive::http(root_url, workers.clone())),
+                            Some(MapTileArchive::http_for_heap(root_url, workers.clone(), self.source.heap_key())),
                             None,
                             filter,
                         )
@@ -7756,7 +8381,33 @@ impl MapView {
         self.apply_archive_cache_only();
     }
 
+    /// A local archive config as this map's script heap may read it: the
+    /// paths of a card under a policy resolve inside its storage jail, and a
+    /// path that cannot (no jail, or one that climbs out) reads nothing.
+    fn jailed_tile_source(&self, config: TileSourceConfig) -> TileSourceConfig {
+        let heap_key = self.source.heap_key();
+        let jail = |path: &str| {
+            if path.is_empty() {
+                return String::new();
+            }
+            crate::splash_policy::local_path_for_heap(heap_key, path).unwrap_or_default()
+        };
+        match config {
+            TileSourceConfig::LocalArchive { mbtiles_path, detail_mbtiles_path, bridge_dz_path } => {
+                TileSourceConfig::LocalArchive {
+                    mbtiles_path: jail(&mbtiles_path),
+                    detail_mbtiles_path: jail(&detail_mbtiles_path),
+                    bridge_dz_path: jail(&bridge_dz_path),
+                }
+            }
+            TileSourceConfig::HttpArchive { root_url, detail_root_url, bridge_dz_path } => {
+                TileSourceConfig::HttpArchive { root_url, detail_root_url, bridge_dz_path: jail(&bridge_dz_path) }
+            }
+        }
+    }
+
     fn install_archive_source(&mut self, cx: &mut Cx, config: TileSourceConfig) {
+        let config = self.jailed_tile_source(config);
         self.archive_generation = self.archive_generation.wrapping_add(1).max(1);
         self.style_epoch = self.style_epoch.wrapping_add(1).max(1);
         if let Some(archive) = self.base_archive.as_mut() {
@@ -7791,9 +8442,9 @@ impl MapView {
                 self.mbtiles_path.clear();
                 self.detail_mbtiles_path = detail_root_url.clone();
                 self.bridge_dz_mbtiles_path = bridge_dz_path.clone();
-                self.base_archive = Some(MapTileArchive::http(root_url, workers.clone()));
+                self.base_archive = Some(MapTileArchive::http_for_heap(root_url, workers.clone(), self.source.heap_key()));
                 self.detail_archive = needs_separate_detail_archive(&config)
-                    .then(|| MapTileArchive::http(detail_root_url, workers));
+                    .then(|| MapTileArchive::http_for_heap(detail_root_url, workers, self.source.heap_key()));
                 self.use_local_mbtiles = true;
                 self.use_network = false;
             }
@@ -8678,6 +9329,15 @@ impl MapView {
         }
     }
 
+    /// A finger or the mouse is down moving the camera. Each move recomputes
+    /// the camera from where the gesture started, so a flight now would be
+    /// undone by the next move.
+    fn gesturing(&self) -> bool {
+        self.drag_start_abs.is_some()
+            || self.rotate_drag.is_some()
+            || !matches!(self.touch_gesture, TouchGesture::None)
+    }
+
     fn begin_two_finger_gesture(&mut self, pair: TouchPair) {
         self.fly = None;
         self.drag_start_abs = None;
@@ -8754,10 +9414,10 @@ impl MapView {
         } else if let Some((lon, lat, info)) = self.pin_at(abs) {
             cx.widget_action(self.uid, MapViewAction::PinTapped { lon, lat, info });
         } else if let Some(id) = self.overlay.marker_at(&self.overlay_camera(), abs) {
-            cx.widget_action(self.uid, MapViewAction::MarkerClicked { id });
+            self.send_action(cx, MapViewAction::MarkerClicked { id });
         } else {
             let (lon, lat) = self.screen_to_lon_lat(abs);
-            cx.widget_action(self.uid, MapViewAction::Tapped { lon, lat, abs });
+            self.send_action(cx, MapViewAction::Tapped { lon, lat, abs });
         }
     }
 
@@ -9133,6 +9793,7 @@ impl MapView {
         let (visible_tiles, visible_draw_span) = self.visible_tile_keys_and_span(rect);
         self.visible_tiles = visible_tiles;
         self.visible_draw_span = visible_draw_span;
+        self.release_restyle_hold(cx, now_seconds);
         // A pan can evict enough neighboring payload to admit a previously
         // exhausted tile. Recheck after installing this frame's visible set
         // so the headroom calculation observes that event immediately.
@@ -9597,7 +10258,18 @@ impl MapView {
         }
 
         let query = overpass_query(tile_key);
-        let endpoint = overpass_endpoint(attempts);
+        // The endpoint rotates across mirrors per tile and attempt. An app
+        // under a policy may list only some of them: use the next one it may
+        // reach rather than failing the tile on the mirror it may not.
+        let now = cx.seconds_since_app_start() as u64;
+        let heap_key = self.source.heap_key();
+        let Some(endpoint) = (0..OVERPASS_MIRROR_TRIES)
+            .map(|k| overpass_endpoint(tile_key, attempts.wrapping_add(k), now))
+            .find(|endpoint| crate::splash_policy::url_allowed(heap_key, endpoint))
+        else {
+            self.mark_tile_failed(tile_key, "refused by the host's allowlist");
+            return false;
+        };
         let mut request = HttpRequest::new(endpoint.to_string(), HttpMethod::POST);
         request.set_header("Content-Type".to_string(), "text/plain".to_string());
         request.set_header("Accept".to_string(), "application/json".to_string());
@@ -9627,6 +10299,22 @@ impl MapView {
         );
         cx.http_request(request_id, request);
         true
+    }
+
+    /// [`Self::place_and_draw_labels`] when labels show, and how long it took
+    /// in milliseconds.
+    fn place_and_draw_labels_timed(
+        &mut self,
+        cx: &mut Cx2d,
+        draw_tiles: &[TileKey],
+        view_zoom: f64,
+        map_offset: Vec2d,
+        rect: Rect,
+    ) -> (bool, f64) {
+        let start = cx.seconds_since_app_start();
+        let full_place = self.show_labels
+            && self.place_and_draw_labels(cx, draw_tiles, view_zoom, map_offset, rect);
+        (full_place, (cx.seconds_since_app_start() - start).max(0.0) * 1000.0)
     }
 
     fn place_and_draw_labels(
@@ -9742,6 +10430,8 @@ impl MapView {
             v.clear();
         }
         self.scratch_accepted_bounds.clear();
+        // A Mac's pins draw over the labels: no name goes under one.
+        self.scratch_accepted_bounds.extend_from_slice(&self.label_keep_out);
 
         // At rest = the camera has been quiet for the settle window (the
         // wake after a gesture lands here) and no zoom step is in flight:
@@ -10134,15 +10824,51 @@ impl MapView {
         }
         // 4 diagonal offsets read as a solid halo at map label sizes and
         // halve the glyph volume vs an 8-direction ring
-        const HALO_OFFSETS: [(f32, f32); 4] = [
+        const HALO_OFFSETS_FOUR: [(f32, f32); 4] = [
             (-0.8, -0.8),
             (0.8, -0.8),
             (-0.8, 0.8),
             (0.8, 0.8),
         ];
-        let dark_theme = self.dark_theme;
+        // A computer has the power for a full ring, and a label over a road
+        // at the small end of the sizes needs it: four offsets leave gaps the
+        // road shows through.
+        const HALO_OFFSETS_RING: [(f32, f32); 8] = [
+            (-0.8, -0.8),
+            (0.8, -0.8),
+            (-0.8, 0.8),
+            (0.8, 0.8),
+            (-1.1, 0.0),
+            (1.1, 0.0),
+            (0.0, -1.1),
+            (0.0, 1.1),
+        ];
+        // A Mac's names stand off a road or a route the way Maps' do: a ring
+        // half a point wider, closed by twelve steps.
+        const HALO_OFFSETS_MAC: [(f32, f32); 12] = [
+            (1.6, 0.0),
+            (1.39, 0.8),
+            (0.8, 1.39),
+            (0.0, 1.6),
+            (-0.8, 1.39),
+            (-1.39, 0.8),
+            (-1.6, 0.0),
+            (-1.39, -0.8),
+            (-0.8, -1.39),
+            (0.0, -1.6),
+            (0.8, -1.39),
+            (1.39, -0.8),
+        ];
+        let halo_offsets: &[(f32, f32)] = if cfg!(any(target_os = "android", target_os = "ios", target_env = "ohos")) {
+            &HALO_OFFSETS_FOUR
+        } else if self.mac_look {
+            &HALO_OFFSETS_MAC
+        } else {
+            &HALO_OFFSETS_RING
+        };
+        let dark_theme = self.shown_dark();
         let (label_color, halo_color) = {
-            let style = self.active_style();
+            let style = self.shown_style();
             (style.label, style.label_halo)
         };
         // Camera-delta on the GPU: the EXACT delta between the cached
@@ -10184,7 +10910,7 @@ impl MapView {
         let sig = LabelListSig {
             gen,
             clip: self.view_rect,
-            theme: self.effective_theme(),
+            theme: self.shown_theme(),
             dark_theme,
             shader: self.draw_label.draw_super.draw_vars.draw_shader_id.is_some(),
         };
@@ -10227,7 +10953,7 @@ impl MapView {
             // In-pin text sits on a solid pin color: no halo underdraw.
             if plan.color_class != LABEL_CLASS_PIN {
                 self.draw_label.draw_super.color = halo_color;
-                for offset in HALO_OFFSETS {
+                for offset in halo_offsets {
                     let off = Vec2f {
                         x: offset.0,
                         y: offset.1,
@@ -10297,6 +11023,7 @@ impl MapView {
             c.screen_path.clear();
         }
         let mut write_idx = 0usize;
+        let mac_look = self.mac_look;
 
         let rot = self.screen_rotation();
         let rot_pivot = rect.pos + rect.size * 0.5;
@@ -10575,7 +11302,9 @@ impl MapView {
                 if is_address {
                     font_scale = 0.60;
                 } else if is_poi {
-                    font_scale = 0.72;
+                    // A Mac's Maps names a place at about its streets' size
+                    // (11 points); elsewhere a POI's name stays small.
+                    font_scale = if mac_look { 1.16 } else { 0.72 };
                 } else if label.source_layer == "chargers" {
                     font_scale = 0.78;
                 } else if is_exit {
@@ -11202,12 +11931,13 @@ impl MapView {
                 ..Layout::default()
             },
         );
+        let dark = self.shown_dark();
         let dv = &mut self.draw_overlay;
         dv.begin();
         // Speed buckets share a stroke call each; palette flips with the
         // theme so streaks always run HIGH CONTRAST against the basemap
         // (near-black family on the light map, pale family on dark).
-        let buckets: [(f32, f32, u32, f32); 4] = if self.dark_theme {
+        let buckets: [(f32, f32, u32, f32); 4] = if dark {
             [
                 (0.0, 3.0, 0xcfd8e3, 0.6),
                 (3.0, 7.0, 0x7ab8f5, 0.75),
@@ -11300,14 +12030,33 @@ impl MapView {
     }
 
     fn emit_viewport_changed(&mut self, cx: &mut Cx) {
-        cx.widget_action(
-            self.uid,
-            MapViewAction::ViewportChanged {
-                lon: self.center_lon,
-                lat: self.center_lat,
-                zoom: self.view_zoom(),
-            },
-        );
+        let action = MapViewAction::ViewportChanged {
+            lon: self.center_lon,
+            lat: self.center_lat,
+            zoom: self.view_zoom(),
+        };
+        self.send_action(cx, action);
+    }
+
+    fn script_callback(&self, event: MapScriptEvent) -> Option<(ScriptFnRef, Vec<f64>)> {
+        let script_fn = match event {
+            MapScriptEvent::Tap { .. } => &self.on_tap,
+            MapScriptEvent::LongPress { .. } => &self.on_long_press,
+            MapScriptEvent::Marker { .. } => &self.on_marker,
+            MapScriptEvent::Viewport { .. } => &self.on_viewport,
+            MapScriptEvent::Context { .. } => &self.on_context,
+        };
+        (script_fn.as_object() != ScriptObject::ZERO).then(|| (script_fn.clone(), event.args()))
+    }
+
+    /// Every action a script can hear goes out here: the script's callback,
+    /// when it set one, is queued; then the widget action, as before.
+    fn send_action(&mut self, cx: &mut Cx, action: MapViewAction) {
+        if let Some((script_fn, args)) = map_script_event(&action).and_then(|e| self.script_callback(e)) {
+            let args: Vec<ScriptValue> = args.into_iter().map(ScriptValue::from_f64).collect();
+            cx.widget_to_script_call(self.uid, NIL, self.source.clone(), script_fn, &args);
+        }
+        cx.widget_action(self.uid, action);
     }
 
     /// Screen point → map coordinate: the exact inverse of the camera that
@@ -11485,6 +12234,12 @@ impl MapView {
 
     pub fn tilt(&self) -> f64 {
         self.tilt
+    }
+
+    /// The tiles in view are being built again after a change of overlays or
+    /// style: what shows until then is from before it.
+    pub fn rebuilding(&self) -> bool {
+        self.visible_tiles.iter().any(|key| self.tiles.get(key).is_some_and(|entry| entry.bucket == u32::MAX))
     }
 
     /// Install (or clear) the 10 m wind field driving the particle layer.
@@ -12130,8 +12885,10 @@ impl MapView {
 
     /// Animated camera flight; far targets get a zoom-out-then-in arc so
     /// tiles stay loadable mid-flight and the motion reads like every
-    /// mapping app.
+    /// mapping app. A `fly_to` drops a `fit_route()` that hasn't fired yet.
     pub fn fly_to(&mut self, cx: &mut Cx, lon: f64, lat: f64, zoom: f64) {
+        // nav_update clears the flag itself before its own fit calls this.
+        self.fit_route_pending = false;
         let min_zoom = self.min_zoom.max(0.0);
         let max_zoom = self.max_zoom.max(min_zoom);
         let to_zoom = zoom.clamp(min_zoom, max_zoom);
@@ -12217,8 +12974,17 @@ impl MapView {
         self.redraw(cx);
     }
 
+    /// Remove the route line, whether a Rust host set it (`set_route`) or a
+    /// script (`set_nav_polyline`), and any `fit_route()` still pending. The
+    /// nav vehicle goes with the route. The pins stay: `set_route_markers("")`
+    /// clears those. A framing flight already under way finishes; `fly_to`
+    /// replaces it.
     pub fn clear_route(&mut self, cx: &mut Cx) {
         self.overlay.route = None;
+        self.nav_polyline.set("");
+        self.nav.forget_route();
+        self.nav.release_puck(&mut self.overlay.puck);
+        self.fit_route_pending = false;
         self.redraw(cx);
     }
 
@@ -12234,6 +13000,28 @@ impl MapView {
 
     pub fn set_puck(&mut self, cx: &mut Cx, puck: Option<MapPuck>) {
         self.overlay.puck = puck;
+        // The host's from here on: the navigation layer clears only the
+        // vehicle it placed itself.
+        self.nav.owns_puck = false;
+        self.redraw(cx);
+    }
+
+    /// Frame the route once (or the pins, when there is no route) as plan mode
+    /// would, then leave the camera to the person. Takes effect on the next
+    /// draw that has an area and something to frame, after the map has
+    /// adopted the route a script just set. The framing is plan mode's, so it
+    /// turns the map north-up and flat (rotation and tilt 0) before flying,
+    /// but it zooms out as far as the map goes, so a long route fits whole.
+    /// A fit that arrives while the person is moving the map is dropped: the
+    /// camera is already theirs. A later `fly_to` drops a fit that hasn't
+    /// fired.
+    /// A plain map only: with a `nav_mode` the nav camera owns the view, so
+    /// this does nothing (and leaves no fit to fire later).
+    pub fn fit_route(&mut self, cx: &mut Cx) {
+        if nav_kind(self.nav_mode.as_ref().trim()) != NavKind::Off {
+            return;
+        }
+        self.fit_route_pending = true;
         self.redraw(cx);
     }
 }
@@ -12380,6 +13168,11 @@ impl MapViewRef {
         }
     }
 
+    /// See [`MapView::rebuilding`].
+    pub fn rebuilding(&self) -> bool {
+        self.borrow().is_some_and(|inner| inner.rebuilding())
+    }
+
     pub fn set_source_paths(&self, cx: &mut Cx, base: &str, detail: &str, bridge_dz: &str) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.set_source_paths(cx, base, detail, bridge_dz);
@@ -12522,29 +13315,35 @@ fn stable_label_key(name_key: &str, road_kind: &str) -> u64 {
 /// brown culture, muted house numbers).
 fn label_class_color(color_class: u8, default_color: Vec4f, dark_theme: bool) -> Vec4f {
     match (color_class, dark_theme) {
-        (LABEL_CLASS_AMENITY, false) => Vec4f::from_u32(0xc77400ff),
-        (LABEL_CLASS_SHOP, false) => Vec4f::from_u32(0xac39acff),
+        // At least 4.5:1 against the halo around them.
+        (LABEL_CLASS_AMENITY, false) => Vec4f::from_u32(0xa85f00ff),
+        (LABEL_CLASS_SHOP, false) => Vec4f::from_u32(0x992c99ff),
         (LABEL_CLASS_CULTURE, false) => Vec4f::from_u32(0x734a08ff),
-        (LABEL_CLASS_MUTED, false) => Vec4f::from_u32(0x66768dff),
+        (LABEL_CLASS_MUTED, false) => Vec4f::from_u32(0x566479ff),
         (LABEL_CLASS_HEALTH, false) => Vec4f::from_u32(0xbf0000ff),
-        (LABEL_CLASS_GREEN, false) => Vec4f::from_u32(0x267d3fff),
-        (LABEL_CLASS_AMENITY, true) => Vec4f::from_u32(0xe09a4aff),
-        (LABEL_CLASS_SHOP, true) => Vec4f::from_u32(0xcf7fcfff),
-        (LABEL_CLASS_CULTURE, true) => Vec4f::from_u32(0xc9a36cff),
-        (LABEL_CLASS_MUTED, true) => Vec4f::from_u32(0x8899aaff),
-        (LABEL_CLASS_HEALTH, true) => Vec4f::from_u32(0xe06666ff),
-        (LABEL_CLASS_GREEN, true) => Vec4f::from_u32(0x7fc98fff),
+        (LABEL_CLASS_GREEN, false) => Vec4f::from_u32(0x1f6f37ff),
+        (LABEL_CLASS_AMENITY, true) => Vec4f::from_u32(0xf2b878ff),
+        (LABEL_CLASS_SHOP, true) => Vec4f::from_u32(0xe6a8e6ff),
+        (LABEL_CLASS_CULTURE, true) => Vec4f::from_u32(0xe0c08fff),
+        (LABEL_CLASS_MUTED, true) => Vec4f::from_u32(0xb3bfccff),
+        (LABEL_CLASS_HEALTH, true) => Vec4f::from_u32(0xf29a9aff),
+        (LABEL_CLASS_GREEN, true) => Vec4f::from_u32(0xa3dcaeff),
         (LABEL_CLASS_WATER, false) => Vec4f::from_u32(0x39688fff),
-        (LABEL_CLASS_WATER, true) => Vec4f::from_u32(0x7fb2d9ff),
+        (LABEL_CLASS_WATER, true) => Vec4f::from_u32(0xa3cbe8ff),
         (LABEL_CLASS_PIN, _) => Vec4f::from_u32(0xffffffff),
         (LABEL_CLASS_EXIT, false) => Vec4f::from_u32(0x960000ff),
         // Bright rose: exit labels sit ON the amber motorway ribbon in the
         // dark themes — salmon (0xe07070) vanished against it.
         (LABEL_CLASS_EXIT, true) => Vec4f::from_u32(0xffc4c4ff),
         (LABEL_CLASS_ADMIN, false) => Vec4f::from_u32(0x6a5b8eff),
-        (LABEL_CLASS_ADMIN, true) => Vec4f::from_u32(0xb3a5d6ff),
+        (LABEL_CLASS_ADMIN, true) => Vec4f::from_u32(0xcfc5e8ff),
         _ => default_color,
     }
+}
+
+
+fn scroll_taken(event: &Event) -> bool {
+    matches!(event, Event::Scroll(e) if e.handled_x.get() || e.handled_y.get())
 }
 
 #[cfg(test)]
@@ -13810,4 +14609,631 @@ mod tests {
         assert_eq!(archive_request_budget(64, FLY_TILES_IN_FLIGHT, true), 0);
         assert_eq!(archive_request_budget(0, 0, true), 0);
     }
+
+    fn bounds_of(a: Vec2d, b: Vec2d) -> (Vec2d, Vec2d) {
+        (dvec2(a.x.min(b.x), a.y.min(b.y)), dvec2(a.x.max(b.x), a.y.max(b.y)))
+    }
+
+    #[test]
+    fn plan_framing_fits_the_route_into_the_band_above_the_sheet() {
+        let size = dvec2(400.0, 800.0);
+        let bounds = bounds_of(
+            lon_lat_to_normalized(-121.97, 37.376),
+            lon_lat_to_normalized(-121.96, 37.370),
+        );
+        let zoom = plan_fit_zoom(bounds, size, 3.0, 18.0, 10.0);
+        let world = tile_world_size_zoom(zoom);
+        let px = |d: f64| d * world;
+        assert!((px(bounds.1.x - bounds.0.x) - size.x * 0.80).abs() < 1e-6);
+        assert!(px(bounds.1.y - bounds.0.y) <= size.y * 0.50 + 1e-6);
+        // A north-south route is height-limited: 0.6h - 104 = 376 px at 800, not half.
+        let tall = bounds_of(lon_lat_to_normalized(-121.965, 37.39), lon_lat_to_normalized(-121.965, 37.37));
+        let z = plan_fit_zoom(tall, size, 3.0, 18.0, 10.0);
+        assert!(((tall.1.y - tall.0.y) * tile_world_size_zoom(z) - 376.0).abs() < 1e-6);
+        // A single point zooms no closer than 15.5; a continent no further than 10.
+        let spot = lon_lat_to_normalized(-121.96, 37.37);
+        assert_eq!(plan_fit_zoom((spot, spot), size, 3.0, 18.0, 10.0), 15.5);
+        let wide = bounds_of(lon_lat_to_normalized(-125.0, 49.0), lon_lat_to_normalized(-70.0, 25.0));
+        assert_eq!(plan_fit_zoom(wide, size, 3.0, 18.0, 10.0), 10.0);
+        // The route's centre sits at 30% of the height: the camera is below it.
+        let c = (bounds.0 + bounds.1) * 0.5;
+        let camera = plan_center(c, size.y, world);
+        assert!(((camera.y - c.y) * world - 0.20 * size.y).abs() < 1e-6);
+        assert_eq!(camera.x, c.x);
+    }
+
+    fn l_route() -> String {
+        super::super::encode_polyline5_for_test(&[
+            (37.3700, -121.9700),
+            (37.3700, -121.9600),
+            (37.3760, -121.9600),
+        ])
+    }
+
+    #[test]
+    fn tiles_state_tells_what_the_view_is_waiting_for() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut map = test_map(&mut cx);
+        let (a, b) = (TileKey { z: 14, x: 8414, y: 5384 }, TileKey { z: 14, x: 8415, y: 5384 });
+        map.visible_tiles = vec![a, b];
+        assert_eq!(map.visible_tiles_state(), "loading");
+        // A tile the archive doesn't have is nothing to wait for.
+        map.local_missing_tiles.insert(a, 0);
+        map.local_missing_tiles.insert(b, 0);
+        assert_eq!(map.visible_tiles_state(), "ready");
+        map.local_missing_tiles.clear();
+        // Some failed, another on its way: it may still come.
+        map.mark_tile_failed(a, "test");
+        assert_eq!(map.visible_tiles_state(), "loading");
+        map.mark_tile_failed(b, "test");
+        assert_eq!(map.visible_tiles_state(), "failed");
+        // One of a dozen on its way: the map is there.
+        map.tiles.clear();
+        map.visible_tiles = (0..12).map(|x| TileKey { z: 14, x: 8414 + x, y: 5384 }).collect();
+        for &key in &map.visible_tiles.clone()[1..] {
+            map.local_missing_tiles.insert(key, 0);
+        }
+        assert_eq!(map.visible_tiles_state(), "ready");
+        // More than a tenth: there is a hole in it.
+        let second = map.visible_tiles[1];
+        map.local_missing_tiles.remove(&second);
+        assert_eq!(map.visible_tiles_state(), "loading");
+        map.visible_tiles.clear();
+        assert_eq!(map.visible_tiles_state(), "ready");
+    }
+
+    #[test]
+    fn fit_points_frames_them_in_the_middle_of_the_view() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut map = test_map(&mut cx);
+        map.max_zoom = 19.0;
+        map.tilt = 30.0;
+        map.rotation = 40.0;
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(800.0, 600.0) };
+        let (a, b) = (lon_lat_to_normalized(-121.90, 37.30), lon_lat_to_normalized(-121.80, 37.40));
+        map.fit_points_pending = Some(bounds_of(a, b));
+        // A draw with no area leaves the fit for a real one.
+        map.nav_update(&mut cx, Rect::default());
+        assert!(map.fly.is_none() && map.fit_points_pending.is_some());
+        map.nav_update(&mut cx, rect);
+        assert!(map.fit_points_pending.is_none());
+        let fly = map.fly.expect("a fit starts a flight");
+        assert!((fly.to_center - (a + b) * 0.5).length() < 1e-9);
+        let world = tile_world_size_zoom(fly.to_zoom);
+        let (w, h) = ((b.x - a.x).abs() * world, (b.y - a.y).abs() * world);
+        assert!(w <= 800.0 * 0.77 && h <= 600.0 * 0.77, "{w} x {h}");
+        assert!(h >= 600.0 * 0.75 || w >= 800.0 * 0.75, "{w} x {h}");
+        // North up, the tilt kept.
+        assert_eq!((map.rotation, map.tilt), (0.0, 30.0));
+        // One point comes no closer than a street.
+        map.fly = None;
+        map.fit_points_pending = Some((a, a));
+        map.nav_update(&mut cx, rect);
+        assert_eq!(map.fly.expect("a fit starts a flight").to_zoom, 16.0);
+    }
+
+    #[test]
+    fn fit_route_frames_the_route_once_like_plan_mode() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut map = test_map(&mut cx);
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(400.0, 800.0) };
+        // The zoom fit_route flies to: plan mode's fit down to the map's own
+        // limit, clamped as fly_to clamps.
+        let fitted = |map: &MapView, bounds: (Vec2d, Vec2d)| {
+            let min = map.min_zoom.max(0.0);
+            plan_fit_zoom(bounds, rect.size, map.min_zoom, map.max_zoom, map.min_zoom.max(3.0))
+                .clamp(min, map.max_zoom.max(min))
+        };
+        map.rotation = 30.0;
+        map.tilt = 20.0;
+        map.nav_polyline.as_mut_empty().push_str(&l_route());
+        // A nav-mode map's camera owns the view: no fit is left to fire later.
+        map.nav_mode.set("plan");
+        map.fit_route(&mut cx);
+        assert!(!map.fit_route_pending, "fit_route on a nav-mode map");
+        map.nav_mode.set("");
+        map.fit_route(&mut cx);
+        // A draw with no area leaves the fit for a real one.
+        map.nav_update(&mut cx, Rect::default());
+        assert!(map.fly.is_none() && map.fit_route_pending, "fit_route framed an empty view");
+        map.nav_update(&mut cx, rect);
+        let fly = map.fly.expect("fit_route starts a flight");
+        let bounds = map.nav.bounds().unwrap();
+        let zoom = fitted(&map, bounds);
+        assert_eq!(fly.to_zoom, zoom);
+        let expected = plan_center((bounds.0 + bounds.1) * 0.5, rect.size.y, tile_world_size_zoom(zoom));
+        assert!((fly.to_center - expected).length() < 1e-9);
+        // The framing is north-up and flat, as plan mode's.
+        assert_eq!((map.rotation, map.tilt), (0.0, 0.0));
+        // Once: the next frame leaves the camera alone.
+        map.fly = None;
+        map.nav_update(&mut cx, rect);
+        assert!(map.fly.is_none(), "fit_route framed the route again");
+        // A route set just before the call is adopted first: the fit frames
+        // the new route (a walk to the same corner), not the last one.
+        let walk = [(37.3730, -121.9650), (37.3760, -121.9600)];
+        map.nav_polyline.set(&super::super::encode_polyline5_for_test(&walk));
+        map.fit_route(&mut cx);
+        map.nav_update(&mut cx, rect);
+        let fly = map.fly.expect("a re-fit starts a flight");
+        let walk_bounds = bounds_of(
+            lon_lat_to_normalized(walk[0].1, walk[0].0),
+            lon_lat_to_normalized(walk[1].1, walk[1].0),
+        );
+        let zoom = fitted(&map, walk_bounds);
+        assert!((fly.to_zoom - zoom).abs() < 1e-9, "{} != {zoom}", fly.to_zoom);
+        let expected = plan_center((walk_bounds.0 + walk_bounds.1) * 0.5, rect.size.y, tile_world_size_zoom(zoom));
+        assert!((fly.to_center - expected).length() < 1e-9);
+        // A fit that arrives mid-gesture is dropped: the camera is the person's.
+        map.fly = None;
+        map.drag_start_abs = Some(dvec2(200.0, 400.0));
+        map.fit_route(&mut cx);
+        map.nav_update(&mut cx, rect);
+        assert!(map.fly.is_none() && !map.fit_route_pending, "fit_route flew during a drag");
+    }
+
+    #[test]
+    fn fit_route_frames_a_long_route_whole() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut map = test_map(&mut cx);
+        // test_map stops at zoom 11; this route needs about 8.4 on a phone.
+        map.min_zoom = 3.0;
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(400.0, 800.0) };
+        // San Jose to Sacramento by way of Stockton, ~150 km: past plan
+        // mode's zoom-10 floor.
+        map.nav_polyline.set(&super::super::encode_polyline5_for_test(&[
+            (37.3382, -121.8863),
+            (37.9577, -121.2908),
+            (38.5816, -121.4944),
+        ]));
+        map.fit_route(&mut cx);
+        map.nav_update(&mut cx, rect);
+        let fly = map.fly.expect("fit_route starts a flight");
+        assert!(fly.to_zoom < 10.0, "zoom {}", fly.to_zoom);
+        // The whole route fits the band: 80% of the width, and 376 px
+        // (0.6h - 104) of an 800 px height.
+        let (min, max) = map.nav.bounds().unwrap();
+        let world = tile_world_size_zoom(fly.to_zoom);
+        assert!((max.x - min.x) * world <= rect.size.x * 0.80 + 1e-6);
+        assert!((max.y - min.y) * world <= 376.0 + 1e-6);
+    }
+
+    #[test]
+    fn clear_route_removes_the_line_and_keeps_the_pins() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut map = test_map(&mut cx);
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(400.0, 800.0) };
+        map.nav_polyline.as_mut_empty().push_str(&l_route());
+        map.route_markers.as_mut_empty().push_str("37.37,-121.97,0;37.376,-121.96,2");
+        map.nav_update(&mut cx, rect);
+        assert!(map.overlay.route.is_some());
+        map.fit_route(&mut cx);
+        map.clear_route(&mut cx);
+        map.nav_update(&mut cx, rect);
+        assert!(map.overlay.route.is_none(), "the route is still drawn");
+        assert_eq!(map.overlay.markers.len(), 2, "the pins went with it");
+        assert!(map.fly.is_none(), "a cleared route was still framed");
+        // New pins don't bring the cleared route back.
+        map.route_markers.set("37.37,-121.97,0");
+        map.nav_update(&mut cx, rect);
+        assert!(map.overlay.route.is_none(), "new pins brought the route back");
+        assert_eq!(map.overlay.markers.len(), 1);
+        // A new route draws again.
+        map.nav_polyline.as_mut_empty().push_str(&l_route());
+        map.nav_update(&mut cx, rect);
+        assert!(map.overlay.route.is_some());
+    }
+
+    #[test]
+    fn clear_route_then_the_same_route_draws_it_again() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut map = test_map(&mut cx);
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(400.0, 800.0) };
+        map.nav_polyline.set(&l_route());
+        map.nav_update(&mut cx, rect);
+        map.clear_route(&mut cx);
+        // Set again before the map draws.
+        map.nav_polyline.set(&l_route());
+        map.nav_update(&mut cx, rect);
+        assert!(map.overlay.route.is_some(), "the same route set again is not drawn");
+    }
+
+    #[test]
+    fn clear_route_still_clears_a_host_route() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut map = test_map(&mut cx);
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(400.0, 800.0) };
+        map.set_route(&mut cx, &[(-121.97, 37.37), (-121.96, 37.37)]);
+        map.set_markers(&mut cx, vec![
+            MapMarker::new(1, -121.97, 37.37, marker_color(0)),
+            MapMarker::new(2, -121.96, 37.37, marker_color(2)),
+        ]);
+        map.nav_update(&mut cx, rect);
+        // No script route: the navigation layer leaves the host's alone.
+        assert!(map.overlay.route.is_some(), "the host route was dropped");
+        map.clear_route(&mut cx);
+        map.nav_update(&mut cx, rect);
+        assert!(map.overlay.route.is_none(), "the host route is still drawn");
+        assert_eq!(map.overlay.markers.len(), 2, "the host's pins went with it");
+    }
+
+    #[test]
+    fn a_script_flies_the_map_lat_first() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut map = test_map(&mut cx);
+        let call = |cx: &mut Cx, map: &mut MapView, values: &[ScriptValue]| {
+            cx.with_vm(|vm| {
+                let args = vm.bx.heap.new_object();
+                vm.bx.heap.set_object_storage_vec2(args);
+                vm.bx.heap.clear_object_deep(args);
+                // Only this call's errors: setup can leave its own on the
+                // trap. Cleared before the pushes, so a failed push shows.
+                vm.bx.threads.cur().trap.err_clear();
+                let trap = vm.bx.threads.cur().trap.pass();
+                for v in values {
+                    vm.bx.heap.vec_push(args, NIL, *v, trap);
+                }
+                map.script_call(vm, live_id!(fly_to), args.into());
+                assert!(vm.bx.threads.cur().trap.err_is_empty(), "the call raised a script error");
+            });
+        };
+        let n = ScriptValue::from_f64;
+        call(&mut cx, &mut map, &[n(0.0), n(0.0), n(15.0)]);
+        assert!(map.fly.is_none(), "0,0 is no place");
+        call(&mut cx, &mut map, &[n(-121.9486002), n(37.3209796), n(15.0)]);
+        assert!(map.fly.is_none(), "longitude first flew the map");
+        call(&mut cx, &mut map, &[n(37.3209796), n(-121.9486002), n(15.0)]);
+        let fly = map.fly.expect("a flight");
+        assert_eq!(fly.to_zoom, 15.0);
+        let (lon, lat) = normalized_to_lon_lat(fly.to_center);
+        assert!((lat - 37.3209796).abs() < 1e-6 && (lon + 121.9486002).abs() < 1e-6, "{lat},{lon}");
+        // No zoom mid-flight: the zoom the camera is heading to, not the
+        // dip's it is passing through.
+        map.zoom = 12.5;
+        call(&mut cx, &mut map, &[n(37.33), n(-121.88)]);
+        assert_eq!(map.fly.expect("a flight without a zoom").to_zoom, 15.0);
+        // No zoom, no flight: the current zoom.
+        map.fly = None;
+        call(&mut cx, &mut map, &[n(37.33), n(-121.88)]);
+        let fly = map.fly.expect("a flight without a zoom");
+        assert_eq!(fly.to_zoom, map.view_zoom());
+        assert_ne!(fly.to_zoom, 15.0);
+        // Past the map's limit: clamped.
+        call(&mut cx, &mut map, &[n(37.33), n(-121.88), n(30.0)]);
+        assert_eq!(map.fly.expect("a flight to zoom 30").to_zoom, map.max_zoom);
+        // A latitude that is not a number: no flight.
+        map.fly = None;
+        call(&mut cx, &mut map, &[NIL, n(-121.88), n(15.0)]);
+        assert!(map.fly.is_none(), "a non-number latitude flew the map");
+        // A nav-mode map's camera owns the view.
+        map.nav_mode.set("follow");
+        call(&mut cx, &mut map, &[n(37.33), n(-121.88), n(15.0)]);
+        assert!(map.fly.is_none(), "fly_to on a nav-mode map");
+        map.nav_mode.set("");
+        // While the person moves the map, the camera is theirs: a flight
+        // would carry on after the release and undo the drag.
+        map.drag_start_abs = Some(dvec2(200.0, 400.0));
+        call(&mut cx, &mut map, &[n(37.33), n(-121.88), n(15.0)]);
+        assert!(map.fly.is_none(), "fly_to during a drag");
+        map.drag_start_abs = None;
+        // A later fly_to drops a fit still pending: the fit doesn't override
+        // it.
+        let rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(400.0, 800.0) };
+        map.nav_polyline.set(&l_route());
+        map.fit_route(&mut cx);
+        call(&mut cx, &mut map, &[n(37.33), n(-121.88), n(15.0)]);
+        map.nav_update(&mut cx, rect);
+        assert_eq!(map.fly.expect("a flight").to_zoom, 15.0, "a pending fit overrode a later fly_to");
+    }
+
+    #[test]
+    fn a_wheel_a_list_over_the_map_took_does_not_zoom_it() {
+        use crate::makepad_platform::event::{ScrollEvent, ScrollPhase};
+        use std::cell::Cell;
+        let wheel = |handled_y: bool| {
+            Event::Scroll(ScrollEvent {
+                window_id: WindowId(1, 1),
+                scroll: dvec2(0.0, 40.0),
+                abs: dvec2(100.0, 100.0),
+                modifiers: KeyModifiers::default(),
+                handled_x: Cell::new(false),
+                handled_y: Cell::new(handled_y),
+                is_mouse: true,
+                time: 0.0,
+                phase: ScrollPhase::None,
+            })
+        };
+        assert!(!scroll_taken(&wheel(false)), "a free wheel is the map's");
+        assert!(scroll_taken(&wheel(true)), "a wheel a list scrolled is not");
+    }
+
+    #[test]
+    fn map_actions_reach_a_script_lat_first() {
+        let tap = MapViewAction::Tapped { lon: -121.9, lat: 37.3, abs: dvec2(5.0, 6.0) };
+        assert_eq!(map_script_event(&tap).map(|e| e.args()), Some(vec![37.3, -121.9]));
+        let press = MapViewAction::LongPressed { lon: -121.9, lat: 37.3, abs: dvec2(5.0, 6.0) };
+        assert_eq!(map_script_event(&press), Some(MapScriptEvent::LongPress { lat: 37.3, lon: -121.9 }));
+        // A route pin's id is its 1-based position among the pins drawn;
+        // scripts get the 0-based index.
+        let pin = MapViewAction::MarkerClicked { id: 3 };
+        assert_eq!(map_script_event(&pin).map(|e| e.args()), Some(vec![2.0]));
+        assert_eq!(map_script_event(&MapViewAction::MarkerClicked { id: 0 }), None);
+        let moved = MapViewAction::ViewportChanged { lon: -121.9, lat: 37.3, zoom: 14.5 };
+        assert_eq!(map_script_event(&moved).map(|e| e.args()), Some(vec![37.3, -121.9, 14.5]));
+        assert_eq!(map_script_event(&MapViewAction::TiltChanged { tilt: 30.0 }), None);
+        let charger = MapViewAction::PinTapped { lon: -121.9, lat: 37.3, info: vec![] };
+        assert_eq!(map_script_event(&charger), None);
+    }
+
+    #[test]
+    fn a_map_without_callbacks_queues_nothing() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut map = test_map(&mut cx);
+        for event in [
+            MapScriptEvent::Tap { lat: 37.3, lon: -121.9 },
+            MapScriptEvent::LongPress { lat: 37.3, lon: -121.9 },
+            MapScriptEvent::Marker { index: 0 },
+            MapScriptEvent::Viewport { lat: 37.3, lon: -121.9, zoom: 14.0 },
+        ] {
+            assert!(map.script_callback(event).is_none(), "{event:?}");
+        }
+        // Rust hosts still hear the map.
+        let tap = MapViewAction::Tapped { lon: -121.9, lat: 37.3, abs: dvec2(5.0, 6.0) };
+        let actions = cx.capture_actions(|cx| map.send_action(cx, tap.clone()));
+        assert_eq!(actions.find_widget_action_cast::<MapViewAction>(map.uid), tap);
+    }
+
+    #[test]
+    fn a_map_with_a_callback_calls_it_and_hosts_still_hear() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let mut map = cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            let v = vm.eval(crate::makepad_script::script! {
+                use mod.prelude.widgets.*
+                MapView{on_tap: |lat, lon| lat}
+            });
+            MapView::script_from_value(vm, v)
+        });
+        let tap = MapScriptEvent::Tap { lat: 37.3, lon: -121.9 };
+        assert_eq!(map.script_callback(tap).map(|(_, args)| args), Some(vec![37.3, -121.9]));
+        // Only the callback it set.
+        assert!(map.script_callback(MapScriptEvent::LongPress { lat: 37.3, lon: -121.9 }).is_none());
+        // Queuing the script call leaves the widget action to Rust hosts.
+        let tap = MapViewAction::Tapped { lon: -121.9, lat: 37.3, abs: dvec2(5.0, 6.0) };
+        let actions = cx.capture_actions(|cx| map.send_action(cx, tap.clone()));
+        assert_eq!(actions.find_widget_action_cast::<MapViewAction>(map.uid), tap);
+    }
+}
+
+
+// ---- navigation layer (map/nav.rs) ----
+impl MapView {
+    /// Runs at the top of every draw, before the camera is read: adopts the
+    /// declarative route/pins into the overlay and, in a nav mode, places the
+    /// vehicle and drives the camera for this frame.
+    fn nav_update(&mut self, cx: &mut Cx, rect: Rect) {
+        let mode = self.nav_mode.as_ref().trim().to_string();
+        let kind = nav_kind(&mode);
+        let polyline = self.nav_polyline.as_ref().to_string();
+        let pins = self.route_markers.as_ref().to_string();
+        if self.nav.adopt(&polyline, &pins) {
+            self.overlay.route = self.nav.has_route().then(|| MapRouteOverlay {
+                points_norm: self.nav.pts.clone(),
+                traveled_index: 0,
+            });
+            self.overlay.markers = self
+                .nav
+                .markers
+                .iter()
+                .enumerate()
+                .map(|(i, &(lat, lon, k))| MapMarker::new(i as u64 + 1, lon, lat, marker_color(k)))
+                .collect();
+        }
+        // A draw with no area (not laid out yet) would fit to nothing: wait.
+        if self.fit_route_pending && kind == NavKind::Off && rect.size.x > 0.0 && rect.size.y > 0.0 {
+            if self.gesturing() {
+                // The person is moving the map: the camera is already theirs.
+                self.fit_route_pending = false;
+            } else if let (true, Some(bounds)) = (self.fit_route_centered, self.nav.bounds()) {
+                self.fit_route_pending = false;
+                self.fly_to_bounds(cx, bounds, rect.size);
+            } else if let Some(bounds) = self.nav.bounds() {
+                self.fit_route_pending = false;
+                // Out as far as the map goes, not plan mode's 10, so a long
+                // route is framed whole. Clamped as fly_to clamps, so the
+                // centre is computed for the zoom actually flown to (plan
+                // mode's uses view_zoom()).
+                let min_zoom = self.min_zoom.max(0.0);
+                let zoom = plan_fit_zoom(bounds, rect.size, self.min_zoom, self.max_zoom, self.min_zoom.max(3.0))
+                    .clamp(min_zoom, self.max_zoom.max(min_zoom));
+                let world = tile_world_size_zoom(zoom);
+                let (lon, lat) = normalized_to_lon_lat(plan_center((bounds.0 + bounds.1) * 0.5, rect.size.y, world));
+                // plan_center frames a north-up, untilted view.
+                self.set_rotation(cx, 0.0);
+                self.set_tilt(cx, 0.0);
+                self.fly_to(cx, lon, lat, zoom);
+            }
+        }
+        if let Some(bounds) = self.fit_points_pending {
+            if kind != NavKind::Off || self.gesturing() {
+                self.fit_points_pending = None;
+            } else if rect.size.x > 0.0 && rect.size.y > 0.0 {
+                self.fit_points_pending = None;
+                self.fly_to_bounds(cx, bounds, rect.size);
+            }
+        }
+        if kind == NavKind::Off {
+            self.nav.release_puck(&mut self.overlay.puck);
+            self.nav.next_frame = NextFrame::default();
+            return;
+        }
+        // The nav camera owns center/rotation/tilt: no flight may fight it,
+        // and no fit may fire once the map is plain again.
+        self.fly = None;
+        self.fit_route_pending = false;
+        if self.nav.home_zoom <= 0.0 {
+            self.nav.home_zoom = self.zoom;
+        }
+        let now = sim_clock_secs();
+        let gliding = self.nav.tick_glide(&mut self.zoom);
+        if is_plan(&mode) {
+            self.nav_plan_camera(rect);
+            self.nav.next_frame = if gliding { cx.new_next_frame() } else { NextFrame::default() };
+            return;
+        }
+        if !self.nav.has_route() {
+            self.nav.next_frame = NextFrame::default();
+            return;
+        }
+        let total = self.nav.total_m();
+        let d = if is_follow(&mode) {
+            // Where the DEVICE is: the last fix, else the card's declared
+            // centre (a fact it observed), else nothing — the camera does not
+            // move on its own.
+            let fix = crate::splash_policy::gps_fix_for_heap(self.source.heap_key())
+                .map(|f| (f.lat, f.lon))
+                .filter(|(lat, lon)| is_a_place(*lat, *lon))
+                .or(Some((self.center_lat, self.center_lon)))
+                .filter(|(lat, lon)| is_a_place(*lat, *lon));
+            let target = match fix {
+                Some((flat, flon)) => self.nav.distance_at(lon_lat_to_normalized(flon, flat)),
+                None => 0.0,
+            };
+            self.nav.follow_distance(target, now)
+        } else {
+            // The demo vehicle: `nav_speed_mph` along the route on the sim
+            // clock, looping.
+            let mps = self.nav_speed_mph.max(1.0) * 0.44704;
+            (now * mps) % total.max(1.0)
+        };
+        let Some(car) = self.nav.point_at(d) else {
+            self.nav.next_frame = NextFrame::default();
+            return;
+        };
+        let bearing = self.nav.heading_at(car, d);
+        self.nav.car = car;
+        // The vehicle sits below the screen centre (its `nav_carv*` row), so
+        // the camera centre is that much further along the heading.
+        let carv = if kind == NavKind::Chase3d { self.nav_carv } else { self.nav_carv2d };
+        let world = tile_world_size_zoom(self.view_zoom());
+        let ahead = (carv - 0.5) * rect.size.y / world;
+        let anchor = car + dvec2(bearing.sin(), -bearing.cos()) * ahead;
+        if self.gesture_panned {
+            // A drag in progress: adopt wherever the map's own gesture put the
+            // camera as the pan offset, so the follow-cam does not fight it.
+            self.nav.pan = self.center_norm - anchor;
+            self.nav.user_adjusted = true;
+            self.nav.last_touch = now;
+        } else {
+            self.nav.tick_recenter(now, &mut self.zoom);
+        }
+        self.center_norm = anchor + self.nav.pan;
+        self.wrap_and_clamp_center();
+        self.rotation = bearing.to_degrees();
+        self.tilt = if kind == NavKind::Chase3d {
+            NAV_CHASE_TILT_DEG.min(self.tilt_max_deg_now())
+        } else {
+            0.0
+        };
+        let (lon, lat) = normalized_to_lon_lat(car);
+        self.nav.place_puck(
+            &mut self.overlay.puck,
+            MapPuck::new(lon, lat, Some(bearing.to_degrees()), 0.0),
+        );
+        let idx = self.nav.traveled_index(d);
+        if let Some(route) = &mut self.overlay.route {
+            route.traveled_index = idx;
+        }
+        self.nav.next_frame = cx.new_next_frame();
+    }
+
+    /// Frame `bounds` in the middle of the view, north up, the tilt kept: for a
+    /// map with nothing over it. No closer than a street, whatever is framed.
+    fn fly_to_bounds(&mut self, cx: &mut Cx, bounds: (Vec2d, Vec2d), size: Vec2d) {
+        let dx = (bounds.1.x - bounds.0.x).max(1e-9);
+        let dy = (bounds.1.y - bounds.0.y).max(1e-9);
+        let zoom = ((size.x * 0.76) / (dx * TILE_SIZE))
+            .log2()
+            .min(((size.y * 0.76) / (dy * TILE_SIZE)).log2())
+            .min(16.0);
+        let min_zoom = self.min_zoom.max(0.0);
+        let zoom = zoom.clamp(min_zoom, self.max_zoom.max(min_zoom));
+        let (lon, lat) = normalized_to_lon_lat((bounds.0 + bounds.1) * 0.5);
+        self.set_rotation(cx, 0.0);
+        self.fly_to(cx, lon, lat, zoom);
+    }
+
+    /// How the tiles of the view stand, for a script to say so. A tile from a
+    /// zoom out still drawn over the gap counts as not there yet.
+    fn visible_tiles_state(&self) -> &'static str {
+        let (mut loading, mut failed) = (0usize, 0usize);
+        for key in &self.visible_tiles {
+            match self.tiles.get(key).map(|entry| &entry.state) {
+                Some(TileLoadState::Ready { .. }) => {}
+                Some(TileLoadState::Failed { .. }) => failed += 1,
+                _ => {
+                    if !self.local_missing_tiles.contains_key(key) {
+                        loading += 1;
+                    }
+                }
+            }
+        }
+        // One tile still coming at an edge is not worth a word: the map is there.
+        // More than a tenth of the view is a hole in it.
+        if loading * 10 > self.visible_tiles.len() {
+            "loading"
+        } else if failed > 0 {
+            "failed"
+        } else {
+            "ready"
+        }
+    }
+
+    /// PLAN route-preview camera: static, north-up, fit to the WHOLE route,
+    /// framed into the top band above the card's summary sheet.
+    fn nav_plan_camera(&mut self, rect: Rect) {
+        let Some(bounds) = self.nav.bounds() else {
+            return; // nothing to frame — keep the current centre (no NaN)
+        };
+        let c = (bounds.0 + bounds.1) * 0.5;
+        if !self.nav.user_adjusted {
+            self.zoom = plan_fit_zoom(bounds, rect.size, self.min_zoom, self.max_zoom, 10.0);
+            self.nav.home_zoom = self.zoom;
+        }
+        self.nav.car = c;
+        let world = tile_world_size_zoom(self.view_zoom());
+        self.center_norm = plan_center(c, rect.size.y, world) + self.nav.pan;
+        self.wrap_and_clamp_center();
+        self.rotation = 0.0;
+        self.tilt = 0.0;
+        self.nav.release_puck(&mut self.overlay.puck);
+    }
+}
+
+/// The plan camera's zoom: `bounds` (normalized) fitted into the band a plan
+/// card leaves above its summary sheet: 80% of the width, and vertically a
+/// band centred 30% down (where `plan_center` puts it) that stays 52 px clear
+/// of the top edge, at most half the height. Never closer than zoom 15.5, nor
+/// farther out than `farthest`: plan mode passes 10, `fit_route()` the map's
+/// own limit, so a long route is framed whole.
+/// Plan mode reads it every frame, `fit_route()` once.
+fn plan_fit_zoom(bounds: (Vec2d, Vec2d), size: Vec2d, min_zoom: f64, max_zoom: f64, farthest: f64) -> f64 {
+    let (min, max) = bounds;
+    let dx = (max.x - min.x).max(1e-9);
+    let dy = (max.y - min.y).max(1e-9);
+    let fitw = size.x * 0.80;
+    let fith = (size.y * 0.50).min(2.0 * (size.y * 0.30 - 52.0)).max(1.0);
+    let zx = (fitw / (dx * TILE_SIZE)).log2();
+    let zy = (fith / (dy * TILE_SIZE)).log2();
+    let zmin = min_zoom.max(3.0);
+    let zmax = max_zoom.max(zmin);
+    // `.min(15.5)`: clamp() panics on crossed bounds (a min_zoom past 15.5);
+    // the caller's own zoom clamp lifts the result to that min_zoom.
+    zx.min(zy).clamp(zmin, zmax).clamp(farthest.min(15.5), 15.5)
+}
+
+/// The camera centre that puts `route_center` at 30% of the view's height.
+fn plan_center(route_center: Vec2d, height: f64, world_size: f64) -> Vec2d {
+    route_center + dvec2(0.0, (0.5 - 0.30) * height / world_size)
 }

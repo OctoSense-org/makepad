@@ -1,5 +1,5 @@
 use crate::makepad_draw::{
-    audio::{AudioBuffer, AudioDeviceId, AudioDevicesEvent, AudioInputOptions},
+    audio::{AudioBuffer, AudioDeviceId, AudioDevicesEvent, AudioInputLease, AudioInputOptions},
     permission::{Permission, PermissionResult, PermissionStatus},
     thread::{CancellationToken, SignalToUI, ThreadOptions, ThreadSpawner},
     Cx, CxMediaApi, Event, NextFrame,
@@ -39,7 +39,7 @@ const VOICE_ENTER_DELAY_SECS: f64 = 0.075;
 enum VoiceControlMessage {
     Reset,
     /// Capture (re)started: an engine that owns the microphone starts listening.
-    Start,
+    Start(Arc<AudioInputLease>),
     /// Capture stopped: a mic-owning engine stops listening.
     Stop,
     Shutdown,
@@ -67,6 +67,7 @@ pub struct WindowVoiceInput {
     /// and eager spawns meant duplicate whisper workers/models.
     worker_inputs: Option<(Receiver<Vec<f32>>, Receiver<VoiceControlMessage>, mpsc::Sender<String>, SyncSender<VoiceWaveEvent>)>,
     callback_index: Option<usize>,
+    input_lease: Option<Arc<AudioInputLease>>,
     default_input: Option<AudioDeviceId>,
     pending_permission_request: Option<i32>,
     capture_enabled: Arc<AtomicBool>,
@@ -109,6 +110,7 @@ impl Default for WindowVoiceInput {
             callback_installed: false,
             worker_inputs: Some((audio_rx, control_rx, text_tx, wave_tx)),
             callback_index: None,
+            input_lease: None,
             default_input: None,
             pending_permission_request: None,
             capture_enabled,
@@ -164,6 +166,14 @@ impl WindowVoiceInput {
                 self.engine_mic.clone(),
             );
         }
+        // Prewarming may start a worker, but must not replace the microphone
+        // callback of another active owner. Install only after acquiring it.
+        self.callback_installed = true;
+        self.callback_index = Some(callback_index);
+    }
+
+    fn install_audio_callback(&mut self, cx: &mut Cx) {
+        let callback_index = self.callback_index.unwrap_or(0);
         let callback_state = self.callback_state.clone();
         let capture_enabled = self.capture_enabled.clone();
         cx.audio_input(callback_index, move |info, input_buffer| {
@@ -174,8 +184,6 @@ impl WindowVoiceInput {
                 callback_state.handle_input(info.sample_rate, input_buffer);
             }
         });
-        self.callback_installed = true;
-        self.callback_index = Some(callback_index);
     }
 
     pub fn set_enabled(&mut self, cx: &mut Cx, enabled: bool) {
@@ -242,6 +250,14 @@ impl WindowVoiceInput {
     }
 
     fn request_enable(&mut self, cx: &mut Cx) {
+        if self.input_lease.is_none() {
+            let Some(lease) = AudioInputLease::try_acquire() else {
+                crate::log!("voice: microphone is in use; try again after recording stops");
+                return;
+            };
+            self.input_lease = Some(Arc::new(lease));
+            self.install_audio_callback(cx);
+        }
         self.desired_enabled = true;
         self.pending_permission_request = Some(cx.request_permission(Permission::AudioInput));
         self.enter_after_next_text = false;
@@ -262,14 +278,16 @@ impl WindowVoiceInput {
     }
 
     fn start_capture(&mut self, cx: &mut Cx) {
+        let Some(lease) = self.input_lease.clone() else { return; };
         self.reset_pipeline();
-        let _ = self.control_tx.send(VoiceControlMessage::Start);
+        let _ = self.control_tx.send(VoiceControlMessage::Start(lease));
         self.rearm_capture(cx);
     }
 
     /// (Re)apply device + options for the current capture state. Called on
     /// start and whenever the echo-cancellation need flips.
     fn rearm_capture(&mut self, cx: &mut Cx) {
+        if self.input_lease.is_none() { return; }
         if self.engine_mic.load(Ordering::Relaxed) {
             self.capture_enabled.store(false, Ordering::Relaxed);
             cx.use_audio_inputs(&[]);
@@ -305,7 +323,8 @@ impl WindowVoiceInput {
     fn stop_capture_graceful(&mut self, cx: &mut Cx) {
         let _ = self.control_tx.send(VoiceControlMessage::Stop);
         self.capture_enabled.store(false, Ordering::Relaxed);
-        cx.use_audio_inputs(&[]);
+        if self.input_lease.is_some() { cx.use_audio_inputs(&[]); }
+        self.input_lease = None;
         if let Ok(mut callback_state) = self.callback_state.try_lock() {
             callback_state.flush_partial_packet();
         }
@@ -470,6 +489,7 @@ pub struct VoiceVisualState {
 
 impl Drop for WindowVoiceInput {
     fn drop(&mut self) {
+        self.capture_enabled.store(false, Ordering::Relaxed);
         let _ = self.control_tx.send(VoiceControlMessage::Shutdown);
     }
 }
@@ -667,6 +687,7 @@ fn spawn_voice_worker(
         // owns the microphone; we only relay its results.
         let mut engine_owns_mic = false;
         let mut listening_wanted = false;
+        let mut input_lease: Option<Arc<AudioInputLease>> = None;
         let mut engine_ready = false;
 
         // Learned gate when the Silero weights are present, RMS energy gate
@@ -717,7 +738,7 @@ fn spawn_voice_worker(
                             // Tell the UI side to release its own capture.
                             text_signal.set();
                             if listening_wanted {
-                                session.listen();
+                                if let Some(lease) = input_lease.clone() { session.listen_guarded(lease); }
                             }
                         }
                     }
@@ -742,7 +763,7 @@ fn spawn_voice_worker(
                         // Continuous dictation: the engine ends a session per
                         // utterance; start the next one while the mic is on.
                         if listening_wanted && engine_owns_mic {
-                            session.listen();
+                            if let Some(lease) = input_lease.clone() { session.listen_guarded(lease); }
                         }
                     }
                 }
@@ -761,10 +782,11 @@ fn spawn_voice_worker(
                         }
                         session.cancel();
                     }
-                    VoiceControlMessage::Start => {
+                    VoiceControlMessage::Start(lease) => {
+                        input_lease = Some(lease);
                         listening_wanted = true;
                         if engine_owns_mic && engine_ready {
-                            session.listen();
+                            if let Some(lease) = input_lease.clone() { session.listen_guarded(lease); }
                         }
                     }
                     VoiceControlMessage::Stop => {
@@ -772,6 +794,7 @@ fn spawn_voice_worker(
                         if engine_owns_mic {
                             session.stop_listening();
                         }
+                        input_lease = None;
                     }
                     VoiceControlMessage::Shutdown => break 'worker,
                 }

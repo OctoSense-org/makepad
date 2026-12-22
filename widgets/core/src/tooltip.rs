@@ -197,6 +197,7 @@ impl Widget for Tooltip {
                 );
                 self.placement = Some(placement);
             }
+            crate::web_reader::cover_web_views_overlay(content.area().rect(cx), 0.0);
         }
 
         cx.end_pass_sized_turtle();

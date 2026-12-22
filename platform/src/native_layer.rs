@@ -24,6 +24,9 @@ pub struct NativeLayer(PoolId);
 #[derive(Clone, Debug, PartialEq)]
 pub enum NativeContent {
     Web { url: String },
+    /// A host-owned sign-in page: a private data store, held to `url`'s origin, ended by
+    /// reaching `callback` exactly ([`NativeLayerEventKind::Auth`]). Never for app content.
+    WebAuth { url: String, callback: String },
     /// A Wayland app in the window manager's opt-in launcher registry.
     WaylandApp { app: String },
     CameraPreview { video_id: LiveId, input: VideoInputId, format: VideoFormatId },
@@ -70,6 +73,21 @@ pub enum NativeLayerEventKind {
     Cursor(u32),
     Crashed(String),
     Closed,
+    /// A [`NativeContent::WebAuth`] page's progress.
+    Auth(NativeLayerAuth),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NativeLayerAuth {
+    Loading,
+    Loaded,
+    /// The page tried to leave its origin, open a popup or show a response it may not.
+    Blocked,
+    Error,
+    /// Final: the page reached the callback; the URL it reached.
+    Callback(String),
+    /// Final: the page closed itself, or was destroyed before the callback.
+    Cancelled,
 }
 
 #[derive(Debug, PartialEq)]
@@ -244,6 +262,10 @@ impl Cx {
         match content {
             NativeContent::WaylandApp { app } => self.hal.frames.w.native_layer_create(id.hal(), kind::FOREIGN_WAYLAND, app.as_bytes()),
             NativeContent::Web { url } => self.hal.frames.w.native_layer_create(id.hal(), kind::WEB, url.as_bytes()),
+            NativeContent::WebAuth { url, callback } => {
+                let params = [url.as_bytes(), b"\0", callback.as_bytes()].concat();
+                self.hal.frames.w.native_layer_create(id.hal(), kind::WEB_AUTH, &params);
+            }
             NativeContent::CameraPreview { input, format, .. } => {
                 let mut params = [0; 16];
                 params[..8].copy_from_slice(&input.0.0.to_le_bytes());
@@ -283,7 +305,7 @@ impl Cx {
     }
 
     pub(crate) fn hal_native_layer_state(&mut self, id: makepad_hal::Id, what: u32, a: u64, b: u64, data: &[u8]) {
-        use makepad_hal::native_layer::{mode, state};
+        use makepad_hal::native_layer::{auth, mode, state};
         let layer = NativeLayerId { index: id.index as usize, generation: id.gen as u64 };
         if self.native_layers.get(layer).is_none_or(|slot| slot.closed && what != state::CLOSED) { return; }
         let kind = match what {
@@ -302,6 +324,14 @@ impl Cx {
             state::CURSOR => NativeLayerEventKind::Cursor(a as u32),
             state::CRASHED => NativeLayerEventKind::Crashed(String::from_utf8_lossy(data).into_owned()),
             state::CLOSED => NativeLayerEventKind::Closed,
+            state::AUTH => NativeLayerEventKind::Auth(match a {
+                auth::LOADING => NativeLayerAuth::Loading,
+                auth::LOADED => NativeLayerAuth::Loaded,
+                auth::BLOCKED => NativeLayerAuth::Blocked,
+                auth::CALLBACK => NativeLayerAuth::Callback(String::from_utf8_lossy(data).into_owned()),
+                auth::CANCELLED => NativeLayerAuth::Cancelled,
+                _ => NativeLayerAuth::Error,
+            }),
             _ => return,
         };
         self.native_layer_event(layer, kind);

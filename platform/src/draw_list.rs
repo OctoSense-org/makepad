@@ -1230,6 +1230,7 @@ impl CxDrawListPool {
         self[id].zbias_hold = None;
         self[id].reset_zbias = false;
         self[id].input_transparent = false;
+        self[id].is_menu = false;
         self[id].upload_priority = 2;
         self[id].owner = crate::gpu_ledger::innermost_owner();
         self[id].gpu_eviction_distance = f64::INFINITY;
@@ -2445,6 +2446,10 @@ pub struct CxDrawList {
     pub overlay_z_lift: f32,
 
     pub codeflow_parent_id: Option<DrawListId>, // the id of the parent we nest in, codeflow wise
+
+    /// A pop-up menu's list (`PopupMenu::begin`): while one is in the overlay, a
+    /// child app tells its host a menu is up (`AppToStudio::MenuUp`).
+    pub is_menu: bool,
 
     pub redraw_id: u64,
     /// The list was recorded since it was allocated.

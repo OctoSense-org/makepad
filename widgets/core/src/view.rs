@@ -4,13 +4,14 @@ use {
         animator::*,
         held_events::HeldEvents,
         gauss_view::{arm_gauss_capture, bind_gauss_snapshot, request_window_gauss},
+        button::KeyButtons,
         makepad_derive_widget::*,
         makepad_draw::*,
         makepad_script::{ScriptFnRef, ScriptIp},
         scroll_bars::{ScrollBars, ScrollExtent},
         widget::*,
         widget_async::{
-            CxWidgetToScriptCallExt, ScriptAsyncCalls, ScriptAsyncId, ScriptAsyncResult,
+            CxSplashVmExt, CxWidgetToScriptCallExt, ScriptAsyncCalls, ScriptAsyncId, ScriptAsyncResult,
         },
         widget_tree::CxWidgetExt,
     },
@@ -65,6 +66,22 @@ impl ViewOptimize {
     }
     fn needs_draw_list(&self) -> bool {
         return self.is_texture() || self.is_draw_list();
+    }
+}
+
+/// A field's caret that moved, for the nearest pane that scrolls to bring into
+/// view, and how many have asked, so a pane can tell its own fields' from what
+/// was asked before it began.
+#[derive(Clone, Copy, Default)]
+pub struct FollowCaret {
+    pub caret: Option<(Area, Vec2d, Vec2d)>,
+    pub asked: u64,
+}
+
+impl FollowCaret {
+    pub fn ask(&mut self, field: Area, offset: Vec2d, size: Vec2d) {
+        self.caret = Some((field, offset, size));
+        self.asked += 1;
     }
 }
 
@@ -133,8 +150,27 @@ pub struct View {
     #[live(false)]
     pub new_batch: bool,
 
+    /// A sheet or a popover: Tab goes round the fields inside and no further.
+    #[live(false)]
+    pub nav_group: bool,
+    #[rust]
+    nav_outer: u64,
+
+    /// Drawn over a `WebReader`: its page leaves room for this view. A web view sits over
+    /// all that its window draws, so without this the page would cover it. A reader inside
+    /// this view is its own, and shows.
+    #[live(false)]
+    pub over_web: bool,
+    #[rust]
+    web_views_before: usize,
+
     #[live(false)]
     pub texture_caching: bool,
+
+    /// Give a texture-cached subtree its own depth buffer, for 3D content (a map's
+    /// buildings) drawn inside it.
+    #[live(false)]
+    pub texture_depth: bool,
 
     #[rust]
     optimize: ViewOptimize,
@@ -145,8 +181,16 @@ pub struct View {
     #[live(true)]
     #[apply_state]
     pub visible: bool,
+    /// Optional semantic selection for a control composed from a View (a selected
+    /// thumbnail, a chosen row). The owning component draws this state; tools such
+    /// as App Studio read the mounted value.
+    #[live]
+    pub selected: Option<bool>,
     #[live(false)]
     search_scope: bool,
+    /// How many carets had asked to be followed when this pane began to draw.
+    #[rust]
+    follow_mark: u64,
 
     #[live(true)]
     grab_key_focus: bool,
@@ -184,6 +228,21 @@ pub struct View {
     script_async: ScriptAsyncCalls,
     #[rust]
     applying_style_render: bool,
+    /// An `on_render` result waiting for the mouse to let go of something it
+    /// would replace (`render_must_wait`). Only the newest is kept: a render is
+    /// a function of the app's state, and the newest knows the most.
+    #[rust]
+    held_render: Option<ScriptObjectRef>,
+    #[rust]
+    held_render_timer: Timer,
+    #[rust]
+    held_render_polls: u32,
+    /// A kept draw list doesn't draw what's in it, so this says for them: the buttons in
+    /// it that answer the keyboard still show (`KeyButtons`).
+    #[rust]
+    keeps_key_buttons: bool,
+    #[rust]
+    key_buttons_outside: bool,
     #[rust]
     item_tap_live: bool,
 
@@ -496,6 +555,17 @@ impl ScriptHook for View {
             }
         }
 
+        // A cache made with or without depth no longer matches a changed setting:
+        // drop it, and the next draw makes it again.
+        if let Some(cache) = &self.texture_cache {
+            let cx = vm.cx_mut();
+            if self.texture_depth != cx.passes[cache.pass.draw_pass_id()].depth_texture.is_some() {
+                self.texture_cache = None;
+                if let Some(draw_list) = &mut self.draw_list {
+                    draw_list.redraw(cx);
+                }
+            }
+        }
         if self.texture_caching {
             self.optimize = ViewOptimize::Texture;
         } else if self.new_batch {
@@ -550,6 +620,24 @@ impl ScriptHook for View {
             let _=self.script_call(vm,id!(render_style),NIL);
         }
     }
+}
+
+/// How often a held render looks whether it may go, in seconds.
+const HELD_RENDER_POLL: f64 = 0.03;
+/// How many looks a press can hold one for: ten seconds.
+const HELD_RENDER_PRESS_POLLS: u32 = 333;
+
+fn widget_holds_area(widget: &WidgetRef, areas: &[Area]) -> bool {
+    if areas.contains(&widget.area()) {
+        return true;
+    }
+    let mut found = false;
+    widget.children(&mut |_, child| {
+        if !found {
+            found = widget_holds_area(&child, areas);
+        }
+    });
+    found
 }
 
 #[derive(Clone, Debug, Default)]
@@ -642,6 +730,56 @@ impl View {
     /// The reserve [`View::set_child_reserve`] last set, and on which child.
     pub fn child_reserve(&self) -> Option<(LiveId, Inset)> {
         self.child_reserve
+
+    }
+
+    /// Whether a render must wait before it replaces this view's children. An
+    /// `on_render` result is built fresh, so a widget that holds the mouse's
+    /// press would go with it: the new one never saw the press go down, and the
+    /// click was lost. A click made while a list fills in (a cover arriving under
+    /// the pointer) must not depend on when the next row came. An open menu's
+    /// owner goes the same way, and its menu with it.
+    ///
+    /// A press stops counting after `HELD_RENDER_PRESS_POLLS`, in case its up
+    /// never comes (the system took the pointer away): it cuts a very long drag,
+    /// as any render used to, rather than freezing the view for good.
+    fn render_must_wait(&self, cx: &Cx, polls: u32) -> bool {
+        let mut areas = if polls < HELD_RENDER_PRESS_POLLS { cx.fingers.mouse_press_areas() } else { Vec::new() };
+        areas.extend(cx.fingers.open_menu_area());
+        !areas.is_empty() && self.children.iter().any(|(_, child)| widget_holds_area(child, &areas))
+    }
+
+    fn apply_render(&mut self, vm: &mut ScriptVm, me: ScriptObject, style: bool) {
+        // `#[source]` is reassigned by any non-eval script apply, so this Reload
+        // would leave `source` pointing at `me`. Keep it on the declaration object:
+        // the next `make_render_me` protos off it (see there), and `me` is a
+        // throwaway whose children already hold their own refs.
+        let declaration = self.source.clone();
+        self.applying_style_render=style;
+        if style {
+            self.script_apply(vm, &Apply::ScriptReapply, &mut Scope::empty(), me.into());
+        } else {
+            applying_render(|| {
+                self.script_apply(vm, &Apply::Reload, &mut Scope::empty(), me.into())
+            });
+        }
+        self.applying_style_render=false;
+        self.source = declaration;
+        self.redraw(vm.cx_mut());
+    }
+
+    /// The timer of a held render: the mouse let go, or look again in a moment.
+    fn held_render_poll(&mut self, cx: &mut Cx) {
+        self.held_render_polls += 1;
+        if self.render_must_wait(cx, self.held_render_polls) {
+            self.held_render_timer = cx.start_timeout(HELD_RENDER_POLL);
+            return;
+        }
+        let Some(me) = self.held_render.take() else { return };
+        let Some(vm_id) = cx.script_ref_vm_id(&self.source) else { return };
+        crate::widget_async::contain_isolate_panic("a held render", || {
+            cx.with_script_vm_id(vm_id, |vm| self.apply_render(vm, me.as_object(), false));
+        });
     }
 
     pub fn set_debug_dump(&mut self, cx: &mut Cx, debug: bool) {
@@ -817,6 +955,11 @@ impl ViewRef {
         if let Some(mut inner) = self.borrow_mut() {
             inner.draw_bg.set_uniform(cx, uniform, value);
         }
+    }
+
+    /// Current scroll offset, including native scrollbar drag and fling.
+    pub fn scroll_pos(&self) -> Vec2d {
+        self.borrow().map(|inner| inner.scroll_pos()).unwrap_or_default()
     }
 
     pub fn set_scroll_pos(&self, cx: &mut Cx, v: Vec2d) {
@@ -1691,6 +1834,49 @@ impl Widget for View {
         method: LiveId,
         args: ScriptValue,
     ) -> ScriptAsyncResult {
+        // `ui.panel.set_visible(false)`: show and hide from script, so an app
+        // can keep a stateful child (a reader's web view) instead of
+        // re-rendering it away.
+        if method == live_id!(set_visible) {
+            let mut visible = None;
+            if let Some(args_obj) = args.as_object() {
+                let trap = vm.bx.threads.cur().trap.pass();
+                visible = vm.bx.heap.vec_value(args_obj, 0, trap).as_bool();
+            }
+            if let Some(visible) = visible {
+                if visible != self.visible {
+                    self.visible = visible;
+                    // A view that was hidden has no drawn area to invalidate,
+                    // so its own redraw would repaint nothing.
+                    vm.with_cx_mut(|cx| cx.redraw_all());
+                }
+            }
+            return ScriptAsyncResult::Return(NIL);
+        }
+        if method == live_id!(is_visible) {
+            return ScriptAsyncResult::Return(self.visible.into());
+        }
+        // A list the keyboard moves through keeps the row it moved to in view.
+        if method == live_id!(scroll_y) {
+            return ScriptAsyncResult::Return(self.scroll_pos().y.into());
+        }
+        if method == live_id!(set_scroll_y) {
+            let mut y = None;
+            if let Some(args_obj) = args.as_object() {
+                let trap = vm.bx.threads.cur().trap.pass();
+                // `as_number`, not `as_f64`: a literal such as `0` is not an f64 to the
+                // script, and `set_scroll_y(0)` has to go back to the top.
+                y = vm.bx.heap.vec_value(args_obj, 0, trap).as_number();
+            }
+            if let Some(y) = y {
+                let x = self.scroll_pos().x;
+                vm.with_cx_mut(|cx| {
+                    self.set_scroll_pos(cx, dvec2(x, y));
+                    self.redraw(cx);
+                });
+            }
+            return ScriptAsyncResult::Return(NIL);
+        }
         if method == live_id!(render) || method == live_id!(render_style) {
             // `me` protos off `self.source`, and the caller's `args` object
             // travels into the VM that owns `on_render` — both are heap values,
@@ -1747,23 +1933,17 @@ impl Widget for View {
                         vm.heap_mut().vec_push_unchecked(me_obj, NIL, result);
                     }
                 }
-                // `#[source]` is reassigned by any non-eval script apply, so this Reload
-                // would leave `source` pointing at `me`. Keep it on the declaration object:
-                // the next `make_render_me` protos off it (see there), and `me` is a
-                // throwaway whose children already hold their own refs.
-                let declaration = self.source.clone();
                 let style=call.method()==id!(render_style);
-                self.applying_style_render=style;
-                if style {
-                    self.script_apply(vm, &Apply::ScriptReapply, &mut Scope::empty(), me_obj.into());
-                } else {
-                    applying_render(|| {
-                        self.script_apply(vm, &Apply::Reload, &mut Scope::empty(), me_obj.into())
-                    });
+                if !style && vm.with_cx(|cx| self.render_must_wait(cx, 0)) {
+                    if self.held_render.is_none() {
+                        self.held_render_polls = 0;
+                        self.held_render_timer = vm.with_cx_mut(|cx| cx.start_timeout(HELD_RENDER_POLL));
+                    }
+                    self.held_render = Some(vm.bx.heap.new_object_ref(me_obj));
+                    return;
                 }
-                self.applying_style_render=false;
-                self.source = declaration;
-                self.redraw(vm.cx_mut());
+                self.held_render = None;
+                self.apply_render(vm, me_obj, style);
             }
         }
     }
@@ -1782,6 +1962,10 @@ impl Widget for View {
             for held in held.take() {
                 self.handle_event(cx, &held, scope);
             }
+        }
+
+        if self.held_render.is_some() && self.held_render_timer.is_event(event).is_some() {
+            self.held_render_poll(cx);
         }
 
         let uid = self.widget_uid();
@@ -1821,6 +2005,11 @@ impl Widget for View {
             .as_ref()
             .map_or([false; 2], |bars| bars.scroll_container_axes(cx, event));
         cx.begin_scroll_container(container_axes);
+        // A hidden view hands keys on, but nothing in it shows.
+        let hidden_key = !self.visible && matches!(event, Event::KeyDown(_));
+        if hidden_key {
+            cx.global::<KeyButtons>().hidden += 1;
+        }
         if !fling_caught {
             match &self.event_order {
                 EventOrder::Up => {
@@ -1845,6 +2034,10 @@ impl Widget for View {
             }
         }
         cx.end_scroll_container(container_axes);
+
+        if hidden_key {
+            cx.global::<KeyButtons>().hidden -= 1;
+        }
 
         event.hit_tweak_ray(self.area(), self.widget_uid());
 
@@ -1884,10 +2077,15 @@ impl Widget for View {
                         if self.stood_down_press == Some(e.digit_id) {
                             self.stood_down_press = None;
                         }
+                        // A press alone gives a view the keyboard; one that reads text asks
+                        // for it as well (`Cx::set_key_focus`).
                         if self.grab_key_focus {
-                            cx.set_key_focus(self.area());
+                            cx.set_key_focus_on_press(self.area());
                         }
-                        cx.widget_action(uid, ViewAction::FingerDown(e));
+                        // A view's press is the primary button's: a right click isn't a click.
+                        if e.is_primary_hit() {
+                            cx.widget_action(uid, ViewAction::FingerDown(e));
+                        }
                         if self.animator.is_defined {
                             self.animator_play(cx, ids!(down.on));
                         }
@@ -1912,7 +2110,9 @@ impl Widget for View {
                         // animation that never started.
                         self.stood_down_press = None;
                     } else {
-                        cx.widget_action(uid, ViewAction::FingerUp(e));
+                        if e.is_primary_hit() {
+                            cx.widget_action(uid, ViewAction::FingerUp(e));
+                        }
                         if self.animator.is_defined {
                             self.animator_play(cx, ids!(down.off));
                         }
@@ -1920,8 +2120,10 @@ impl Widget for View {
                 }
                 Hit::FingerHoverIn(e) => {
                     cx.widget_action(uid, ViewAction::FingerHoverIn(e));
-                    if let Some(cursor) = &self.cursor {
-                        cx.set_cursor(*cursor);
+                    if let Some(cursor) = self.cursor {
+                        // A pressable row or tab is a control, not a link.
+                        let cursor = if cursor == MouseCursor::Hand { crate::desktop_style::control_cursor(cx) } else { cursor };
+                        cx.set_cursor(cursor);
                     }
                     if self.animator.is_defined {
                         self.animator_play(cx, ids!(hover.on));
@@ -2038,17 +2240,29 @@ impl Widget for View {
                             // it orphaned and never re-render.
                             cx.make_child_pass(&texture_cache.pass);
                         }
+                        if self.keeps_key_buttons {
+                            cx.global::<KeyButtons>().drawn = true;
+                        }
                         return DrawStep::done();
                     }
                     // lets start a pass
                     if self.texture_cache.is_none() {
                         self.texture_cache = Some(ViewTextureCache {
                             pass: DrawPass::new(cx),
-                            _depth_texture: Texture::new(cx),
+                            _depth_texture: Texture::new_with_format(
+                                cx,
+                                TextureFormat::DepthD32 { size: TextureSize::Auto, initial: true },
+                            ),
                             color_texture: Texture::new(cx),
                         });
                         let texture_cache = self.texture_cache.as_mut().unwrap();
-                        //cache.pass.set_depth_texture(cx, &cache.depth_texture, PassClearDepth::ClearWith(1.0));
+                        if self.texture_depth {
+                            texture_cache.pass.set_depth_texture(
+                                cx,
+                                &texture_cache._depth_texture,
+                                DrawPassClearDepth::ClearWith(1.0),
+                            );
+                        }
                         texture_cache.color_texture = Texture::new_with_format(
                             cx,
                             TextureFormat::RenderBGRAu8 {
@@ -2077,14 +2291,21 @@ impl Widget for View {
                         .is_not_redrawing()
                     {
                         cx.walk_turtle_with_area(&mut self.area, walk);
+                        if self.keeps_key_buttons {
+                            cx.global::<KeyButtons>().drawn = true;
+                        }
                         return DrawStep::done();
                     }
                 }
                 _ => (),
             }
+            if self.optimize.needs_draw_list() {
+                self.key_buttons_outside = std::mem::take(&mut cx.global::<KeyButtons>().drawn);
+            }
 
             // ok so.. we have to keep calling draw till we return LiveId(0)
             let scroll = if let Some(scroll_bars) = &mut self.scroll_bars_obj {
+                self.follow_mark = cx.global::<FollowCaret>().asked;
                 scroll_bars.begin_nav_area(cx);
                 scroll_bars.get_scroll_pos()
             } else {
@@ -2117,6 +2338,12 @@ impl Widget for View {
                 }
             } else {
                 cx.begin_turtle(walk, self.layout.with_scroll(scroll)); //.with_scale(2.0 / self.dpi_factor.unwrap_or(2.0)));
+            }
+            if self.nav_group {
+                self.nav_outer = cx.set_nav_group(self.uid.0);
+            }
+            if self.over_web {
+                self.web_views_before = crate::web_reader::web_views_drawn();
             }
         }
 
@@ -2161,6 +2388,9 @@ impl Widget for View {
                 }
                 self.draw_state.set(DrawState::DeferWalk(step + 1));
             } else {
+                if self.nav_group {
+                    cx.set_nav_group(self.nav_outer);
+                }
                 if let Some(scroll_bars) = &mut self.scroll_bars_obj {
                     scroll_bars.draw_scroll_bars(cx);
                 };
@@ -2188,12 +2418,20 @@ impl Widget for View {
                     scroll_bars.set_area(self.area);
                     scroll_bars.end_nav_area(cx);
                 };
+                self.follow_caret(cx);
+
+                if self.over_web {
+                    crate::web_reader::cover_web_views_drawn_before(self.area.rect(cx), 0.0, self.web_views_before);
+                }
 
                 // Track measured size in every mode. The None path must update it too, or a later
                 // Texture draw sizes its offscreen turtle to a stale height and clips the content.
                 self.view_size = Some(self.area.rect(cx).size);
 
                 if self.optimize.needs_draw_list() {
+                    let buttons = cx.global::<KeyButtons>();
+                    self.keeps_key_buttons = buttons.drawn;
+                    buttons.drawn |= self.key_buttons_outside;
                     let rect = self.area.rect(cx);
                     self.draw_list.as_mut().unwrap().end(cx);
 
@@ -2262,6 +2500,41 @@ enum DrawState {
 }
 
 impl View {
+    /// The pane nearest a field whose caret moved brings the caret into view.
+    fn follow_caret(&mut self, cx: &mut Cx2d) {
+        let Some(scroll_bars) = &mut self.scroll_bars_obj else { return };
+        let follow = *cx.global::<FollowCaret>();
+        // Only a field drawn inside this pane is this pane's to follow.
+        let Some((field, offset, size)) = follow.caret.filter(|_| follow.asked != self.follow_mark) else { return };
+        let pane = self.area.rect(cx);
+        if scroll_bars.get_scroll_view_total().y <= pane.size.y {
+            return; // It doesn't scroll: a pane further out may.
+        }
+        cx.global::<FollowCaret>().caret = None;
+        const ROOM: f64 = 8.0;
+        // The whole field where the pane has room for it, or else the line being typed.
+        let box_of = field.rect(cx);
+        let (top, bottom) = if box_of.size.y + 2.0 * ROOM <= pane.size.y {
+            (box_of.pos.y - pane.pos.y, box_of.pos.y - pane.pos.y + box_of.size.y)
+        } else {
+            let top = box_of.pos.y + offset.y - pane.pos.y;
+            (top, top + size.y)
+        };
+        let by = if bottom + ROOM > pane.size.y {
+            bottom + ROOM - pane.size.y
+        } else if top - ROOM < 0.0 {
+            top - ROOM
+        } else {
+            0.0
+        };
+        if by != 0.0 {
+            let now = scroll_bars.get_scroll_pos();
+            if scroll_bars.set_scroll_pos(cx, dvec2(now.x, now.y + by)) {
+                self.redraw(cx);
+            }
+        }
+    }
+
     /// The design-mode container seam: a view marked `design_mode: true` is
     /// transparent to the tweaker's pick resolution — its children resolve,
     /// it never consumes the hit itself.
@@ -2287,6 +2560,11 @@ impl View {
         } else {
             None
         }
+    }
+
+    /// Read the same authoritative position used by this view when drawing.
+    pub fn scroll_pos(&self) -> Vec2d {
+        self.scroll_bars_obj.as_ref().map(|bars| bars.get_scroll_pos()).unwrap_or(self.layout.scroll)
     }
 
     pub fn set_scroll_pos(&mut self, cx: &mut Cx, v: Vec2d) {

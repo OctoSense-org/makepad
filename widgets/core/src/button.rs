@@ -1388,6 +1388,34 @@ pub enum CopyButtonAction {
     Copied,
 }
 
+/// What the buttons that answer the keyboard share with whoever hosts them.
+#[derive(Default)]
+pub struct KeyButtons {
+    /// One has drawn since its host last looked: a sheet is up.
+    pub drawn: bool,
+    /// Something of the host's is over them: they stay out of the keyboard.
+    pub covered: bool,
+    /// How many hidden views this key is passing through. They still hand keys on, but
+    /// nothing in them shows, though a kept draw list makes what they drew look valid.
+    pub hidden: usize,
+    /// The event one last answered.
+    answered: u64,
+}
+
+impl KeyButtons {
+    /// Whether this key is still unanswered. A view hands an event to what it drew last
+    /// first, so the frontmost sheet hears a key before the one under it.
+    fn answer(cx: &mut Cx) -> bool {
+        let event = cx.event_id();
+        let buttons = cx.global::<KeyButtons>();
+        if buttons.covered || buttons.hidden > 0 || buttons.answered == event {
+            return false;
+        }
+        buttons.answered = event;
+        true
+    }
+}
+
 /// Actions emitted by a button widget, including the key modifiers
 /// that were active when the action occurred.
 ///
@@ -1504,6 +1532,10 @@ pub struct Button {
     #[live(true)]
     grab_key_focus: bool,
 
+    /// A `LinkLabel`'s button: a link keeps the hand in every style.
+    #[rust]
+    pub is_link: bool,
+
     #[live(true)]
     enabled: bool,
 
@@ -1552,6 +1584,14 @@ pub struct Button {
     /// Legacy compatibility flag that fires `on_click` on press instead of click.
     #[live]
     trigger_on_press: bool,
+
+    /// A sheet's default button: Return presses it while it shows, wherever the keyboard is.
+    #[live]
+    key_default: bool,
+
+    /// A sheet's way out: Escape presses it while it shows, wherever the keyboard is.
+    #[live]
+    key_cancel: bool,
 
     #[action_data]
     #[rust]
@@ -1771,10 +1811,12 @@ impl Widget for Button {
     }
 
     fn set_disabled(&mut self, cx: &mut Cx, disabled: bool) {
+        // Nothing painted yet: a disabled button is never live on its first frame.
+        let animate = if self.draw_bg.area().is_empty() { Animate::No } else { Animate::Yes };
         self.animator_toggle(
             cx,
             disabled,
-            Animate::Yes,
+            animate,
             ids!(disabled.on),
             ids!(disabled.off),
         );
@@ -1802,6 +1844,29 @@ impl Widget for Button {
             self.copied = false;
             self.animator_play(cx, ids!(copied.off));
             self.draw_bg.redraw(cx);
+        }
+        // A hidden parent still hands keys on, but nothing has drawn this button.
+        if let Event::KeyDown(key) = event {
+            let answers = match key.key_code {
+                KeyCode::ReturnKey | KeyCode::NumpadEnter => self.key_default,
+                KeyCode::Escape => self.key_cancel,
+                _ => false,
+            };
+            if answers
+                && self.visible
+                && self.enabled
+                && !key.is_repeat
+                && self.draw_bg.area().is_valid(cx)
+                && !crate::gesture_view::view_menu_up(cx)
+                && KeyButtons::answer(cx)
+            {
+                cx.widget_action_with_data(
+                    &self.action_data,
+                    uid,
+                    ButtonAction::Clicked(key.modifiers),
+                );
+                cx.widget_to_script_call(uid, NIL, self.source.clone(), self.on_click.clone(), &[]);
+            }
         }
 
         // The button only handles hits when it's visible and enabled.
@@ -1856,8 +1921,9 @@ impl Widget for Button {
                 self.animator_play(cx, ids!(hover.off));
             }
             Hit::FingerDown(fe) if takes_input && fe.is_primary_hit() => {
-                if self.grab_key_focus {
-                    cx.set_key_focus(self.draw_bg.area());
+                if self.grab_key_focus && !cx.key_focus_kept() {
+                    // A press gives a control the keyboard: it has no text (`Cx::key_focus_pressed`).
+                    cx.set_key_focus_on_press(self.draw_bg.area());
                 }
                 cx.widget_action_with_data(
                     &self.action_data,
@@ -1877,13 +1943,15 @@ impl Widget for Button {
                 self.animator_play(cx, ids!(hover.down));
             }
             Hit::FingerHoverIn(_) => {
+                let control = crate::desktop_style::control_cursor(cx);
                 if takes_input {
-                    cx.set_cursor(MouseCursor::Hand);
+                    cx.set_cursor(if self.is_link { MouseCursor::Hand } else { control });
                     self.animator_play(cx, ids!(hover.on));
                 } else if self.loading {
                     cx.set_cursor(MouseCursor::Wait);
                 } else {
-                    cx.set_cursor(MouseCursor::NotAllowed);
+                    // A Mac's disabled control keeps the arrow too.
+                    cx.set_cursor(if control == MouseCursor::Arrow { control } else { MouseCursor::NotAllowed });
                 }
             }
             Hit::FingerHoverOut(_) => {
@@ -1953,7 +2021,10 @@ impl Widget for Button {
         }
         self.draw_icon_end.draw_walk(cx, self.icon_end_walk);
         self.draw_bg.end(cx);
-        cx.add_nav_stop(self.draw_bg.area(), NavRole::TextInput, Inset::default());
+        cx.add_nav_stop(self.draw_bg.area(), NavRole::Control, Inset::default());
+        if self.key_default || self.key_cancel {
+            cx.global::<KeyButtons>().drawn = true;
+        }
         DrawStep::done()
     }
 

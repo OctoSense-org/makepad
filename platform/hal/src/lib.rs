@@ -976,6 +976,8 @@ impl Hal {
 
     /// Puts an event into the session's queue, as if the OS had delivered it.
     pub fn inject(&self, session: u32, e: RawEvent) {
+        // an injected press is never a person's (`input::MOD_TRUSTED`)
+        let e = e.untrusted();
         {
             let mut st = lock(&self.state);
             // (a badge's press is the host session's, as the OS's would be)

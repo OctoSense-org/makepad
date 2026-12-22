@@ -277,7 +277,7 @@ pub(crate) enum SttMsg {
     Feed { generation: u64, samples: Vec<f32> },
     /// The speaker stopped: recognise what was fed, as utterance `utterance`.
     EndUtterance { utterance: u64, generation: u64 },
-    Listen,
+    Listen(Option<Box<dyn Send>>),
     StopListening,
 }
 
@@ -385,6 +385,11 @@ impl SttSession {
         self.handle.listen()
     }
 
+    /// Retain a host microphone lease until the recognizer has ended capture.
+    pub fn listen_guarded(&self, guard: impl Send + 'static) {
+        let _ = self.handle.to_worker.send(SttMsg::Listen(Some(Box::new(guard))));
+    }
+
     pub fn stop_listening(&self) {
         self.handle.stop_listening()
     }
@@ -434,7 +439,7 @@ impl SttHandle {
     /// capabilities say `engine_mic`). Results arrive as `Partial`/`Final`
     /// with utterance id 0, then `ListenEnded`.
     pub fn listen(&self) {
-        let _ = self.to_worker.send(SttMsg::Listen);
+        let _ = self.to_worker.send(SttMsg::Listen(None));
     }
 
     pub fn stop_listening(&self) {

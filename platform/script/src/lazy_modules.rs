@@ -204,11 +204,29 @@ impl ScriptVm<'_> {
         // The caller's error capture (a document load capturing its diagnostics) is not the
         // registration's: it captures and takes its own, and the caller's is back after it.
         self.capture_errors_nested();
+        // Nor is what it registers the guest's to pay for: it joins the host's share of the
+        // heap, which a retained-heap cap set afterwards leaves out
+        // (`ScriptHeap::host_heap_bytes`). A registration that panicked is tried again at the
+        // next touch, so what it left behind joins nothing.
+        //
+        // Under a cap that is armed already it is charged like the guest's own code instead.
+        // A first registration has no size it should stay within, so the host's share could
+        // only take it without a limit, and a guest runs by now that may have replaced
+        // something the registration calls. A host that caps a heap registers what it means
+        // to keep out of the cap before it arms it (`expand_all_lazy`).
+        let hosts = self.bx.heap.max_heap_bytes.is_none();
+        if hosts {
+            self.bx.heap.begin_host_registration(false);
+        }
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { expander(self as *mut ScriptVm) }));
+        let whole = if hosts { self.bx.heap.end_host_registration(out.is_ok()) } else { out.is_ok() && !self.bx.heap.allocation_exceeded() };
         let own_errors = self.take_errors();
         self.capture_errors_restore();
         for error in &own_errors {
             makepad_error_log::error!("lazy module `{name}`: {error}");
+        }
+        if out.is_ok() && !whole {
+            makepad_error_log::error!("lazy module `{name}`: the registration was refused memory under the heap's cap and is partial");
         }
         self.bx.heap.allocation_budget = allocation_budget;
         self.bx.run_budget = run_budget;

@@ -111,6 +111,14 @@ impl Overlay {
                 // Use checked_index to safely access draw lists that might have been recycled
                 if let Some(sub_draw_list) = cx.draw_lists.checked_index(sub_id) {
                     if let Some(cfp) = sub_draw_list.codeflow_parent_id {
+                        // A parent dropped but not yet reused still answers `checked_index`, with
+                        // the redraw id it last had: a shared menu (one PopupMenu serves every
+                        // view of its template) opened from a view that a pick then rebuilt
+                        // would stay on the screen, closed, until that slot was reused.
+                        if cx.draw_lists.is_id_freed(cfp) {
+                            cx.draw_lists[self.draw_list.id()].clear_sub_list(sub_id);
+                            continue;
+                        }
                         // Also check the parent draw list safely
                         if let Some(parent_draw_list) = cx.draw_lists.checked_index(cfp) {
                             // A parent that did not redraw keeps its glass (a
@@ -136,6 +144,17 @@ impl Overlay {
                 }
             }
         }
+
+        // A menu among what stays: a child app tells its host (`AppToStudio::MenuUp`).
+        let mut menus_up = false;
+        for i in 0..cx.draw_lists[self.draw_list.id()].draw_items.len() {
+            if let Some(sub_id) = cx.draw_lists[self.draw_list.id()].draw_items[i].sub_list() {
+                if cx.draw_lists.checked_index(sub_id).is_some_and(|list| list.is_menu) {
+                    menus_up = true;
+                }
+            }
+        }
+        cx.menus_up = menus_up;
 
         // Composite in DRAW order, not slot order.
         //

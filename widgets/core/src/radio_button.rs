@@ -357,7 +357,7 @@ impl RadioButton {
         // focus ring, so a stop there is a press where the focus simply
         // disappears with nothing on screen to say where it went.
         if self.nav_stop && !self.disabled(cx.cx.cx) {
-            cx.add_nav_stop(self.draw_bg.area(), NavRole::TextInput, Inset::default());
+            cx.add_nav_stop(self.draw_bg.area(), NavRole::Control, Inset::default());
         }
         DrawStep::done()
     }
@@ -481,7 +481,8 @@ impl Widget for RadioButton {
                 self.draw_bg.redraw(cx);
             }
             Hit::FingerHoverIn(_) => {
-                cx.set_cursor(MouseCursor::Hand);
+                let cursor = crate::desktop_style::control_cursor(cx);
+                cx.set_cursor(cursor);
                 self.animator_play(cx, ids!(hover.on));
             }
             Hit::FingerHoverOut(_) => {
@@ -491,6 +492,10 @@ impl Widget for RadioButton {
             Hit::FingerDown(fe) if fe.is_primary_hit() => {
                 if self.animator_in_state(cx, ids!(active.off)) {
                     self.animator_play(cx, ids!(hover.down));
+                }
+                if !cx.key_focus_kept() {
+                    // A press gives a control the keyboard: it has no text (`Cx::key_focus_pressed`).
+                    cx.set_key_focus_on_press(self.area());
                 }
             }
             // A press taken away (a list scrolled under it) lets go and

@@ -266,17 +266,16 @@ impl Widget for LinkLabel {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.button.is_link = true;
         let actions = cx.capture_actions(|cx| {
             self.button.handle_event(cx, event, scope);
         });
-        if self.url.len() > 0 && self.clicked(&actions) && !cx.script_data.std.host_io_only() {
-            cx.open_url(
+        if !self.url.is_empty() && self.clicked(&actions) {
+            open_external(
+                cx,
+                self.source.heap_key(),
                 &self.url,
-                if self.open_in_place {
-                    OpenUrlInPlace::Yes
-                } else {
-                    OpenUrlInPlace::No
-                },
+                if self.open_in_place { OpenUrlInPlace::Yes } else { OpenUrlInPlace::No },
             );
         }
         cx.extend_actions(actions);
@@ -292,6 +291,28 @@ impl Widget for LinkLabel {
 
     fn set_text(&mut self, cx: &mut Cx, v: &str) {
         self.button.set_text(cx, v);
+    }
+}
+
+/// A click's way out of an app, to the system's handler for `url`. External
+/// handlers can execute native apps: a contained app's page grant only covers
+/// HTTP(S), and opening OS UI has the same foreground authority as other prompts.
+pub(crate) fn open_external(cx: &mut Cx, heap: usize, url: &str, in_place: OpenUrlInPlace) {
+    match normalize_external_url(url) {
+        Ok(url) => {
+            let policed = crate::splash_policy::is_enforced(heap);
+            if !crate::splash_host::prompts_allowed_for_heap(heap) {
+                crate::error!("LinkLabel: external links require foreground user input");
+            } else if policed
+                && (!url.starts_with("https://") && !url.starts_with("http://")
+                    || !crate::splash_policy::page_allowed(heap, &url))
+            {
+                crate::error!("LinkLabel: external URL is not allowed by this app's page grant");
+            } else {
+                cx.open_url(&url, in_place);
+            }
+        }
+        Err(error) => crate::error!("LinkLabel: {error}"),
     }
 }
 

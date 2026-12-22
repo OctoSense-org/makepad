@@ -117,7 +117,7 @@ impl DesktopStyle {
     pub fn title_height(self) -> f64 {
         match self {
             Self::Omarchy | Self::BlackOrange => 0.0,
-            Self::Macos => 32.0,
+            Self::Macos => 28.0,
             Self::Windows => 34.0,
             Self::Windows2000 => 20.0,
             Self::NextStep => 22.0,
@@ -345,6 +345,8 @@ struct Styles {
     /// The window system's family (the environment's sheet, then its makepad_style
     /// events), whatever the app picked for itself: `None` until read.
     system: Option<Option<DesktopStyle>>,
+    /// The family a host says its whole process draws (see [`set_process_style`]).
+    process: Option<DesktopStyle>,
 }
 
 impl StyleSheet {
@@ -991,6 +993,29 @@ pub fn caption_look_of(cx: &mut Cx, sheet: &StyleSheet) -> CaptionLook {
     look
 }
 
+/// The cursor over an enabled control or a pressable row. A Mac keeps the arrow there
+/// and shows the hand only over a link; the other styles keep their pointing hand.
+pub fn control_cursor(cx: &mut Cx) -> MouseCursor {
+    if is_macos(cx) { MouseCursor::Arrow } else { MouseCursor::Hand }
+}
+/// A host that runs apps in its own process (a window manager hosting Splash
+/// apps) says which family the process draws now, or `None` to let the heaps'
+/// sheets answer again. Its own heap can keep a startup sheet of another family,
+/// which would otherwise answer for the apps it hosts.
+pub fn set_process_style(cx: &mut Cx, style: Option<DesktopStyle>) {
+    cx.global::<Styles>().process = style;
+}
+/// Whether the process draws the Mac style now.
+pub fn is_macos(cx: &mut Cx) -> bool {
+    let styles = cx.global::<Styles>();
+    if let Some(style) = styles.process {
+        return style == DesktopStyle::Macos;
+    }
+    // A process's heaps follow one appearance, so any of them can answer.
+    styles.heaps.values().next()
+        .and_then(Worn::sheet)
+        .is_some_and(|sheet| sheet.family == DesktopStyle::Macos)
+}
 /// Window provides the common receive path, including apps with no WM API dependency.
 pub fn handle_event(cx: &mut Cx, event: &Event) {
     let Event::Custom(json) = event else {
@@ -1108,6 +1133,20 @@ mod tests {
         });
     }
 
+    #[test]
+    fn a_hosts_process_style_answers_over_its_startup_sheet() {
+        let mut cx=Cx::new(Box::new(|_,_|{}));
+        cx.with_vm(|vm| install(vm,StyleSheet::load(DesktopStyle::Omarchy.sheet(false))));
+        assert!(!is_macos(&mut cx));
+        set_process_style(&mut cx,Some(DesktopStyle::Macos));
+        assert!(is_macos(&mut cx));
+        assert_eq!(control_cursor(&mut cx),MouseCursor::Arrow);
+        set_process_style(&mut cx,Some(DesktopStyle::Windows));
+        assert!(!is_macos(&mut cx));
+        set_process_style(&mut cx,None);
+        assert!(!is_macos(&mut cx));
+        assert_eq!(control_cursor(&mut cx),MouseCursor::Hand);
+    }
     #[test]
     fn mobile_typefaces_keep_symbol_fallbacks_across_appearances() {
         let mut cx=Cx::new(Box::new(|_,_|{}));

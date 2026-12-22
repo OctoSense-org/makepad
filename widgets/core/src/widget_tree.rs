@@ -3,6 +3,12 @@ use {
     crate::widget::{WidgetRef, WidgetRegistry, WidgetUid, WidgetWeakRef},
     crate::widget_async::update_global_ui_handle,
     crate::window::Window,
+    crate::button::Button,
+    crate::check_box::CheckBox,
+    crate::drop_down::DropDown,
+    crate::radio_button::RadioButton,
+    crate::text_input::TextInput,
+    crate::makepad_platform::studio::WidgetSnapshot,
     std::cell::RefCell,
     std::collections::{HashMap, HashSet},
 };
@@ -91,7 +97,6 @@ fn widget_screen_rect(area: &Area, cx: &Cx) -> Option<Rect> {
 /// Snapshot coordinates follow the rendered 2D draw-list transform. Areas
 /// intentionally retain local coordinates for canvas hosts' inverse-mapped
 /// input, so this conversion must not change `Area` or ordinary hit-testing.
-#[cfg(test)]
 use makepad_platform::a11y::snapshot_rect as widget_snapshot_rect;
 
 // ============================================================================
@@ -2496,6 +2501,111 @@ impl WidgetTree {
     /// across repeated lookups is the property that keeps a per-frame UI
     /// sync cheap: a warm cache answers with a hash probe, a cold one walks
     /// every node under the entrypoint.
+    /// Every drawn widget of the tree as JSON (`{"widgets":[{i, parent, id, kind, x, y, w, h,
+    /// cx, cy, cw, ch, text?, glyphs?, fg?, bg?, tappable?, scroller?}...]}`): what an app's
+    /// layout review reads to judge a card without guessing at pixels. The rect is the union of
+    /// the widget's instances (a Label is one per glyph); `glyphs` counts the quads a text run
+    /// emitted, the renderer's only word on whether the text fit; `fg`/`bg` are a Label's and a
+    /// View's colours, argb hex as the L0 palettes write them.
+    pub fn geometry_json(&self, cx: &Cx) -> String {
+        use std::fmt::Write;
+        self.sync_dirty();
+        let inner = self.inner.borrow();
+        let type_names = widget_type_names(cx);
+        fn esc(s: &str) -> String {
+            let mut o = String::with_capacity(s.len() + 2);
+            for c in s.chars() {
+                match c {
+                    '"' => o.push_str("\\\""),
+                    '\\' => o.push_str("\\\\"),
+                    '\n' => o.push_str("\\n"),
+                    '\r' => o.push_str("\\r"),
+                    '\t' => o.push_str("\\t"),
+                    c if (c as u32) < 0x20 => o.push(' '),
+                    c => o.push(c),
+                }
+            }
+            o
+        }
+        fn argb(v: &[f32; 4]) -> String {
+            let b = |f: f32| (f.clamp(0.0, 1.0) * 255.0).round() as u32;
+            format!("#{:02x}{:02x}{:02x}{:02x}", b(v[3]), b(v[0]), b(v[1]), b(v[2]))
+        }
+        let mut out = String::from("{\"widgets\":[");
+        let mut first = true;
+        for (index, node) in inner.nodes.iter().enumerate() {
+            let Some(widget) = node.widget.upgrade() else { continue };
+            let area = widget.area();
+            if !area.is_valid(cx) {
+                continue;
+            }
+            let r = area.rect_union(cx);
+            if r.size.x <= 0.0 || r.size.y <= 0.0 {
+                continue;
+            }
+            let kind = widget
+                .widget_type_id()
+                .and_then(|t| type_names.get(&t).copied())
+                .map(live_id_token)
+                .unwrap_or_else(|| "-".to_string());
+            let mut buf = [0f32; 4];
+            let fg = widget
+                .borrow::<crate::label::Label>()
+                .and_then(|l| l.draw_text.get_instance_on_area(cx, live_id!(color), &mut buf).then(|| argb(&buf)));
+            let mut buf2 = [0f32; 4];
+            let bg = widget
+                .borrow::<crate::view::View>()
+                .and_then(|v| v.draw_bg.get_instance_on_area(cx, live_id!(color), &mut buf2).then(|| argb(&buf2)));
+            let text = widget.text();
+            let text = text.trim();
+            let glyphs = match area {
+                Area::Instance(inst) => Some(inst.instance_count),
+                _ => None,
+            };
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            let _ = write!(
+                out,
+                "{{\"i\":{},\"parent\":{},\"id\":\"{}\",\"kind\":\"{}\",\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"cx\":{},\"cy\":{},\"cw\":{},\"ch\":{}",
+                index,
+                if node.parent == NONE { -1 } else { node.parent as i64 },
+                esc(&live_id_token(inner.names[index])),
+                esc(&kind),
+                r.pos.x.round() as i64,
+                r.pos.y.round() as i64,
+                r.size.x.round() as i64,
+                r.size.y.round() as i64,
+                r.pos.x.round() as i64,
+                r.pos.y.round() as i64,
+                r.size.x.round() as i64,
+                r.size.y.round() as i64,
+            );
+            if !text.is_empty() {
+                let _ = write!(out, ",\"text\":\"{}\"", esc(text));
+                if let Some(g) = glyphs {
+                    let _ = write!(out, ",\"glyphs\":{g}");
+                }
+            }
+            if let Some(fg) = fg {
+                let _ = write!(out, ",\"fg\":\"{fg}\"");
+            }
+            if let Some(bg) = bg {
+                let _ = write!(out, ",\"bg\":\"{bg}\"");
+            }
+            if kind == "Button" {
+                out.push_str(",\"tappable\":true");
+            }
+            if kind.contains("Scroll") || kind == "PortalList" {
+                out.push_str(",\"scroller\":true");
+            }
+            out.push('}');
+        }
+        out.push_str("]}");
+        out
+    }
+
     pub fn stats(&self) -> WidgetTreeStats {
         self.inner.borrow().stats
     }
@@ -2777,6 +2887,194 @@ impl WidgetTree {
     /// is the tree distance from its window root. A row whose widget is an
     /// inspector says so, read from its type rather than its name, so the
     /// tree tab can leave every inspector out without guessing.
+    pub fn snapshot(&self, cx: &Cx) -> Vec<WidgetSnapshot> {
+        self.sync_dirty();
+        let inner = self.inner.borrow();
+        let widget_type_names = widget_type_names(cx);
+
+        #[derive(Clone)]
+        struct WindowContext {
+            id: String,
+            index: usize,
+            position: Vec2d,
+        }
+
+        let mut window_contexts = HashMap::<usize, WindowContext>::new();
+        for (index, node) in inner.nodes.iter().enumerate() {
+            let Some(widget) = node.widget.upgrade() else {
+                continue;
+            };
+            let Some(context) = widget.borrow::<Window>().map(|window| WindowContext {
+                id: live_id_token(inner.names[index]),
+                index: window.window_index(),
+                position: window.position(cx),
+            }) else {
+                continue;
+            };
+            window_contexts.insert(index, context);
+        }
+
+        let resolve_window_context = |node_index: usize| -> Option<WindowContext> {
+            let mut current = Some(node_index as u32);
+            while let Some(index) = current {
+                if let Some(context) = window_contexts.get(&(index as usize)) {
+                    return Some(context.clone());
+                }
+                let parent = inner.nodes[index as usize].parent;
+                current = if parent == NONE { None } else { Some(parent) };
+            }
+            None
+        };
+
+        // A widget's own visible flag isn't enough: if any ancestor is hidden, the
+        // widget is effectively hidden even though its own flag stays true. Precompute
+        // each node's own visibility, then fold in ancestors so the reported `visible`
+        // reflects what a viewer would actually see.
+        let own_visible: Vec<bool> = inner
+            .nodes
+            .iter()
+            .map(|node| node.widget.upgrade().is_some_and(|w| w.visible()))
+            .collect();
+        let effective_visible = |mut index: usize| -> bool {
+            loop {
+                if !own_visible[index] {
+                    return false;
+                }
+                let parent = inner.nodes[index].parent;
+                if parent == NONE {
+                    return true;
+                }
+                index = parent as usize;
+            }
+        };
+
+        let mut widgets = Vec::new();
+        for (index, node) in inner.nodes.iter().enumerate() {
+            let Some(widget) = node.widget.upgrade() else {
+                continue;
+            };
+            let id = live_id_token(inner.names[index]);
+            let widget_type = widget
+                .widget_type_id()
+                .and_then(|type_id| widget_type_names.get(&type_id).copied())
+                .map(live_id_token)
+                .unwrap_or_else(|| "-".to_string());
+            let window_context = resolve_window_context(index);
+            let (mut x, mut y, width, height) = {
+                // Clipped geometry only — a row a `PortalList` drew past its
+                // viewport edge reports nothing rather than a full-size rect
+                // sitting on top of whatever really is drawn there.
+                match widget_snapshot_rect(&widget.area(), cx) {
+                    Some(rect) => (
+                        rect.pos.x.round() as i64,
+                        rect.pos.y.round() as i64,
+                        rect.size.x.round() as i64,
+                        rect.size.y.round() as i64,
+                    ),
+                    None => (0, 0, 0, 0),
+                }
+            };
+            if let Some(context) = &window_context {
+                x += context.position.x.round() as i64;
+                y += context.position.y.round() as i64;
+            }
+            // Viewer semantics: a widget with no on-screen rect is not
+            // visible, whatever its own flag says. A recycled PortalList row
+            // whose area went stale kept reporting visible=true at
+            // [0,0,0,0] — one big wheel left 100 of those in the snapshot.
+            let node_visible = effective_visible(index) && width > 0 && height > 0;
+
+            let is_button = widget.borrow::<Button>().is_some();
+            let button_enabled = widget.borrow::<Button>().map(|button| button.enabled());
+            let check_box_active = widget
+                .borrow::<CheckBox>()
+                .map(|check_box| check_box.active(cx));
+            let radio_active = widget
+                .borrow::<RadioButton>()
+                .map(|radio_button| radio_button.active(cx));
+            let dropdown_selected = widget
+                .borrow::<DropDown>()
+                .map(|drop_down| drop_down.selected_item_label());
+            let view_selected = widget
+                .borrow::<crate::view::View>()
+                .and_then(|view| view.selected)
+                .map(|selected| selected.to_string());
+            let is_text_input = widget.borrow::<TextInput>().is_some();
+
+            let mut text = None;
+            let mut value = None;
+            if widget.borrow::<crate::slider::Slider>().is_some() {
+                value=Some(widget.text());
+            }
+            if is_text_input {
+                value = Some(widget.text());
+                if let Some(input) = widget.borrow::<TextInput>() {
+                    text = Some(input.display_text());
+                }
+            } else {
+                let widget_text = widget.text();
+                if is_button
+                    || check_box_active.is_some()
+                    || radio_active.is_some()
+                    || !widget_text.is_empty()
+                {
+                    text = Some(widget_text);
+                }
+            }
+            if let Some(selected) = dropdown_selected.clone() {
+                text = Some(selected.clone());
+                widgets.push(WidgetSnapshot {
+                    id,
+                    widget_type,
+                    window_id: window_context
+                        .as_ref()
+                        .map(|context| context.id.clone())
+                        .unwrap_or_default(),
+                    window_index: window_context
+                        .as_ref()
+                        .map(|context| context.index)
+                        .unwrap_or_default(),
+                    visible: node_visible,
+                    enabled: button_enabled.unwrap_or_else(|| !widget.disabled(cx)),
+                    x,
+                    y,
+                    width,
+                    height,
+                    text,
+                    value,
+                    checked: check_box_active.or(radio_active),
+                    selected: Some(selected),
+                });
+            } else {
+                widgets.push(WidgetSnapshot {
+                    id,
+                    widget_type,
+                    window_id: window_context
+                        .as_ref()
+                        .map(|context| context.id.clone())
+                        .unwrap_or_default(),
+                    window_index: window_context
+                        .as_ref()
+                        .map(|context| context.index)
+                        .unwrap_or_default(),
+                    visible: node_visible,
+                    enabled: button_enabled.unwrap_or_else(|| !widget.disabled(cx)),
+                    x,
+                    y,
+                    width,
+                    height,
+                    text,
+                    value,
+                    checked: check_box_active.or(radio_active),
+                    selected: view_selected,
+                });
+            }
+
+        }
+
+        widgets
+    }
+
     pub fn flat_tree(&self, cx: &Cx) -> Vec<FlatTreeRow> {
         self.sync_dirty();
         let inner = self.inner.borrow();
@@ -2912,6 +3210,7 @@ pub fn set_ui_root(cx: &mut Cx, ui: &WidgetRef) {
     *cx.global::<UiRoot>() = UiRoot { widget: ui.downgrade(), ..Default::default() };
     cx.cancel_scope_resolver = Some(cancel_scope_resolver);
     cx.widget_uid_paths_callback = Some(widget_uid_paths_callback);
+    cx.widget_snapshot_callback = Some(widget_snapshot_callback);
     crate::draw_times::register();
     if let Some(tweaker) = WidgetHooks::tweaker(cx) {
         cx.tweak_callback = Some(tweaker.tweak_callback);
@@ -5359,4 +5658,8 @@ mod tests {
         }
     }
 
+}
+
+fn widget_snapshot_callback(cx: &Cx) -> Vec<crate::makepad_platform::studio::WidgetSnapshot> {
+    cx.widget_tree().snapshot(cx)
 }

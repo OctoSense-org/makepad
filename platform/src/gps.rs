@@ -131,47 +131,41 @@ pub fn last_gps_fix() -> Option<GpsFix> {
 mod tests {
     use super::*;
 
-    /// A fix that MOVED bumps the epoch; jitter does not.
+    /// A fix that MOVED is published as the last epoch fix; jitter is not.
     ///
-    /// The bump is what makes a navigation card look again — an L0 card bakes its
-    /// `sys.*` values in at resolve time and re-resolves only on an epoch change,
-    /// and a GPS fix is not a fetch. Without it the follow camera, the turn
-    /// instruction and the distance remaining were all live, all correct, and all
-    /// frozen at the fix the card was built with.
-    ///
-    /// The threshold is the other half. The epoch is global, so bumping on every
-    /// fix re-resolves every card on screen — a weather card rebuilding once a
-    /// second because the handset is sitting on a desk.
+    /// The fork bumped its `sys.*` data-fetch epoch on a published fix, so a
+    /// navigation card re-resolved. This tree has no script data fetch (the cards'
+    /// `sys.*` live in the host), but the threshold that decides what counts as
+    /// movement is the same: bumping on every fix would rebuild every card on
+    /// screen while the handset sits on a desk.
     #[test]
-    fn a_fix_bumps_the_epoch_only_when_it_moved() {
-        let epoch = || crate::script::res::data_fetch_epoch_for_test();
+    fn a_fix_is_published_only_when_it_moved() {
+        let published = || LAST_EPOCH_FIX.lock().unwrap().map(|p| (p.lat, p.lon));
 
         // The first fix always counts: a card built before the device knew where
         // it was is showing a placeholder, and this is what replaces it.
         *LAST_GPS_FIX.lock().unwrap() = None;
         *LAST_EPOCH_FIX.lock().unwrap() = None;
-        let before = epoch();
         set_gps_fix(37.2600, -122.0300, 8.0);
-        assert!(epoch() > before, "the first fix must bump");
+        assert_eq!(published(), Some((37.2600, -122.0300)), "the first fix must publish");
 
-        // Ten metres of drift is not news: an epoch change re-resolves the whole
-        // card, and a turn instruction does not change over ten metres.
-        // 0.00009° of latitude is ~10 m.
-        let settled = epoch();
+        // Ten metres of drift is not news. 0.00009° of latitude is ~10 m.
+        let settled = published();
         set_gps_fix(37.260090, -122.030000, 8.0);
-        assert_eq!(epoch(), settled, "drift must not re-resolve every card");
+        assert_eq!(published(), settled, "drift must not re-resolve every card");
+        assert_eq!(last_gps_fix().unwrap().lat, 37.260090, "the fix itself is still the latest");
 
-        // Small successive fixes must accumulate against the last published
-        // position; comparing only adjacent fixes never refreshes a slow walk.
+        // Small successive fixes accumulate against the last published position;
+        // comparing only adjacent fixes never refreshes a slow walk.
         for i in 2..=4 { set_gps_fix(37.2600 + i as f64 * 0.00009, -122.0300, 8.0); }
-        assert!(epoch() > settled, "cumulative movement must refresh data");
-        let settled = epoch();
+        assert_ne!(published(), settled, "cumulative movement must publish");
+        let settled = published();
         set_gps_fix(f64::NAN, -122.03, 8.0);
-        assert_eq!(epoch(), settled);
+        assert_eq!(published(), settled);
         assert!(last_gps_fix().unwrap().lat.is_finite());
 
         // A hundred metres is. 0.0009° is ~100 m.
         set_gps_fix(37.260900, -122.030000, 8.0);
-        assert!(epoch() > settled, "real movement must refresh the banner");
+        assert_ne!(published(), settled, "real movement must publish");
     }
 }

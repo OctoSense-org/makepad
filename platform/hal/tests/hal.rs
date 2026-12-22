@@ -604,6 +604,36 @@ fn inject_delivers_with_its_time() {
 }
 
 #[test]
+fn an_injected_press_never_arrives_trusted() {
+    let hal = Hal::new();
+    let s = open(&hal, 0);
+    let mut store = EventStore::new(s, 16, 256);
+    pump(&hal, &mut store, 0);
+    let (w, trusted) = (Id::new(1, 1), input::MOD_TRUSTED | input::MOD_SHIFT);
+    hal.inject(s, RawEvent::mouse_down(w, 4.0, 5.0, 1, trusted));
+    hal.inject(s, RawEvent::mouse_up(w, 4.0, 5.0, 1, trusted));
+    let got = pump(&hal, &mut store, 0);
+    assert_eq!(got.len(), 2);
+    // the whole field: "mods: 1 }", never the trusted "mods: 1073741825 }"
+    let shift = format!("mods: {} }}", input::MOD_SHIFT);
+    assert!(got[0].1.starts_with("MouseDown") && got[0].1.contains(&shift), "{}", got[0].1);
+    assert!(got[1].1.starts_with("MouseUp") && got[1].1.contains(&shift), "{}", got[1].1);
+}
+
+#[test]
+fn a_forwarded_press_never_arrives_trusted() {
+    let mut w = World::new();
+    let parent = w.open_session(1, 0, false, 2.0);
+    let child = w.open_session(2, parent, false, 2.0);
+    let click = makepad_hal::buffers::pack_forward(&RawEvent::mouse_down(Id::NONE, 4.0, 5.0, 1, input::MOD_TRUSTED | input::MOD_SHIFT), &[]);
+    assert!(w.forward(parent, child, Id::new(1, 1), &click));
+    let mut got = Vec::new();
+    w.session_mut(child).unwrap().events.drain_with(|e, p| got.push(format!("{:?}", e.decode(p))));
+    assert_eq!(got.len(), 1);
+    assert!(got[0].contains("MouseDown") && got[0].contains(&format!("mods: {} }}", input::MOD_SHIFT)), "{}", got[0]);
+}
+
+#[test]
 fn wake_from_another_thread_unblocks_pump() {
     let hal = Hal::new();
     let s = open(&hal, 0);

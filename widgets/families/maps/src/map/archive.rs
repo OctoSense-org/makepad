@@ -26,6 +26,12 @@ const MAX_RANGE_BYTES: u64 = 64 * 1024 * 1024;
 const HTTP_RANGE_CACHE_BYTE_CAPACITY: usize = 64 * 1024 * 1024;
 const DEFAULT_COALESCE_MAX_GAP: u64 = 64 * 1024;
 const DEFAULT_COALESCE_MAX_LEN: u64 = 4 * 1024 * 1024;
+/// Whether this platform's HTTP backend says when a request has started
+/// (`HttpProgress`): the web's and Android's queue requests, and do. Everywhere
+/// else a request is on its way once issued, and nothing would ever tell it
+/// from one still waiting, so a change of priority must not requeue it: during
+/// a drive priorities change every frame, and no read would ever finish.
+const HTTP_BACKEND_REPORTS_START: bool = cfg!(any(target_arch = "wasm32", target_os = "android"));
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ReadToken(pub u64);
@@ -479,6 +485,10 @@ struct CachedHttpRange {
 /// HTTP `.mkmap` source using one whole-root GET and strict shard ranges.
 pub struct HttpRangeByteSource {
     root_url: String,
+    /// The script heap this source fetches for (0 = the host's own): every
+    /// request answers to that heap's allowlist, like the rest of the network
+    /// paths a card can reach.
+    heap_key: usize,
     disk_cache: Option<ArchiveCacheStore>,
     /// Misses answer [`NOT_CACHED`] at once instead of fetching.
     cache_only: bool,
@@ -509,6 +519,7 @@ impl HttpRangeByteSource {
     ) -> Self {
         Self {
             root_url: root_url.into().trim_end_matches('/').to_string(),
+            heap_key: 0,
             disk_cache,
             cache_only: false,
             requests: HashMap::new(),
@@ -589,6 +600,17 @@ impl HttpRangeByteSource {
                 (url, Some(format!("bytes={offset}-{end}")), len)
             }
         };
+        if !crate::splash_policy::url_allowed(self.heap_key, &url) {
+            crate::log!("map archive fetch refused by the host's allowlist: {url}");
+            for waiter in &pending.waiters {
+                self.ready.push_back(ReadCompletion {
+                    token: waiter.token,
+                    result: Err("refused by the host's allowlist".to_string()),
+                });
+            }
+            cx.redraw_all();
+            return;
+        }
         #[cfg(target_arch = "wasm32")]
         let url = format!(
             "{url}#makepad-http=archive&tiles={tile_label}&priority={priority}&bytes={max_body}"
@@ -967,7 +989,7 @@ impl ByteSource for HttpRangeByteSource {
                 if pending.token == token {
                     if pending.priority != priority {
                         pending.priority = priority;
-                        if !request.dispatched {
+                        if !request.dispatched && HTTP_BACKEND_REPORTS_START {
                             self.priority_dirty = true;
                         }
                     }
@@ -2066,6 +2088,14 @@ impl MapTileArchive {
         ))
     }
 
+    /// [`Self::http`] on behalf of a script heap, whose allowlist every
+    /// request then answers to.
+    pub fn http_for_heap(root_url: impl Into<String>, workers: ArchiveWorkerPool, heap_key: usize) -> Self {
+        let mut source = HttpRangeByteSource::new(root_url);
+        source.heap_key = heap_key;
+        Self::Http(TileArchive::new(source, workers))
+    }
+
     pub fn request_tile(
         &mut self,
         cx: &mut Cx,
@@ -2678,6 +2708,37 @@ mod tests {
         assert!(source.requests.is_empty(), "cached pass must not issue HTTP");
         let done = source.poll(&mut cx, &Event::Startup);
         assert_eq!(done[0].token, second);
+        assert_eq!(done[0].result.as_ref().unwrap().as_ref(), b"tile");
+    }
+
+    /// A camera that moves changes every tile's priority every frame. A read
+    /// that a change of priority cancels would never finish.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[test]
+    fn http_read_on_its_way_survives_a_change_of_priority() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut source = HttpRangeByteSource::new_with_disk_cache(
+            "https://tiles.invalid/world.mkmap",
+            None,
+        );
+        let key = TileKey { z: 3, x: 2, y: 1 };
+        let token = next_archive_task_token();
+        source.request_range(&mut cx, 7, 100, 4, token, 5, Some(key));
+        source.flush(&mut cx);
+        for priority in 6..30 {
+            source.reprioritize(token, priority, key);
+            source.flush(&mut cx);
+        }
+        assert_eq!(source.requests.len(), 1);
+        assert!(source.requests.values().all(|request| !request.reschedule), "the read was cancelled");
+        let request_id = *source.requests.keys().next().unwrap();
+        let done = source.poll(
+            &mut cx,
+            &Event::NetworkResponses(vec![NetworkResponse::HttpResponse {
+                request_id,
+                response: response(206, Some("bytes 100-103/1000"), b"tile"),
+            }]),
+        );
         assert_eq!(done[0].result.as_ref().unwrap().as_ref(), b"tile");
     }
 

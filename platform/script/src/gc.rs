@@ -981,7 +981,7 @@ impl ScriptHeap {
         };
         // A collection is the one point where retained capacity can shrink;
         // re-derive the retained-heap cap's headroom from the swept state.
-        self.reconcile_heap_bytes_if_limited();
+        self.reconcile_heap_after_collection();
         let gc_ns = ((crate::clock::monotonic_now() - start) * 1e9) as u64;
         // the flight recorder's trace of the script VM's collections (makepad run)
         makepad_error_log::flight_mark!("script.gc", gc_ns, obj_removed + arr_removed + str_removed, "GC {} us: objects {} alive {} removed, arrays {} / {}, strings {} / {}", gc_ns / 1000, obj_alive, obj_removed, arr_alive, arr_removed, str_alive, str_removed);
@@ -1129,6 +1129,12 @@ impl ScriptHeap {
     pub fn free_object_if_unreffed(&mut self, ptr: ScriptObject) {
         // Check if reference is still valid (may have been freed by GC)
         if !self.objects.is_valid(ptr) {
+            return;
+        }
+        // The stand-in a refused allocation hands out is static and never reffed, and it is
+        // nobody's temporary: every later refusal hands out the same handle, which is
+        // checked against for as long as the heap lives.
+        if self.is_allocation_poison_object(ptr) {
             return;
         }
         let obj = &mut self.objects[ptr];

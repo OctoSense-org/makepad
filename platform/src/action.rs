@@ -3,7 +3,7 @@ use crate::cx::Cx;
 use crate::cx_api::CxOsOp;
 use crate::event::{AppOpenSource, Event};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::file_dialogs::{load_virtual_files_action, FileDialogAction, FileDialogLoadAction};
+use crate::file_dialogs::{load_virtual_files_guarded, FileDialogAction, FileDialogLoadAction};
 use crate::thread::SignalToUI;
 use std::any::TypeId;
 use std::fmt;
@@ -155,15 +155,18 @@ impl Cx {
                 if !pending.want_bytes {
                     return false;
                 }
+                if !pending.multiple && paths.len() != 1 {
+                    self.new_actions.push(Box::new(FileDialogAction::FileLoadFailed { id }));
+                    return true;
+                }
                 match self.task_pool().submit_internal(crate::thread::Class::Background, move || {
-                    Cx::post_action(FileDialogLoadAction(load_virtual_files_action(
-                        id,
-                        paths,
-                        pending.limits,
-                    )));
+                    Cx::post_action(FileDialogLoadAction(load_virtual_files_guarded(id, paths, pending.limits, pending.access_guard)));
                 }) {
                     Ok(task) => task.detach(),
-                    Err(error) => crate::error!("file dialog load refused by the task pool: {error}"),
+                    Err(error) => {
+                        crate::error!("file dialog load refused by the task pool: {error}");
+                        self.new_actions.push(Box::new(FileDialogAction::FileLoadFailed { id }));
+                    }
                 }
                 true
             }

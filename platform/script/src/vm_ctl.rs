@@ -395,22 +395,22 @@ impl ScriptVmBase {
     pub fn vm_ctl(&mut self, req: &mut ScriptCtlReq) -> u64 {
         match req.op {
             CTL_GC => {
-                self.gc_now();
+                self.gc_now(false);
                 0
             }
             CTL_GC_AND_COMPACT => {
-                self.gc_now();
-                self.heap.shrink_to_fit();
+                if self.gc_now(false) {
+                    self.heap.shrink_to_fit();
+                }
                 0
             }
             CTL_GC_WITH_STATUS => {
-                self.heap.mark(&self.threads, &self.code);
-                self.heap.sweep(true);
+                self.gc_now(true);
                 0
             }
             CTL_GC_IF_NEEDED => {
                 if self.heap.needs_gc() {
-                    self.gc_now();
+                    self.gc_now(false);
                 }
                 0
             }
@@ -529,7 +529,7 @@ impl ScriptVmBase {
                 0
             }
             CTL_NATIVE_STRING_PREFLIGHT => {
-                if self.heap.has_allocation_budget() && !self.heap.charge_native_strings_after {
+                if self.heap.refuses_native_strings_without_preflight() {
                     let _ = self.heap.charge_allocation(usize::MAX, "building a native string without an allocation preflight");
                     return 0;
                 }
@@ -548,9 +548,17 @@ impl ScriptVmBase {
 
     #[inline(never)]
     #[relax(keep_reachable)]
-    fn gc_now(&mut self) {
+    fn gc_now(&mut self, log_stats: bool) -> bool {
+        // A host registration counts what it put in use when it ends. A
+        // collection before that would free what it replaces from under the
+        // count, and leave the registration looking like the guest's. The
+        // heap is collected at the next call instead.
+        if !self.heap.host_windows.is_empty() {
+            return false;
+        }
         self.heap.mark(&self.threads, &self.code);
-        self.heap.sweep(false);
+        self.heap.sweep(log_stats);
+        true
     }
 
     /// Captures, takes, drains and formats errors by `req.op` (ERR_*).

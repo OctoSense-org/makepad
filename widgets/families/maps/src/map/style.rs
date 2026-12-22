@@ -1239,6 +1239,7 @@ pub fn stroke_style_for_tags(
             ) || (tag_is_truthy(tags, "rail")
                 && !matches!(key.as_str(), "tram" | "light_rail" | "subway"));
             return Some(rail_stroke_style(
+                theme.background,
                 template,
                 heavy,
                 render_zoom,
@@ -1399,6 +1400,7 @@ pub fn stroke_style_for_tags(
         let rail_scale = zoom_mult.max(1.0).powf(0.35) * px_to_units;
         let heavy = matches!(key.as_str(), "rail" | "narrow_gauge" | "funicular" | "monorail");
         return Some(rail_stroke_style(
+            theme.background,
             template,
             heavy,
             render_zoom,
@@ -1475,6 +1477,7 @@ pub fn thin_bridge_dots_for_tags(
 }
 
 fn rail_stroke_style(
+    background: Vec4f,
     template: StrokeTemplate,
     heavy: bool,
     render_zoom: u32,
@@ -1493,12 +1496,21 @@ fn rail_stroke_style(
         }
         template.center.width = template.center.width.max(1.2);
     }
-    if heavy && render_zoom >= RAIL_SLEEPER_MIN_ZOOM && !tag_is_truthy(tags, "tunnel") {
+    // Sidings/yards/spurs (dead-end service tracks) fade toward the background
+    // like carto's lighter service rail. On a dark map they stay the theme's
+    // thin line: the white dashes of parallel tracks line up into a bright
+    // checkerboard that outshines everything around it.
+    let service = tags.contains_key("service");
+    let dark = background.x * 0.3 + background.y * 0.6 + background.z * 0.1 < 0.5;
+    if heavy
+        && !(service && dark)
+        && render_zoom >= RAIL_SLEEPER_MIN_ZOOM
+        && !tag_is_truthy(tags, "tunnel")
+    {
         let rank = template.sort_rank as f32;
-        // Sidings/yards/spurs (dead-end service tracks) fade toward the
-        // background like carto's lighter service rail.
-        let service = tags.contains_key("service");
-        let casing_color = if service {
+        let casing_color = if dark {
+            0x5c6470
+        } else if service {
             let c = template.center.color;
             let lighten = |v: u32| v + (0xff - v) * 45 / 100;
             (lighten(c >> 16 & 0xff) << 16) | (lighten(c >> 8 & 0xff) << 8) | lighten(c & 0xff)
@@ -1515,7 +1527,7 @@ fn rail_stroke_style(
             emissive: 0.0,
         });
         template.center = StrokePassStyle { deck_m: 0.0,
-            color: 0xf7f7f7,
+            color: if dark { 0x828a96 } else { 0xf7f7f7 },
             width: if service { 1.0 } else { 1.2 },
             shape_id: 12.0,
             expand_class: EXPAND_CLASS_THIN,
@@ -1651,6 +1663,31 @@ mod tests {
             ("layer".to_string(), layer.to_string()),
             ("highway".to_string(), "motorway".to_string()),
         ])
+    }
+
+    /// Rails at a street zoom, on a theme's background.
+    fn rail(background: u32, service: bool) -> StrokeStyle {
+        let theme = probe_compiled_theme();
+        let mut tags = HashMap::from([("railway".to_string(), "rail".to_string())]);
+        if service {
+            tags.insert("service".to_string(), "yard".to_string());
+        }
+        rail_stroke_style(Vec4f::from_u32(background), theme.railway_rule.unwrap(), true, 16, &tags, 0, 1.0)
+    }
+
+    #[test]
+    fn a_rail_yard_is_no_bright_checkerboard_on_a_dark_map() {
+        const DARK: u32 = 0x161b22ff;
+        const LIGHT: u32 = 0xddd7ccff;
+        // A yard's tracks lie side by side: on a dark map no sleeper dashes.
+        assert_ne!(rail(DARK, true).center.shape_id, 12.0);
+        // A main line keeps its dashes there, at a level that doesn't glare.
+        assert_eq!(rail(DARK, false).center.shape_id, 12.0);
+        assert_eq!(rail(DARK, false).center.color, 0x828a96);
+        // The light map is as it was.
+        assert_eq!(rail(LIGHT, true).center.shape_id, 12.0);
+        assert_eq!(rail(LIGHT, true).center.color, 0xf7f7f7);
+        assert_eq!(rail(LIGHT, false).center.color, 0xf7f7f7);
     }
 
     #[test]

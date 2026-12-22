@@ -39,6 +39,9 @@ pub mod splash_policy;
 pub mod splash_l0;
 pub mod splash_agent;
 pub(crate) mod octoscript_units;
+pub mod web_reader;
+pub mod gesture_view;
+pub mod context_menu;
 pub mod widget_match_event;
 pub mod widget_tree;
 mod draw_times;
@@ -561,7 +564,12 @@ pub fn theme_mod(vm: &mut ScriptVm) {
     vm.expand_all_lazy();
     register_widgets_resource_crate(vm);
     makepad_draw::script_mod(vm);
-    if !vm.is_reload() {
+    // A reload keeps the IME vocabulary it registered the first time. An isolate's
+    // registration (also in reload mode when the host restyles it) still needs it
+    // once: the prelude spreads `mod.ime`.
+    let modules = vm.modules();
+    let has_ime = vm.heap().map_entries(modules).iter().any(|e| e.key.as_id() == Some(id!(ime)));
+    if !vm.is_reload() || !has_ime {
         makepad_platform::ime::script_mod(vm);
     }
 
@@ -930,6 +938,8 @@ true
 
 
     crate::splash::script_mod(vm);
+    crate::web_reader::script_mod(vm);
+    crate::gesture_view::script_mod(vm);
     crate::svg::script_mod(vm);
     crate::perf_graph::script_mod(vm);
     // The overlay layer host registers after every core layer it owns (tip

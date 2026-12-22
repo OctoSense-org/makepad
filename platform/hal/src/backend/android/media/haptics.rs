@@ -110,6 +110,22 @@ impl Engine for Services {
                     Err(e) => { broadcast(Fix::error(location_kind::UNAVAILABLE, e.clone())); Err(e) }
                 }
             }
+            Command::Location(op) if op == location_op::START_NO_PROMPT => {
+                let name = permission_name(permission_kind::LOCATION).unwrap();
+                match check(name) {
+                    Ok(permission_status::GRANTED) => {
+                        lock(locations()).outputs.insert(self.output.sid, Subscriber { output: self.output.clone(), thread: std::thread::current() });
+                        lock(locations()).granted = true;
+                        sync_location()
+                    }
+                    // Not authorized yet: no dialog, only this session hears why.
+                    Ok(_) => {
+                        self.output.push(Message::Location(Fix::error(location_kind::DENIED, "location is not authorized".into())));
+                        Ok(())
+                    }
+                    Err(e) => { self.output.push(Message::Location(Fix::error(location_kind::UNAVAILABLE, e.clone()))); Err(e) }
+                }
+            }
             Command::Location(op) if op == location_op::STOP => stop_location(self.output.sid),
             Command::Location(op) => Err(format!("unknown location operation {op}")),
         };

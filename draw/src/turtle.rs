@@ -89,6 +89,9 @@ pub enum AlignEntry {
         skip: usize,
     },
     BeginClip(Vec2d, Vec2d),
+    /// Until the matching `EndClip`, the clip around it grown by this much on
+    /// every side (`push_clip_outset`).
+    BeginClipOutset(f64),
     EndClip,
 }
 
@@ -4635,6 +4638,13 @@ impl<'a, 'b> Cx2d<'a, 'b> {
         *self.align_list.last_mut().unwrap() = AlignEntry::Unset;
     }
 
+    /// Starts a root turtle whose clip reaches `outset` up and left of its origin,
+    /// for what draws past its first walk's top left, as a shadow does.
+    pub fn begin_root_turtle_outset(&mut self, size: Vec2d, outset: Vec2d, layout: Layout) {
+        self.begin_root_turtle(size, layout);
+        *self.align_list.last_mut().unwrap() = AlignEntry::BeginClip(-outset, size);
+    }
+
     /// Starts a root turtle for the current pass.
     pub fn begin_root_turtle_for_pass(&mut self, layout: Layout) {
         let size = self.current_pass_size();
@@ -6221,6 +6231,15 @@ impl<'a, 'b> Cx2d<'a, 'b> {
                         self.turtle_clips.push((*clip0, *clip1));
                     }
                 }
+                AlignEntry::BeginClipOutset(outset) => {
+                    let o = dvec2(*outset, *outset);
+                    let (tclip0, tclip1) = self
+                        .turtle_clips
+                        .last()
+                        .copied()
+                        .unwrap_or((dvec2(f64::MIN, f64::MIN), dvec2(f64::MAX, f64::MAX)));
+                    self.turtle_clips.push((tclip0 - o, tclip1 + o));
+                }
                 AlignEntry::EndClip => {
                     self.turtle_clips.pop().unwrap();
                 }
@@ -6335,6 +6354,14 @@ impl<'a, 'b> Cx2d<'a, 'b> {
     pub fn push_clip_rect(&mut self, rect: Rect) {
         self.align_list
             .push(AlignEntry::BeginClip(rect.pos, rect.pos + rect.size));
+    }
+
+    /// Let what is drawn until the matching `pop_clip_rect` reach `outset` past
+    /// the clip around it on every side: a field's focus ring, which a Mac draws
+    /// outside the field even where its parents fit it tightly. A scroll view's
+    /// own draw list still clips it at its edges.
+    pub fn push_clip_outset(&mut self, outset: f64) {
+        self.align_list.push(AlignEntry::BeginClipOutset(outset));
     }
 
     /// Pop a clip rectangle previously pushed by `push_clip_rect`.

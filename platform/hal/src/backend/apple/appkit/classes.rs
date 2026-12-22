@@ -415,6 +415,12 @@ fn marked_length(this: &Object) -> u64 {
     }
 }
 
+/// A pointer event's CGEvent source: the HID system state (`kCGEventSourceStateHIDSystemState`)
+/// and no posting process. A combined or private source, or any process id, is not a person's.
+fn pointer_is_trusted(source_state: i64, source_pid: i64) -> bool {
+    source_state == 1 && source_pid == 0
+}
+
 fn define_view_class() -> *const Class {
     extern "C" fn accepts_responder(_: &Object, _: Sel) -> BOOL { YES }
     extern "C" fn hit_test(this: &Object, _: Sel, point: NSPoint) -> ObjcId {
@@ -456,13 +462,30 @@ fn define_view_class() -> *const Class {
         win_of(this).view_point(window_point)
     }
 
+    /// `input::MOD_TRUSTED` when AppKit's live NSEvent came from the HID system state and no
+    /// process posted it: a person's press, not `CGEventPost` or automation. Read here, while
+    /// AppKit owns the event; never from `NSApp.currentEvent` later, which a synthetic or
+    /// reentrant callback could borrow from an unrelated gesture.
+    fn trust_bit(event: ObjcId) -> u32 {
+        if event.is_null() {
+            return 0;
+        }
+        let cg_event: ObjcId = unsafe { msg_send![event, CGEvent] };
+        if cg_event.is_null() {
+            return 0;
+        }
+        // CGEventField: kCGEventSourceStateID = 45, kCGEventSourceUnixProcessID = 41
+        let (state, pid) = unsafe { (CGEventGetIntegerValueField(cg_event, 45), CGEventGetIntegerValueField(cg_event, 41)) };
+        if pointer_is_trusted(state, pid) { input::MOD_TRUSTED } else { 0 }
+    }
+
     fn button_down(this: &Object, event: ObjcId, button: u32) {
         let win = win_of(this);
         // a locked pointer reports its pinned position, not where the frozen cursor is
         if !app().pointer_locked() {
             win.set_pointer(event_pos(this, event));
         }
-        win.mouse_down(event, button, keys::event_mods(event));
+        win.mouse_down(event, button, keys::event_mods(event) | trust_bit(event));
     }
 
     fn button_up(this: &Object, event: ObjcId, button: u32) {
@@ -470,7 +493,7 @@ fn define_view_class() -> *const Class {
         if !app().pointer_locked() {
             win.set_pointer(event_pos(this, event));
         }
-        win.mouse_up(button, keys::event_mods(event));
+        win.mouse_up(button, keys::event_mods(event) | trust_bit(event));
     }
 
     extern "C" fn mouse_down(this: &Object, _sel: Sel, event: ObjcId) {
@@ -910,4 +933,15 @@ fn define_view_class() -> *const Class {
     decl.add_protocol(&Protocol::get("CALayerDelegate").unwrap());
     decl.add_protocol(&Protocol::get("NSDraggingSource").unwrap());
     decl.register()
+}
+
+#[cfg(test)]
+mod trust_tests {
+    #[test]
+    fn only_a_hid_event_no_process_posted_is_trusted() {
+        assert!(super::pointer_is_trusted(1, 0));
+        for (state, pid) in [(0, 0), (-1, 0), (2, 0), (42, 0), (1, 123), (1, -1)] {
+            assert!(!super::pointer_is_trusted(state, pid), "{state} {pid}");
+        }
+    }
 }

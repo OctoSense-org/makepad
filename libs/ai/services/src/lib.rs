@@ -4,6 +4,13 @@
 //!   the JSON envelope a hosted transport carries them in.
 //! - [`port`] — what an app opens to expose its service: hosted by the
 //!   window manager, or in-process to a chat panel the app embeds.
+//! - [`peer`] — an app's own link to ITS octos app agent (OctoSense ADR
+//!   0004 §5): requests, streamed turn events, both lanes of the app's
+//!   conversation (§6) and the agent's tool calls, hosted over the hub
+//!   socket or in-process; not the bus.
+//! - [`ui_port`] — an app that is itself an octos client (OctosCode): its
+//!   connection to the host's kernel in the kernel's UI protocol, filtered
+//!   by the host; in-process.
 //! - `engine` (feature `engine`) — what a host runs: the registry of
 //!   connected services, the router that sends each call to its owner and
 //!   gates the risky ones, and the session over the hub's providers.
@@ -20,15 +27,22 @@ pub mod card;
 #[cfg(feature = "platform")]
 pub mod engine;
 pub mod mcp;
+pub mod peer;
 #[cfg(feature = "platform")]
 pub mod port;
 pub mod progress_eta;
 pub mod provider;
 pub mod state;
+pub mod ui_port;
 pub mod wire;
 
 #[cfg(feature = "platform")]
 pub use engine::{EngineCore, EngineEvent, Model, ModelEvent, ServiceRegistry, ToolDefinition};
+pub use peer::{
+    ConversationEvent, OctosPeer, PeerCaller, PeerDown, PeerEvent, PeerLane, PeerLink, PeerRisk,
+    PeerSpeaker, PeerToolCall, PeerToolOutcome, PeerTurnError, PeerUp, PendingPeerLinks,
+    MAX_QUEUED_TURNS, PEER_KEY, PEER_METHODS,
+};
 #[cfg(feature = "platform")]
 pub use port::{AiServicePort, PortEvent, ServiceLink, ServiceLinkHost};
 pub use state::{
@@ -36,6 +50,7 @@ pub use state::{
     Target, ToolEntry, ToolStatus,
 };
 pub use card::{Card, CardValues, Field};
+pub use ui_port::{OctosUiPort, PendingUiPorts, UiPortDown, UiPortEvent, UiPortLink, UiPortSender};
 pub use wire::{
     api_name, AppLine, AppRequest, CardLayout, FieldLabel, canonical_name, split_name, Disposition, EndpointId, HostedDown, HostedUp,
     InstanceMeta, Message, Risk, ServiceCall, ServiceContext, ServiceDown, ServiceManifest,

@@ -1,6 +1,11 @@
 #[cfg(not(target_os = "android"))]
 pub mod gl_render_bridge;
 pub mod home;
+pub mod accessibility;
+/// The device region's units (`sys.locale("distance_unit")` for a card).
+pub mod locale;
+mod input_provenance;
+pub use input_provenance::{trusted_user_input, with_untrusted_input};
 /// Allocator swaps (before/after loading something that replaces the process allocator).
 pub use makepad_alloc_epoch as alloc_epoch;
 pub mod archive_cache;
@@ -48,7 +53,7 @@ pub mod thread;
 pub mod storage;
 pub mod video;
 pub mod native_layer;
-pub use native_layer::{NativeContent, NativeLayer, NativeLayerId, NativeLayerStyle, NativeLayerMode, NativeLayerHandle, NativeLayerEvent, NativeLayerEventKind};
+pub use native_layer::{NativeContent, NativeLayer, NativeLayerAuth, NativeLayerId, NativeLayerStyle, NativeLayerMode, NativeLayerHandle, NativeLayerEvent, NativeLayerEventKind};
 pub mod gpu_texture;
 #[cfg(target_os = "linux")]
 pub mod foreign_dmabuf;
@@ -198,14 +203,15 @@ pub fn host_dark() -> Option<bool> {
 pub use crate::app_main::android_on_load;
 pub use crate::app_main::{
     admitted_by_window_manager, attach_parent_console, discover_window_manager, hosted_by_window_manager, is_window_manager, launched_by_host, set_menu_bar_app, set_outlives_window_manager,
-    new_cx_with_font_set, resolve_studio_http, run_app, set_window_manager, should_run_stdin_loop_from_env, WmAdmission,
+    new_cx_with_font_set, resolve_studio_http, run_app, set_window_manager, should_run_stdin_loop_from_env, studio_launch_token, WmAdmission,
+    STUDIO_HANDSHAKE_STDIN_ENV, STUDIO_TOKEN_HEADER,
 };
 // Working-tree startup instrumentation (`MAKEPAD_TRACE=startup`).
 pub use crate::cx::{
     first_present_seen, launched_hidden_until_first_present, relax_app_main, startup_trace_first_present,
     startup_acc, startup_since_exec_ms, startup_trace, startup_trace_enabled, startup_trace_flush,
 };
-pub use crate::cx_api::can_play_type;
+pub use crate::cx_api::{can_play_type, normalize_external_url};
 pub use crate::xr_tsdf::{
     XrDepthAlignHeightMap, XrTsdfCooperativeStepResult, XrTsdfCooperativeStepStats,
 };
@@ -217,6 +223,8 @@ pub use makepad_wasm_bridge;
 
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 pub use makepad_objc_sys;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+pub use makepad_apple_sys;
 
 #[cfg(target_os = "windows")]
 pub use ::windows;
@@ -368,8 +376,8 @@ pub use {
             XrUpdateEvent,
         },
         file_dialogs::{
-            FileDialog, FileDialogAction, VirtualFile, VirtualFileLimits,
-            DEFAULT_VIRTUAL_FILE_SIZE_LIMIT,
+            ChosenFileAction, FileDialog, FileDialogAction, VirtualFile, VirtualFileLimits,
+            CHOSEN_FILE_MAX_BYTES, DEFAULT_VIRTUAL_FILE_SIZE_LIMIT,
         },
         game_input::*,
         geometry::{CxGeometry, Geometry, GeometryId, IndexData, VertexData},

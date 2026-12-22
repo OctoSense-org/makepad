@@ -225,6 +225,12 @@ pub struct Html {
     source: ScriptObjectRef,
     #[deref]
     pub text_flow: TextFlow,
+    /// A hidden Html takes no space and draws nothing (`visible: false`,
+    /// `set_visible` from script): an app keeps a formatted and a plain body
+    /// and shows one.
+    #[live(true)]
+    #[visible]
+    visible: bool,
     #[live]
     pub body: ArcStringMut,
     #[rust]
@@ -917,6 +923,9 @@ impl Widget for Html {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        if !self.visible {
+            return DrawStep::done();
+        }
         self.text_flow.begin(cx, walk);
         // The walker borrows the document for the whole draw and the handlers
         // below need `&mut self`, so we hold our own reference to the document.

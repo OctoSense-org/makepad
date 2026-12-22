@@ -22,7 +22,9 @@ pub enum Permission {
     /// Unsupported on: iOS, macOS, Web
     /// Auto-granted on: Windows, Linux
     SceneAccess,
-    /// Permission to access the device location (precise).
+    /// Permission to access the device location.
+    /// Android accepts fine or coarse authorization; inspect each fix's accuracy
+    /// rather than treating this grant as a promise of precise coordinates.
     ///
     /// Required on: iOS, Android, macOS, Web
     /// Auto-granted on: Windows, Linux (no location service there yet)

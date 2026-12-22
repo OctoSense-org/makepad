@@ -1179,6 +1179,10 @@ impl Cx {
                 }
             }
             StudioToApp::A11yType { text } => self.a11y_type_fallback(text),
+            StudioToApp::WidgetSnapshot(request) => {
+                self.widget_snapshot_requests.push(request.request_id);
+                self.try_send_studio_widget_snapshot_responses();
+            }
             StudioToApp::Kill => {
                 self.call_event_handler(&Event::Shutdown);
                 return true;
@@ -1284,7 +1288,10 @@ impl Cx {
             | StudioToApp::Swapchain(_)
             | StudioToApp::WindowGeomChange { .. }
             | StudioToApp::NativeApp(_)
-            | StudioToApp::TweakRay(_) => {}
+            | StudioToApp::TweakRay(_)
+            | StudioToApp::OpenPanelAnswer { .. }
+            | StudioToApp::SavePanelAnswer { .. }
+            | StudioToApp::ChosenFileAnswer { .. } => {}
         }
         false
     }
@@ -1685,6 +1692,15 @@ impl Cx {
     }
 
     pub(crate) fn call_event_handler(&mut self, event: &Event) {
+        self.call_event_handler_with_input_trust(event, false)
+    }
+
+    /// `trusted`: a press or release the HAL's native backend read from the OS's
+    /// hardware event source (`event::hal_intake`). Everything else dispatches
+    /// untrusted; trust covers only the widget handler of this one event, never
+    /// the triggers, actions or script tasks that follow (see input_provenance.rs).
+    pub(crate) fn call_event_handler_with_input_trust(&mut self, event: &Event, trusted: bool) {
+        let _untrusted = crate::input_provenance::InputTrustGuard::enter(false);
         // One dispatch for every backend, including remote input. Hover and plain
         // pointer motion leave startup warm-up alone; an actual gesture ends it.
         if crate::thread::ends_warmup(event) {
@@ -1700,9 +1716,12 @@ impl Cx {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(r) = relax_retry::hooks() {
             let name = event.name();
+            // only the first attempt is the person's press: a retry runs code an agent patched
+            let mut attempt_trusted = trusted;
             loop {
                 (r.enter)(name.as_ptr(), name.len());
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.call_event_handler_once(event)));
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.call_event_handler_once(event, attempt_trusted)));
+                attempt_trusted = false;
                 (r.leave)();
                 match res {
                     Ok(()) => return,
@@ -1714,10 +1733,10 @@ impl Cx {
                 }
             }
         }
-        self.call_event_handler_once(event)
+        self.call_event_handler_once(event, trusted)
     }
 
-    fn call_event_handler_once(&mut self, event: &Event) {
+    fn call_event_handler_once(&mut self, event: &Event, trusted: bool) {
         let _phase = crate::thread::ui_event_phase(event);
         if self.event_dispatch_is_reentrant(event) {
             return;
@@ -1744,7 +1763,7 @@ impl Cx {
             // way every other backend orders it: a widget that ends its gesture on
             // FingerUp never sees one otherwise, and stays stuck mid-drag.
             self.drag_drop.suspend_internal_drag();
-            self.call_event_handler(event);
+            self.call_event_handler_with_input_trust(event, trusted);
             self.drag_drop.resume_internal_drag();
             match drag {
                 crate::event::InternalDragEvent::Drag(event) => {
@@ -1809,6 +1828,17 @@ impl Cx {
         if let Event::PermissionResult(result) = event {
             self.handle_camera_permission_result(result);
         }
+        // A menu's owner can go with its menu open, when a script rebuilds the view:
+        // nothing is left to let go of the lock, and every press would die on it.
+        if let Some(lock) = self.fingers.held_sweep_lock().filter(|lock| !lock.is_valid(self)) {
+            self.fingers.sweep_unlock(lock);
+        }
+        // Until `fingers.mouse_up`, right after this dispatch: what its handlers
+        // render doesn't wait for the press that they are the end of.
+        let mouse_up = matches!(event, Event::MouseUp(_));
+        if mouse_up {
+            self.fingers.set_mouse_up_dispatching(true);
+        }
         // A press ends the scroll gesture in progress, as it ends a wheel scroll in browsers.
         let is_press = match event {
             Event::MouseDown(_) => true,
@@ -1838,7 +1868,18 @@ impl Cx {
             });
             self.fingers.scroll_latch.begin_event(e, are_owners_live);
         }
-        self.inner_call_event_handler(event);
+        {
+            let _native = crate::input_provenance::InputTrustGuard::enter(trusted);
+            if matches!(event, Event::MouseDown(_) | Event::MouseUp(_)) {
+                crate::trace!(
+                    "input.provenance",
+                    "pointer down={} trusted={}",
+                    matches!(event, Event::MouseDown(_)),
+                    crate::input_provenance::trusted_user_input(),
+                );
+            }
+            self.inner_call_event_handler(event);
+        }
         if let Event::Scroll(e) = event {
             self.fingers.scroll_latch.end_event(e);
         }
@@ -1858,6 +1899,9 @@ impl Cx {
         self.handle_triggers();
         self.handle_actions();
         self.handle_pending_clear_hover();
+        if mouse_up {
+            self.fingers.set_mouse_up_dispatching(false);
+        }
         if matches!(event, Event::Shutdown) {
             crate::thread::service_scheduler(self, event);
             #[cfg(any(
@@ -1881,6 +1925,25 @@ impl Cx {
     /// their stacks on drop, so what remains is a draw whose redraw list
     /// went down with the frame — everything is asked to draw again — and
     /// a check that the VM really did come back.
+    /// Answer the widget snapshots asked for, once something is shown with a size: before
+    /// the first draw there is nothing to report, and an empty answer would read as an app
+    /// with no widgets.
+    pub(crate) fn try_send_studio_widget_snapshot_responses(&mut self) {
+        if self.widget_snapshot_requests.is_empty() || self.in_draw_event {
+            return;
+        }
+        let widgets = self.widget_snapshot_callback.map(|callback| callback(self)).unwrap_or_default();
+        if !widgets.iter().any(|widget| widget.visible && widget.width > 0 && widget.height > 0) {
+            return;
+        }
+        for request_id in std::mem::take(&mut self.widget_snapshot_requests) {
+            Cx::send_studio_message(crate::studio::AppToStudio::WidgetSnapshot(crate::studio::WidgetSnapshotResponse {
+                request_id,
+                widgets: widgets.clone(),
+            }));
+        }
+    }
+
     #[allow(dead_code)]
     pub(crate) fn recover_after_caught_panic(&mut self) {
         self.in_draw_event = false;
@@ -1943,6 +2006,7 @@ impl Cx {
         }));
         self.pass_load.draw_end();
         self.in_draw_event = false;
+        self.try_send_studio_widget_snapshot_responses();
         if let Err(payload) = drawn {
             std::panic::resume_unwind(payload);
         }
