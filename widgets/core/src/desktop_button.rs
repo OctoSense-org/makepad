@@ -66,7 +66,14 @@ script_mod! {
                         return sdf.result
                     }
                     DesktopButtonType.WindowsMaxToggled => {
-                        sdf.rect(c.x - sz, c.y - sz, 2. * sz, 2. * sz)
+                        // Only the exposed edges of the rear window are visible.
+                        sdf.move_to(c.x - sz + 2., c.y - sz + 2.)
+                        sdf.line_to(c.x - sz + 2., c.y - sz)
+                        sdf.line_to(c.x + sz, c.y - sz)
+                        sdf.line_to(c.x + sz, c.y + sz - 2.)
+                        sdf.line_to(c.x + sz - 2., c.y + sz - 2.)
+                        sdf.stroke(color, 0.5 + 0.5 * self.draw_pass.dpi_dilate)
+                        sdf.rect(c.x - sz, c.y - sz + 2., 2. * sz - 2., 2. * sz - 2.)
                         sdf.stroke(color, 0.5 + 0.5 * self.draw_pass.dpi_dilate)
                         return sdf.result
                     }
@@ -289,6 +296,13 @@ impl Widget for DesktopButton {
 }
 
 impl DesktopButtonRef {
+    pub(crate) fn set_restore_icon(&self, cx: &Cx, restore: bool) {
+        if let Some(mut inner) = self.borrow_mut() {
+            let icon = if restore { DesktopButtonType::WindowsMaxToggled } else { DesktopButtonType::WindowsMax };
+            inner.draw_bg.draw_vars.set_dyn_instance(cx, id!(button_type), &[f32::from_bits(icon as u32)]);
+        }
+    }
+
     pub fn set_window_focus(&self, cx: &Cx, focused: bool) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.draw_bg.draw_vars.set_dyn_instance(cx, id!(window_focus), &[if focused { 1.0 } else { 0.0 }]);

@@ -549,7 +549,13 @@ impl Cx {
                 let window_id = window_id(window);
                 if self.windows.is_valid(window_id) {
                     let geom = self.windows[window_id].window_geom.clone();
-                    let state = if geom.is_fullscreen { window_state::FULLSCREEN } else { window_state::RESTORE };
+                    let state = if geom.is_maximized {
+                        window_state::MAXIMIZE
+                    } else if geom.is_fullscreen {
+                        window_state::FULLSCREEN
+                    } else {
+                        window_state::RESTORE
+                    };
                     // the layout geometry back to what the OS reported (`native_window_geom_to_layout` inverse)
                     let scale = geom.dpi_factor / self.windows[window_id].native_dpi_factor();
                     self.hal_window_geom(window_id, geom.position, geom.inner_size * scale, dpi as f64, state);
@@ -1152,6 +1158,7 @@ impl Cx {
             new_geom.window_chrome_buttons = buttons;
             new_geom.is_topmost = topmost;
         }
+        new_geom.is_maximized = state == window_state::MAXIMIZE;
         new_geom.position = position;
         new_geom.inner_size = inner_size;
         new_geom.outer_size = inner_size;
@@ -1166,7 +1173,9 @@ impl Cx {
         let mut new_geom = window.native_window_geom_to_layout(new_geom);
         new_geom.safe_area_insets = window.native_safe_area_insets_to_layout(safe);
         window.window_geom = new_geom.clone();
-        if first || old_geom.dpi_factor != new_geom.dpi_factor || old_geom.inner_size != new_geom.inner_size {
+        if first || old_geom.dpi_factor != new_geom.dpi_factor || old_geom.inner_size != new_geom.inner_size
+            || old_geom.can_restore() != new_geom.can_restore()
+        {
             if let Some(main_pass_id) = self.windows[window_id].main_pass_id {
                 self.redraw_pass_and_child_passes(main_pass_id);
             }
@@ -1281,6 +1290,24 @@ impl Cx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caption_tracks_native_maximize_and_restore_even_at_the_same_size() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let window = crate::window::WindowHandle::new(&mut cx);
+        let id = window.window_id();
+        for (state, restore, fullscreen) in [
+            (window_state::RESTORE, false, false),
+            (window_state::MAXIMIZE, true, false),
+            (window_state::RESTORE, false, false),
+            (window_state::FULLSCREEN, true, true),
+            (window_state::RESTORE, false, false),
+        ] {
+            cx.hal_window_geom(id, dvec2(0., 0.), dvec2(800., 600.), 1., state);
+            assert_eq!(cx.windows[id].window_geom.can_restore(), restore);
+            assert_eq!(window.is_fullscreen(&cx), fullscreen);
+        }
+    }
 
     #[test]
     fn modifier_bits_map_to_key_modifiers() {
