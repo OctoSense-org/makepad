@@ -239,6 +239,8 @@ pub struct HalClient {
     pub(crate) wake: bool,
     /// the window that has the keyboard focus, for the ops that name no window
     pub(crate) focused: Option<WindowId>,
+    /// when the last touch batch that the app got was made
+    pub(crate) last_touch_ns: u64,
     /// frames the HAL answered with `FrameDone`
     pub(crate) frames_done: u64,
     /// the GPU profiler's last answer (`Cx::gpu_prof_recording`)
@@ -352,6 +354,7 @@ impl Default for HalClient {
             device_generation: 0,
             wake: false,
             focused: None,
+            last_touch_ns: 0,
             frames_done: 0,
             gpu_prof: None,
             dialogs: HashMap::new(),
