@@ -30,6 +30,7 @@ struct Ime {
     commit: Option<String>,
     delete: Option<(u32, u32)>,
     last: String,
+    last_commit: Option<std::time::Instant>,
 }
 pub(super) struct Input {
     pub keyboard: common::Keyboard,
@@ -163,6 +164,15 @@ impl State {
         if self.text.is_some()
             && self.input.ime.key == Some(key)
             && self.input.ime.entered == Some(key)
+            && (!self.input.ime.last.is_empty()
+                || (matches!(
+                    keycode,
+                    makepad_key_code::KeyCode::Space | makepad_key_code::KeyCode::ReturnKey
+                ) && self
+                    .input
+                    .ime
+                    .last_commit
+                    .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(50))))
         {
             return;
         }
@@ -515,6 +525,9 @@ impl State {
                 self.input.ime.enabled = false;
                 return;
             }
+            if !self.input.ime.last.is_empty() {
+                return;
+            }
             if !self.input.ime.enabled {
                 text.enable();
                 self.input.ime.enabled = true;
@@ -598,6 +611,7 @@ impl State {
         self.input.ime.preedit = None;
         self.input.ime.commit = None;
         self.input.ime.delete = None;
+        self.input.ime.last_commit = None;
     }
     pub(super) fn ime_sync(&mut self, key: Key, selection: [u32; 2], text: String) {
         if self.input.ime.key == Some(key) {
@@ -1093,15 +1107,10 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for State {
                 if let Some(text) = ime.commit.take() {
                     if !text.is_empty() {
                         s.shared.push(w.recipient, |q, id| {
-                            q.ime(
-                                id,
-                                raw::ime::COMMIT,
-                                0,
-                                if ime.last.is_empty() { 0 } else { 1 },
-                                text.as_bytes(),
-                            )
+                            q.ime(id, raw::ime::COMMIT, 0, 0, text.as_bytes())
                         });
                         ime.last.clear();
+                        ime.last_commit = Some(std::time::Instant::now());
                     }
                 }
                 let preedit = ime.preedit.take().unwrap_or_default();
