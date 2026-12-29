@@ -679,33 +679,33 @@ pub(super) fn keycode(keysym: u32) -> KeyCode {
         0x0079 | 0x0059 => KeyCode::KeyY,
         0x007a | 0x005a => KeyCode::KeyZ,
 
-        0x0030 => KeyCode::Key0,
-        0x0031 => KeyCode::Key1,
-        0x0032 => KeyCode::Key2,
-        0x0033 => KeyCode::Key3,
-        0x0034 => KeyCode::Key4,
-        0x0035 => KeyCode::Key5,
-        0x0036 => KeyCode::Key6,
-        0x0037 => KeyCode::Key7,
-        0x0038 => KeyCode::Key8,
-        0x0039 => KeyCode::Key9,
+        0x0030 | 0x0029 => KeyCode::Key0,
+        0x0031 | 0x0021 => KeyCode::Key1,
+        0x0032 | 0x0040 => KeyCode::Key2,
+        0x0033 | 0x0023 => KeyCode::Key3,
+        0x0034 | 0x0024 => KeyCode::Key4,
+        0x0035 | 0x0025 => KeyCode::Key5,
+        0x0036 | 0x005e => KeyCode::Key6,
+        0x0037 | 0x0026 => KeyCode::Key7,
+        0x0038 | 0x002a => KeyCode::Key8,
+        0x0039 | 0x0028 => KeyCode::Key9,
 
         0xffe9 | 0xffea => KeyCode::Alt,
         0xffe7 | 0xffe8 | 0xffeb | 0xffec => KeyCode::Logo,
         0xffe1 | 0xffe2 => KeyCode::Shift,
         0xffe3 | 0xffe4 => KeyCode::Control,
 
-        0x003d => KeyCode::Equals,
-        0x002d => KeyCode::Minus,
-        0x005d => KeyCode::RBracket,
-        0x005b => KeyCode::LBracket,
+        0x003d | 0x002b => KeyCode::Equals,
+        0x002d | 0x005f => KeyCode::Minus,
+        0x005d | 0x007d => KeyCode::RBracket,
+        0x005b | 0x007b => KeyCode::LBracket,
         0xff0d => KeyCode::ReturnKey,
-        0x0060 => KeyCode::Backtick,
-        0x003b => KeyCode::Semicolon,
-        0x005c => KeyCode::Backslash,
-        0x002c => KeyCode::Comma,
-        0x002f => KeyCode::Slash,
-        0x002e => KeyCode::Period,
+        0x0060 | 0x007e => KeyCode::Backtick,
+        0x003b | 0x003a => KeyCode::Semicolon,
+        0x005c | 0x007c => KeyCode::Backslash,
+        0x002c | 0x003c => KeyCode::Comma,
+        0x002f | 0x003f => KeyCode::Slash,
+        0x002e | 0x003e => KeyCode::Period,
         0xff09 | 0xfe20 => KeyCode::Tab,
         0x0020 => KeyCode::Space,
         0xff08 => KeyCode::Backspace,
@@ -756,7 +756,7 @@ pub(super) fn keycode(keysym: u32) -> KeyCode {
         0xff54 | 0xff99 => KeyCode::ArrowDown,
         0xff52 | 0xff97 => KeyCode::ArrowUp,
         0xff63 | 0xff9e => KeyCode::Insert,
-        0x0027 => KeyCode::Quote,
+        0x0027 | 0x0022 => KeyCode::Quote,
 
         _ => KeyCode::Unknown,
     }
@@ -970,7 +970,7 @@ mod tests {
         "};\n",
         "xkb_compat \"c\" { interpret Any + AnyOf(all) { action = SetMods(modifiers = modMapMods, clearLocks); }; };\n",
         "xkb_symbols \"s\" {\n",
-        "  key <MINS> { type = \"TWO_LEVEL\", [ minus, underscore ] };\n",
+        "  key <MINS> { type = \"TWO_LEVEL\", [ minus, section ] };\n",
         "  key <LFSH> { type = \"ONE_LEVEL\", [ Shift_L ] };\n",
         "  modifier_map Shift { <LFSH> };\n",
         "};\n",
@@ -999,5 +999,34 @@ mod tests {
         keyboard.reset();
         keyboard.mask(0, 0, 0, 0);
         assert_eq!(keyboard.code(MINUS), KeyCode::Minus);
+    }
+
+    #[test]
+    fn shifted_symbol_keysyms_map_to_shared_keycodes() {
+        for (sym, expected) in [
+            (0x0021, KeyCode::Key1),      // !
+            (0x0040, KeyCode::Key2),      // @
+            (0x0023, KeyCode::Key3),      // #
+            (0x0024, KeyCode::Key4),      // $
+            (0x0025, KeyCode::Key5),      // %
+            (0x005e, KeyCode::Key6),      // ^
+            (0x0026, KeyCode::Key7),      // &
+            (0x002a, KeyCode::Key8),      // *
+            (0x0028, KeyCode::Key9),      // (
+            (0x0029, KeyCode::Key0),      // )
+            (0x005f, KeyCode::Minus),     // _
+            (0x002b, KeyCode::Equals),    // +
+            (0x007b, KeyCode::LBracket),  // {
+            (0x007d, KeyCode::RBracket),  // }
+            (0x007c, KeyCode::Backslash), // |
+            (0x003a, KeyCode::Semicolon), // :
+            (0x0022, KeyCode::Quote),     // "
+            (0x003c, KeyCode::Comma),     // <
+            (0x003e, KeyCode::Period),    // >
+            (0x003f, KeyCode::Slash),     // ?
+            (0x007e, KeyCode::Backtick),  // ~
+        ] {
+            assert_eq!(keycode(sym), expected, "keysym 0x{sym:04x}");
+        }
     }
 }
