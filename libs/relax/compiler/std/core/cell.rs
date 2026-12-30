@@ -681,3 +681,9 @@ impl<T, F: FnOnce() -> T> Deref for LazyCell<T, F> {
         LazyCell::force(self)
     }
 }
+
+impl<T, F: FnOnce() -> T> DerefMut for LazyCell<T, F> {
+    fn deref_mut(&mut self) -> &mut T {
+        LazyCell::force_mut(self)
+    }
+}
