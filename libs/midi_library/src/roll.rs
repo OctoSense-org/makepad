@@ -30,7 +30,7 @@
 //! is silent for a bar has no line; `7-8 = 5-6` says bars 7-8 repeat 5-6.
 //!
 //! [`to_text`] writes an [`Arrangement`] (an imported MIDI file, or a Score
-//! played back by [`from_score`]); [`from_text`] reads one back, so a song
+//! played back by [`from_score_controlled`]); [`from_text`] reads one back, so a song
 //! written in this form becomes a Score ([`crate::arrangement::to_score`]).
 //! Velocities read as three levels, times as sixteenths, pitches as
 //! semitones, and pedal and program changes are left out: a transcription,
@@ -749,9 +749,16 @@ pub fn from_text(text: &str) -> Result<Arrangement, String> {
 /// from its instrument and register. For reading a score in the same form
 /// as an imported song (`score_text`); its instruments and code stay in
 /// the Score.
-pub fn from_score(source: &str) -> Result<Arrangement, String> {
+pub fn from_score_controlled(source: &str, control: &makepad_score_live::PrepareControl) -> Result<Arrangement, makepad_score_live::LoadError> {
+    makepad_score_live::model::read_document_controlled(source, control).map(transcribe)
+}
+
+pub fn from_loaded(loaded: impl Into<makepad_score_live::model::EvaluatedDocument>) -> Result<Arrangement, String> {
+    Ok(transcribe(loaded.into()))
+}
+
+fn transcribe(loaded: makepad_score_live::model::EvaluatedDocument) -> Arrangement {
     use makepad_score_live::model::InstKind;
-    let loaded = makepad_score_live::model::load(source).map_err(|d| d.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n"))?;
     let doc = loaded.doc.clone();
     let per_bar = doc.beats_per_bar();
     let beats = if doc.arrangement_beats() > 0.0 { doc.arrangement_beats() } else { 16.0 * per_bar };
@@ -764,17 +771,16 @@ pub fn from_score(source: &str) -> Result<Arrangement, String> {
         let inst = l.play.as_deref().and_then(|p| doc.inst(p));
         let mut notes: Vec<Note> = Vec::new();
         let mut drums = matches!(inst.map(|i| &i.kind), Some(InstKind::Drums { .. })) || matches!(inst.map(|i| &i.kind), Some(InstKind::Native { native, bank: 128, .. }) if native == "soundfont") || matches!(inst.map(|i| &i.kind), Some(InstKind::Native { native, .. }) if native == "drums");
-        // A loop's amp scales its notes' velocities; the part's own are
-        // before it.
-        let amp = if l.amp > 1e-6 { l.amp } else { 1.0 };
+        // A loop's amp and pan live on its audio-graph node; events carry the
+        // raw note velocity and note pan directly.
         for e in events.iter().filter(|e| e.loop_key == key && e.beat < beats) {
             match e.kind {
-                makepad_score_player::EventKind::Note => notes.push(Note { beat: e.beat, key: e.note, dur: e.dur as f64, vel: (e.vel / amp).clamp(0.0, 1.0) as f64, fx: note_fx(&e.opts, e.pan - l.pan) }),
+                makepad_score_player::EventKind::Note => notes.push(Note { beat: e.beat, key: e.note, dur: e.dur as f64, vel: e.vel.clamp(0.0, 1.0) as f64, fx: note_fx(&e.opts, e.pan) }),
                 makepad_score_player::EventKind::Hit(_, gm) => {
                     drums = true;
-                    notes.push(Note { beat: e.beat, key: gm as f32, dur: 0.25, vel: (e.vel / amp).clamp(0.0, 1.0) as f64, fx: None });
+                    notes.push(Note { beat: e.beat, key: gm as f32, dur: 0.25, vel: e.vel.clamp(0.0, 1.0) as f64, fx: None });
                 }
-                makepad_score_player::EventKind::Sung(..) => notes.push(Note { beat: e.beat, key: e.note, dur: e.dur as f64, vel: (e.vel / amp).clamp(0.0, 1.0) as f64, fx: None }),
+                makepad_score_player::EventKind::Sung(..) => notes.push(Note { beat: e.beat, key: e.note, dur: e.dur as f64, vel: e.vel.clamp(0.0, 1.0) as f64, fx: None }),
                 _ => {}
             }
         }
@@ -838,7 +844,7 @@ pub fn from_score(source: &str) -> Result<Arrangement, String> {
         excerpt: false,
     };
     a.key = key_of(&a);
-    Ok(a)
+    a
 }
 
 /// The key of an arrangement's notes (Krumhansl-Schmuckler).
@@ -896,6 +902,14 @@ mod tests {
             Note { beat: 0.0, key: 60.0, dur: 1.0, vel: 0.95, fx: fx(&[0.0, 3.0, 7.0], true, 0.0) },
             Note { beat: 1.0, key: 64.0, dur: 1.0, vel: 0.7, fx: fx(&[], false, -12.0) },
         ], pedal: Vec::new(), programs: Vec::new(), amp: 0.6, pan: 0.0 });
+        let fx = a.parts[0].notes[1].fx.unwrap();
+        let options = makepad_script::syntax::parse_value(&fx.text()).unwrap();
+        let points = options.field("bend").unwrap().value.items().unwrap();
+        let parsed: Vec<_> = points.iter().map(|p| {
+            let [beat, semitones] = p.items().unwrap() else { panic!("a bend point needs two numbers") };
+            (beat.number().unwrap() as f32, semitones.number().unwrap() as f32)
+        }).collect();
+        assert_eq!(parsed, fx.bend(), "Splash preserves each bend point, including the downward slide");
         let text = to_text(&a, &Detail::default());
         assert!(text.contains("C4:arp=0.3.7:vib!") && text.contains("E4:bend=-12") && text.contains("marks :arp"), "{text}");
         let back = from_text(&text).unwrap();
@@ -940,15 +954,20 @@ mod tests {
         assert!(text.contains("= "), "repeated bars collapse:\n{text}");
         // The Score made from the text loads and plays every note it shows.
         let score = arrangement::to_score(&back);
-        let loaded = makepad_score_live::model::load(&score).unwrap_or_else(|d| panic!("{d:?}\n{score}"));
-        let mut composer = makepad_score_live::compose::Composer::new(loaded);
+        let loaded = makepad_score_live::model::load_controlled(&score, &makepad_score_live::PrepareControl::default()).unwrap_or_else(|d| panic!("{d:?}\n{score}"));
+        let mut composer = makepad_score_live::compose::Composer::new(loaded.into_evaluated());
         let mut events = Vec::new();
         composer.pump(64.0, &mut events);
         let played = events.iter().filter(|e| e.kind == makepad_score_player::EventKind::Note).count();
         assert_eq!(played, back.parts.iter().map(|p| p.notes.len()).sum::<usize>());
         assert_eq!(played, imported.arrangement.parts.iter().map(|p| p.notes.len()).sum::<usize>(), "the test band sits on the grid: nothing merges");
         // And the Score read back by playing it says the same.
-        let read = from_score(&score).unwrap();
+        let word = makepad_score_live::PrepareControl::default();
+        let read = from_score_controlled(&score, &word).unwrap();
+        let bad_shader = score.replacen("Score{", "let unused = ShaderControl{code: \"let out = output(1) fn block() { out = unknown_name }\"}\nScore{unused ", 1);
+        assert!(matches!(makepad_score_live::ScoreDoc::load_controlled(&bad_shader, &makepad_score_live::PrepareControl::default()), Err(makepad_score_live::LoadError::Problems(_))));
+        assert_eq!(to_text(&from_score_controlled(&bad_shader, &word).unwrap(), &Detail::default()), to_text(&read, &Detail::default()),
+            "transcription preserves the same notes, meter and sections without compiling the unused shader");
         let only_notes = |t: &str| t.lines().filter(|l| l.starts_with("  ") || l.contains(" = ")).map(str::to_string).collect::<Vec<_>>();
         assert_eq!(only_notes(&to_text(&read, &Detail { chords: false, ..Detail::default() })), only_notes(&to_text(&back, &Detail { chords: false, ..Detail::default() })));
     }

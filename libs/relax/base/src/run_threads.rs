@@ -12,8 +12,8 @@ use relax_session::sync::{Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// The threads running now: (token, name).
-static LIVE: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+/// The threads running now: (token, name, requested stack size in bytes).
+static LIVE: Mutex<Vec<(u64, String, usize)>> = Mutex::new(Vec::new());
 /// Signalled when a thread ends, and when the run begins to end.
 static CHANGED: Condvar = Condvar::new();
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -21,11 +21,31 @@ static ENDING: AtomicBool = AtomicBool::new(false);
 /// What each kind of thread that waits on something of its own needs to be woken (`on_end`).
 static WAKE: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
 
-fn live() -> relax_session::sync::MutexGuard<'static, Vec<(u64, String)>> {
+fn live() -> relax_session::sync::MutexGuard<'static, Vec<(u64, String, usize)>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 struct Running(u64);
+
+/// Run on each of the run's threads as it ends (`on_thread_end`).
+static THREAD_END: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Its thread is ending: the end hook runs on it (`on_thread_end`).
+struct Ending;
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        if let Some(end) = THREAD_END.get() {
+            end();
+        }
+    }
+}
+
+/// `end` runs on each thread `spawn` started as it ends, its function returned or unwound (once
+/// for the process: a second hook is not taken).
+pub fn on_thread_end(end: fn()) {
+    let _ = THREAD_END.set(end);
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
@@ -35,33 +55,36 @@ impl Drop for Running {
     }
 }
 
-/// Starts a thread of the run. One started while the run ends is one more `end_all` waits for.
+/// Starts a thread of the run on [`COMPILER_STACK`]. One started while the run ends is one more
+/// `end_all` waits for.
 pub fn spawn<T: Send + 'static>(name: &str, f: impl FnOnce() -> T + Send + 'static) -> std::io::Result<std::thread::JoinHandle<T>> {
-    start(name, None, f)
+    start(name, COMPILER_STACK, f)
 }
 
-/// The stack of a compiler thread (the owner, the check workers, the parse and pool workers): the
-/// parser, the expander, typeck and lowering recurse once per nesting level of the source, so
-/// how deep a program may nest never depends on which of them took its work. Address space
-/// only: a thread commits what it touches.
-pub const COMPILER_STACK: usize = 256 << 20;
+/// The stack of a compiler thread (the owner, the check, parse and pool workers, and every run
+/// thread started via [`spawn`]). The parser, expander, typeck, borrowck and lowering recurse once
+/// per nesting level of the source, so how deep a program may nest never depends on which thread
+/// took its work. A thread commits only the pages it touches.
+pub const COMPILER_STACK: usize = if cfg!(target_pointer_width = "64") { 256 << 20 } else { 16 << 20 };
 
 /// `spawn`, with a stack of `stack` bytes.
 pub fn spawn_sized<T: Send + 'static>(name: &str, stack: usize, f: impl FnOnce() -> T + Send + 'static) -> std::io::Result<std::thread::JoinHandle<T>> {
-    start(name, Some(stack), f)
+    start(name, stack, f)
 }
 
-fn start<T: Send + 'static>(name: &str, stack: Option<usize>, f: impl FnOnce() -> T + Send + 'static) -> std::io::Result<std::thread::JoinHandle<T>> {
+/// Snapshot of live run threads and their requested stack sizes in bytes.
+pub fn live_stacks() -> Vec<(String, usize)> {
+    live().iter().map(|(_, name, stack)| (name.clone(), *stack)).collect()
+}
+
+fn start<T: Send + 'static>(name: &str, stack: usize, f: impl FnOnce() -> T + Send + 'static) -> std::io::Result<std::thread::JoinHandle<T>> {
     let _k = zone_alloc::kept();
     let token = NEXT.fetch_add(1, Ordering::Relaxed);
-    live().push((token, name.to_string()));
+    live().push((token, name.to_string(), stack));
     let running = Running(token);
-    let mut builder = std::thread::Builder::new().name(name.to_string());
-    if let Some(stack) = stack {
-        builder = builder.stack_size(stack);
-    }
-    builder.spawn(move || {
+    std::thread::Builder::new().name(name.to_string()).stack_size(stack).spawn(move || {
         let _running = running;
+        let _ending = Ending;
         f()
     })
 }
@@ -136,9 +159,55 @@ pub fn begin_run() {
 mod tests {
     use super::*;
 
-    /// (One test: `ENDING` is the process's.)
+    // These tests share the process's LIVE and ENDING.
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn spawn_defaults_to_compiler_stack_and_records_size() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let h = spawn("stack-default-probe", move || {
+            let os_stack = crate::stack::thread_stack_size();
+            let reg = live_stacks();
+            tx.send((os_stack, reg)).unwrap();
+            let _ = go_rx.recv();
+        }).unwrap();
+        let (os_stack, reg) = rx.recv().unwrap();
+        go_tx.send(()).unwrap();
+        h.join().unwrap();
+
+        assert!(reg.iter().any(|(n, s)| n == "stack-default-probe" && *s == COMPILER_STACK),
+            "default spawn must register COMPILER_STACK in LIVE: {reg:?}");
+        if let Some(bytes) = os_stack {
+            // Windows excludes its guard region from the usable stack size.
+            let min = COMPILER_STACK.saturating_sub(1 << 20);
+            assert!(bytes >= min, "default spawn OS stack {bytes} < {min} (COMPILER_STACK={COMPILER_STACK})");
+        }
+
+        let small = 4 << 20;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = spawn_sized("stack-sized-probe", small, move || {
+            let os_stack = crate::stack::thread_stack_size();
+            let reg = live_stacks();
+            tx.send((os_stack, reg)).unwrap();
+        }).unwrap();
+        let (os_stack, reg) = rx.recv().unwrap();
+        h.join().unwrap();
+
+        assert!(reg.iter().any(|(n, s)| n == "stack-sized-probe" && *s == small),
+            "spawn_sized must register explicit size {small}: {reg:?}");
+        if let Some(bytes) = os_stack {
+            // Under Relax the thread runs on a separate program stack.
+            if !cfg!(relax) {
+                assert!(bytes < COMPILER_STACK, "spawn_sized(4 MiB) unexpectedly got {bytes}");
+            }
+        }
+    }
+
     #[test]
     fn a_run_ends_with_its_threads_and_says_which_stayed() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let started = Instant::now();
         let looper = spawn("looper", || {
             while sleep(Duration::from_secs(600)) {}
@@ -159,6 +228,29 @@ mod tests {
         begin_run();
         assert!(!ending());
         assert!(sleep(Duration::from_millis(1)));
+
+        // while a run ends, a request of another process waits for the next run; one this process
+        // asks itself is turned away at once, so a request of the ending run that waits for it
+        // (holding the gate) ends, and so does the run
+        let held = request(false).expect("no run ends");
+        run_ends();
+        assert!(request(true).is_none());
+        let gone: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let other = std::thread::spawn(move || {
+            let g = request(false);
+            gone.store(true, Ordering::SeqCst);
+            g.is_some()
+        });
+        drop(held);
+        let gate = reset_gate();
+        for _ in 0..1000 {
+            std::thread::yield_now();
+        }
+        assert!(!gone.load(Ordering::SeqCst), "another's request did not wait for the next run");
+        drop(gate);
+        begin_run();
+        assert!(other.join().unwrap());
+        assert!(request(true).is_some());
     }
 }
 
@@ -176,14 +268,21 @@ pub fn process_work() -> std::sync::RwLockReadGuard<'static, ()> {
 }
 
 /// `process_work` for a request of `makepad inspect`: one that comes while a run ends is answered
-/// about the next one.
-pub fn request() -> std::sync::RwLockReadGuard<'static, ()> {
+/// about the next one. Not one this process asks itself (`own`): None, at once. That one comes from
+/// the ending run, whose next run cannot begin before it is answered: the platform of a run asks the
+/// JIT how busy it is (`jit`, `owner`) while a reply from its event loop is late, and it does so
+/// for a request that holds the gate (an app command, such as `text`, asked as the run's end began),
+/// which then never ended, nor did the run, and the next one never drew (an aichat, 11-08).
+pub fn request(own: bool) -> Option<std::sync::RwLockReadGuard<'static, ()>> {
     let mut l = live();
     while RUN_ENDS.load(Ordering::SeqCst) {
+        if own {
+            return None;
+        }
         l = CHANGED.wait_timeout(l, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(l);
-    process_work()
+    Some(process_work())
 }
 
 /// The first thing a run's end does.
@@ -209,7 +308,7 @@ pub fn reset_gate() -> std::sync::RwLockWriteGuard<'static, ()> {
         }
         if !said && start.elapsed() >= Duration::from_secs(5) {
             said = true;
-            eprintln!("makepad-run: a run's end waits for a request or a watcher that has not finished");
+            eprintln!("relax: a run's end waits for a request or a watcher that has not finished");
         }
         std::thread::sleep(Duration::from_millis(1));
     }

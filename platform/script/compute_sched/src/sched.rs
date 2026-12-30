@@ -49,12 +49,11 @@
 //! bindings.
 
 use crate::admission::{JobBudget, Ledger, Origin, Refused, Ticket};
-use crate::kernel::{check, run_chunks, ChunkCell, KernelError, RunStats, CHUNK};
+use crate::kernel::{check, run_chunks, ChunkCell, Clock, KernelError, RunStats, CHUNK};
 use makepad_script_compute::kernel::{Access, KernelRef, Mode, K_COUNT, K_PARAMS, K_SEED, K_TIME};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
-use std::time::Instant;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -190,10 +189,18 @@ impl ThreadExecutor {
         ThreadExecutor { inner }
     }
 
-    /// The process-wide pool for [`crate::kernel::Call::run_parallel`]:
-    /// the machine's parallelism less one (the caller works too).
+    /// The process-wide pool for [`crate::kernel::Call::run_parallel`]: a long-lived pool's cores
+    /// less one (the caller works too), the machine's unless its run was given fewer
+    /// ([`makepad_cpu_budget::pool_cores`]), as the platform's app pool sizes.
     pub fn shared() -> &'static ThreadExecutor {
-        SHARED.get_or_init(|| ThreadExecutor::new(std::thread::available_parallelism().map_or(3, |n| n.get()).saturating_sub(1).max(1)))
+        SHARED.get_or_init(|| {
+            #[cfg(not(target_arch = "wasm32"))]
+            let cores = makepad_cpu_budget::pool_cores() as usize;
+            // (a page's workers: its parallelism unknown to std, as before)
+            #[cfg(target_arch = "wasm32")]
+            let cores = std::thread::available_parallelism().map_or(3, |n| n.get());
+            ThreadExecutor::new(cores.saturating_sub(1).max(1))
+        })
     }
 
     /// The app that used the process-wide pool ends while its process goes on (an app domain
@@ -601,7 +608,7 @@ impl Job {
     /// Runs the job now on the caller and up to `threads` workers of
     /// `exec` (no queue, no admission: [`Scheduler::run_sync`] adds them).
     pub fn run(&mut self, exec: &dyn Executor, threads: usize) -> Result<&RunStats, KernelError> {
-        let t0 = Instant::now();
+        let t0 = Clock::now();
         use makepad_script_compute::boundary::BorrowedBuffer;
         let mut storage = [BorrowedBuffer::empty(); makepad_script_compute::lower::kernel::MAX_BUFFERS];
         // SAFETY: this job retains its slot until every worker has joined.
@@ -634,9 +641,9 @@ impl Job {
         }
         self.ctx[K_COUNT as usize] = count as u32;
         let t = crate::kernel::split_threads(&self.kernel, threads, count, mode);
-        let t1 = Instant::now();
+        let t1 = Clock::now();
         let (overflowed, host_error, reduced, work) = run_chunks(&self.kernel, &self.ctx, buffers, count, mode, &self.slot.cancel, &self.cells, exec, t, self.work_limit)?;
-        self.kernel.observe(count, t, t1.elapsed().as_nanos() as u64, mode);
+        self.kernel.observe(count, t, t1.nanos(), mode);
         let lanes = self.kernel.reduce_parts().1;
         self.stats.elements = count;
         self.stats.overflowed = overflowed;
@@ -644,7 +651,7 @@ impl Job {
         self.stats.work = work;
         self.stats.reduced.clear();
         self.stats.reduced.extend_from_slice(&reduced[..lanes]);
-        self.stats.nanos = t0.elapsed().as_nanos() as u64;
+        self.stats.nanos = t0.nanos();
         Ok(&self.stats)
     }
 }
@@ -886,7 +893,11 @@ impl Drop for Scheduler {
             for slot in q.drain(..) {
                 *lock(&slot.ticket) = None;
                 *lock(&slot.result) = Some(Err(JobError::Closed));
+                // under the job lock `wait` checks the state under, as a finished job's: else
+                // the wakeup can fall between a waiter's check and its wait
+                let job = lock(&slot.job);
                 slot.state.store(DONE, Ordering::Release);
+                drop(job);
                 slot.done.notify_all();
             }
         }

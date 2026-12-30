@@ -1,5 +1,5 @@
-//! Sandboxed run-time modules: memory confinement (local/plans/hotreload.md §12.3, option B
-//! "one shared sandbox": MAIN 2026-10-05).
+//! Sandboxed run-time modules: memory confinement, every module in one shared sandbox (one set of
+//! twins and one data image for all of them, each module's memory in its own arena window).
 //!
 //! Every function a sandboxed module runs is a *twin* (`FnKey::Sandbox(base)`): the base slot's
 //! RIR (built as usual, shared by all modules) rewritten by `transform` before code generation:
@@ -18,7 +18,11 @@
 //!   non-generic functions; fn pointers are sandbox thunks, and an indirect call masks its
 //!   target into the sandbox thunk table; host runtime and C calls are allow-listed and the
 //!   memory ones replaced by arena-checked versions (malloc & co. allocate in the arena);
-//! - pre-optimization RIR blocks spend deterministic instruction fuel at entry.
+//! - in a domain that meters fuel (`Domain::fuel`), pre-optimization RIR blocks spend
+//!   deterministic instruction fuel at entry;
+//! - a module's cleanups never end its host: a call that has spent its fuel runs none of them
+//!   (each would stop again), and a panic raised in one (rustc aborts the process there) cuts
+//!   the unwind at the module's edge, its remaining cleanups skipped (jit.rs unwind_walk).
 //!
 //! Host code reaches a module only through generated wrapper functions (modules.rs) that enter
 //! the module's arena, copy reference arguments into it, call the twin and leave. Plain-data
@@ -27,11 +31,16 @@
 
 include!("rt_abi.rs");
 
+pub mod script;
+#[cfg(unix)]
+mod broker;
+
 use crate::jit::{self, FnKey, Unit};
 use crate::program::DefKind;
 use relax_backend::rir::{Callee, Cls, Cond, Conv, Func, IOp, Inst, Sym, Term, VReg, U32, U64};
 use crate::syms::SymKind;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use relax_session::sync::Mutex;
 
@@ -43,27 +52,40 @@ use relax_backend::x64 as tgt;
 pub const WINDOW: u64 = 1 << 32;
 /// unmapped bytes on both sides of a window, and the largest offset a masked access may add
 const GUARD: u64 = 1 << 16;
+
+/// The most bytes of a twin's panic message, and of its file name, the runtime reads (core's
+/// panic_at formats a message into 4096 bytes; longer text is cut there).
+const PANIC_TEXT_MAX: i64 = 4096;
 /// window layout (offsets): [0, 64K) never mapped (null and small dangling pointers fault)
 const RO_BASE: u32 = 64 << 10;
 const RO_END: u32 = 96 << 20;
 const RW_BASE: u32 = 96 << 20;
 const RW_END: u32 = 128 << 20;
 /// per-thread segments [SEGS, SEGS + NSEG * SEG): one per thread inside the module (claimed at its
-/// first entry, given back when its last frame there leaves; mapped on first use). Each is a
-/// guard (never mapped), the thread's scratch for runtime results the module reads (formatted
-/// text), then its shadow stack, growing down. Threads never share shadow frames, wrapper
-/// argument copies or result slots (MEMRECLAIM.REVIEW F4).
+/// first entry, given back when its last frame there leaves; mapped on first use; a thread that
+/// finds all in use waits for one). Each is a guard (never mapped), the thread's scratch for
+/// runtime results the module reads (formatted text), its thread-locals, then its shadow stack,
+/// growing down. Threads never share shadow frames, wrapper argument copies, result slots or
+/// thread-locals (MEMRECLAIM.REVIEW F4).
 const SEGS: u32 = 128 << 20;
 const SEG: u32 = 8 << 20;
 const NSEG: u32 = 64;
 const SEG_GUARD: u32 = 64 << 10;
 const SCRATCH_LEN: u32 = 1 << 20;
-/// a segment's shadow stack: [SEG_GUARD + SCRATCH_LEN, SEG)
-const STACK_LO: u32 = SEG_GUARD + SCRATCH_LEN;
+/// a segment's thread-locals: [SEG_GUARD + SCRATCH_LEN, STACK_LO), laid out per unit (`tls_offset`),
+/// zero when the segment is claimed. Its first two words stand for the thread block's (std's
+/// LocalKey reads them): no domain, no runtime record. The third is the thread's errno (sb_errno).
+const TLS_LEN: u32 = 1 << 20;
+const TLS_ERRNO: u32 = 16;
+/// a segment's shadow stack: [STACK_LO, SEG)
+const STACK_LO: u32 = SEG_GUARD + SCRATCH_LEN + TLS_LEN;
 const HEAP_BASE: u32 = SEGS + NSEG * SEG;
 const HEAP_END: u32 = 0xffff_0000;
-/// sandbox thunks (a power of two of them)
-const SBT_N: u32 = 1 << 16;
+/// sandbox thunks: one per twin taken as a fn value, so never more than the unit has slots; the
+/// table reserves that many (the unit's code area holds every slot's own thunk: its size over a
+/// thunk's, to a power of two, which an indirect call is masked into), held, and written a chunk
+/// at a time (trap thunks first) as fn values reach it
+const SBT_CHUNK: u32 = 1 << 12;
 
 /// Offsets of the sandbox words in each thread's Relax TLS block (relative to `Sb::tls`):
 /// the current arena base, the shadow stack pointer, the fuel at entry (budget accounting), the
@@ -91,6 +113,29 @@ pub struct Arena {
     /// per-thread segments in use / ever mapped (bit k: segment k)
     segs: std::sync::atomic::AtomicU64,
     segs_mapped: std::sync::atomic::AtomicU64,
+    /// the thunk table of its unit's twins and its span in bytes (catch_unwind masks a target
+    /// into it: no unit there)
+    sbt_base: u64,
+    sbt_span: u64,
+    /// no-codegen mode: its unit's table entries' targets (`Sb::nc_fns`)
+    nc_fns: Option<NcFns>,
+    /// the bytes of a segment's thread-local area in use (its unit's layout): zeroed at a claim
+    tls_used: Arc<std::sync::atomic::AtomicU32>,
+    /// std's runtime keys of its code (`relax_key_*`) and each segment's values; the segments
+    /// that have a value (bit k: segment k; a call that sets none never takes the lock)
+    keys: Mutex<Keys>,
+    keyed: std::sync::atomic::AtomicU64,
+    /// a thread has waited for a segment (said once per arena)
+    waited: std::sync::atomic::AtomicBool,
+}
+
+/// The thread-local keys an arena's code made (std's LocalKey with lazy init or drop glue).
+#[derive(Default)]
+struct Keys {
+    /// key -> (its destructor, a sandbox thunk address; late: the value has no drop glue)
+    made: Vec<(u64, bool)>,
+    /// segment -> (key -> value, the keys in the order first set): a claim's values
+    vals: Vec<(Vec<u64>, Vec<u32>)>,
 }
 
 struct Heap {
@@ -103,56 +148,179 @@ struct Heap {
     sizes: HashMap<u32, u32>,
 }
 
-/// Process-wide sandbox state (one unit hosts modules).
-/// No-codegen mode's fn values of the twins. The process makes no machine code there, so there is
-/// no thunk table to write: a twin taken as a value is named by its own slot's thunk (precompiled,
-/// one per slot of the unit's window of the pool: jit.rs Unit::nc_window), which sits among the
-/// thunks of host slots. An indirect call cannot be masked into a range of its own, so it is
-/// checked instead: a set bit per twin's slot, and the trap thunk for any other address.
-struct Fns {
-    /// the unit's first thunk, bytes per thunk, slots
-    base: u64,
-    stride: u64,
-    slots: u64,
-    given: Box<[std::sync::atomic::AtomicU64]>,
-    /// the thunk of the slot whose code panics with the reason (an invalid fn pointer)
-    trap: u64,
+/// One unit's sandbox: the confinement domain of the code that unit runs confined -- its twins,
+/// their thunk table, the data image, the arenas and what its code may call beyond memory and
+/// math (`allow`). Made on the unit's first confined crate (`init`). A macro world is a unit of
+/// its own and the program's unit may host modules at the same time: slot ids, crate indexes
+/// and symbols are a unit's, so nothing here is shared between units. The thread words
+/// (TLS_OFF, ENTRIES, ACCOUNTS) are every unit's: a thread is in one arena at a time.
+pub struct State {
+    /// `sb` is made: one atomic load on every compile's path of a unit with no sandbox
+    ready: std::sync::atomic::AtomicBool,
+    sb: Mutex<Option<Box<Sb>>>,
 }
 
-impl Fns {
-    /// Twin `t`'s thunk is a fn value from now on.
-    fn give(&self, t: u32) {
-        self.given[t as usize / 64].fetch_or(1 << (t % 64), std::sync::atomic::Ordering::AcqRel);
+impl Default for State {
+    fn default() -> State {
+        State { ready: std::sync::atomic::AtomicBool::new(false), sb: Mutex::new(None) }
     }
+}
 
-    fn thunk(&self, t: u32) -> u64 {
-        self.base + t as u64 * self.stride
-    }
-
-    /// What a call of `f` runs: `f` when it is a twin's thunk, else the trap.
-    fn target(&self, f: u64) -> u64 {
-        let d = f.wrapping_sub(self.base);
-        let k = d / self.stride;
-        if d % self.stride == 0 && k < self.slots && self.given[k as usize / 64].load(std::sync::atomic::Ordering::Acquire) & 1 << (k % 64) != 0 {
-            f
-        } else {
-            self.trap
+impl State {
+    /// A retired unit's code goes (Unit's drop): its thunk table with it.
+    pub(crate) fn release(&mut self) {
+        if let Some(s) = self.sb.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            crate::os::mem::release(s.sbt_base, s.sbt_span as usize, 0);
         }
     }
 }
 
+/// What a confinement domain's code may call beyond what every domain may (`c_policy`): the C
+/// function `name` kept (Some(None)) or replaced by the domain's version (Some(Some((symbol
+/// name, address)))); None: not this domain's. Run-time modules add nothing (`MODULES`).
+pub type Allow = fn(&str) -> Option<Option<(&'static str, u64)>>;
+
+/// No-codegen mode's thunk table targets (`Sb::nc_fns`), shared with the unit's arenas.
+type NcFns = Arc<NcTable>;
+
+/// Entries per chunk of an NcTable (32 KB).
+const NC_CHUNK: usize = 1 << 12;
+
+/// No-codegen mode: the target of each thunk table entry, read by every indirect call of a twin
+/// (sb_nc_fn) without a lock: the chunks, made zero when an entry of theirs is first given out, are
+/// published once with a release store and never move or go before the table; an entry is written
+/// once, by sbthunk under the unit's sandbox lock (the only writer). An entry not given out (0, or
+/// its chunk not made) is the trap's. The chunk pointers cover the whole table (its span over a
+/// thunk's size), allocated zero: untouched pages of them cost no memory.
+pub(crate) struct NcTable {
+    trap: u64,
+    chunks: Box<[std::sync::atomic::AtomicPtr<[AtomicU64; NC_CHUNK]>]>,
+}
+
+impl NcTable {
+    fn new(entries: u64, trap: u64) -> NcTable {
+        let n = (entries as usize).div_ceil(NC_CHUNK).max(1);
+        NcTable { trap, chunks: zeroed_box(n) }
+    }
+
+    /// The owner (sbthunk, under the sandbox lock): entry `k` goes to `target`.
+    fn set(&self, k: usize, target: u64) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        let slot = &self.chunks[k / NC_CHUNK];
+        let mut c = slot.load(Acquire);
+        if c.is_null() {
+            c = Box::into_raw(zeroed_box::<AtomicU64>(NC_CHUNK)) as *mut [AtomicU64; NC_CHUNK];
+            slot.store(c, Release);
+        }
+        unsafe { (*c)[k % NC_CHUNK].store(target, Release) };
+    }
+
+    /// Entry `k`'s target, the trap's when none was given out. No lock, no allocation.
+    fn get(&self, k: u64) -> u64 {
+        let k = k as usize;
+        let Some(slot) = self.chunks.get(k / NC_CHUNK) else { return self.trap };
+        let c = slot.load(std::sync::atomic::Ordering::Acquire);
+        if c.is_null() {
+            return self.trap;
+        }
+        match unsafe { (*c)[k % NC_CHUNK].load(std::sync::atomic::Ordering::Acquire) } {
+            0 => self.trap,
+            t => t,
+        }
+    }
+}
+
+impl Drop for NcTable {
+    fn drop(&mut self) {
+        for slot in self.chunks.iter() {
+            let c = slot.load(std::sync::atomic::Ordering::Acquire);
+            if !c.is_null() {
+                drop(unsafe { Box::from_raw(c as *mut [AtomicU64]) });
+            }
+        }
+    }
+}
+
+/// `n` atomics of zero bits (a null AtomicPtr, a zero AtomicU64), allocated zero: no page of it
+/// is written here.
+fn zeroed_box<T>(n: usize) -> Box<[T]> {
+    let layout = std::alloc::Layout::array::<T>(n).expect("table size");
+    let p = unsafe { std::alloc::alloc_zeroed(layout) } as *mut T;
+    if p.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, n)) }
+}
+
+/// A confinement domain: its name, what its code may call beyond what every domain may, whether
+/// its code meters fuel and whether its twins always get the clean-up. The name is part of its
+/// twins' cache keys: code one domain's policy made is never linked into another domain's unit
+/// (cache.rs enc_fnkey); `allow`, `fuel` and `clean_up` are fixed per domain, so the name covers
+/// them.
+#[derive(Clone, Copy)]
+pub struct Domain {
+    pub name: &'static str,
+    pub allow: Allow,
+    /// its twins charge each block's instructions to the thread's fuel word (`add_fuel`): an
+    /// arena's per-call budget (`Arena::fuel`) can only end a call in a domain that meters
+    pub fuel: bool,
+    /// its twins always get the O1 clean-up of the masks (`transform`): a domain whose code never
+    /// tiers up to O3 (the proc-macro world) has no later pass that does it
+    pub clean_up: bool,
+}
+
+/// What third-party packages' compile-time code may do (proc macros, pmhost.rs; build scripts,
+/// unitgraph.rs): the entry point's choice, one per process (runner Host `compile_time_code`).
+/// Kept in relax-base, where the build-script runs read it too.
+pub use relax_base::compile_time::{policy, replace_policy_in_test, set_policy, Policy};
+
+/// The run-time modules' domain: what every domain may call, nothing more; metered (a module's
+/// arena may set a per-call budget).
+pub const MODULES: Domain = Domain { name: "modules", allow: modules_allow, fuel: true, clean_up: false };
+
+/// The run-time modules' domain under `--allow-unmetered-modules` (`Options::sandbox_fuel` off):
+/// `MODULES`' policy, its twins without any fuel accounting. A name of its own, so a metered
+/// unit never links code made for this one.
+pub const MODULES_UNMETERED: Domain = Domain { name: "modules-unmetered", allow: modules_allow, fuel: false, clean_up: false };
+
+fn modules_allow(_: &str) -> Option<Option<(&'static str, u64)>> {
+    None
+}
+
 struct Sb {
-    /// no-codegen mode: fn values are the twins' own thunks, checked at each call (no table)
-    fns: Option<Arc<Fns>>,
-    /// TLS block offset of the sandbox words, and the symbol TlsAddr reads it from
+    /// the symbol TlsAddr reads the sandbox words' offset from (this unit's; the offset is TLS_OFF)
     tls_sym: Sym,
+    /// the domain's name, own C entries, whether its twins meter fuel and get the clean-up
+    domain: &'static str,
+    allow: Allow,
+    fuel: bool,
+    clean_up: bool,
     sbt_base: u64,
+    /// the table's bytes (a power of two: the indirect-call mask)
+    sbt_span: u64,
+    /// thunks given out (index 0 is the trap) / written (the rest of the reservation is held)
     sbt_n: u32,
+    sbt_filled: u32,
+    /// twin -> its thunk's index (only twins taken as fn values have one)
     sbt_of: HashMap<u32, u32>,
+    /// the thunk every unused index holds: a jump through the trap slot
+    trap: Vec<u8>,
+    /// no-codegen mode (no machine code is written: the table holds none): each index's target,
+    /// the slot thunk of its twin (index 0 and any index given out to none: the trap slot's).
+    /// A twin's fn value is its table address all the same, so it is confined as with code
+    /// (`mask_fn`); a call through it goes to that target (`sb_nc_fn`, `arena_fn`)
+    nc_fns: Option<NcFns>,
+    /// thread-locals of the twins: symbol -> offset in a segment's thread-local area; the bytes
+    /// in use (shared with the arenas, which zero them when a segment is claimed)
+    tls: HashMap<u32, u32>,
+    tls_used: Arc<std::sync::atomic::AtomicU32>,
     /// base slot -> twin slot
     twins: HashMap<u32, u32>,
     /// crates whose code always runs as twins (std's and the modules')
     sandboxed: HashSet<u32>,
+    /// of those, the crates whose code is host code too (both forms: std's, and in a macro world
+    /// the crates a host-run macro uses as well); the rest are only ever twins
+    host_too: HashSet<u32>,
     /// crates of generated host wrappers (their calls into modules go to twins)
     wrappers: HashSet<u32>,
     /// the data image
@@ -164,22 +332,22 @@ struct Sb {
     /// (window offset, absolute value): words holding a code address (sandbox thunks)
     abs: Vec<(u32, u64)>,
     arenas: Vec<Arc<Arena>>,
-    /// unloaded modules' arenas: tombstones, never freed (free_arena)
-    dead: Vec<Arc<Arena>>,
     /// twin -> slots its code refers to without a relocation (fn pointer constants)
     refs: HashMap<u32, Vec<u32>>,
+    /// twins that code linked from the disk cache names as fn values, until a module load follows them
+    linked: HashSet<u32>,
     /// host API fns checked at the boundary ((def, collect epoch) -> the refusal, None: allowed)
     api_checked: HashMap<(u32, u64), Option<String>>,
-    /// twin -> its body in the early form (`early_rir`): made when an O3 build first asks
-    early: HashMap<u32, Arc<Func>>,
-    /// twins whose build from the early form `confine` refused
-    late_refused: HashSet<u32>,
 }
 
 
-static SB: Mutex<Option<Sb>> = Mutex::new(None);
-/// The TLS block offset of the sandbox words + 1 (0: no sandbox yet), read off the unit.
+/// The TLS block offset of the sandbox words + 1 (0: no unit has a sandbox yet). One offset for
+/// every unit: the thread block's bytes are allocated across units (`Unit::tls_alloc`).
 static TLS_OFF: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// held while the sandbox words are placed in the thread block (the first unit's `init`)
+static TLS_PLACING: Mutex<()> = Mutex::new(());
+/// unloaded arenas: tombstones, never freed (free_arena), whichever unit they were made in
+static DEAD: Mutex<Vec<Arc<Arena>>> = Mutex::new(Vec::new());
 /// Module index -> its arena (a lock-free lookup for every wrapper call).
 const MAX_MODULES: usize = 1 << 16;
 static ARENAS: [std::sync::atomic::AtomicPtr<Arena>; MAX_MODULES] = [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; MAX_MODULES];
@@ -215,43 +383,67 @@ fn map_rw(addr: u64, len: u64) -> bool {
     unsafe { mprotect(addr as *mut u8, len as usize, 3) == 0 }
 }
 
-/// Sets up the sandbox state on first use (on the owner thread).
-unsafe fn sb_init(up: *mut Unit) -> Result<(), String> {
-    if SB.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+/// Sets up unit `up`'s sandbox on first use (on the owner thread), in `domain`. A unit has one
+/// domain: a second call keeps the first's.
+unsafe fn sb_init(up: *mut Unit, domain: Domain) -> Result<(), String> {
+    let u = &mut *up;
+    if u.sandbox.ready.load(std::sync::atomic::Ordering::Acquire) {
         return Ok(());
     }
-    let u = &mut *up;
-    let tls = u.tls_alloc(8 * NWORDS as u32, 8);
+    if cfg!(windows) {
+        // (no arena windows: the reservation is carved with partial munmaps, which VirtualFree
+        // cannot do)
+        return Err("sandboxed code is not available on Windows yet".to_string());
+    }
+    let tls = {
+        let _placing = TLS_PLACING.lock().unwrap_or_else(|e| e.into_inner());
+        match TLS_OFF.load(std::sync::atomic::Ordering::Acquire) {
+            0 => {
+                let tls = u.tls_alloc(8 * NWORDS as u32, 8);
+                TLS_OFF.store(tls + 1, std::sync::atomic::Ordering::Release);
+                tls
+            }
+            t => {
+                // (wasm export sizes its thread block by tls_next)
+                u.tls_next = u.tls_next.max(t - 1 + 8 * NWORDS as u32);
+                t - 1
+            }
+        }
+    };
     let tls_sym = u.syms.intern(SymKind::Rt("sb_tls"), tls as u64);
     let ts = jit::thunk_size() as u64;
-    let bytes = (SBT_N as u64 * ts) as usize;
-    // no-codegen mode writes no thunk table (`Fns`)
-    let no_table = u.prog.session.options.no_codegen;
-    let sbt_base = if no_table { 0 } else { crate::os::mem::reserve(bytes, 0) };
+    let sbt_span = (u.exec_size / ts).next_power_of_two() * ts;
+    let sbt_base = crate::os::mem::reserve(sbt_span as usize, 0);
+    // held until a chunk is written: zero bytes would run as code (x86: `add [rax], al`). (No
+    // twin exists yet, so no code can call into the table before this.)
+    #[cfg(unix)]
+    if !crate::os::mem::code_held(sbt_base, sbt_span as usize, true) {
+        crate::os::mem::release(sbt_base, sbt_span as usize, 0);
+        return Err("cannot reserve the sandbox thunk table".to_string());
+    }
     // the slot every unused sandbox thunk jumps through: its code panics with the reason
     let trap_slot = u.fn_id(FnKey::Sandbox(u32::MAX));
-    if !no_table {
-        let trap = tgt::thunk(u.slots.table(trap_slot));
-        let mut all = Vec::with_capacity(bytes);
-        for _ in 0..SBT_N {
-            all.extend_from_slice(&trap);
-        }
-        crate::os::mem::write_code(sbt_base, &all);
-    }
-    let fns = no_table.then(|| {
-        let slots = u.nc_slots() as u64;
-        let base = u.slots.thunk(0);
-        Arc::new(Fns { base, stride: u.slots.thunk(1) - base, slots, given: (0..slots.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(), trap: u.slots.thunk(trap_slot) })
-    });
-    TLS_OFF.store(tls + 1, std::sync::atomic::Ordering::Release);
-    *SB.lock().unwrap_or_else(|e| e.into_inner()) = Some(Sb {
-        fns,
+    let trap = tgt::thunk(u.slots.table(trap_slot));
+    let nc_fns = u.prog.session.options.no_codegen.then(|| Arc::new(NcTable::new(sbt_span / ts, u.slots.callable(trap_slot))));
+    *u.sandbox.sb.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(Sb {
         tls_sym,
+        domain: domain.name,
+        allow: domain.allow,
+        fuel: domain.fuel,
+        clean_up: domain.clean_up,
         sbt_base,
+        sbt_span,
         sbt_n: 1,
+        sbt_filled: 0,
         sbt_of: HashMap::new(),
+        trap,
+        nc_fns,
+        tls: HashMap::new(),
+        // (words 0 and 1: the thread block's two words)
+        tls_used: Arc::new(std::sync::atomic::AtomicU32::new(TLS_ERRNO + 8)),
         twins: HashMap::new(),
         sandboxed: HashSet::new(),
+        host_too: HashSet::new(),
         wrappers: HashSet::new(),
         placed: HashMap::new(),
         ro: Vec::new(),
@@ -259,34 +451,58 @@ unsafe fn sb_init(up: *mut Unit) -> Result<(), String> {
         rel: Vec::new(),
         abs: Vec::new(),
         arenas: Vec::new(),
-        dead: Vec::new(),
         refs: HashMap::new(),
+        linked: HashSet::new(),
         api_checked: HashMap::new(),
-        early: HashMap::new(),
-        late_refused: HashSet::new(),
-    });
+    }));
+    u.sandbox.ready.store(true, std::sync::atomic::Ordering::Release);
     Ok(())
 }
 
-fn with_sb<R>(f: impl FnOnce(&mut Sb) -> R) -> R {
-    let mut g = SB.lock().unwrap_or_else(|e| e.into_inner());
+fn with_sb<R>(u: &Unit, f: impl FnOnce(&mut Sb) -> R) -> R {
+    let mut g = u.sandbox.sb.lock().unwrap_or_else(|e| e.into_inner());
     f(g.as_mut().expect("sandbox not initialised"))
 }
 
-/// Marks crates whose code runs only as twins (a module's crate; std's are added with the first).
+/// Marks crates of unit `up` whose code runs only as twins (a module's crate; std's are added
+/// with the first), in the run-time modules' domain: metered unless the run was granted
+/// unmetered modules.
 pub unsafe fn add_sandboxed_crate(up: *mut Unit, krate: u32) -> Result<(), String> {
-    sb_init(up)?;
+    sb_init(up, if (&*up).prog.session.options.sandbox_fuel { MODULES } else { MODULES_UNMETERED })?;
     let u = &*up;
     let std_crates: Vec<u32> = (0..u.prog.crates.len() as u32).filter(|&c| matches!(u.prog.syms.str(u.prog.crates[c as usize].name), "core" | "alloc" | "std")).collect();
-    with_sb(|s| {
+    with_sb(u, |s| {
         s.sandboxed.insert(krate);
-        s.sandboxed.extend(std_crates);
+        s.sandboxed.extend(std_crates.iter().copied());
+        s.host_too.extend(std_crates);
     });
     Ok(())
 }
 
-pub fn add_wrapper_crate(krate: u32) {
-    with_sb(|s| {
+/// Unit `up` becomes confinement domain `domain`: every crate of it runs as twins when reached
+/// from twins (nothing in it is a host API), and `host_too` are host code as well.
+pub unsafe fn confine_unit(up: *mut Unit, domain: Domain, host_too: &[u32]) -> Result<(), String> {
+    sb_init(up, domain)?;
+    let u = &*up;
+    let all = 0..u.prog.crates.len() as u32;
+    with_sb(u, |s| {
+        s.sandboxed.extend(all);
+        s.host_too.extend(host_too.iter().copied());
+    });
+    Ok(())
+}
+
+/// The address twin code of unit `up` sees for slot `base` as a fn value: its twin's sandbox
+/// thunk (on the owner thread).
+pub unsafe fn fn_value(up: *mut Unit, base: u32) -> Result<u64, String> {
+    let t = twin(up, base);
+    let at = sbthunk(up, t)?;
+    // no-codegen mode: host code calls the twin's slot thunk (its table entry holds no code)
+    Ok(if (&*up).prog.session.options.no_codegen { (&*up).slots.callable(t) } else { at })
+}
+
+pub fn add_wrapper_crate(u: &Unit, krate: u32) {
+    with_sb(u, |s| {
         s.wrappers.insert(krate);
     });
 }
@@ -299,16 +515,16 @@ pub fn twin_code_bytes() -> u64 {
 /// Whether slot `id` holds code of a sandboxed crate (never compiled or inlined as host code).
 pub fn is_sandboxed_slot(u: &Unit, id: u32) -> bool {
     // no module loaded yet: one atomic load (these sit on every compile's path)
-    if !sb_ready() {
+    if !u.sandbox.ready.load(std::sync::atomic::Ordering::Acquire) {
         return false;
     }
-    let g = SB.lock().unwrap_or_else(|e| e.into_inner());
+    let g = u.sandbox.sb.lock().unwrap_or_else(|e| e.into_inner());
     let Some(s) = g.as_ref() else { return false };
     // a lowering ahead's temporary callee identity (descending from u32::MAX) names its key there
     let ahead = crate::jit::lower_ahead_fn_key(id);
     let key = match &ahead {
         Some(k) => k,
-        None if (id as usize) < u.fns.len() => &u.fns[id as usize].key,
+        None if (id as usize) < u.fns.len() => u.fns[id as usize].key(),
         None => return false,
     };
     let k = match key {
@@ -320,17 +536,16 @@ pub fn is_sandboxed_slot(u: &Unit, id: u32) -> bool {
         _ => return false,
     };
     // std code is host code too: only module crates are exclusively sandboxed
-    let kname = u.prog.syms.str(u.prog.crates[k as usize].name);
-    s.sandboxed.contains(&k) && !matches!(kname, "core" | "alloc" | "std")
+    s.sandboxed.contains(&k) && !s.host_too.contains(&k)
 }
 
-/// As is_sandboxed_slot, from a key (the inliner's view).
-pub fn is_sandboxed_crate_key(prog: &crate::program::Program, key: &FnKey) -> bool {
+/// As is_sandboxed_slot, from a key (the inliner's view): `sb` and `prog` are one unit's.
+pub fn is_sandboxed_crate_key(sb: &State, prog: &crate::program::Program, key: &FnKey) -> bool {
     // no module loaded yet: one atomic load (these sit on every compile's path)
-    if !sb_ready() {
+    if !sb.ready.load(std::sync::atomic::Ordering::Acquire) {
         return false;
     }
-    let g = SB.lock().unwrap_or_else(|e| e.into_inner());
+    let g = sb.sb.lock().unwrap_or_else(|e| e.into_inner());
     let Some(s) = g.as_ref() else { return false };
     let k = match key {
         FnKey::Inst(d, _) => prog.def(*d).krate,
@@ -340,75 +555,189 @@ pub fn is_sandboxed_crate_key(prog: &crate::program::Program, key: &FnKey) -> bo
         },
         _ => return false,
     };
-    s.sandboxed.contains(&k) && !matches!(prog.syms.str(prog.crates[k as usize].name), "core" | "alloc" | "std")
+    s.sandboxed.contains(&k) && !s.host_too.contains(&k)
 }
 
-/// Whether host code of crate `krate` is a generated wrapper (its calls into modules go to twins).
-pub fn is_wrapper_crate(krate: u32) -> bool {
+/// Whether host code of unit `u`'s crate `krate` is a generated wrapper (its calls into modules
+/// go to twins).
+pub fn is_wrapper_crate(u: &Unit, krate: u32) -> bool {
     // no module loaded yet: one atomic load (these sit on every compile's path)
-    if !sb_ready() {
+    if !u.sandbox.ready.load(std::sync::atomic::Ordering::Acquire) {
         return false;
     }
-    let g = SB.lock().unwrap_or_else(|e| e.into_inner());
+    let g = u.sandbox.sb.lock().unwrap_or_else(|e| e.into_inner());
     g.as_ref().map_or(false, |s| s.wrappers.contains(&krate))
 }
 
-/// The twin of slot `base` (created on first use, with its sandbox thunk).
+/// The twin of slot `base` (created on first use; its sandbox thunk when it is taken as a value).
 pub unsafe fn twin(up: *mut Unit, base: u32) -> u32 {
-    if let Some(t) = with_sb(|s| s.twins.get(&base).copied()) {
+    twin_with(&*up, base, Unit::fn_id)
+}
+
+pub(crate) fn twin_with(u: &Unit, base: u32, slot: fn(&Unit, FnKey) -> u32) -> u32 {
+    if let Some(t) = with_sb(u, |s| s.twins.get(&base).copied()) {
         return t;
     }
-    let u = &mut *up;
-    let t = u.fn_id(FnKey::Sandbox(base));
-    let ts = jit::thunk_size() as u64;
-    let (k, sbt, fns) = with_sb(|s| {
-        s.twins.insert(base, t);
-        let k = s.sbt_n;
-        s.sbt_n += 1;
-        s.sbt_of.insert(t, k);
-        (k, s.sbt_base, s.fns.clone())
-    });
-    if let Some(fns) = fns {
-        fns.give(t);
-        return t;
-    }
-    if k >= SBT_N {
-        panic!("makepad: sandbox thunk table full ({} functions)", SBT_N);
-    }
-    crate::os::mem::write_code(sbt + k as u64 * ts, &tgt::thunk(u.slots.table(t)));
+    let t = slot(u, FnKey::Sandbox(base));
+    with_sb(u, |s| s.twins.insert(base, t));
     t
 }
 
-/// The twin of `base`, if it has one.
-pub fn twin_of(base: u32) -> Option<u32> {
+/// The twin of unit `u`'s slot `base`, if it has one.
+pub fn twin_of(u: &Unit, base: u32) -> Option<u32> {
     // no module loaded yet: one atomic load (these sit on every compile's path)
-    if !sb_ready() {
+    if !u.sandbox.ready.load(std::sync::atomic::Ordering::Acquire) {
         return None;
     }
-    let g = SB.lock().unwrap_or_else(|e| e.into_inner());
+    let g = u.sandbox.sb.lock().unwrap_or_else(|e| e.into_inner());
     g.as_ref().and_then(|s| s.twins.get(&base).copied())
 }
 
-/// The sandbox thunk address of twin `t` (a fn pointer value in sandboxed code).
-fn sbthunk(t: u32) -> u64 {
-    with_sb(|s| match &s.fns {
-        Some(fns) if s.sbt_of.contains_key(&t) => fns.thunk(t),
-        Some(fns) => fns.trap,
-        None => s.sbt_base + *s.sbt_of.get(&t).unwrap_or(&0) as u64 * jit::thunk_size() as u64,
+/// The sandbox thunk address of twin `t` (a fn pointer value in sandboxed code), given out on its
+/// first use as a value: the table's next chunk is written (trap thunks) when it is reached, and
+/// becomes executable only then.
+unsafe fn sbthunk(up: *mut Unit, t: u32) -> Result<u64, String> {
+    let u = &*up;
+    let ts = jit::thunk_size() as u64;
+    let table = u.slots.table(t);
+    let target = u.slots.callable(t);
+    with_sb(u, |s| {
+        if let Some(&k) = s.sbt_of.get(&t) {
+            return Ok(s.sbt_base + k as u64 * ts);
+        }
+        let k = s.sbt_n;
+        // (a twin is a slot, and the table has room for every slot the unit's code area can hold)
+        if k as u64 * ts >= s.sbt_span {
+            return Err(format!("the sandbox thunk table has more entries than the unit has slots ({})", k));
+        }
+        if let Some(nc) = &s.nc_fns {
+            // no-codegen mode: the index's target, the twin's slot thunk (`Sb::nc_fns`)
+            nc.set(k as usize, target);
+            s.sbt_n += 1;
+            s.sbt_of.insert(t, k);
+            return Ok(s.sbt_base + k as u64 * ts);
+        }
+        while k >= s.sbt_filled {
+            let at = s.sbt_base + s.sbt_filled as u64 * ts;
+            let len = (SBT_CHUNK as u64 * ts).min(s.sbt_span - s.sbt_filled as u64 * ts) as usize;
+            let trap = s.trap.clone();
+            let fill = |b: &mut [u8]| {
+                for c in b.chunks_mut(trap.len()) {
+                    c.copy_from_slice(&trap);
+                }
+            };
+            #[cfg(unix)]
+            if !crate::os::mem::code_unhold_filled(at, len, fill) {
+                return Err("cannot map more of the sandbox thunk table".to_string());
+            }
+            #[cfg(not(unix))]
+            crate::os::mem::fill_code(at, len, fill);
+            s.sbt_filled += (len as u64 / ts) as u32;
+        }
+        s.sbt_n += 1;
+        s.sbt_of.insert(t, k);
+        let at = s.sbt_base + k as u64 * ts;
+        crate::os::mem::write_code(at, &tgt::thunk(table));
+        Ok(at)
     })
 }
 
-/// Slots twin `t`'s code refers to without a relocation (fn pointer constants).
-pub fn extra_refs(t: u32) -> Vec<u32> {
-    let g = SB.lock().unwrap_or_else(|e| e.into_inner());
+/// Slots twin `t` of unit `u` refers to without a relocation (fn pointer constants).
+pub fn extra_refs(u: &Unit, t: u32) -> Vec<u32> {
+    let g = u.sandbox.sb.lock().unwrap_or_else(|e| e.into_inner());
     g.as_ref().and_then(|s| s.refs.get(&t).cloned()).unwrap_or_default()
+}
+
+/// Code linked from the disk cache names twin `t` of unit `u` as a fn value: the next module
+/// load follows it, as it follows a built twin's own refs. No sandbox: nothing to record.
+pub(crate) fn note_linked_ref(u: &Unit, t: u32) {
+    let mut g = u.sandbox.sb.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = g.as_mut() {
+        s.linked.insert(t);
+    }
+}
+
+/// Takes the twins linked code named as fn values for a module load to follow. No sandbox: empty.
+pub(crate) fn take_linked_refs(u: &Unit) -> Vec<u32> {
+    let mut g = u.sandbox.sb.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_mut().map(|s| s.linked.drain().collect()).unwrap_or_default()
+}
+
+// ------------------------------------------------------------------ twin code's symbols
+
+// What twin code holds of this run (thunk addresses, data and thread-local offsets, the thunk
+// table, the domain's host entries) it names by these symbols, never as immediates: the disk
+// cache stores a twin's code like any other and its link resolves them again here, placing the
+// data, thread-locals and thunks the code needs as the transform did (cache.rs link_symbol).
+
+/// Whether unit `u` has a sandbox (a twin's key decodes and its symbols link only then).
+pub fn ready(u: &Unit) -> bool {
+    u.sandbox.ready.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Unit `u`'s confinement domain (its sandbox must be set up).
+pub(crate) fn domain(u: &Unit) -> &'static str {
+    with_sb(u, |s| s.domain)
+}
+
+/// What unit `u`'s sandbox makes of its twins' code beyond what the code's own key says: part of
+/// the key a twin is stored under (cache/pool_live.rs).
+pub(crate) fn hash_policy(u: &Unit, h: &mut crate::sip::Sip128) {
+    let options = &u.prog.session.options;
+    let (domain, fuel, clean_up) = with_sb(u, |s| (s.domain, s.fuel, s.clean_up));
+    h.str(domain);
+    for part in [fuel, cleans(options, clean_up), options.sandbox_fuel, options.sandbox_nocheck] { h.u8(part.into()); }
+}
+
+/// Whether twins get the O1 clean-up of their masks (`transform` says why not always).
+fn cleans(options: &relax_session::options::Options, clean_up: bool) -> bool {
+    options.sandbox_opt.unwrap_or_else(|| clean_up || !jit::TIER1_ENABLED.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The symbol of twin `t`'s sandbox thunk (given out on first use).
+pub(crate) unsafe fn thunk_sym(up: *mut Unit, t: u32) -> Result<Sym, String> {
+    let a = sbthunk(up, t)?;
+    Ok((&*up).syms.intern(SymKind::SbThunk(t), a))
+}
+
+/// The symbol of the image offset of the data symbol `sym` names (placed on first use).
+pub(crate) unsafe fn place_sym(up: *mut Unit, sym: u32) -> Result<Sym, String> {
+    let o = place(up, sym, 0)?;
+    Ok((&*up).syms.intern(SymKind::SbPlace(sym), o as u64))
+}
+
+/// The symbol of the segment thread-local offset of thread-local symbol `sym` (laid out on first use).
+pub(crate) unsafe fn tls_offset_sym(up: *mut Unit, sym: u32) -> Result<Sym, String> {
+    let o = tls_offset(up, Sym::new(sym))?;
+    Ok((&*up).syms.intern(SymKind::SbTls(sym), o as u64))
+}
+
+/// The symbol of unit `u`'s sandbox thunk table.
+pub(crate) fn table_sym(u: &Unit) -> Sym {
+    let base = with_sb(u, |s| s.sbt_base);
+    u.syms.intern(SymKind::SbTable, base)
+}
+
+/// The symbol of the version of host entry `name` (`c:<C name>`, `rt:<runtime entry>`) unit `u`'s
+/// domain gives its twins in place of it. None: the domain keeps none (the entry itself, or no
+/// call at all).
+pub(crate) fn host_sym(u: &Unit, name: &str) -> Option<Sym> {
+    let p = match name.split_once(':')? {
+        ("c", n) => c_policy(with_sb(u, |s| s.allow), n),
+        ("rt", n) => rt_policy(n),
+        _ => None,
+    };
+    match p {
+        Some(Some((nn, addr))) if nn != "abort" => Some(u.syms.intern(SymKind::SbHost(name.to_string()), addr)),
+        _ => None,
+    }
 }
 
 // ------------------------------------------------------------------ the data image
 
 /// The window offset of the data a symbol names (placed, with what it points to, on first use).
 unsafe fn place(up: *mut Unit, sym: u32, depth: u32) -> Result<u32, String> {
-    if let Some(o) = with_sb(|s| s.placed.get(&sym).copied()) {
+    if let Some(o) = with_sb(&*up, |s| s.placed.get(&sym).copied()) {
         return Ok(o);
     }
     if depth > 64 {
@@ -447,7 +776,7 @@ unsafe fn place(up: *mut Unit, sym: u32, depth: u32) -> Result<u32, String> {
         k => return Err(format!("{:?} is not data a sandboxed module can reach", k)),
     };
     // reserve the place first (cycles: data pointing to itself or to each other)
-    let off = with_sb(|s| {
+    let off = with_sb(u, |s| {
         let (img, base, end) = if rw { (&mut s.rw, RW_BASE, RW_END) } else { (&mut s.ro, RO_BASE, RO_END) };
         let at = (img.len() as u64 + align - 1) / align * align;
         if base as u64 + at + bytes.len() as u64 > end as u64 {
@@ -465,20 +794,20 @@ unsafe fn place(up: *mut Unit, sym: u32, depth: u32) -> Result<u32, String> {
         match tk {
             Some(SymKind::Thunk(id)) => {
                 let tw = twin(up, id);
-                let v = (sbthunk(tw) as i64 + t.off) as u64;
-                with_sb(|s| s.abs.push((pos, v)));
-                with_sb(|s| s.refs.entry(u32::MAX).or_default().push(tw));
+                let v = (sbthunk(up, tw)? as i64 + t.off) as u64;
+                with_sb(&*up, |s| s.abs.push((pos, v)));
+                with_sb(&*up, |s| s.refs.entry(u32::MAX).or_default().push(tw));
             }
             Some(SymKind::Data(_)) | Some(SymKind::Static(_)) | Some(SymKind::Rw(_)) => {
                 let to = place(up, t.id, depth + 1)?;
-                with_sb(|s| s.rel.push((pos, (to as i64 + t.off) as u32)));
+                with_sb(&*up, |s| s.rel.push((pos, (to as i64 + t.off) as u32)));
             }
             Some(SymKind::Site(_)) => {}
             Some(SymKind::Rt("null")) => {}
             other => return Err(format!("data `{}` points to {:?}, which a sandboxed module cannot reach", crate::syms::describe(&*up, Sym::new(sym)), other)),
         }
     }
-    sync_all();
+    sync_all(&*up);
     Ok(off)
 }
 
@@ -486,12 +815,36 @@ unsafe fn place(up: *mut Unit, sym: u32, depth: u32) -> Result<u32, String> {
 /// mutate them. References to other statics retain their symbolic identity; each static
 /// captures its own initializer (including cycles). No runtime heap/TLS is sampled.
 pub(crate) fn capture_initial_data(u: &Unit, root: Sym) {
+    capture_initial(u, root, None, false);
+}
+
+/// Visit only words which can name domain-local storage. The callback takes no symbol locks.
+pub(crate) fn domain_words(u: &Unit, bytes: &[u8], mut found: impl FnMut(usize, u64)) {
+    let width = u.ptr_bytes() as usize;
+    let lo = u.syms.dom0();
+    for off in (0..bytes.len() / width).map(|i| i * width) {
+        let w = crate::syms::word_in(u, bytes, off);
+        if w.wrapping_sub(lo) < crate::domain::BLOCK_SIZE as u64 { found(off, w); }
+    }
+}
+
+pub(crate) fn capture_initial_data_sized(u: &Unit, root: Sym, size: Option<usize>) -> Vec<u64> {
+    capture_initial(u, root, size, true)
+}
+
+fn capture_initial(u: &Unit, root: Sym, root_size: Option<usize>, collect: bool) -> Vec<u64> {
+    let mut candidates = Vec::new();
     let mut pending = vec![root];
     while let Some(sym) = pending.pop() {
-        if u.syms.initial_data.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&sym.id) {
+        let scan = collect && sym.id == root.id;
+        if let Some(bytes) = u.syms.initial_data.lock().unwrap_or_else(|e| e.into_inner()).get(&sym.id) {
+            if scan && u.syms.initial_meta(sym.id) & crate::syms::INITIAL_NO_DOMAIN_PTR == 0 {
+                domain_words(u, bytes, |_, w| candidates.push(w));
+            }
             continue;
         }
         let size = match u.syms.kind(sym.id) {
+            Some(SymKind::Static(_)) if sym.id == root.id && root_size.is_some() => root_size.unwrap().max(1),
             Some(SymKind::Static(d)) => match u.tcx.const_ty(&u.prog, d) {
                 // the layout the static's storage was sized with (Unit::layout_of normalizes const aliases
                 // in array lengths: `[u8; N]` with `const N` is N bytes, not an unevaluated length)
@@ -505,20 +858,74 @@ pub(crate) fn capture_initial_data(u: &Unit, root: Sym) {
             Some(SymKind::Rw(i)) => u.syms.rw_blocks.lock().unwrap_or_else(|e| e.into_inner())[i as usize].0.max(1) as usize,
             _ => continue,
         };
+        let raw = unsafe { std::slice::from_raw_parts(u.syms.addr(Sym::new(sym.id)) as *const u8, size) };
+        // an all-zero image (most statics before their first run) names nothing: no domain
+        // address (above a nonzero domain base) and no data object; its copy is fresh zero pages,
+        // and a fresh domain's block skips it (domain::create)
+        if u.syms.dom0() != 0 && crate::syms::Syms::is_all_zero(raw) {
+            crate::zone_alloc::kept_with(|| {
+                u.syms.initial_meta.lock().unwrap_or_else(|e| e.into_inner())
+                    .insert(sym.id, crate::syms::INITIAL_ALL_ZERO | crate::syms::INITIAL_NO_DOMAIN_PTR);
+                let bytes = vec![0u8; size];
+                u.syms.initial_data.lock().unwrap_or_else(|e| e.into_inner()).insert(sym.id, bytes);
+            });
+            continue;
+        }
         // identity state (the declared initial bytes): the program's heap, not the compiler arena's
-        let bytes = crate::zone_alloc::kept_with(|| unsafe { std::slice::from_raw_parts(u.syms.addr(Sym::new(sym.id)) as *const u8, size).to_vec() });
+        let bytes = crate::zone_alloc::kept_with(|| raw.to_vec());
         // the data objects its words point into: what provenance_words would attribute to a
         // data object (only those are captured; the thunk / static / runtime / C attributions
         // it tries after are never data, and its C declaration scan is not needed here)
+        let mut domain_ptr = false;
+        domain_words(u, &bytes, |_, w| {
+            domain_ptr = true;
+            if scan { candidates.push(w); }
+        });
         let words = u.syms.data_words(&bytes);
-        crate::zone_alloc::kept_with(|| u.syms.initial_data.lock().unwrap_or_else(|e| e.into_inner()).insert(sym.id, bytes));
+        crate::zone_alloc::kept_with(|| {
+            if !domain_ptr {
+                u.syms.initial_meta.lock().unwrap_or_else(|e| e.into_inner()).insert(sym.id, crate::syms::INITIAL_NO_DOMAIN_PTR);
+            }
+            u.syms.initial_data.lock().unwrap_or_else(|e| e.into_inner()).insert(sym.id, bytes)
+        });
         pending.extend(words);
     }
+    candidates
 }
 
 pub(crate) fn initial_bytes(u: &Unit, sym: u32) -> Result<Vec<u8>, String> {
     u.syms.initial_data.lock().unwrap_or_else(|e| e.into_inner()).get(&sym).cloned()
         .ok_or_else(|| format!("sandbox: missing declared initializer for {}", crate::syms::describe(u, Sym::new(sym))))
+}
+
+/// Pointer words of a placed value from its type. An integer equal to an address is no
+/// reference, and one equal to no known address costs a dlsym per foreign declaration.
+/// Fall back to provenance when the type cannot tell (a union).
+fn pointer_words(u: &Unit, sym: u32, b: &[u8]) -> Vec<(u32, Sym)> {
+    let Some(offsets) = crate::syms::pointer_offsets(u, u.syms.addr(Sym::new(sym)), b) else {
+        return provenance_words(u, b);
+    };
+    let mut out = Vec::new();
+    let pw = u.ptr_bytes() as usize;
+    for o in offsets {
+        if o as usize + pw <= b.len() {
+            if let Some(s) = word_symbol(u, b, o as usize) {
+                out.push((o, s));
+            }
+        }
+    }
+    out
+}
+
+/// The symbol the pointer word at offset `i` of `b` is the address of, if any (none for a
+/// small word, which is never an address).
+fn word_symbol(u: &Unit, b: &[u8], i: usize) -> Option<Sym> {
+    let w = crate::syms::word_in(u, b, i);
+    if (if u.ptr_bytes() == 4 { w & 0xffff_ffff } else { w }) > 0x10000 {
+        u.syms.symbol_at(w, u)
+    } else {
+        None
+    }
 }
 
 /// Pointer words of initializer bytes by provenance (a word equal to the address of a
@@ -536,62 +943,9 @@ pub(crate) fn provenance_words(u: &Unit, b: &[u8]) -> Vec<(u32, Sym)> {
     out
 }
 
-/// The symbol the word at `i` of initializer bytes `b` is an address of, if any.
-fn word_symbol(u: &Unit, b: &[u8], i: usize) -> Option<Sym> {
-    let w = crate::syms::word_in(u, b, i);
-    if (if u.ptr_bytes() == 4 { w & 0xffff_ffff } else { w }) > 0x10000 {
-        u.syms.symbol_at(w, u)
-    } else {
-        None
-    }
-}
-
-/// `provenance_words` of the initial bytes `b` of what `sym` names, of the words its type makes
-/// pointers alone (syms::pointer_offsets, as domain.rs rehome): an integer that equals an
-/// address is no reference, and one that equals none sent `provenance` through every foreign
-/// declaration of the program, a dlsym each (core's WHITE_SPACE table: 12 ms of the first load
-/// of a module that splits text). What cannot tell (a union) is scanned word by word.
-fn pointer_words(u: &Unit, sym: u32, b: &[u8]) -> Vec<(u32, Sym)> {
-    let Some(offs) = crate::syms::pointer_offsets(u, u.syms.addr(Sym::new(sym)), b) else { return provenance_words(u, b) };
-    let pw = u.ptr_bytes() as usize;
-    offs.into_iter().filter(|&o| o as usize + pw <= b.len()).filter_map(|o| word_symbol(u, b, o as usize).map(|s| (o, s))).collect()
-}
-
-#[cfg(test)]
-mod pointer_words_tests {
-    use super::*;
-
-    /// The words of a placed value that are pointers are the ones its type makes pointers: the
-    /// same bytes as integers name nothing (core's unicode tables hold words that are addresses
-    /// in some runs, and words no symbol has).
-    #[test]
-    fn a_placed_value_takes_its_pointer_words_from_its_type() {
-        isolated_test!(a_placed_value_takes_its_pointer_words_from_its_type);
-        let sess = &std::sync::Arc::new(crate::Session::default());
-        let root = std::env::temp_dir().join(format!("relax-sandbox-words-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let source = root.join("fixture.rs");
-        std::fs::write(&source, "static S: u64 = 7;\nstatic INTS: [u64; 2] = [1, 2];\nstatic REFS: [&u64; 2] = [&S, &S];\nfn main() {}\n").unwrap();
-        let mut prog = crate::program::Program::new(sess);
-        prog.load_crate("fixture", source.to_str().unwrap(), 2021, crate::cfg::CfgSet::host(sess, &[]), Vec::new()).unwrap();
-        let mut tcx = crate::tcx::Tcx::new();
-        tcx.collect(&prog);
-        let mut u = Unit::new(prog, tcx, 0);
-        let def = |u: &Unit, name: &str| crate::program::DefId(u.prog.defs.iter().position(|d| u.prog.syms.str(d.name) == name).unwrap() as u32);
-        let (s, ints, refs) = (u.static_sym(def(&u, "S")), u.static_sym(def(&u, "INTS")), u.static_sym(def(&u, "REFS")));
-        let at = u.syms.addr(s);
-        let b = [1u64.to_le_bytes(), at.to_le_bytes()].concat();
-        assert_eq!(provenance_words(&u, &b).iter().map(|(o, t)| (*o, t.id)).collect::<Vec<_>>(), vec![(8, s.id)], "by its value, the word is S's address");
-        assert!(pointer_words(&u, ints.id, &b).is_empty(), "an integer is no reference");
-        let b = [at.to_le_bytes(), at.to_le_bytes()].concat();
-        assert_eq!(pointer_words(&u, refs.id, &b).iter().map(|(o, t)| (*o, t.id)).collect::<Vec<_>>(), vec![(0, s.id), (8, s.id)]);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
-
-/// Copies what the image gained since into every arena.
-fn sync_all() {
-    let g = SB.lock().unwrap_or_else(|e| e.into_inner());
+/// Copies what unit `u`'s image gained since into each of its arenas.
+fn sync_all(u: &Unit) {
+    let g = u.sandbox.sb.lock().unwrap_or_else(|e| e.into_inner());
     let s = g.as_ref().unwrap();
     for a in &s.arenas {
         if a.alive.load(std::sync::atomic::Ordering::Relaxed) {
@@ -622,13 +976,14 @@ fn sync_arena(s: &Sb, a: &Arena) {
 
 // ------------------------------------------------------------------ arenas
 
-/// Creates a module's arena (`mem` bytes of heap budget). Returns its index.
-/// Does any sandbox module live?
-pub fn any_live() -> bool {
-    SB.lock().map(|g| g.is_some()).unwrap_or(true) || ARENAS.iter().any(|a| !a.load(std::sync::atomic::Ordering::Acquire).is_null())
+/// Does unit `u` have a sandbox, or does any sandbox module live?
+pub fn any_live(u: &Unit) -> bool {
+    u.sandbox.ready.load(std::sync::atomic::Ordering::Acquire) || ARENAS.iter().any(|a| !a.load(std::sync::atomic::Ordering::Acquire).is_null())
 }
 
-pub fn new_arena(module: u32, name: &str, mem: u64, fuel: i64) -> Result<Arc<Arena>, String> {
+/// Creates an arena in unit `up`'s sandbox (`mem` bytes of heap budget) for module `module`
+/// (registered for `enter_module` when it is below MAX_MODULES).
+pub fn new_arena(up: *mut Unit, module: u32, name: &str, mem: u64, fuel: i64) -> Result<Arc<Arena>, String> {
     if cfg!(windows) {
         return Err("sandboxed run-time modules are not available on Windows yet".to_string());
     }
@@ -653,19 +1008,30 @@ pub fn new_arena(module: u32, name: &str, mem: u64, fuel: i64) -> Result<Arc<Are
             munmap(lo as *mut u8, (hi - lo) as usize);
             return Err("cannot map an arena".to_string());
         }
+        let u = &*up;
+        let mut g = u.sandbox.sb.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(s) = g.as_mut() else {
+            munmap(lo as *mut u8, (hi - lo) as usize);
+            return Err("sandbox not initialised".to_string());
+        };
         let a = Arc::new(Arena {
             base,
             module,
             name: name.to_string(),
             heap: Mutex::new(Heap { top: HEAP_BASE, mapped: HEAP_BASE, budget: mem, used: 0, free: vec![Vec::new(); 17], large_free: Vec::new(), sizes: HashMap::new() }),
             synced: Mutex::new((0, 0, 0, 0)),
-            fuel: if (&*jit::current_unit()).prog.session.options.sandbox_fuel { fuel } else { 0 },
+            fuel: if u.prog.session.options.sandbox_fuel { fuel } else { 0 },
             alive: std::sync::atomic::AtomicBool::new(true),
             segs: std::sync::atomic::AtomicU64::new(0),
             segs_mapped: std::sync::atomic::AtomicU64::new(0),
+            sbt_base: s.sbt_base,
+            sbt_span: s.sbt_span,
+            nc_fns: s.nc_fns.clone(),
+            tls_used: s.tls_used.clone(),
+            keys: Mutex::new(Keys::default()),
+            keyed: std::sync::atomic::AtomicU64::new(0),
+            waited: std::sync::atomic::AtomicBool::new(false),
         });
-        let mut g = SB.lock().unwrap_or_else(|e| e.into_inner());
-        let s = g.as_mut().ok_or("sandbox not initialised")?;
         sync_arena(s, &a);
         s.arenas.push(a.clone());
         if (module as usize) < MAX_MODULES {
@@ -682,17 +1048,18 @@ pub fn new_arena(module: u32, name: &str, mem: u64, fuel: i64) -> Result<Arc<Are
 /// a fault is never contained: the thread parks, the app pauses and the user decides (stale.rs).
 /// The `Arena` stays too, as a tombstone that refuses entry: a pointer to it (the module index, a
 /// thread's sandbox words) never dangles.
-pub fn free_arena(a: &Arc<Arena>) {
-    let mut g = SB.lock().unwrap_or_else(|e| e.into_inner());
+pub fn free_arena(u: &Unit, a: &Arc<Arena>) {
+    let mut g = u.sandbox.sb.lock().unwrap_or_else(|e| e.into_inner());
     a.alive.store(false, std::sync::atomic::Ordering::SeqCst);
     if (a.module as usize) < MAX_MODULES {
         let _ = ARENAS[a.module as usize].compare_exchange(Arc::as_ptr(a) as *mut Arena, std::ptr::null_mut(), std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
     }
     // registered before the range turns inaccessible: a fault there finds its module
-    crate::stale::register(a.base - GUARD, a.base + WINDOW + GUARD, "unloaded module", a.name.clone(), a.module as u64, format!("Module::unload of module #{} (`{}`): its window is reserved and inaccessible for good", a.module, a.name));
+    let why = if (a.module as usize) < MAX_MODULES { format!("Module::unload of module #{} (`{}`)", a.module, a.name) } else { format!("{} was freed", a.name) };
+    crate::stale::register(a.base - GUARD, a.base + WINDOW + GUARD, "unloaded module", a.name.clone(), a.module as u64, format!("{}: its window is reserved and inaccessible for good", why));
     // the window's pages go, its addresses stay taken
     if !retire_window(a.base - GUARD, WINDOW + 2 * GUARD) {
-        eprintln!("makepad: an unloaded module's memory at {:#x} could not be made inaccessible", a.base);
+        eprintln!("relax: an unloaded module's memory at {:#x} could not be made inaccessible", a.base);
         std::process::abort();
     }
     // (the heap's bookkeeping is the only sizeable part of the tombstone)
@@ -701,7 +1068,7 @@ pub fn free_arena(a: &Arc<Arena>) {
         let had = s.arenas.len();
         s.arenas.retain(|x| !Arc::ptr_eq(x, a));
         if s.arenas.len() != had {
-            s.dead.push(a.clone());
+            DEAD.lock().unwrap_or_else(|e| e.into_inner()).push(a.clone());
         }
     }
 }
@@ -734,7 +1101,7 @@ pub fn describe_window_offset(off: u64) -> String {
     } else if o < SEGS + NSEG * SEG {
         let k = (o - SEGS) / SEG;
         let w = (o - SEGS) % SEG;
-        let part = if w < SEG_GUARD { "guard" } else if w < STACK_LO { "runtime scratch" } else { "shadow stack" };
+        let part = if w < SEG_GUARD { "guard" } else if w < SEG_GUARD + SCRATCH_LEN { "runtime scratch" } else if w < STACK_LO { "thread-locals" } else { "shadow stack" };
         format!("thread segment {} {} +{:#x}", k, part, w)
     } else {
         format!("heap +{:#x}", o - HEAP_BASE)
@@ -743,8 +1110,7 @@ pub fn describe_window_offset(off: u64) -> String {
 
 /// Unloaded modules' windows (reserved, inaccessible, never reused) (memory report, tests).
 pub fn dead_arenas() -> usize {
-    let g = SB.lock().unwrap_or_else(|e| e.into_inner());
-    g.as_ref().map_or(0, |s| s.dead.len())
+    DEAD.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 impl Heap {
@@ -840,6 +1206,19 @@ fn sb_ready() -> bool {
     TLS_OFF.load(std::sync::atomic::Ordering::Acquire) != 0
 }
 
+/// This thread's call into a module has spent its fuel: no block of the module's code can run,
+/// its cleanups' neither (each one's meter would stop it again).
+pub(crate) fn fuel_spent() -> bool {
+    sb_ready() && unsafe { *words() != 0 && *words().add((W_FUEL / 8) as usize) < 0 }
+}
+
+/// This thread runs the code of a module the program loaded (std::relax::Module): its call into
+/// the module has not returned. Not the proc-macro world's arena (u32::MAX) nor a confined build
+/// script's (script::SCRIPT_MODULE).
+pub(crate) fn in_loaded_module() -> bool {
+    sb_ready() && cur_arena().is_some_and(|a| a.module < script::SCRIPT_MODULE)
+}
+
 fn cur_arena() -> Option<&'static Arena> {
     let p = unsafe { *words().add(3) } as *const Arena;
     if p.is_null() {
@@ -847,6 +1226,39 @@ fn cur_arena() -> Option<&'static Arena> {
     } else {
         Some(unsafe { &*p })
     }
+}
+
+/// Reads one byte of each page of [pm, pm + len) of the current window as fault-safe code, before
+/// host code reads the range: an unmapped page faults here, where the module's own read would
+/// have, and is contained like it (the module's call ends with the fault) instead of ending the
+/// process in host code. A live window's mapped memory only grows until it is unloaded (an
+/// access after that is stale: stale.rs parks the thread), so a range this read stays readable
+/// for the host code after it. One read per 4 KB page; no lock, no allocation.
+fn touch_in(pm: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let _safe = crate::jit::FaultSafe::enter();
+    let end = pm.saturating_add(len);
+    let mut p = pm;
+    while p < end {
+        unsafe { std::ptr::read_volatile(p as *const u8) };
+        p = (p | 4095) + 1;
+    }
+}
+
+/// `touch_in` for text a runtime entry was handed (rt_panic_impl's): a range in the current
+/// arena's window is the module's, and faults as its own read would; any other range is the
+/// host's own memory, which the host reads as before.
+pub(crate) fn touch_module_text(p: u64, len: u64) {
+    if !sb_ready() {
+        return;
+    }
+    let Some(a) = cur_arena() else { return };
+    if p & !(WINDOW - 1) != a.base {
+        return;
+    }
+    touch_in(p, len.min(WINDOW - (p & (WINDOW - 1))));
 }
 
 /// Masks a module pointer into the current window.
@@ -857,9 +1269,9 @@ fn m(p: u64) -> u64 {
     }
 }
 
-/// `len` bytes from masked `p` stay inside the window.
+/// `len` bytes from masked `p` stay inside the window (a length past the address space too).
 fn fits(p: u64, len: u64) -> bool {
-    (p & 0xffff_ffff) + len <= WINDOW
+    (p & 0xffff_ffff).checked_add(len).is_some_and(|end| end <= WINDOW)
 }
 
 /// The state a guarded call or a wrapper restores (the sandbox words, W_*).
@@ -1020,8 +1432,8 @@ pub fn restore(s: Saved) {
 /// Why an entry failed.
 pub enum EnterError {
     Unloaded,
-    /// every per-thread segment of the module is in use
-    Busy,
+    /// the thread is past its thread-local destructors, or its segment cannot be mapped
+    NoSegment,
 }
 
 /// One entry of this thread into a module (a wrapper's call), innermost last. The words before
@@ -1065,6 +1477,58 @@ pub fn enter_module(idx: u32) -> Result<(), EnterError> {
     enter_raw(unsafe { &*p })
 }
 
+/// A host call enters arena `a` (a macro world's): as a wrapper's entry, left with `leave`.
+pub fn enter_arena(a: &Arena) -> Result<(), EnterError> {
+    enter_raw(a)
+}
+
+/// `len` bytes of the current arena's heap, aligned to `align` (0: none left, or no arena).
+pub fn arena_alloc(len: u64, align: u64) -> u64 {
+    sb_alloc(len, align)
+}
+
+/// Gives back what `arena_alloc` (or the arena's code) allocated in the current arena.
+pub fn arena_free(p: u64) {
+    sb_free(p)
+}
+
+/// The current arena's bytes [p, p + len), when the range lies inside its window.
+pub unsafe fn arena_bytes<'a>(p: u64, len: u64) -> Option<&'a [u8]> {
+    let a = cur_arena()?;
+    if p & !0xffff_ffff != a.base || !fits(p, len) {
+        return None;
+    }
+    Some(std::slice::from_raw_parts(p as *const u8, len as usize))
+}
+
+/// The current arena's address of a module pointer `p` with `len` bytes behind it (0: out of
+/// the window).
+pub fn arena_ptr(p: u64, len: u64) -> u64 {
+    let pm = m(p);
+    if pm == 0 || !fits(pm, len) { 0 } else { pm }
+}
+
+thread_local! {
+    /// the last buffer `give` handed this thread's code (arena base, address): freed by the next
+    static GIVEN: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Hands `b` to the current arena's code, in its heap: valid until this thread's next `give`
+/// in the same arena (the code copies it right away). 0: no room.
+pub fn give(b: &[u8]) -> u64 {
+    let Some(a) = cur_arena() else { return 0 };
+    let p = sb_alloc(b.len().max(1) as u64, 16);
+    if p == 0 {
+        return 0;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), p as *mut u8, b.len()) };
+    let (base, last) = GIVEN.with(|g| g.replace((a.base, p)));
+    if base == a.base && last != 0 {
+        sb_free(last);
+    }
+    p
+}
+
 /// The entry proper.
 fn enter_raw(a: &Arena) -> Result<(), EnterError> {
     if !a.alive.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1087,8 +1551,11 @@ fn enter_raw(a: &Arena) -> Result<(), EnterError> {
             let seg = es[..i].iter().rev().find(|o| std::ptr::eq(o.arena, a)).map_or(0, |o| o.seg);
             (e.prev[1], e.prev[5], e.prev[4], seg, false, Carry::Outer(i))
         } else {
-            let seg = claim_seg(a).ok_or(EnterError::Busy)?;
+            let seg = claim_seg_waiting(a)?;
             let at = a.base + SEGS as u64 + seg as u64 * SEG as u64;
+            // its thread-locals start as zeros (their first-access flags clear)
+            let used = a.tls_used.load(std::sync::atomic::Ordering::Acquire).min(TLS_LEN);
+            unsafe { std::ptr::write_bytes((at + (SEG_GUARD + SCRATCH_LEN) as u64) as *mut u8, 0, used as usize) };
             ((at + SEG as u64) as i64, (at + STACK_LO as u64) as i64, fuel, seg, true, Carry::None)
         };
         es.push(Entry { prev, arena: a as *const Arena, seg, claimed, carry });
@@ -1111,17 +1578,41 @@ fn enter_raw(a: &Arena) -> Result<(), EnterError> {
         }
         Ok(Err(e)) => Err(e),
         // (this thread is past its TLS destructors)
-        Err(_) => Err(EnterError::Busy),
+        Err(_) => Err(EnterError::NoSegment),
     }
 }
 
-/// A free segment of arena `a` for this thread, mapped (None: all in use).
-fn claim_seg(a: &Arena) -> Option<u32> {
+/// A free segment of arena `a` for this thread: when every one is in use, the thread waits until
+/// another thread's last frame there leaves (an entry never fails for that).
+fn claim_seg_waiting(a: &Arena) -> Result<u32, EnterError> {
+    let mut said = false;
+    loop {
+        match claim_seg(a) {
+            Ok(k) => return Ok(k),
+            Err(false) => return Err(EnterError::NoSegment),
+            Err(true) => {}
+        }
+        if !a.alive.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(EnterError::Unloaded);
+        }
+        if !said {
+            said = true;
+            if !a.waited.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("relax: all {} thread segments of `{}` are in use: threads entering it wait for one", NSEG, a.name);
+            }
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// A free segment of arena `a` for this thread, mapped (Err(true): all in use; Err(false): it
+/// cannot be mapped).
+fn claim_seg(a: &Arena) -> Result<u32, bool> {
     use std::sync::atomic::Ordering;
     let mut cur = a.segs.load(Ordering::Acquire);
     let k = loop {
         if cur == u64::MAX {
-            return None;
+            return Err(true);
         }
         let k = (!cur).trailing_zeros();
         match a.segs.compare_exchange_weak(cur, cur | 1 << k, Ordering::AcqRel, Ordering::Acquire) {
@@ -1133,25 +1624,121 @@ fn claim_seg(a: &Arena) -> Option<u32> {
         let at = a.base + SEGS as u64 + k as u64 * SEG as u64;
         if !map_rw(at + SEG_GUARD as u64, (SEG - SEG_GUARD) as u64) {
             a.segs.fetch_and(!(1 << k), Ordering::AcqRel);
-            return None;
+            return Err(false);
         }
         a.segs_mapped.fetch_or(1 << k, Ordering::AcqRel);
     }
-    Some(k)
+    Ok(k)
 }
 
-/// Pops this thread's innermost entry (its words are restored by the caller).
+/// Pops this thread's innermost entry (its words are restored by the caller). A claim's end: its
+/// thread-local key values go (a fault that unwound past it ran no destructors).
 fn pop_entry(es: &mut Vec<Entry>) -> Option<[i64; NWORDS]> {
     let e = es.pop()?;
     if e.claimed {
         // (an `Arena` is never freed)
-        unsafe { (*e.arena).segs.fetch_and(!(1u64 << e.seg), std::sync::atomic::Ordering::AcqRel) };
+        let a = unsafe { &*e.arena };
+        let bit = 1u64 << e.seg;
+        if a.keyed.load(std::sync::atomic::Ordering::Acquire) & bit != 0 {
+            if let Some(v) = a.keys.lock().unwrap_or_else(|e| e.into_inner()).vals.get_mut(e.seg as usize) {
+                *v = Default::default();
+            }
+            a.keyed.fetch_and(!bit, std::sync::atomic::Ordering::AcqRel);
+        }
+        a.segs.fetch_and(!(1u64 << e.seg), std::sync::atomic::Ordering::AcqRel);
     }
     Some(e.prev)
 }
 
+/// The innermost entry's claim ends with it: the destructors of its thread-locals' runtime keys
+/// run first, in the arena (the entry is still this thread's state), in std's order
+/// (domain_threads.rs `finish`): keys with drop glue last-set first -- a destructor that sets
+/// another key adds it, and it runs next -- then the late keys, whose destructors only free their
+/// slots. A destructor is code of the arena, called through its thunk table.
+fn run_key_destructors() {
+    let Some((a, seg)) = ENTRIES.try_with(|es| es.borrow().last().filter(|e| e.claimed).map(|e| (e.arena, e.seg))).ok().flatten() else { return };
+    let a = unsafe { &*a };
+    if a.keyed.load(std::sync::atomic::Ordering::Acquire) & (1u64 << seg) == 0 {
+        return;
+    }
+    // a call that unwinds out of the module drops its thread-locals' values with the claim (they
+    // live in the arena): no module code runs during an unwind
+    if !a.alive.load(std::sync::atomic::Ordering::SeqCst) || jit::unwinding() {
+        return;
+    }
+    let call = call_in_arena;
+    loop {
+        let next = {
+            let mut g = a.keys.lock().unwrap_or_else(|e| e.into_inner());
+            let Keys { made, vals } = &mut *g;
+            let Some((values, order)) = vals.get_mut(seg as usize) else { return };
+            let mut next = None;
+            while let Some(key) = order.pop() {
+                match made.get(key as usize) {
+                    Some(&(dtor, false)) if dtor != 0 => {
+                        let value = values.get(key as usize).copied().unwrap_or(0);
+                        if value != 0 {
+                            next = Some((dtor, value));
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            next
+        };
+        let Some((dtor, value)) = next else { break };
+        call(dtor, value);
+    }
+    let late: Vec<(u64, u64)> = {
+        let g = a.keys.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((values, _)) = g.vals.get(seg as usize) else { return };
+        values.iter().enumerate().filter_map(|(key, &value)| match g.made.get(key) {
+            Some(&(dtor, true)) if dtor != 0 && value != 0 => Some((dtor, value)),
+            _ => None,
+        }).collect()
+    };
+    for (dtor, value) in late {
+        call(dtor, value);
+    }
+}
+
+/// Host code calls code of the current arena through a pointer that code supplied: `f` masked into
+/// the arena's thunk table (a forged pointer lands on a thunk: a twin or the trap), `arg` into its
+/// window, under a recovery point as the module's own catch_unwind (a panicking callee, or one out
+/// of fuel, is reported and the caller goes on; std aborts the process there), the sandbox words as
+/// they were after. The one way host code calls such a pointer (key destructors, exit handlers):
+/// never stored as a host fn type, never called outside an entry of its arena.
+pub(crate) fn call_in_arena(f: u64, arg: u64) {
+    if !sb_ready() || cur_arena().is_none() {
+        return;
+    }
+    let s = save();
+    let g: rt_fn_ty!(fn(u64, u64, u64) -> u64) = unsafe { std::mem::transmute(jit::rt_entry("catch_panic") as usize) };
+    g(arena_fn(f), m(arg), 0);
+    restore(s);
+}
+
+/// A pointer a confinement entry hands back to the current arena's code (returned, or written
+/// through an out pointer): itself when it lies in the arena's window, else 0 (a broker bug,
+/// said): the code gets NULL, a clean error, never the arena's bytes at a masked host address.
+pub(crate) fn ret_arena(p: u64) -> u64 {
+    let base = if sb_ready() { cur_arena().map_or(0, |a| a.base) } else { 0 };
+    let r = ret_in(base, p);
+    if r != p {
+        eprintln!("relax: a confinement entry handed back {p:#x}, outside its arena (a Relax bug): the code gets NULL");
+    }
+    r
+}
+
+/// `ret_arena` of the window at `base` (0: no arena).
+fn ret_in(base: u64, p: u64) -> u64 {
+    if base != 0 && p & !(WINDOW - 1) == base { p } else { 0 }
+}
+
 /// A wrapper's call returns (or unwinds): the state before it comes back.
 pub fn leave() {
+    run_key_destructors();
     budget_flush();
     let w = words();
     let prev = ENTRIES.try_with(|es| {
@@ -1342,10 +1929,212 @@ extern "C" fn sb_strlen(p: u64) -> u64 {
     n
 }
 
+/// Fills [p, p + len) of the current arena with random bytes (false: out of the window).
+fn fill_random(p: u64, len: u64) -> bool {
+    use std::hash::{BuildHasher, Hasher};
+    let pm = m(p);
+    if pm == 0 || !fits(pm, len) {
+        return false;
+    }
+    let out = unsafe { std::slice::from_raw_parts_mut(pm as *mut u8, len as usize) };
+    let seed = std::collections::hash_map::RandomState::new();
+    // the writes into the module's memory: an unmapped or read-only page faults as the module's
+    // own write would (contained, its call ends), not in host code (the seed is made above)
+    let _safe = crate::jit::FaultSafe::enter();
+    for (k, c) in out.chunks_mut(8).enumerate() {
+        let mut h = seed.build_hasher();
+        h.write_usize(k);
+        c.copy_from_slice(&h.finish().to_le_bytes()[..c.len()]);
+    }
+    true
+}
+extern "C" fn sb_getrandom(buf: u64, len: u64, _flags: u32) -> i64 {
+    if fill_random(buf, len) {
+        len as i64
+    } else {
+        set_errno(EFAULT)
+    }
+}
+extern "C" fn sb_arc4random_buf(buf: u64, len: u64) {
+    fill_random(buf, len);
+}
+extern "C" fn sb_cc_random(buf: u64, len: u64) -> i32 {
+    if fill_random(buf, len) { 0 } else { -1 }
+}
+
+// errno: a word of this thread's segment (its thread-locals' third), what the C functions here
+// set on failure
+extern "C" fn sb_errno() -> u64 {
+    unsafe { *words().add(5) as u64 - TLS_LEN as u64 + TLS_ERRNO as u64 }
+}
+/// Sets this thread's errno to `e`; -1, the C functions' failure.
+fn set_errno(e: i32) -> i64 {
+    unsafe { *(sb_errno() as *mut i32) = e };
+    -1
+}
+const EFAULT: i32 = 14;
+#[cfg(unix)]
+const EINVAL: i32 = 22;
+
+// std's futex (sys/linux.rs, sys/macos.rs): waits and wakes on a word of the arena, nothing else
+// of the kernel. Linux reaches it through syscall(2); macOS through __ulock_* (std's dlsym
+// lookup of os_sync_* finds nothing here: sb_no_symbol).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+extern "C" fn sb_syscall(n: i64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64 {
+    extern "C" {
+        fn syscall(n: i64, ...) -> i64;
+    }
+    #[cfg(target_arch = "x86_64")]
+    const SYS_FUTEX: i64 = 202;
+    #[cfg(not(target_arch = "x86_64"))]
+    const SYS_FUTEX: i64 = 98;
+    const ENOSYS: i32 = 38;
+    // FUTEX_WAIT_BITSET and FUTEX_WAKE, process-private
+    const WAIT: u64 = 9 | 128;
+    const WAKE: u64 = 1 | 128;
+    if n != SYS_FUTEX {
+        return set_errno(ENOSYS);
+    }
+    let w = arena_ptr(a1, 4);
+    if w == 0 || w % 4 != 0 {
+        return set_errno(EFAULT);
+    }
+    let r = match a2 {
+        WAIT if a5 == 0 => {
+            let ts = if a4 == 0 { 0 } else { arena_ptr(a4, 16) };
+            if a4 != 0 && ts == 0 {
+                return set_errno(EFAULT);
+            }
+            unsafe { syscall(n, w, a2, a3 as u32, ts, 0u64, a6 as u32) }
+        }
+        WAKE => unsafe { syscall(n, w, a2, a3 as u32) },
+        _ => return set_errno(EINVAL),
+    };
+    if r < 0 {
+        set_errno(std::io::Error::last_os_error().raw_os_error().unwrap_or(EINVAL))
+    } else {
+        r
+    }
+}
+#[cfg(target_vendor = "apple")]
+extern "C" {
+    fn __ulock_wait(op: u32, addr: *mut u8, value: u64, timeout_us: u32) -> i32;
+    fn __ulock_wake(op: u32, addr: *mut u8, wake_value: u64) -> i32;
+}
+/// UL_COMPARE_AND_WAIT, with ULF_WAKE_ALL for a wake
+#[cfg(target_vendor = "apple")]
+fn ulock_op(op: u32, wake: bool) -> bool {
+    op == 1 || (wake && op == 1 | 0x100)
+}
+#[cfg(target_vendor = "apple")]
+extern "C" fn sb_ulock_wait(op: u32, addr: u64, value: u64, timeout_us: u32) -> i32 {
+    let w = arena_ptr(addr, 4);
+    if w == 0 || w % 4 != 0 || !ulock_op(op, false) {
+        return set_errno(if w == 0 { EFAULT } else { EINVAL }) as i32;
+    }
+    let r = unsafe { __ulock_wait(op, w as *mut u8, value, timeout_us) };
+    if r < 0 {
+        set_errno(std::io::Error::last_os_error().raw_os_error().unwrap_or(EINVAL));
+    }
+    r
+}
+#[cfg(target_vendor = "apple")]
+extern "C" fn sb_ulock_wake(op: u32, addr: u64, wake_value: u64) -> i32 {
+    let w = arena_ptr(addr, 4);
+    if w == 0 || w % 4 != 0 || !ulock_op(op, true) {
+        return set_errno(if w == 0 { EFAULT } else { EINVAL }) as i32;
+    }
+    let r = unsafe { __ulock_wake(op, w as *mut u8, wake_value) };
+    if r < 0 {
+        set_errno(std::io::Error::last_os_error().raw_os_error().unwrap_or(EINVAL));
+    }
+    r
+}
+extern "C" fn sb_no_symbol() -> u64 {
+    0
+}
+/// What a twin's call leaves out: makepad inspect's wait registry and wake timeline (std
+/// sync/raw.rs), the runtime's panic hook (std sys/rt.rs)
+extern "C" fn sb_unrecorded() {}
+
+/// The current arena and this thread's segment of it (from its shadow stack's floor, W_SSLO).
+fn cur_seg() -> Option<(&'static Arena, usize)> {
+    let a = cur_arena()?;
+    let lo = unsafe { *words().add(5) } as u64;
+    let rel = lo.checked_sub(a.base + SEGS as u64 + STACK_LO as u64)?;
+    let k = rel / SEG as u64;
+    (rel % SEG as u64 == 0 && k < NSEG as u64).then_some((a, k as usize))
+}
+
+// std's runtime keys (thread/local.rs LazyKey) for an arena's code: the keys are the arena's,
+// each segment (the claim of one thread) has its own values; their destructors run when the
+// claim ends (`run_key_destructors`). `dtor` is a fn value of the module (a sandbox thunk).
+extern "C" fn sb_key_create(dtor: u64, late: u32) -> u32 {
+    let Some(a) = cur_arena() else { return 0 };
+    let mut g = a.keys.lock().unwrap_or_else(|e| e.into_inner());
+    g.made.push((dtor, late != 0));
+    (g.made.len() - 1) as u32
+}
+extern "C" fn sb_key_delete(key: u32) {
+    let Some(a) = cur_arena() else { return };
+    // (keys are never reused: a deleted one keeps its number and loses its destructor)
+    if let Some(k) = a.keys.lock().unwrap_or_else(|e| e.into_inner()).made.get_mut(key as usize) {
+        k.0 = 0;
+    }
+}
+extern "C" fn sb_key_get(key: u32) -> u64 {
+    let Some((a, seg)) = cur_seg() else { return 0 };
+    let g = a.keys.lock().unwrap_or_else(|e| e.into_inner());
+    g.vals.get(seg).and_then(|v| v.0.get(key as usize)).copied().unwrap_or(0)
+}
+extern "C" fn sb_key_set(key: u32, value: u64) {
+    let Some((a, seg)) = cur_seg() else { return };
+    let mut g = a.keys.lock().unwrap_or_else(|e| e.into_inner());
+    if key as usize >= g.made.len() {
+        return;
+    }
+    if g.vals.len() <= seg {
+        g.vals.resize_with(seg + 1, Default::default);
+    }
+    let (values, order) = &mut g.vals[seg];
+    if values.len() <= key as usize {
+        values.resize(key as usize + 1, 0);
+    }
+    if values[key as usize] == 0 && value != 0 {
+        order.push(key);
+    }
+    values[key as usize] = value;
+    if value != 0 {
+        a.keyed.fetch_or(1u64 << seg, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+// Thread identity: a module's code sees no host thread or process ids. Its threads are numbered
+// by segment from 1, its process is 0, and none of them is the program's main thread.
+extern "C" fn sb_main_np() -> i32 {
+    0
+}
+extern "C" fn sb_gettid() -> i32 {
+    cur_seg().map_or(0, |(_, k)| k as i32 + 1)
+}
+extern "C" fn sb_getpid() -> i32 {
+    0
+}
+/// (a pthread_t is a host address on Linux and macOS: the segment's number instead, as `gettid`)
+extern "C" fn sb_pthread_self() -> u64 {
+    cur_seg().map_or(0, |(_, k)| k as u64 + 1)
+}
+/// A host thread's OS name: none for a module's (ERANGE, as for a buffer too small; nothing written)
+extern "C" fn sb_getname_np() -> i32 {
+    34
+}
+
 rt_fn! {
 fn sb_fmt_str(p: u64, len: u64, spec: u64) {
     let pm = m(p);
     let len = if fits(pm, len) { len } else { 0 };
+    // an unmapped page of the text faults here, as the module's own read (rt_fmt_str allocates)
+    touch_in(pm, len);
     let f: rt_fn_ty!(fn(u64, u64, u64)) = unsafe { std::mem::transmute(jit::rt_entry("fmt_str") as usize) };
     f(pm, len, spec)
 }
@@ -1357,6 +2146,8 @@ fn sb_str_eq(p1: u64, l1: u64, p2: u64, l2: u64) -> u64 {
     if l1 != l2 || !fits(a, l1) || !fits(b, l2) {
         return 0;
     }
+    // reads of the module's memory: a fault is the module's (no lock, no allocation here)
+    let _safe = crate::jit::FaultSafe::enter();
     let (x, y) = unsafe { (std::slice::from_raw_parts(a as *const u8, l1 as usize), std::slice::from_raw_parts(b as *const u8, l2 as usize)) };
     (x == y) as u64
 }
@@ -1369,8 +2160,8 @@ fn sb_fmt_pop() -> jit::StrRet {
     let r = f();
     let Some(a) = cur_arena() else { return r };
     let (p, n) = r.parts();
-    // this thread's scratch: just below its shadow stack (W_SSLO)
-    let scratch = unsafe { *words().add(5) } as u64 - SCRATCH_LEN as u64;
+    // this thread's scratch: below its thread-locals, below its shadow stack (W_SSLO)
+    let scratch = unsafe { *words().add(5) } as u64 - TLS_LEN as u64 - SCRATCH_LEN as u64;
     let dst = if n <= SCRATCH_LEN as u64 { scratch } else { a.heap.lock().unwrap_or_else(|e| e.into_inner()).alloc(a.base, n, 16) };
     if dst == 0 {
         return jit::StrRet::new(scratch, 0);
@@ -1382,30 +2173,42 @@ fn sb_fmt_pop() -> jit::StrRet {
 
 rt_fn! {
 /// catch_unwind inside a module: the target and data are masked; the shadow stack comes back.
-fn sb_catch_panic(f: u64, data: u64) -> u64 {
+fn sb_catch_panic(f: u64, data: u64, caught: u64) -> u64 {
     let s = save();
-    let fm = mask_thunk(f);
-    let g: rt_fn_ty!(fn(u64, u64) -> u64) = unsafe { std::mem::transmute(jit::rt_entry("catch_panic") as usize) };
-    let r = g(fm, m(data));
+    let fm = arena_fn(f);
+    let g: rt_fn_ty!(fn(u64, u64, u64) -> u64) = unsafe { std::mem::transmute(jit::rt_entry("catch_panic") as usize) };
+    let r = g(fm, m(data), caught);
     restore(s);
     r
 }
 }
 
-fn mask_thunk(f: u64) -> u64 {
-    if let Some(fns) = with_sb(|s| s.fns.clone()) {
-        return fns.target(f);
+/// A fn pointer of the current arena's code masked into its unit's thunk table (0: no arena),
+/// as code to call: in no-codegen mode the target of the entry it lands on (`Sb::nc_fns`).
+fn arena_fn(f: u64) -> u64 {
+    let Some(a) = cur_arena() else { return 0 };
+    let (base, span, ts) = (a.sbt_base, a.sbt_span, jit::thunk_size() as u64);
+    let at = base + ((f.wrapping_sub(base)) & (span - 1) & !(ts - 1));
+    match &a.nc_fns {
+        Some(nc) => nc_target(nc, (at - base) / ts),
+        None => at,
     }
-    let (base, ts) = with_sb(|s| (s.sbt_base, jit::thunk_size() as u64));
-    let span = SBT_N as u64 * ts;
-    base + ((f.wrapping_sub(base)) & (span - 1) & !(ts - 1))
+}
+
+/// No-codegen mode: the target of thunk table index `k` (the trap's when none was given out).
+fn nc_target(nc: &NcFns, k: u64) -> u64 {
+    nc.get(k)
 }
 
 rt_fn! {
-/// An indirect call's target in no-codegen mode (`Fns`: the transform's `mask_fn` calls this where
-/// it masks otherwise).
-leaf fn sb_fn_value(f: u64) -> u64 {
-    mask_thunk(f)
+/// No-codegen mode: where a twin's indirect call through masked table address `at` goes
+/// (`mask_fn`): every indirect call of a twin, so a leaf (no lock, no allocation, cannot panic).
+leaf fn sb_nc_fn(at: u64) -> u64 {
+    let Some(a) = cur_arena() else { return 0 };
+    match &a.nc_fns {
+        Some(nc) => nc_target(nc, at.wrapping_sub(a.sbt_base) / jit::thunk_size() as u64),
+        None => 0,
+    }
 }
 }
 
@@ -1413,20 +2216,26 @@ leaf fn sb_fn_value(f: u64) -> u64 {
 /// replaced by an arena-checked version.
 fn rt_policy(name: &str) -> Option<Option<(&'static str, u64)>> {
     Some(match name {
-        "fmt_int" | "fmt_float" | "fmt_push" | "fmt_print" | "panicking" | "rethrow" | "fmod" | "fmodf" | "null" | "panic_site" | "panic_bounds" | "panic_impl" | "resume" | "land" | "divrem128" | "wide_f32" | "wide_f64" => None,
+        "fmt_int" | "fmt_float" | "fmt_push" | "fmt_print" | "panicking" | "rethrow" | "fmod" | "fmodf" | "null" | "panic_site" | "panic_bounds" | "panic_impl" | "resume" | "land" | "divrem128" | "wide_f32" | "wide_f64" | "made_late" => None,
         "fmt_str" => Some(("sb_fmt_str", sb_fmt_str as *const () as u64)),
         "fmt_pop" => Some(("sb_fmt_pop", sb_fmt_pop as *const () as u64)),
         "str_eq" => Some(("sb_str_eq", sb_str_eq as *const () as u64)),
         "memcpy" | "memmove" => Some(("sb_rt_memcpy", sb_rt_memcpy as *const () as u64)),
         "memset" => Some(("sb_rt_memset", sb_rt_memset as *const () as u64)),
         "catch_panic" => Some(("sb_catch_panic", sb_catch_panic as *const () as u64)),
+        // (no runtime entry of this name: what `mask_fn` calls in no-codegen mode)
+        "nc_fn" => Some(("sb_nc_fn", sb_nc_fn as *const () as u64)),
         _ => return None,
     })
 }
 
-/// C functions a twin may call: math (scalars), or memory/allocation replaced by arena versions.
-fn c_policy(name: &str) -> Option<Option<(&'static str, u64)>> {
+/// C functions a twin of a domain allowing `allow` may call: math (scalars), memory/allocation
+/// replaced by arena versions, and the domain's own entries.
+fn c_policy(allow: Allow, name: &str) -> Option<Option<(&'static str, u64)>> {
     let n = name.trim_start_matches('_');
+    if let Some(own) = allow(n) {
+        return Some(own);
+    }
     Some(match n {
         "relax_alloc" => Some(("sb_alloc", sb_alloc as *const () as u64)),
         "relax_alloc_zeroed" => Some(("sb_alloc_zeroed", sb_alloc_zeroed as *const () as u64)),
@@ -1441,7 +2250,49 @@ fn c_policy(name: &str) -> Option<Option<(&'static str, u64)>> {
         "memset" => Some(("sb_memset", sb_memset as *const () as u64)),
         "memcmp" | "bcmp" => Some(("sb_memcmp", sb_memcmp as *const () as u64)),
         "strlen" => Some(("sb_strlen", sb_strlen as *const () as u64)),
+        // std's hash seeds (RandomState): random bytes, nothing else of the host
+        "getrandom" => Some(("sb_getrandom", sb_getrandom as *const () as u64)),
+        "arc4random_buf" => Some(("sb_arc4random_buf", sb_arc4random_buf as *const () as u64)),
+        "CCRandomGenerateBytes" => Some(("sb_cc_random", sb_cc_random as *const () as u64)),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "errno_location" | "errno" => Some(("sb_errno", sb_errno as *const () as u64)),
+        #[cfg(target_vendor = "apple")]
+        "error" => Some(("sb_errno", sb_errno as *const () as u64)),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "syscall" => Some(("sb_syscall", sb_syscall as *const () as u64)),
+        #[cfg(target_vendor = "apple")]
+        "ulock_wait" => Some(("sb_ulock_wait", sb_ulock_wait as *const () as u64)),
+        #[cfg(target_vendor = "apple")]
+        "ulock_wake" => Some(("sb_ulock_wake", sb_ulock_wake as *const () as u64)),
+        "dlsym" => Some(("sb_no_symbol", sb_no_symbol as *const () as u64)),
+        "relax_wait_enter" | "relax_wait_leave" | "relax_wait_interrupted" | "relax_wake" => Some(("sb_unrecorded", sb_unrecorded as *const () as u64)),
+        // std's runtime panic hook and payload end (sys/rt.rs install_core_hook): host code never
+        // calls into twins; their panics record their payload through core's hook in the arena,
+        // and a runtime check's failure in a twin is a contained fault
+        "relax_set_panic_hook" | "relax_set_payload_end" => Some(("sb_unrecorded", sb_unrecorded as *const () as u64)),
+        // std's default hook (install_core_hook): none, a module's std has no stdio; its panics
+        // reach the host as their payload
+        "relax_std_default_hook" => Some(("sb_no_symbol", sb_no_symbol as *const () as u64)),
+        // std::backtrace: no frames (a twin's walk would cross the host's frames; Unsupported, as
+        // real std's capture on a target without unwind info)
+        "relax_backtrace_capture" | "relax_backtrace_resolve" => Some(("sb_no_symbol", sb_no_symbol as *const () as u64)),
+        // std's handle_alloc_error (the runtime's message and abort): a twin's call is the fault
+        // an abort is, contained to the module's call
+        "relax_alloc_error" => Some(("abort", 0)),
         "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh" | "exp" | "exp2" | "expm1" | "log" | "log2" | "log10" | "log1p" | "pow" | "sqrt" | "cbrt" | "hypot" | "fmod" | "floor" | "ceil" | "round" | "trunc" | "fma" | "fmax" | "fmin" | "fdim" | "erf" | "erfc" | "tgamma" | "lgamma" | "ldexp" | "nextafter" | "copysign" | "rint" | "nearbyint" | "sinf" | "cosf" | "tanf" | "asinf" | "acosf" | "atanf" | "atan2f" | "sinhf" | "coshf" | "tanhf" | "asinhf" | "acoshf" | "atanhf" | "expf" | "exp2f" | "expm1f" | "logf" | "log2f" | "log10f" | "log1pf" | "powf" | "sqrtf" | "cbrtf" | "hypotf" | "fmodf" | "floorf" | "ceilf" | "roundf" | "truncf" | "fmaf" | "fmaxf" | "fminf" | "fdimf" | "erff" | "erfcf" | "tgammaf" | "lgammaf" | "ldexpf" | "nextafterf" | "copysignf" | "rintf" | "nearbyintf" => None,
+        // std's thread-locals with lazy init or drop glue (thread/local.rs LazyKey): the arena's
+        // own keys, a value per segment
+        "relax_key_create" => Some(("sb_key_create", sb_key_create as *const () as u64)),
+        "relax_key_delete" => Some(("sb_key_delete", sb_key_delete as *const () as u64)),
+        "relax_key_get" => Some(("sb_key_get", sb_key_get as *const () as u64)),
+        "relax_key_set" => Some(("sb_key_set", sb_key_set as *const () as u64)),
+        // thread identity (std::thread::current): no host thread or process ids
+        "pthread_main_np" => Some(("sb_main_np", sb_main_np as *const () as u64)),
+        "gettid" => Some(("sb_gettid", sb_gettid as *const () as u64)),
+        "pthread_self" => Some(("sb_pthread_self", sb_pthread_self as *const () as u64)),
+        // (std's unnamed spawn reads its spawner's OS name, thread/mod.rs Thread::spawned: none)
+        "pthread_getname_np" => Some(("sb_getname_np", sb_getname_np as *const () as u64)),
+        "getpid" => Some(("sb_getpid", sb_getpid as *const () as u64)),
         "abort" => Some(("abort", 0)),
         _ => return None,
     })
@@ -1451,19 +2302,21 @@ fn c_policy(name: &str) -> Option<Option<(&'static str, u64)>> {
 
 /// Rewrites a twin's RIR for sandboxed execution (on the owner thread). Errors name what a module
 /// cannot do (a C function, data it cannot reach), never a crash.
-pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32, early: bool) -> Result<(), String> {
+pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32) -> Result<(), String> {
     let session = unsafe { crate::jit::unit_session(up) };
     let options = &session.options;
-    sb_init(up)?;
     let u = &mut *up;
-    let (tls_sym, sandboxed) = with_sb(|s| (s.tls_sym, s.sandboxed.clone()));
+    if !u.sandbox.ready.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(format!("{}: a twin of a unit with no sandbox", f.name));
+    }
+    let (tls_sym, sandboxed, allow) = with_sb(u, |s| (s.tls_sym, s.sandboxed.clone(), s.allow));
     // Count the canonical lowered RIR, before confinement and either tier's optimizer.
     // A terminator costs one; a trusted host/runtime call costs 32 instead of one.
     let mut costs: Vec<i64> = f.blocks.iter().map(|b| 1 + b.insts.iter().map(|i| {
         match i {
             Inst::Call(Callee::Host(_) | Callee::CHost(..), ..) => 32,
             Inst::Call(Callee::Fn(id) | Callee::CFn(id, _), ..)
-                if matches!(&u.fns[*id as usize].key, FnKey::Inst(d, _) if u.prog.def(*d).kind == DefKind::ForeignFn || !sandboxed.contains(&u.prog.def(*d).krate)) => 32,
+                if matches!(u.fns[*id as usize].key(), FnKey::Inst(d, _) if u.prog.def(*d).kind == DefKind::ForeignFn || !sandboxed.contains(&u.prog.def(*d).krate)) => 32,
             _ => 1,
         }
     }).sum::<i64>()).collect();
@@ -1489,8 +2342,7 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32, early: bool) 
         frame += s.size as u64;
     }
     let frame = (frame + 15) & !15;
-    // (the early form keeps its slots: `confine` makes the frame of what the optimizer leaves)
-    let has_frame = !f.slots.is_empty() && !early;
+    let has_frame = !f.slots.is_empty();
     let t_arena = f.vreg(Cls::I);
     let ar = f.vreg(Cls::I);
     let t_ssp = f.vreg(Cls::I);
@@ -1507,6 +2359,7 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32, early: bool) 
     let site_stack = u.site_sym(f.file, (pos0 & 0xffff_ffff) as u32, "sandboxed module: shadow stack overflow (recursion too deep)");
     let site_fuel = u.site_sym(f.file, (pos0 & 0xffff_ffff) as u32, "sandboxed module: instruction budget (fuel) exhausted");
     let site_abort = u.site_sym(f.file, (pos0 & 0xffff_ffff) as u32, "sandboxed module: aborted (out of memory?)");
+    let site_nounwind = u.site_sym(f.file, (pos0 & 0xffff_ffff) as u32, "sandboxed module: a panic reached the edge of a function that cannot unwind (`extern \"C\"`)");
     let panic_site = u.rs.panic_site;
     let mut new_blocks: Vec<relax_backend::rir::Block> = Vec::new();
     let nb = f.blocks.len() as u32 + 1; // index of the first appended block (after block 0 is inserted)
@@ -1556,10 +2409,6 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32, early: bool) 
             };
             // masks a base (with its offset) into the window
             let mask = |f: &mut Func, insts: &mut Vec<Inst>, pos: &mut Vec<u64>, cache: &mut HashMap<u32, VReg>, base: VReg, off: i32| -> (VReg, i32) {
-                // (the early form: accesses stay the base's, `confine` masks them)
-                if early {
-                    return (base, off);
-                }
                 let (base, off) = if (off as i64).unsigned_abs() >= GUARD {
                     let b2 = f.vreg(Cls::I);
                     insts.push(Inst::IBinI(IOp::Add, U64, b2, base, off as i64));
@@ -1583,31 +2432,63 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32, early: bool) 
             let mut defs: Vec<VReg> = Vec::new();
             relax_backend::regalloc::for_defs(&inst, |d| defs.push(d));
             match inst {
-                Inst::SlotAddr(d, s) if early => emit(Inst::SlotAddr(d, s), &mut insts, &mut pos),
                 Inst::SlotAddr(d, s) => emit(Inst::IBinI(IOp::Add, U64, d, nsp, offs[s as usize] as i64), &mut insts, &mut pos),
                 Inst::Addr(d, sym) => {
                     let kind = u.syms.kind(sym.id);
                     match kind {
                         Some(SymKind::Data(_)) | Some(SymKind::Static(_)) | Some(SymKind::Rw(_)) => {
-                            let o = place(up, sym.id, 0)?;
-                            emit(Inst::IBinI(IOp::Add, U64, d, ar, o as i64 + sym.off), &mut insts, &mut pos);
+                            let o = f.vreg(Cls::I);
+                            emit(Inst::Addr(o, place_sym(up, sym.id)?.plus(sym.off)), &mut insts, &mut pos);
+                            emit(Inst::IBin(IOp::Add, U64, d, ar, o), &mut insts, &mut pos);
                         }
                         Some(SymKind::Thunk(id)) => {
                             let t = fn_target(up, id, &sandboxed)?;
                             refs.push(t);
-                            emit(Inst::Iconst(d, (sbthunk(t) as i64).wrapping_add(sym.off)), &mut insts, &mut pos);
+                            emit(Inst::Addr(d, thunk_sym(up, t)?.plus(sym.off)), &mut insts, &mut pos);
                         }
                         Some(SymKind::Site(_)) | Some(SymKind::Rt("null")) => emit(Inst::Addr(d, sym), &mut insts, &mut pos),
+                        // a vtable's made cell (syms.rs made_cell) is the host's, out of the
+                        // window: a twin that can make the trait object counts as making it (set
+                        // as it is built), and its code reads a set cell of its own (a byte 1 in
+                        // the data image), so it never stores to one
+                        Some(SymKind::Made(v)) => {
+                            u.syms.set_made(Sym::new(v));
+                            let one = u.lit_sym(&[1]);
+                            let o = f.vreg(Cls::I);
+                            emit(Inst::Addr(o, place_sym(up, one.id)?), &mut insts, &mut pos);
+                            emit(Inst::IBin(IOp::Add, U64, d, ar, o), &mut insts, &mut pos);
+                        }
+                        // std's "makepad inspect records" flag (sync/raw.rs): never for twins, a
+                        // word of the thread's that stays zero (its thread block's first)
+                        Some(SymKind::Foreign(n)) if n == "__relax_recording" => {
+                            let lo = f.vreg(Cls::I);
+                            emit(Inst::Load(relax_backend::rir::Mem::Int(8, false), lo, t_arena, (W_SSLO - W_ARENA) as i32), &mut insts, &mut pos);
+                            emit(Inst::IBinI(IOp::Add, U64, d, lo, -(TLS_LEN as i64)), &mut insts, &mut pos);
+                        }
                         other => return Err(format!("{}: refers to {:?}, which a sandboxed module cannot reach", f.name, other)),
                     }
                 }
                 Inst::FnAddr(d, id) => {
                     let t = fn_target(up, id, &sandboxed)?;
                     refs.push(t);
-                    emit(Inst::Iconst(d, sbthunk(t) as i64), &mut insts, &mut pos);
+                    emit(Inst::Addr(d, thunk_sym(up, t)?), &mut insts, &mut pos);
                 }
-                Inst::TlsAddr(..) | Inst::TlsStatic(..) => return Err(format!("{}: thread-local storage is not available to sandboxed modules", f.name)),
-                Inst::VGather(..) | Inst::VTbl(..) => return Err(format!("{}: vector gathers are not available to sandboxed modules", f.name)),
+                // a thread-local: in the thread's segment, below its shadow stack (W_SSLO)
+                Inst::TlsAddr(d, sym) | Inst::TlsStatic(d, sym) => {
+                    let lo = f.vreg(Cls::I);
+                    emit(Inst::Load(relax_backend::rir::Mem::Int(8, false), lo, t_arena, (W_SSLO - W_ARENA) as i32), &mut insts, &mut pos);
+                    if matches!(u.syms.kind(sym.id), Some(SymKind::Rt("tls_base"))) {
+                        emit(Inst::IBinI(IOp::Add, U64, d, lo, sym.off - TLS_LEN as i64), &mut insts, &mut pos);
+                    } else {
+                        let o = f.vreg(Cls::I);
+                        let x = f.vreg(Cls::I);
+                        emit(Inst::Addr(o, tls_offset_sym(up, sym.id).map_err(|e| format!("{}: {}", f.name, e))?.plus(sym.off)), &mut insts, &mut pos);
+                        emit(Inst::IBin(IOp::Add, U64, x, lo, o), &mut insts, &mut pos);
+                        emit(Inst::IBinI(IOp::Add, U64, d, x, -(TLS_LEN as i64)), &mut insts, &mut pos);
+                    }
+                }
+                Inst::VGather(..) | Inst::VTbl(..) => return Err(format!("{}: vector gathers are not available to sandboxed code", f.name)),
+                Inst::VMaskLoad(..) | Inst::VMaskStore(..) => return Err(format!("{}: masked vector accesses are not available to sandboxed code", f.name)),
                 Inst::Load(mm, d, base, off) => {
                     let (b2, o2) = mask(f, &mut insts, &mut pos, &mut cache, base, off);
                     emit(Inst::Load(mm, d, b2, o2), &mut insts, &mut pos);
@@ -1624,7 +2505,7 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32, early: bool) 
                     let (b2, o2) = mask(f, &mut insts, &mut pos, &mut cache, base, off);
                     emit(Inst::VStore(b2, o2, src), &mut insts, &mut pos);
                 }
-                Inst::LoadX(..) | Inst::StoreX(..) => return Err(format!("{}: indexed address forms before the sandbox transform", f.name)),
+                Inst::LoadX(..) | Inst::StoreX(..) | Inst::VLoadX(..) | Inst::VStoreX(..) => return Err(format!("{}: indexed address forms before the sandbox transform", f.name)),
                 Inst::AtomicLoad(mm, o, d, a) => {
                     let (b2, _) = mask(f, &mut insts, &mut pos, &mut cache, a, 0);
                     emit(Inst::AtomicLoad(mm, o, d, b2), &mut insts, &mut pos);
@@ -1641,13 +2522,12 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32, early: bool) 
                     let (b2, _) = mask(f, &mut insts, &mut pos, &mut cache, a, 0);
                     emit(Inst::AtomicCas(mm, o1, o2, d, b2, e, nw), &mut insts, &mut pos);
                 }
-                Inst::Copy(dst, src, len) if early => emit(Inst::Copy(dst, src, len), &mut insts, &mut pos),
                 Inst::Copy(dst, src, len) => {
                     if len as u64 >= GUARD {
                         let n = f.vreg(Cls::I);
                         let r = f.vreg(Cls::I);
                         emit(Inst::Iconst(n, len as i64), &mut insts, &mut pos);
-                        let s = u.syms.intern(SymKind::Rt("sb_rt_memcpy"), sb_rt_memcpy as *const () as u64);
+                        let s = host_sym(u, "rt:memcpy").ok_or_else(|| format!("{}: no sandboxed memcpy", f.name))?;
                         emit(Inst::Call(Callee::Host(s), vec![dst, src, n], vec![r]), &mut insts, &mut pos);
                     } else {
                         let (d2, _) = mask(f, &mut insts, &mut pos, &mut cache, dst, 0);
@@ -1655,44 +2535,71 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32, early: bool) 
                         emit(Inst::Copy(d2, s2, len), &mut insts, &mut pos);
                     }
                 }
-                Inst::Call(callee, args, rets) => {
+                Inst::Call(callee, mut args, rets) => {
+                    // the panic message and file name a twin hands the runtime (`panic_impl`:
+                    // pointer, length, pointer, length, line, column) are module memory the host
+                    // reads as text: each pointer masked into the window, each length cut to the
+                    // bytes from there to the window's end and to PANIC_TEXT_MAX
+                    if let Callee::Host(s) = &callee {
+                        if matches!(u.syms.kind(s.id), Some(SymKind::Rt("panic_impl"))) && args.len() >= 4 {
+                            for k in [0, 2] {
+                                let (text, len) = (args[k], args[k + 1]);
+                                let (masked, _) = mask(f, &mut insts, &mut pos, &mut cache, text, 0);
+                                let [lo, end, room, fits, cut, max, under, bounded] = std::array::from_fn(|_| f.vreg(Cls::I));
+                                emit(Inst::Conv(Conv::IntToInt(U32), lo, text), &mut insts, &mut pos);
+                                emit(Inst::Iconst(end, WINDOW as i64), &mut insts, &mut pos);
+                                emit(Inst::IBin(IOp::Sub, U64, room, end, lo), &mut insts, &mut pos);
+                                emit(Inst::ICmp(Cond::Lt, false, fits, len, room), &mut insts, &mut pos);
+                                emit(Inst::Sel(cut, fits, len, room), &mut insts, &mut pos);
+                                emit(Inst::Iconst(max, PANIC_TEXT_MAX), &mut insts, &mut pos);
+                                emit(Inst::ICmp(Cond::Lt, false, under, cut, max), &mut insts, &mut pos);
+                                emit(Inst::Sel(bounded, under, cut, max), &mut insts, &mut pos);
+                                args[k] = masked;
+                                args[k + 1] = bounded;
+                            }
+                        }
+                    }
                     let callee = match callee {
-                        Callee::Asm(_) => return Err(format!("{}: inline assembly, which sandboxed modules cannot run", f.name)),
-                        Callee::Fn(id) => Callee::Fn(call_target(up, id, &sandboxed)?),
-                        Callee::CFn(id, sig) => Callee::CFn(call_target(up, id, &sandboxed)?, sig),
-                        // (the early form: `confine` masks the target)
-                        Callee::Indirect(v) if early => Callee::Indirect(v),
-                        Callee::CIndirect(v, sig) if early => Callee::CIndirect(v, sig),
-                        Callee::Indirect(v) => Callee::Indirect(mask_fn(u, f, &mut insts, &mut pos, p, v)),
-                        Callee::CIndirect(v, sig) => Callee::CIndirect(mask_fn(u, f, &mut insts, &mut pos, p, v), sig),
+                        // (black_box's block runs no instruction)
+                        Callee::Asm(b) if b.is_empty() => Callee::Asm(b),
+                        Callee::Asm(_) => return Err(format!("{}: inline assembly, which sandboxed code cannot run", f.name)),
+                        Callee::Part(_) => return Err(format!("{}: sandbox transform needs the body before outlining", f.name)),
+                        Callee::Fn(id) => Callee::Fn(call_target(up, id, &sandboxed, allow)?),
+                        Callee::CFn(id, sig) => Callee::CFn(call_target(up, id, &sandboxed, allow)?, sig),
+                        Callee::Indirect(v) => Callee::Indirect(mask_fn(&*up, f, &mut insts, &mut pos, p, v)),
+                        Callee::CIndirect(v, sig) => Callee::CIndirect(mask_fn(&*up, f, &mut insts, &mut pos, p, v), sig),
                         Callee::Host(s) => match u.syms.kind(s.id) {
-                            // (the early form keeps the runtime's own copies and fills: the
-                            // optimizer folds those of a constant size, `confine` sends the
-                            // rest to the arena's)
-                            Some(SymKind::Rt("memcpy" | "memmove" | "memset")) if early => Callee::Host(s),
+                            // the terminate pad of an `extern "C"` body (rustc aborts the process
+                            // there): the module's call ends with that fault instead
+                            Some(SymKind::Rt("cannot_unwind")) => {
+                                let v = f.vreg(Cls::I);
+                                emit(Inst::Addr(v, site_nounwind), &mut insts, &mut pos);
+                                emit(Inst::Call(Callee::Host(panic_site), vec![v], Vec::new()), &mut insts, &mut pos);
+                                continue;
+                            }
                             Some(SymKind::Rt(name)) => match rt_policy(name) {
                                 Some(None) => Callee::Host(s),
-                                Some(Some((nn, addr))) => Callee::Host(u.syms.intern(SymKind::Rt(nn), addr)),
-                                None => return Err(format!("{}: calls the runtime's `{}`, which sandboxed modules cannot use", f.name, name)),
+                                Some(Some(_)) => Callee::Host(host_sym(u, &format!("rt:{}", name)).ok_or_else(|| format!("{}: no sandboxed `{}`", f.name, name))?),
+                                None => return Err(format!("{}: calls the runtime's `{}`, which sandboxed code cannot use", f.name, name)),
                             },
-                            other => return Err(format!("{}: calls {:?}, which sandboxed modules cannot use", f.name, other)),
+                            other => return Err(format!("{}: calls {:?}, which sandboxed code cannot use", f.name, other)),
                         },
                         Callee::CHost(s, sig) => {
                             let name = match u.syms.kind(s.id) {
                                 Some(SymKind::Foreign(n)) => n,
                                 Some(SymKind::Rt(n)) => n.to_string(),
-                                other => return Err(format!("{}: calls {:?}, which sandboxed modules cannot use", f.name, other)),
+                                other => return Err(format!("{}: calls {:?}, which sandboxed code cannot use", f.name, other)),
                             };
-                            match c_policy(&name) {
+                            match c_policy(allow, &name) {
                                 Some(Some(("abort", _))) => {
                                     let v = f.vreg(Cls::I);
                                     emit(Inst::Addr(v, site_abort), &mut insts, &mut pos);
                                     emit(Inst::Call(Callee::Host(panic_site), vec![v], Vec::new()), &mut insts, &mut pos);
                                     continue;
                                 }
-                                Some(Some((nn, addr))) => Callee::CHost(u.syms.intern(SymKind::Rt(nn), addr), sig),
+                                Some(Some(_)) => Callee::CHost(host_sym(u, &format!("c:{}", name)).ok_or_else(|| format!("{}: no sandboxed `{}`", f.name, name))?, sig),
                                 Some(None) => Callee::CHost(s, sig),
-                                None => return Err(format!("{}: reaches the C function `{}`, which sandboxed modules cannot call", f.name, name)),
+                                None => return Err(format!("{}: reaches the C function `{}`, which sandboxed code cannot call", f.name, name)),
                             }
                         }
                     };
@@ -1701,7 +2608,7 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32, early: bool) 
                 }
                 // the FP control register is the host thread's (rounding, flush-to-zero): a module
                 // may read it, not change it under the host
-                Inst::FpEnv(true, _) => return Err(format!("{}: writes the floating-point control register (_mm_setcsr / set_fpcr), which sandboxed modules cannot", f.name)),
+                Inst::FpEnv(true, _) => return Err(format!("{}: writes the floating-point control register (_mm_setcsr / set_fpcr), which sandboxed code cannot", f.name)),
                 other => emit(other, &mut insts, &mut pos),
             }
             for d in defs {
@@ -1723,31 +2630,23 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32, early: bool) 
     f.blocks.push(b0);
     f.blocks.extend(out_blocks);
     f.blocks.extend(new_blocks);
-    if !early {
-        f.slots.clear();
-    }
-    // MAKEPAD_RUN_SANDBOX_FUEL=0: no meter in the code at all (a host that bounds its modules by
-    // deadline alone). No per-call budget ends a call then, and a Budget's fuel is never spent.
-    if options.sandbox_fuel {
+    f.slots.clear();
+    // (a domain without fuel pays nothing per block: the meter's load and store of the thread's
+    // fuel word chained every block of its code through memory)
+    if with_sb(&*up, |s| s.fuel) {
         add_fuel(f, t_arena, site_fuel, panic_site, pos0, &costs);
     }
-    with_sb(|s| s.refs.insert(twin_id, refs));
+    with_sb(&*up, |s| s.refs.insert(twin_id, refs));
     f.verify().map_err(|e| format!("{}: sandbox transform made invalid RIR: {}", f.name, e))?;
-    f.unconfined = early;
-    if early {
-        return Ok(());
-    }
-    // the masks the transform added: common ones merged, loop-invariant ones hoisted. Only
-    // under O1 alone (MAKEPAD_RUN_O3=0, O2 pipeline): with O3 on, O1 keeps
+    // the masks the transform added: common ones merged, loop-invariant ones hoisted. Under O1
+    // alone (RELAX_O3=0, O2 pipeline), and always in a domain whose code never tiers up
+    // (`Domain::clean_up`: the proc-macro world, whose macro calls of a warm start went 134 ->
+    // 114 ms with it, and its twins' compile 136 -> 126 ms CPU). With O3 on, O1 keeps
     // registers unoptimised and the hoisted masks cost more than they save (mini, particle
-    // kernel: +25% with the clean-up, +0.5% without). Hot twins retain this confined RIR
-    // for O3, whose full pipeline and register allocation perform the clean-up there.
-    // MAKEPAD_RUN_SANDBOX_OPT=0/1 forces the O1 clean-up.
-    let opt = options.sandbox_opt.unwrap_or(!jit::TIER1_ENABLED.load(std::sync::atomic::Ordering::Relaxed));
-    if opt {
-        if !relax_backend::stats::opt_off(options, "-sbwords") {
-            words_in_registers(f, tls_sym);
-        }
+    // kernel: +25% with the clean-up, +0.5% without); hot twins retain this confined RIR for
+    // O3, whose full pipeline and register allocation perform the clean-up there.
+    // RELAX_SANDBOX_OPT=0/1 forces it either way.
+    if cleans(options, with_sb(&*up, |s| s.clean_up)) {
         relax_backend::passes::simplify(options, f, None, true, true);
         relax_backend::passes::licm(options, f);
         relax_backend::passes::simplify(options, f, None, true, true);
@@ -1756,1170 +2655,75 @@ pub unsafe fn transform(up: *mut Unit, f: &mut Func, twin_id: u32, early: bool) 
     Ok(())
 }
 
-/// The twin `f`, optimised: a run of its meters checked once (`merge_meters`, when `meters`) and
-/// its sandbox words in registers (`words_in_registers`); O3's last step for a twin, after the
-/// twins it took in are part of it. True: `f` changed.
-pub(crate) fn settle_words(f: &mut Func, meters: bool) -> bool {
-    let tls = with_sb(|s| s.tls_sym);
-    let merged = meters && merge_meters(f, tls);
-    words_in_registers(f, tls) | merged
-}
-
-/// One check for a run of meters. The transform charges every block of the canonical body, and
-/// that body is the lowering's own: `u64::rotate_left` is four blocks there, so once the inliner
-/// and the optimizer are done a twin's straight-line code still stops every few instructions to
-/// subtract, store, compare and branch (SHA-256's compression: 217 meters in one function, the
-/// larger part of its instructions). A chain here is a meter and the blocks after it that each
-/// have the one before as their only way in and hold no call, up to its last meter; a block may
-/// leave the chain only for code that never comes back (a trap, a panic). The first meter
-/// checks the fuel for the whole chain at once:
-/// - enough for all of it: every check of the chain would pass, so none is made. The word in
-///   memory still takes each meter's value before code that could fault, leave or be seen from
-///   outside runs (a load, a store, a division, a branch out), so a fault or a panic reports
-///   the fuel the unmerged code would; a stretch of register arithmetic defers its charge to
-///   the next store. A deadline's signal can land inside such a stretch and read the word
-///   before that charge, as it could land an instruction earlier.
-/// - not enough: the chain's own code runs instead, as it was, meter by meter (a copy, right
-///   after the chain): it stops at the same meter with the same word in memory. The copy never
-///   returns to the chain -- no call in it gives fuel back, so its last meter traps -- and its
-///   registers are its own (the function's single definitions stay single, and what the
-///   backend folds into one instruction still has one reader); where it leaves for a trap or
-///   a panic, the registers that code reads take the copy's values first.
-/// Charged fuel, the meter a call stops at and what the module did before it are unchanged.
-/// A meter is the transform's shape as the optimizer leaves it, or it is left alone: the fuel
-/// word (loaded, or known from the meter before) less a constant, stored, compared with zero,
-/// with a branch to code that never returns. True: `f` changed.
-fn merge_meters(f: &mut Func, tls: Sym) -> bool {
-    use relax_backend::rir::{Block, Mem};
-    let Some((addr, _)) = words_of(f, tls) else { return false };
-    let is_fuel = |base: VReg, off: i32| addr[base.0 as usize].is_some_and(|k| k + off as i64 == W_FUEL);
-    let nb = f.blocks.len();
-    let nv = f.vregs.len();
-    let (mut ndef, mut nuse) = (vec![0u32; nv], vec![0u32; nv]);
-    // registers that hold the fuel word's value: what a load of it gave, what a store put there
-    let mut fuel_value = vec![false; nv];
-    let mut npred = vec![0u32; nb];
-    let mut tu = Vec::new();
-    for p in &f.params {
-        ndef[p.0 as usize] += 1;
-    }
-    for b in &f.blocks {
-        for i in &b.insts {
-            relax_backend::regalloc::for_defs(i, |d| ndef[d.0 as usize] += 1);
-            relax_backend::regalloc::for_uses(i, |u| nuse[u.0 as usize] += 1);
-            match i {
-                Inst::Load(Mem::Int(8, _), d, base, off) if is_fuel(*base, *off) => fuel_value[d.0 as usize] = true,
-                Inst::Store(Mem::Int(8, _), base, off, src) if is_fuel(*base, *off) => fuel_value[src.0 as usize] = true,
-                _ => {}
-            }
-        }
-        relax_backend::regalloc::term_uses(&b.term, &mut tu);
-        for u in &tu {
-            nuse[u.0 as usize] += 1;
-        }
-        for t in b.term.succs() {
-            npred[t as usize] += 1;
-        }
-    }
-    // Code that never comes back to the function's flow (a trap, a panic and its cleanup): the
-    // blocks no return is reached from. Per such block, the registers everything reachable
-    // from it reads: a bit set each, to a fixpoint over those blocks (what they lead to is one
-    // of them too).
-    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); nb];
-    for (b, blk) in f.blocks.iter().enumerate() {
-        for t in blk.term.succs() {
-            preds[t as usize].push(b as u32);
-        }
-    }
-    let mut returns = vec![false; nb];
-    let mut stack: Vec<u32> = (0..nb as u32).filter(|&b| matches!(f.blocks[b as usize].term, Term::Ret(_))).collect();
-    for &b in &stack {
-        returns[b as usize] = true;
-    }
-    while let Some(b) = stack.pop() {
-        for &p in &preds[b as usize] {
-            if !std::mem::replace(&mut returns[p as usize], true) {
-                stack.push(p);
-            }
-        }
-    }
-    let cold: Vec<usize> = (0..nb).filter(|&b| !returns[b]).collect();
-    let width = nv.div_ceil(64);
-    // (a function too large for the sets keeps its meters as they are)
-    if cold.len().saturating_mul(width) > 1 << 21 {
-        return false;
-    }
-    let mut row = vec![usize::MAX; nb];
-    for (k, &b) in cold.iter().enumerate() {
-        row[b] = k;
-    }
-    let mut reads = vec![0u64; cold.len() * width];
-    for (k, &b) in cold.iter().enumerate() {
-        let blk = &f.blocks[b];
-        for i in &blk.insts {
-            relax_backend::regalloc::for_uses(i, |u| reads[k * width + u.0 as usize / 64] |= 1 << (u.0 % 64));
-        }
-        relax_backend::regalloc::term_uses(&blk.term, &mut tu);
-        for u in &tu {
-            reads[k * width + u.0 as usize / 64] |= 1 << (u.0 % 64);
-        }
-    }
-    loop {
-        let mut more = false;
-        for (k, &b) in cold.iter().enumerate().rev() {
-            for t in f.blocks[b].term.succs() {
-                let j = row[t as usize];
-                if j == usize::MAX || j == k {
-                    continue;
-                }
-                for w in 0..width {
-                    let x = reads[k * width + w] | reads[j * width + w];
-                    if x != reads[k * width + w] {
-                        reads[k * width + w] = x;
-                        more = true;
-                    }
-                }
-            }
-        }
-        if !more {
-            break;
-        }
-    }
-    let exit = |t: u32| !returns[t as usize];
-    // code reached by leaving at `t` reads register `v`
-    let read_at = |t: u32, v: u32| row[t as usize] != usize::MAX && (v as usize) < nv && reads[row[t as usize] * width + v as usize / 64] >> (v % 64) & 1 != 0;
-    // a block's meter: `left = was - cost`, stored and compared at the block's end (constants
-    // the optimizer moved down may follow). `was` is the word loaded just before (`load`), or
-    // the value the optimizer knows it holds (the meter before it in the same straight line).
-    // `at`: where the subtraction is; the store and the compare follow it
-    struct Meter {
-        cost: i64,
-        trap: u32,
-        next: u32,
-        at: usize,
-        load: bool,
-        was: VReg,
-        left: VReg,
-        store: (Mem, VReg, i32),
-    }
-    // an instruction that neither faults nor shows the fuel word to anything
-    let quiet = |i: &Inst| match i {
-        Inst::Iconst(..) | Inst::Fconst(..) | Inst::Mov(..) | Inst::INeg(..) | Inst::INot(..) | Inst::IBit(..) | Inst::ICmp(..) | Inst::ICmpI(..) | Inst::FBin(..) | Inst::FUnary(..) | Inst::FCmp(..) | Inst::Conv(..) | Inst::Sel(..) | Inst::FMulAdd(..) | Inst::Addr(..) | Inst::FnAddr(..) | Inst::TlsAddr(..) => true,
-        Inst::IBin(op, ..) | Inst::IBinI(op, ..) => !matches!(op, IOp::Div | IOp::Rem),
-        // (a sandbox word: this thread's own memory)
-        Inst::Load(_, _, base, _) | Inst::Store(_, base, _, _) => addr[base.0 as usize].is_some(),
-        _ => false,
+/// Where `sym` (a `#[thread_local]` static, or the thread block itself) is in a segment's
+/// thread-locals: the block's two words first (zero: std's LocalKey takes the runtime call), each
+/// static laid out once per unit with its first-access flag byte.
+unsafe fn tls_offset(up: *mut Unit, sym: Sym) -> Result<u32, String> {
+    let u = &*up;
+    let d = match u.syms.kind(sym.id) {
+        Some(SymKind::Rt("tls_base")) => return Ok(0),
+        Some(SymKind::ThreadLocal(d)) => d,
+        other => return Err(format!("refers to the thread-local {:?}, which a sandboxed module cannot reach", other)),
     };
-    let meter_of = |b: &Block| -> Option<Meter> {
-        let n = b.insts.len();
-        let Term::Branch(c, trap, next) = &b.term else { return None };
-        if n < 3 || trap == next || !exit(*trap) {
-            return None;
-        }
-        let q = (0..n).rev().find(|&k| matches!(&b.insts[k], Inst::ICmpI(Cond::Lt, true, c1, _, 0) if c1 == c))?;
-        if q < 2 || !b.insts[q + 1..].iter().all(|i| matches!(i, Inst::Iconst(..) | Inst::Fconst(..) | Inst::Addr(..) | Inst::FnAddr(..))) {
-            return None;
-        }
-        let (was, left, cost, store) = match (&b.insts[q - 2], &b.insts[q - 1], &b.insts[q]) {
-            (Inst::IBinI(IOp::Sub, it, v2, v, cost), Inst::Store(sm @ Mem::Int(8, _), a, off, src), Inst::ICmpI(_, _, _, x, _))
-                if it.bits == 64 && src == v2 && x == v2 && *cost > 0 && is_fuel(*a, *off) => (*v, *v2, *cost, (*sm, *a, *off)),
-            _ => return None,
-        };
-        let single = |v: VReg| ndef[v.0 as usize] == 1;
-        if !(single(was) && single(left) && single(*c) && nuse[c.0 as usize] == 1 && fuel_value[was.0 as usize]) {
-            return None;
-        }
-        let load = q >= 3 && matches!(&b.insts[q - 3], Inst::Load(Mem::Int(8, _), d, a, off) if *d == was && is_fuel(*a, *off) && nuse[d.0 as usize] == 1);
-        Some(Meter { cost, trap: *trap, next: *next, at: q - 2, load, was, left, store })
-    };
-    let meters: Vec<Option<Meter>> = f.blocks.iter().map(|b| meter_of(b)).collect();
-    // a block's code without its meter
-    let body = |b: usize| {
-        let m = meters[b].as_ref();
-        f.blocks[b].insts.iter().enumerate().filter(move |(k, _)| m.map_or(true, |m| !(m.at..m.at + 3).contains(k) && !(m.load && k + 1 == m.at))).map(|x| x.1)
-    };
-    // code a chain may run through: no call (a callee reads and writes the word), no other
-    // access of the word
-    let plain = |b: usize| !body(b).any(|i| match i {
-        Inst::Call(..) => true,
-        Inst::Load(_, _, base, off) | Inst::Store(_, base, off, _) => is_fuel(*base, *off),
-        _ => false,
-    });
-    // a block between two meters (the entry of a twin taken in, a bounds check): where it goes
-    // on to, and where it may leave to
-    let onward = |b: usize| -> Option<(u32, Option<u32>)> {
-        match &f.blocks[b].term {
-            Term::Jump(x) => Some((*x, None)),
-            Term::Branch(_, x, y) if x != y && exit(*x) && !exit(*y) => Some((*y, Some(*x))),
-            Term::Branch(_, x, y) if x != y && exit(*y) && !exit(*x) => Some((*x, Some(*y))),
-            _ => None,
-        }
-    };
-    // meter block -> the blocks from it to the next meter of its chain (that meter's block last)
-    let mut link: Vec<Vec<usize>> = vec![Vec::new(); nb];
-    let mut linked = vec![false; nb];
-    for b in 0..nb {
-        let Some(m) = &meters[b] else { continue };
-        let mut path: Vec<usize> = Vec::new();
-        let mut cur = m.next as usize;
-        let ok = loop {
-            if cur == b || cur == 0 || npred[cur] != 1 || linked[cur] || path.contains(&cur) || path.len() > 6 || !plain(cur) {
-                break false;
-            }
-            path.push(cur);
-            match &meters[cur] {
-                // what this meter left is read by its own store and compare, and by the next
-                // meter when that one has no load of its own: nothing else may wait for it
-                Some(mn) => break (mn.load || mn.was == m.left) && nuse[m.left.0 as usize] == 2 + !mn.load as u32,
-                None => match onward(cur) {
-                    Some((x, _)) => cur = x as usize,
-                    None => break false,
-                },
-            }
-        };
-        if ok {
-            for &p in &path {
-                linked[p] = true;
-            }
-            link[b] = path;
-        }
+    if let Some(o) = with_sb(u, |s| s.tls.get(&sym.id).copied()) {
+        return Ok(o);
     }
-    // blocks whose code (their meter aside) is register arithmetic only
-    let calm: Vec<bool> = (0..nb).map(|b| body(b).all(|i| quiet(i))).collect();
-    // where a block of a chain may leave it for good (its meter's trap, its branch out)
-    let way_out: Vec<Option<u32>> = (0..nb).map(|b| match &meters[b] {
-        Some(m) => Some(m.trap),
-        None => onward(b).and_then(|o| o.1),
-    }).collect();
-    let mut chains: Vec<Vec<usize>> = Vec::new();
-    for head in (0..nb).filter(|&b| !link[b].is_empty() && !linked[b]) {
-        let mut chain = vec![head];
-        // registers the copy will name anew, and a way out that reads a words address among
-        // them (the address keeps its one definition: no copy's value can be handed to it):
-        // the chain ends before it
-        let mut renamed: Vec<u32> = Vec::new();
-        'grow: while !link[*chain.last().unwrap()].is_empty() {
-            let path = &link[*chain.last().unwrap()];
-            let mut named = renamed.clone();
-            for &b in path {
-                for i in &f.blocks[b].insts {
-                    relax_backend::regalloc::for_defs(i, |d| if addr[d.0 as usize].is_some() { named.push(d.0) });
-                }
-                if let Some(t) = way_out[b] {
-                    if named.iter().any(|&v| read_at(t, v)) {
-                        break 'grow;
-                    }
-                }
-            }
-            renamed = named;
-            chain.extend(path.iter().copied());
+    let t = u.tcx.const_ty(&u.prog, d).ok_or_else(|| format!("the type of thread-local `{}` is not known", u.prog.def_path(d)))?;
+    let l = u.layout_of(t);
+    let (size, align) = (l.size.max(1) as u32 + 1, l.align.max(1) as u32);
+    with_sb(u, |s| {
+        let used = s.tls_used.load(std::sync::atomic::Ordering::Acquire);
+        let off = (used + align - 1) / align * align;
+        if off as u64 + size as u64 > TLS_LEN as u64 {
+            return Err(format!("thread-local `{}` does not fit: sandboxed code has {} bytes of thread-locals per thread", u.prog.def_path(d), TLS_LEN));
         }
-        if chain.len() > 1 {
-            chains.push(chain);
-        }
-    }
-    if chains.is_empty() {
-        return false;
-    }
-    let before = f.clone();
-    // (a chain's last block, the first and the number of its copy's blocks)
-    let mut copies: Vec<(usize, u32, u32)> = Vec::new();
-    for chain in &chains {
-        let k = chain.len();
-        let total: i64 = chain.iter().filter_map(|&b| meters[b].as_ref()).map(|m| m.cost).sum();
-        let cold = |c: f32| if c < 0.0 { c } else { 0.0 };
-        // the copy: each block's code as it was (the first block's is only its meter, moved)
-        let slow0 = f.blocks.len() as u32;
-        let mut to: HashMap<u32, VReg> = HashMap::new();
-        let mut slow: Vec<Block> = Vec::with_capacity(k);
-        // blocks on the copy's ways out: the registers the code there reads take its values
-        let mut handing: Vec<Block> = Vec::new();
-        for (n, &b) in chain.iter().enumerate() {
-            let m = meters[b].as_ref();
-            let (from, upto) = if n == 0 { (m.unwrap().at, m.unwrap().at + 3) } else { (0, f.blocks[b].insts.len()) };
-            let code: Vec<Inst> = f.blocks[b].insts[from..upto].to_vec();
-            let code_pos: Vec<u64> = f.blocks[b].pos[from..upto].to_vec();
-            let (term_pos, count) = (f.blocks[b].term_pos, cold(f.blocks[b].count));
-            let mut insts = Vec::with_capacity(code.len());
-            let mut at_pos: Vec<u64> = Vec::with_capacity(code.len());
-            let last = n + 1 == k;
-            for (ci, i) in code.iter().enumerate() {
-                if n == 0 {
-                    insts.push(i.clone());
-                    at_pos.push(code_pos[ci]);
-                    continue;
-                }
-                // (the chain's last meter: nothing gets past it here, so it is not compared)
-                if last && ci == m.unwrap().at + 2 {
-                    continue;
-                }
-                // fresh registers for what it defines, its operands by the copy's names so far.
-                // (A register it both reads and writes: the fresh one starts as a copy of it.)
-                let mut fresh: Vec<(u32, VReg)> = Vec::new();
-                relax_backend::regalloc::for_defs(i, |d| fresh.push((d.0, d)));
-                for e in fresh.iter_mut() {
-                    e.1 = f.vreg(f.vregs[e.0 as usize]);
-                }
-                let now = |v: VReg| to.get(&v.0).copied().unwrap_or(v);
-                let mut both: Vec<(VReg, VReg)> = Vec::new();
-                relax_backend::regalloc::for_uses(i, |u| {
-                    if let Some(e) = fresh.iter().find(|e| e.0 == u.0) {
-                        if !both.iter().any(|x| x.0 == e.1) {
-                            both.push((e.1, now(u)));
-                        }
-                    }
-                });
-                for (d, s) in both {
-                    insts.push(Inst::Mov(d, s));
-                    at_pos.push(code_pos[ci]);
-                }
-                insts.push(relax_backend::passes::map_inst(i, &|v| fresh.iter().find(|e| e.0 == v.0).map_or_else(|| now(v), |e| e.1), 0));
-                at_pos.push(code_pos[ci]);
-                for e in fresh {
-                    to.insert(e.0, e.1);
-                }
-            }
-            // this block's way out, by way of a block that hands the copy's values over
-            let mut out = |t: u32, insts: Option<(&mut Vec<Inst>, &mut Vec<u64>)>| -> u32 {
-                let mut hand: Vec<(u32, VReg)> = to.iter().filter(|x| read_at(t, *x.0)).map(|x| (*x.0, *x.1)).collect();
-                hand.sort_unstable_by_key(|x| x.0);
-                let hand: Vec<Inst> = hand.into_iter().map(|(v, n)| Inst::Mov(VReg(v), n)).collect();
-                if hand.is_empty() {
-                    return t;
-                }
-                match insts {
-                    // (the block ends there: the copies go at its end)
-                    Some((insts, at_pos)) => {
-                        at_pos.extend(std::iter::repeat(term_pos).take(hand.len()));
-                        insts.extend(hand);
-                        t
-                    }
-                    None => {
-                        handing.push(Block { pos: vec![term_pos; hand.len()], insts: hand, term: Term::Jump(t), term_pos, count });
-                        slow0 + (k + handing.len() - 1) as u32
-                    }
-                }
-            };
-            let onto = slow0 + n as u32 + 1;
-            let now = |v: VReg| to.get(&v.0).copied().unwrap_or(v);
-            let term = match (f.blocks[b].term.clone(), m) {
-                (Term::Branch(..), Some(m)) if last => Term::Jump(out(m.trap, Some((&mut insts, &mut at_pos)))),
-                (Term::Branch(c, t, _), Some(_)) => Term::Branch(now(c), out(t, None), onto),
-                (Term::Jump(_), None) => Term::Jump(onto),
-                (Term::Branch(c, x, y), None) if x as usize == chain[n + 1] => Term::Branch(now(c), onto, out(y, None)),
-                (Term::Branch(c, x, _), None) => Term::Branch(now(c), out(x, None), onto),
-                _ => unreachable!(),
-            };
-            slow.push(Block { insts, pos: at_pos, term, term_pos, count });
-        }
-        // the chain itself: the one check, then each block without its meter. `at` holds the
-        // word's value as last stored, `owed` what the meters since then charge, `word` where
-        // the last meter passed stores it
-        let first = meters[chain[0]].as_ref().unwrap();
-        let mut at = first.was;
-        let mut owed = 0i64;
-        let mut word = first.store;
-        for (n, &b) in chain.iter().enumerate() {
-            let m = meters[b].as_ref();
-            let p = f.blocks[b].pos.first().copied().unwrap_or(0);
-            // the charge so far goes to memory before this block's code, unless that is only
-            // register arithmetic that stays in the chain
-            let charge = n > 0 && owed > 0 && (!calm[b] || (m.is_none() && !matches!(f.blocks[b].term, Term::Jump(_))));
-            let last = n + 1 == k;
-            let t = if charge { f.vreg(Cls::I) } else { at };
-            let (x, cf) = if n == 0 { (f.vreg(Cls::I), f.vreg(Cls::I)) } else { (at, at) };
-            let blk = &mut f.blocks[b];
-            if let Some(m) = m {
-                // (the head keeps its load: the copy's first meter reads what it loaded)
-                let cut = if m.load && n > 0 { m.at - 1..m.at + 3 } else { m.at..m.at + 3 };
-                blk.insts.drain(cut.clone());
-                blk.pos.drain(cut);
-            }
-            if charge {
-                blk.insts.insert(0, Inst::Store(word.0, word.1, word.2, t));
-                blk.insts.insert(0, Inst::IBinI(IOp::Sub, U64, t, at, owed));
-                blk.pos.insert(0, p);
-                blk.pos.insert(0, p);
-                at = t;
-                owed = 0;
-            }
-            let Some(m) = m else { continue };
-            owed += m.cost;
-            word = m.store;
-            if n == 0 {
-                blk.insts.push(Inst::IBinI(IOp::Sub, U64, x, at, total));
-                blk.insts.push(Inst::ICmpI(Cond::Lt, true, cf, x, 0));
-                blk.pos.extend([p, p]);
-                blk.term = Term::Branch(cf, slow0, chain[1] as u32);
-            } else if last {
-                // (the last meter's own register: code after the chain may read the word from it)
-                blk.insts.push(Inst::IBinI(IOp::Sub, U64, m.left, at, owed));
-                blk.insts.push(Inst::Store(m.store.0, m.store.1, m.store.2, m.left));
-                blk.pos.extend([p, p]);
-                blk.term = Term::Jump(m.next);
-            } else {
-                blk.term = Term::Jump(m.next);
-            }
-        }
-        copies.push((*chain.last().unwrap(), slow0, (k + handing.len()) as u32));
-        f.blocks.extend(slow);
-        f.blocks.extend(handing);
-    }
-    // A copy goes right after its chain: the register allocator gives a value one interval over
-    // all the positions it is live at, and a copy at the function's end kept everything its
-    // chain reads live across the code between (the sort's partition closure took eight
-    // callee-saved registers for it).
-    let mut order: Vec<u32> = Vec::with_capacity(f.blocks.len());
-    for b in 0..nb {
-        order.push(b as u32);
-        if let Some(c) = copies.iter().find(|c| c.0 == b) {
-            order.extend(c.1..c.1 + c.2);
-        }
-    }
-    let mut map = vec![0u32; order.len()];
-    for (i, b) in order.iter().enumerate() {
-        map[*b as usize] = i as u32;
-    }
-    let mut old: Vec<Option<Block>> = std::mem::take(&mut f.blocks).into_iter().map(Some).collect();
-    for b in &order {
-        let mut blk = old[*b as usize].take().unwrap();
-        blk.term.map_succs(|t| map[t as usize]);
-        f.blocks.push(blk);
-    }
-    if let Err(e) = f.verify() {
-        eprintln!("makepad: sandbox meters of {} left as they were: {}", f.name, e);
-        *f = before;
-        return false;
-    }
-    true
+        s.tls_used.store(off + size, std::sync::atomic::Ordering::Release);
+        s.tls.insert(sym.id, off);
+        Ok(off)
+    })
 }
 
-/// What starts the error of an O3 build whose body `confine` refused.
-pub(crate) const LATE_REFUSED: &str = "sandbox confinement after O3: ";
-
-/// Twin `id`'s O3 build from the early form was refused by `confine`: its next build starts from
-/// the confined body.
-pub(crate) fn refuse_late(_u: &Unit, id: u32) {
-    crate::zone_alloc::copy_out(|| with_sb(|s| s.late_refused.insert(id)));
-}
-
-pub(crate) fn late_refused(_u: &Unit, id: u32) -> bool {
-    with_sb(|s| s.late_refused.contains(&id))
-}
-
-/// A direct call in a twin's optimised body: to a twin, to a host API function the boundary
-/// admits, or to allow-listed C (what `call_target` made of the base's calls: the optimizer adds
-/// none, and `confine` checks that).
-fn call_ok(u: &Unit, id: u32, sandboxed: &HashSet<u32>) -> Result<(), String> {
-    match &u.fns[id as usize].key {
-        FnKey::Sandbox(_) => Ok(()),
-        FnKey::Inst(d, args) => {
-            let def = u.prog.def(*d);
-            if def.kind == DefKind::ForeignFn {
-                let name = u.prog.syms.str(def.name).to_string();
-                return match c_policy(&name) {
-                    Some(None) => Ok(()),
-                    _ => Err(format!("reaches the C function `{}`", name)),
-                };
-            }
-            if !sandboxed.contains(&def.krate) && args.is_empty() && host_api_escape(u, *d).is_none() {
-                return Ok(());
-            }
-            Err(format!("calls `{}`, which is not a twin", u.prog.def_path(*d)))
-        }
-        _ => Err(format!("calls slot {}, which is not a twin", id)),
-    }
-}
-
-/// Confines the memory of a twin's body that came through O3 in the early form (`early_rir`):
-/// the second half of the transform, on what the optimizer left. Every instruction is decided
-/// here by its kind, and one that is not listed fails the build (the twin keeps the code it
-/// has); nothing the optimizer assumed about the module's code is relied on.
-/// - An access is masked into the window (`[arena + (address as u32) + offset]`, the offset
-///   under the guard's size) unless it is one of two things: a load or store of this thread's
-///   sandbox words (their address is the transform's own, and `words_scan` fails the build if
-///   such an address is used any other way), or an access of a slot of this function at a
-///   constant place inside it (the frame is made here, in the window).
-/// - The slots the optimizer left -- those whose address still goes somewhere -- become one
-///   shadow frame, made at the entry with the stack check and given back at every return. The
-///   twins taken in share it, so the frame's size and a local's address differ from the O1
-///   code's: a recursion that is too deep for the shadow stack ends at another depth.
-/// - A call goes to a twin, to an entry the domain allows, or through the masked thunk table;
-///   the runtime's copies and fills the early form kept go to the arena's; addresses are the
-///   window's; anything else fails the build.
-pub(crate) fn confine(u: &Unit, f: &mut Func) -> Result<(), String> {
-    use relax_backend::rir::{Block, DbgLoc, Mem};
-    let (tls, sandboxed) = with_sb(|s| (s.tls_sym, s.sandboxed.clone()));
-    let name = f.name.clone();
-    // MAKEPAD_RUN_TEST_SANDBOX_REFUSE=1: every body is refused (the build falls back to the confined body)
-    static REFUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *REFUSE.get_or_init(|| std::env::var_os("MAKEPAD_RUN_TEST_SANDBOX_REFUSE").is_some()) {
-        return Err(format!("{}: refused for a test", name));
-    }
-    let Ok((addr, _)) = words_scan(f, tls) else {
-        return Err(format!("{}: an address of the sandbox words is used as a value", name));
-    };
-    let nv = f.vregs.len();
-    let mut ndef = vec![0u32; nv];
-    for p in &f.params {
-        ndef[p.0 as usize] += 1;
-    }
-    for i in f.blocks.iter().flat_map(|b| &b.insts) {
-        relax_backend::regalloc::for_defs(i, |d| ndef[d.0 as usize] += 1);
-    }
-    // registers that are a slot's address plus a constant (one definition each)
-    let mut slot_at: Vec<Option<(u32, i64)>> = vec![None; nv];
-    loop {
-        let mut more = false;
-        for i in f.blocks.iter().flat_map(|b| &b.insts) {
-            let (d, at) = match i {
-                Inst::SlotAddr(d, s) => (*d, (*s, 0)),
-                Inst::Mov(d, a) => match slot_at[a.0 as usize] { Some(x) => (*d, x), None => continue },
-                Inst::IBinI(IOp::Add, it, d, a, k) if it.bits == 64 => match slot_at[a.0 as usize] { Some((s, o)) => (*d, (s, o.wrapping_add(*k))), None => continue },
-                _ => continue,
-            };
-            if ndef[d.0 as usize] == 1 && slot_at[d.0 as usize] != Some(at) {
-                slot_at[d.0 as usize] = Some(at);
-                more = true;
-            }
-        }
-        if !more {
-            break;
-        }
-    }
-    let sizes: Vec<i64> = f.slots.iter().map(|s| s.size as i64).collect();
-    // `len` bytes at `v + off` are inside one slot of this function
-    let inside = |v: VReg, off: i64, len: i64| (v.0 as usize) < nv && slot_at[v.0 as usize].is_some_and(|(s, o)| o.checked_add(off).is_some_and(|at| at >= 0 && at.checked_add(len).is_some_and(|end| end <= sizes[s as usize])));
-    let trusted = |v: VReg| (v.0 as usize) < nv && addr[v.0 as usize].is_some();
-    // the shadow frame of the slots that are left
-    let mut offs = Vec::with_capacity(f.slots.len());
-    let mut frame: u64 = 0;
-    for s in &f.slots {
-        let a = s.align.max(1) as u64;
-        frame = (frame + a - 1) / a * a;
-        offs.push(frame);
-        frame += s.size as u64;
-    }
-    let frame = (frame + 15) & !15;
-    let has_frame = !f.slots.is_empty();
-    let pos0 = f.blocks[0].pos.first().copied().unwrap_or(f.blocks[0].term_pos);
-    let count0 = f.blocks[0].count;
-    let (words, ar, t_ssp, ssp0, nsp) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-    let int8 = Mem::Int(8, false);
-    let mut b0 = Block { insts: vec![Inst::TlsAddr(words, tls.plus(W_ARENA)), Inst::Load(int8, ar, words, 0)], pos: Vec::new(), term: Term::Jump(1), term_pos: pos0, count: count0 };
-    let mut made: Vec<Block> = Vec::new();
-    // (every block moves up by one for the new entry; the made ones follow them)
-    let first_made = f.blocks.len() as u32 + 1;
-    if has_frame {
-        let (lo, rel, c, v) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
-        b0.insts.extend([
-            Inst::IBinI(IOp::Add, U64, t_ssp, words, W_SSP - W_ARENA),
-            Inst::Load(int8, ssp0, t_ssp, 0),
-            Inst::IBinI(IOp::Sub, U64, nsp, ssp0, frame as i64),
-            // this thread's segment: nsp - lo must be in [0, stack size] (as the transform's)
-            Inst::Load(int8, lo, words, (W_SSLO - W_ARENA) as i32),
-            Inst::IBin(IOp::Sub, U64, rel, nsp, lo),
-            Inst::ICmpI(Cond::Gt, false, c, rel, (SEG - STACK_LO) as i64),
-        ]);
-        let site = u.site_sym(f.file, (pos0 & 0xffff_ffff) as u32, "sandboxed module: shadow stack overflow (recursion too deep)");
-        made.push(Block { insts: vec![Inst::Addr(v, site), Inst::Call(Callee::Host(u.rs.panic_site), vec![v], Vec::new())], pos: vec![pos0, pos0], term: Term::Unreachable, term_pos: pos0, count: if count0 < 0.0 { count0 } else { 0.0 } });
-        made.push(Block { insts: vec![Inst::Store(int8, t_ssp, 0, nsp)], pos: vec![pos0], term: Term::Jump(1), term_pos: pos0, count: count0 });
-        b0.term = Term::Branch(c, first_made, first_made + 1);
-    }
-    b0.pos = vec![pos0; b0.insts.len()];
-    // the low 32 bits of `base` (of `base + off` when the offset is past the guard): what an
-    // access adds to the arena base, and the offset it keeps
-    fn low(f: &mut Func, out: &mut Vec<Inst>, base: VReg, off: i32) -> (VReg, i32) {
-        let (b, o) = if (off as i64).unsigned_abs() >= GUARD {
-            let b2 = f.vreg(Cls::I);
-            out.push(Inst::IBinI(IOp::Add, U64, b2, base, off as i64));
-            (b2, 0)
-        } else {
-            (base, off)
-        };
-        let z = f.vreg(Cls::I);
-        out.push(Inst::Conv(Conv::IntToInt(U32), z, b));
-        (z, o)
-    }
-    // base + (idx << sh)
-    fn sum(f: &mut Func, out: &mut Vec<Inst>, base: VReg, idx: VReg, sh: u8) -> VReg {
-        let t = if sh > 0 {
-            let t = f.vreg(Cls::I);
-            out.push(Inst::IBinI(IOp::Shl, U64, t, idx, sh as i64));
-            t
-        } else {
-            idx
-        };
-        let a = f.vreg(Cls::I);
-        out.push(Inst::IBin(IOp::Add, U64, a, base, t));
-        a
-    }
-    // `p` in the window, as an address
-    fn windowed(f: &mut Func, out: &mut Vec<Inst>, ar: VReg, p: VReg) -> VReg {
-        let (z, _) = low(f, out, p, 0);
-        let mv = f.vreg(Cls::I);
-        out.push(Inst::IBin(IOp::Add, U64, mv, z, ar));
-        mv
-    }
-    let blocks = std::mem::take(&mut f.blocks);
-    let mut done: Vec<Block> = Vec::with_capacity(blocks.len() + 3);
-    for mut b in blocks {
-        b.term.map_succs(|t| t + 1);
-        let mut out: Vec<Inst> = Vec::with_capacity(b.insts.len() + 8);
-        let mut pos: Vec<u64> = Vec::with_capacity(b.insts.len() + 8);
-        for (k, inst) in std::mem::take(&mut b.insts).into_iter().enumerate() {
-            let p = b.pos.get(k).copied().unwrap_or(pos0);
-            match inst {
-                // ---- memory
-                Inst::Load(m, d, base, off) => {
-                    if trusted(base) || inside(base, off as i64, relax_backend::passes::mem_size(m) as i64) {
-                        out.push(Inst::Load(m, d, base, off));
-                    } else {
-                        let (z, o) = low(f, &mut out, base, off);
-                        out.push(Inst::LoadX(m, d, z, ar, 0, o));
-                    }
-                }
-                Inst::Store(m, base, off, src) => {
-                    if trusted(base) || inside(base, off as i64, relax_backend::passes::mem_size(m) as i64) {
-                        out.push(Inst::Store(m, base, off, src));
-                    } else {
-                        let (z, o) = low(f, &mut out, base, off);
-                        out.push(Inst::StoreX(m, z, ar, 0, o, src));
-                    }
-                }
-                Inst::LoadX(m, d, base, idx, sh, off) => {
-                    let a = sum(f, &mut out, base, idx, sh);
-                    let (z, o) = low(f, &mut out, a, off);
-                    out.push(Inst::LoadX(m, d, z, ar, 0, o));
-                }
-                Inst::StoreX(m, base, idx, sh, off, src) => {
-                    let a = sum(f, &mut out, base, idx, sh);
-                    let (z, o) = low(f, &mut out, a, off);
-                    out.push(Inst::StoreX(m, z, ar, 0, o, src));
-                }
-                Inst::VLoad(d, base, off) => {
-                    if inside(base, off as i64, 16) {
-                        out.push(Inst::VLoad(d, base, off));
-                    } else {
-                        let (z, o) = low(f, &mut out, base, off);
-                        out.push(Inst::VLoadX(d, z, ar, 0, o));
-                    }
-                }
-                Inst::VStore(base, off, src) => {
-                    if inside(base, off as i64, 16) {
-                        out.push(Inst::VStore(base, off, src));
-                    } else {
-                        let (z, o) = low(f, &mut out, base, off);
-                        out.push(Inst::VStoreX(z, ar, 0, o, src));
-                    }
-                }
-                Inst::VLoadX(d, base, idx, sh, off) => {
-                    let a = sum(f, &mut out, base, idx, sh);
-                    let (z, o) = low(f, &mut out, a, off);
-                    out.push(Inst::VLoadX(d, z, ar, 0, o));
-                }
-                Inst::VStoreX(base, idx, sh, off, src) => {
-                    let a = sum(f, &mut out, base, idx, sh);
-                    let (z, o) = low(f, &mut out, a, off);
-                    out.push(Inst::VStoreX(z, ar, 0, o, src));
-                }
-                Inst::Copy(dst, src, len) => {
-                    if len as u64 >= GUARD {
-                        let (n, r) = (f.vreg(Cls::I), f.vreg(Cls::I));
-                        out.push(Inst::Iconst(n, len as i64));
-                        let s = u.syms.intern(SymKind::Rt("sb_rt_memcpy"), sb_rt_memcpy as *const () as u64);
-                        out.push(Inst::Call(Callee::Host(s), vec![dst, src, n], vec![r]));
-                    } else {
-                        let d2 = if inside(dst, 0, len as i64) { dst } else { windowed(f, &mut out, ar, dst) };
-                        let s2 = if inside(src, 0, len as i64) { src } else { windowed(f, &mut out, ar, src) };
-                        out.push(Inst::Copy(d2, s2, len));
-                    }
-                }
-                Inst::AtomicLoad(mm, o, d, a) => {
-                    let a2 = if inside(a, 0, relax_backend::passes::mem_size(mm) as i64) { a } else { windowed(f, &mut out, ar, a) };
-                    out.push(Inst::AtomicLoad(mm, o, d, a2));
-                }
-                Inst::AtomicStore(mm, o, a, src) => {
-                    let a2 = if inside(a, 0, relax_backend::passes::mem_size(mm) as i64) { a } else { windowed(f, &mut out, ar, a) };
-                    out.push(Inst::AtomicStore(mm, o, a2, src));
-                }
-                Inst::AtomicRmw(op, mm, o, d, a, src) => {
-                    let a2 = if inside(a, 0, relax_backend::passes::mem_size(mm) as i64) { a } else { windowed(f, &mut out, ar, a) };
-                    out.push(Inst::AtomicRmw(op, mm, o, d, a2, src));
-                }
-                Inst::AtomicCas(mm, o1, o2, d, a, e, nw) => {
-                    let a2 = if inside(a, 0, relax_backend::passes::mem_size(mm) as i64) { a } else { windowed(f, &mut out, ar, a) };
-                    out.push(Inst::AtomicCas(mm, o1, o2, d, a2, e, nw));
-                }
-                Inst::VGather(..) | Inst::VTbl(..) => return Err(format!("{}: a vector gather or table lookup after the optimizer", name)),
-                // ---- addresses
-                Inst::SlotAddr(d, s) => out.push(Inst::IBinI(IOp::Add, U64, d, nsp, offs[s as usize] as i64)),
-                Inst::Addr(d, sym) => match u.syms.kind(sym.id) {
-                    // (data and fn values are constants off the arena base here: no address left)
-                    Some(SymKind::Site(_)) | Some(SymKind::Rt("null")) => out.push(Inst::Addr(d, sym)),
-                    other => return Err(format!("{}: the address of {:?} after the optimizer", name, other)),
-                },
-                Inst::TlsAddr(d, sym) if sym.id == tls.id => out.push(Inst::TlsAddr(d, sym)),
-                Inst::FnAddr(..) | Inst::TlsAddr(..) | Inst::TlsStatic(..) => return Err(format!("{}: a fn or thread-local address the early form did not place", name)),
-                // ---- calls
-                Inst::Call(callee, args, rets) => {
-                    let callee = match callee {
-                        Callee::Fn(id) => {
-                            call_ok(u, id, &sandboxed).map_err(|e| format!("{}: {}", name, e))?;
-                            Callee::Fn(id)
-                        }
-                        Callee::CFn(id, sig) => {
-                            call_ok(u, id, &sandboxed).map_err(|e| format!("{}: {}", name, e))?;
-                            Callee::CFn(id, sig)
-                        }
-                        Callee::Indirect(v) => Callee::Indirect(mask_fn(u, f, &mut out, &mut Vec::new(), p, v)),
-                        Callee::CIndirect(v, sig) => Callee::CIndirect(mask_fn(u, f, &mut out, &mut Vec::new(), p, v), sig),
-                        // (the sandbox's own entries are the runtime symbols named sb_*)
-                        Callee::Host(s) => match u.syms.kind(s.id) {
-                            Some(SymKind::Rt(n)) if n.starts_with("sb_") => Callee::Host(s),
-                            Some(SymKind::Rt(n)) => match rt_policy(n) {
-                                Some(None) => Callee::Host(s),
-                                Some(Some((nn, addr))) => Callee::Host(u.syms.intern(SymKind::Rt(nn), addr)),
-                                None => return Err(format!("{}: calls the runtime's `{}` after the optimizer", name, n)),
-                            },
-                            other => return Err(format!("{}: calls {:?} after the optimizer", name, other)),
-                        },
-                        Callee::CHost(s, sig) => {
-                            let n = match u.syms.kind(s.id) {
-                                Some(SymKind::Rt(n)) if n.starts_with("sb_") => None,
-                                Some(SymKind::Foreign(n)) => Some(n),
-                                Some(SymKind::Rt(n)) => Some(n.to_string()),
-                                other => return Err(format!("{}: calls {:?} after the optimizer", name, other)),
-                            };
-                            match n.as_deref().map(|n| (n, c_policy(n))) {
-                                None | Some((_, Some(None))) => Callee::CHost(s, sig),
-                                Some((_, Some(Some(("abort", _))))) => return Err(format!("{}: an abort the early form did not turn into a trap", name)),
-                                Some((_, Some(Some((nn, addr))))) => Callee::CHost(u.syms.intern(SymKind::Rt(nn), addr), sig),
-                                Some((n, None)) => return Err(format!("{}: reaches the C function `{}` after the optimizer", name, n)),
-                            }
-                        }
-                        Callee::Asm(_) => return Err(format!("{}: inline assembly", name)),
-                    };
-                    out.push(Inst::Call(callee, args, rets));
-                }
-                Inst::FpEnv(true, _) => return Err(format!("{}: writes the floating-point control register", name)),
-                // ---- registers only
-                i @ (Inst::Iconst(..) | Inst::Fconst(..) | Inst::Mov(..) | Inst::IBin(..) | Inst::IBinI(..) | Inst::INeg(..) | Inst::INot(..) | Inst::IBit(..) | Inst::ICmp(..) | Inst::ICmpI(..)
-                | Inst::FBin(..) | Inst::FUnary(..) | Inst::FCmp(..) | Inst::Conv(..) | Inst::Sel(..) | Inst::FMulAdd(..) | Inst::Fence(..) | Inst::FpEnv(false, _)
-                | Inst::Cpuid(..) | Inst::Xgetbv(..) | Inst::VSel(..) | Inst::VFma(..) | Inst::VSplat(..) | Inst::VConst(..) | Inst::VExtract(..) | Inst::VInsert(..) | Inst::VAny(..)
-                | Inst::VShuffle(..) | Inst::VX(..) | Inst::VX3(..) | Inst::Coverage { .. }) => out.push(i),
-            }
-            pos.extend(std::iter::repeat(p).take(out.len() - pos.len()));
-        }
-        // a return gives the shadow frame back
-        if has_frame {
-            if let Term::Ret(_) = b.term {
-                out.push(Inst::Store(int8, t_ssp, 0, ssp0));
-                pos.push(b.term_pos);
-            }
-        }
-        done.push(Block { insts: out, pos, term: b.term, term_pos: b.term_pos, count: b.count });
-    }
-    f.blocks = Vec::with_capacity(done.len() + made.len() + 1);
-    f.blocks.push(b0);
-    f.blocks.extend(done);
-    f.blocks.extend(made);
-    f.slots.clear();
-    f.dbg.retain(|d| !matches!(d.loc, DbgLoc::Slot(..)));
-    f.unconfined = false;
-    f.verify().map_err(|e| format!("{}: the sandbox confinement made invalid RIR: {}", name, e))
-}
-
-/// (word offset, a call leaves it as it was)
-const WORDS: [(i64, bool); 4] = [(W_ARENA, true), (W_SSP, false), (W_FUEL, false), (W_SSLO, true)];
-
-/// The registers of `f` that hold an address of this thread's sandbox words (per register,
-/// `words + k`), and which words the function loads or stores (a bit per WORDS entry). None:
-/// such a register is used in a way a transform's code never does (see words_in_registers), or
-/// the function names no word.
-fn words_of(f: &Func, tls: Sym) -> Option<(Vec<Option<i64>>, u8)> {
-    words_scan(f, tls).ok().filter(|w| w.0.iter().any(|a| a.is_some()))
-}
-
-/// `words_of`'s scan. Err: a register that holds a words address is used in a way a transform's
-/// code never does (it has several definitions, is passed on, stored, indexed, or reaches a
-/// word through anything but a whole-word load or store).
-fn words_scan(f: &Func, tls: Sym) -> Result<(Vec<Option<i64>>, u8), ()> {
-    use relax_backend::rir::Mem;
-    let nv = f.vregs.len();
-    let mut ndef = vec![0u32; nv];
-    for p in &f.params {
-        ndef[p.0 as usize] += 1;
-    }
-    for i in f.blocks.iter().flat_map(|b| &b.insts) {
-        relax_backend::regalloc::for_defs(i, |d| ndef[d.0 as usize] += 1);
-    }
-    // registers holding `words + k`: the TLS address, copies of it, it plus a constant
-    let mut addr: Vec<Option<i64>> = vec![None; nv];
-    loop {
-        let mut more = false;
-        for i in f.blocks.iter().flat_map(|b| &b.insts) {
-            let (d, k) = match i {
-                Inst::TlsAddr(d, s) if s.id == tls.id => (*d, s.off - tls.off),
-                Inst::Mov(d, a) => match addr[a.0 as usize] { Some(k) => (*d, k), None => continue },
-                Inst::IBinI(IOp::Add, it, d, a, c) if it.bits == 64 => match addr[a.0 as usize] { Some(k) => (*d, k + *c), None => continue },
-                _ => continue,
-            };
-            if ndef[d.0 as usize] != 1 {
-                return Err(());
-            }
-            if addr[d.0 as usize] != Some(k) {
-                addr[d.0 as usize] = Some(k);
-                more = true;
-            }
-        }
-        if !more {
-            break;
-        }
-    }
-    let word = |base: VReg, off: i32| -> Option<Result<usize, ()>> {
-        let k = addr[base.0 as usize]? + off as i64;
-        Some(WORDS.iter().position(|w| w.0 == k).ok_or(()))
-    };
-    // every use of such a register is one of the forms above or the base of a load or store of
-    // a whole word; the promoted words are only loaded, or (not the activation's) stored
-    let mut used: u8 = 0;
-    let mut tu = Vec::new();
-    for b in &f.blocks {
-        for i in &b.insts {
-            match i {
-                Inst::TlsAddr(..) => {}
-                Inst::Mov(_, a) if addr[a.0 as usize].is_some() => {}
-                Inst::IBinI(IOp::Add, it, _, a, _) if it.bits == 64 && addr[a.0 as usize].is_some() => {}
-                Inst::Load(m, _, base, off) => match word(*base, *off) {
-                    None => {}
-                    Some(w) => {
-                        if !matches!(m, Mem::Int(8, _)) || addr[base.0 as usize].is_some_and(|k| (k + *off as i64) % 8 != 0) {
-                            return Err(());
-                        }
-                        if let Ok(k) = w {
-                            used |= 1 << k;
-                        }
-                    }
-                },
-                Inst::Store(m, base, off, src) => {
-                    if addr[src.0 as usize].is_some() {
-                        return Err(());
-                    }
-                    match word(*base, *off) {
-                        None => {}
-                        Some(w) => {
-                            if !matches!(m, Mem::Int(8, _)) || addr[base.0 as usize].is_some_and(|k| (k + *off as i64) % 8 != 0) {
-                                return Err(());
-                            }
-                            match w {
-                                Ok(k) if WORDS[k].1 => return Err(()),
-                                Ok(k) => used |= 1 << k,
-                                Err(()) => {}
-                            }
-                        }
-                    }
-                }
-                other => {
-                    let mut named = false;
-                    relax_backend::regalloc::for_uses(other, |u| named |= addr[u.0 as usize].is_some());
-                    if named {
-                        return Err(());
-                    }
-                }
-            }
-        }
-        relax_backend::regalloc::term_uses(&b.term, &mut tu);
-        if tu.iter().any(|u| addr[u.0 as usize].is_some()) {
-            return Err(());
-        }
-    }
-    Ok((addr, used))
-}
-
-/// Keeps this thread's sandbox words in registers between calls. Every block of a twin reads and
-/// writes the fuel word, and every frame the shadow stack pointer; as memory operations each
-/// meter's load waits for the store of the one before it, so a loop's blocks form one chain
-/// through memory however independent their work is (measured: most of a hot twin's time, also
-/// once the twins it calls are inlined, since their meters come with them). Only the transform
-/// makes code that names these words -- a module's own accesses are masked into its window, and
-/// its thread-locals are redirected -- so every access is found by its address, `words + k`:
-/// - a store still happens (the word in memory is exact at every instruction: a fault, a
-///   deadline or the runtime may read it at any time) and the register takes the value too;
-/// - a load is a copy of the register wherever the register is known to hold the word: on every
-///   path since the function's entry or its last call, the word was loaded or stored. A call
-///   ends that: the callee (a twin's own meter, the runtime at an entry or a leave) writes the
-///   word. The arena base and the shadow stack's floor are the activation's and outlive calls,
-///   as the transform's own use of the base it loads at entry already assumes.
-/// The fuel charged, the instruction it runs out at and the words in memory are unchanged.
-///
-/// All or nothing: a register that may hold a words address and is used in any way but these
-/// (not a single definition, arithmetic, an indexed access, passed on) leaves the function as it
-/// is. True: `f` changed.
-fn words_in_registers(f: &mut Func, tls: Sym) -> bool {
-    let invariant: u8 = WORDS.iter().enumerate().filter(|(_, w)| w.1).fold(0, |m, (k, _)| m | 1 << k);
-    let Some((addr, used)) = words_of(f, tls) else { return false };
-    let word = |base: VReg, off: i32| -> Option<Result<usize, ()>> {
-        let k = addr[base.0 as usize]? + off as i64;
-        Some(WORDS.iter().position(|w| w.0 == k).ok_or(()))
-    };
-    if used == 0 {
-        return false;
-    }
-    // where each word's register holds it: at a block's entry, on every path into it
-    let step = |state: u8, i: &Inst| -> u8 {
-        match i {
-            Inst::Load(_, _, base, off) | Inst::Store(_, base, off, _) => match word(*base, *off) {
-                Some(Ok(k)) => state | 1 << k,
-                _ => state,
-            },
-            Inst::Call(..) => state & invariant,
-            _ => state,
-        }
-    };
-    let nb = f.blocks.len();
-    let mut at_entry = vec![u8::MAX; nb];
-    at_entry[0] = 0;
-    let mut work: Vec<usize> = (0..nb).collect();
-    while let Some(b) = work.pop() {
-        let out = f.blocks[b].insts.iter().fold(at_entry[b], |st, i| step(st, i));
-        for t in f.blocks[b].term.succs() {
-            let t = t as usize;
-            if at_entry[t] & out != at_entry[t] {
-                at_entry[t] &= out;
-                work.push(t);
-            }
-        }
-    }
-    let regs: Vec<VReg> = WORDS.iter().map(|_| f.vreg(Cls::I)).collect();
-    for (b, blk) in f.blocks.iter_mut().enumerate() {
-        let insts = std::mem::take(&mut blk.insts);
-        let pos = std::mem::take(&mut blk.pos);
-        let mut state = at_entry[b];
-        for (n, i) in insts.into_iter().enumerate() {
-            let p = pos.get(n).copied().unwrap_or(0);
-            let w = match &i {
-                Inst::Load(_, _, base, off) | Inst::Store(_, base, off, _) => match word(*base, *off) {
-                    Some(Ok(k)) => Some(k),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let next = step(state, &i);
-            match (i, w) {
-                (Inst::Load(_, d, _, _), Some(k)) if state & 1 << k != 0 => {
-                    blk.insts.push(Inst::Mov(d, regs[k]));
-                    blk.pos.push(p);
-                }
-                (Inst::Load(m, d, base, off), Some(k)) => {
-                    blk.insts.push(Inst::Load(m, d, base, off));
-                    blk.insts.push(Inst::Mov(regs[k], d));
-                    blk.pos.extend([p, p]);
-                }
-                (Inst::Store(m, base, off, src), Some(k)) => {
-                    blk.insts.push(Inst::Store(m, base, off, src));
-                    blk.insts.push(Inst::Mov(regs[k], src));
-                    blk.pos.extend([p, p]);
-                }
-                (i, _) => {
-                    blk.insts.push(i);
-                    blk.pos.push(p);
-                }
-            }
-            state = next;
-        }
-    }
-    // one address of the words for the whole activation, made at its entry: in machine code a
-    // `TlsAddr` is a read of the thread's block and of the symbol's offset (eight instructions
-    // on arm64 macOS), and each twin the inliner took in brought its own, so every meter of a
-    // run of small twins paid one. The transform already holds the address it makes at entry
-    // through the whole function (its meters, `words`); here the same holds after the inliner.
-    let base = f.vreg(Cls::I);
-    let mut same: HashMap<u32, VReg> = HashMap::new();
-    for blk in f.blocks.iter_mut() {
-        let mut k = 0;
-        while k < blk.insts.len() {
-            match blk.insts[k] {
-                Inst::TlsAddr(d, s) if s.id == tls.id && s.off == tls.off => {
-                    same.insert(d.0, base);
-                    blk.insts.remove(k);
-                    blk.pos.remove(k);
-                    continue;
-                }
-                Inst::TlsAddr(d, s) if s.id == tls.id => blk.insts[k] = Inst::IBinI(IOp::Add, U64, d, base, s.off - tls.off),
-                _ => {}
-            }
-            k += 1;
-        }
-    }
-    if !same.is_empty() {
-        let to = |v: VReg| same.get(&v.0).copied().unwrap_or(v);
-        for i in f.blocks.iter_mut().flat_map(|b| b.insts.iter_mut()) {
-            *i = relax_backend::passes::rename(i, &to);
-        }
-    }
-    let p0 = f.blocks[0].pos.first().copied().unwrap_or(0);
-    f.blocks[0].insts.insert(0, Inst::TlsAddr(base, tls));
-    f.blocks[0].pos.insert(0, p0);
-    true
-}
-
-/// A twin's calls of the arena memcpy / memmove with a known small size, as inline copies in
-/// the window (O3's step for a twin once the twins it took in are part of it: the size of
-/// `ptr::copy_nonoverlapping(p, q, 1)` of a `T` is a constant only then). Host code has this
-/// from the optimizer's own fold (passes::simplify, `mem_fns`), which does not know a twin's
-/// entries, so a twin kept a call per element moved: a sort of u64 spent most of its time in
-/// them and in the thread-local reads of the entry. Both addresses are masked into the window
-/// like every access the transform rewrites, and at most INLINE_COPY_MAX bytes follow them:
-/// the guard pages take what the entry's range check did, as for the transform's own `Copy`.
-/// The call was charged with its block (the cost of a host call), and still is.
-/// True: `f` changed.
-pub(crate) fn inline_copies(u: &Unit, f: &mut Func) -> bool {
-    use relax_backend::rir::Mem;
-    let is_copy = |i: &Inst| matches!(i, Inst::Call(Callee::Host(s), a, r) if s.off == 0 && a.len() == 3 && r.len() <= 1);
-    if !f.blocks.iter().any(|b| b.insts.iter().any(|i| is_copy(i))) {
-        return false;
-    }
-    let tls = with_sb(|s| s.tls_sym);
-    // a size is known when its register has one definition, a constant
-    let nv = f.vregs.len();
-    let mut ndef = vec![0u32; nv];
-    let mut konst: Vec<Option<i64>> = vec![None; nv];
-    for p in &f.params {
-        ndef[p.0 as usize] += 1;
-    }
-    for i in f.blocks.iter().flat_map(|b| &b.insts) {
-        relax_backend::regalloc::for_defs(i, |d| ndef[d.0 as usize] += 1);
-        if let Inst::Iconst(d, k) = i {
-            konst[d.0 as usize] = Some(*k);
-        }
-    }
-    // 2: the arena entry behind both memcpy and memmove (sb_rt_memcpy): its ranges may overlap
-    let mut entries: HashMap<u32, u8> = HashMap::new();
-    let mut changed = false;
-    for bi in 0..f.blocks.len() {
-        if !f.blocks[bi].insts.iter().any(|i| is_copy(i)) {
-            continue;
-        }
-        let insts = std::mem::take(&mut f.blocks[bi].insts);
-        let pos = std::mem::take(&mut f.blocks[bi].pos);
-        let mut out: Vec<Inst> = Vec::with_capacity(insts.len() + 8);
-        let mut opos: Vec<u64> = Vec::with_capacity(insts.len() + 8);
-        for (n, i) in insts.into_iter().enumerate() {
-            let p = pos.get(n).copied().unwrap_or(0);
-            let hit = match &i {
-                Inst::Call(Callee::Host(s), a, r) if is_copy(&i) => {
-                    let e = *entries.entry(s.id).or_insert_with(|| match u.syms.kind(s.id) {
-                        Some(SymKind::Rt("sb_rt_memcpy")) => 2,
-                        _ => 0,
-                    });
-                    let size = if ndef[a[2].0 as usize] == 1 { konst[a[2].0 as usize] } else { None };
-                    match size {
-                        Some(k) if e != 0 && (0..=relax_backend::passes::INLINE_COPY_MAX).contains(&k) => Some((e, a[0], a[1], k as u32, r.first().copied())),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            };
-            let Some((e, d, s, size, ret)) = hit else {
-                out.push(i);
-                opos.push(p);
-                continue;
-            };
-            changed = true;
-            let at = out.len();
-            if size > 0 || ret.is_some() {
-                // the arena base as the transform reads it at entry (words_in_registers, which
-                // runs next, gives the register that holds it)
-                let (w, ar) = (f.vreg(Cls::I), f.vreg(Cls::I));
-                out.push(Inst::TlsAddr(w, tls.plus(W_ARENA)));
-                out.push(Inst::Load(Mem::Int(8, false), ar, w, 0));
-                let mut masked = |v: VReg, out: &mut Vec<Inst>| {
-                    let (t, mv) = (f.vreg(Cls::I), f.vreg(Cls::I));
-                    out.push(Inst::Conv(Conv::IntToInt(U32), t, v));
-                    out.push(Inst::IBin(IOp::Add, U64, mv, t, ar));
-                    mv
-                };
-                let d2 = masked(d, &mut out);
-                if size > 0 {
-                    let s2 = masked(s, &mut out);
-                    if e == 1 {
-                        out.push(Inst::Copy(d2, s2, size));
-                    } else {
-                        // every load before any store (the ranges may overlap): 8-byte words
-                        // with the tail as one overlapping word; under 8 bytes, 4/2/1 pieces
-                        let mut parts: Vec<(u8, i32)> = Vec::new();
-                        if size >= 8 {
-                            parts.extend((0..size / 8).map(|j| (8u8, j as i32 * 8)));
-                            if size % 8 != 0 {
-                                parts.push((8, size as i32 - 8));
-                            }
-                        } else {
-                            let mut o = 0;
-                            for wd in [4u32, 2, 1] {
-                                if size - o >= wd {
-                                    parts.push((wd as u8, o as i32));
-                                    o += wd;
-                                }
-                            }
-                        }
-                        let ts: Vec<VReg> = parts.iter().map(|_| f.vreg(Cls::I)).collect();
-                        out.extend(parts.iter().zip(&ts).map(|(&(wd, o), &t)| Inst::Load(Mem::Int(wd, false), t, s2, o)));
-                        out.extend(parts.iter().zip(&ts).map(|(&(wd, o), &t)| Inst::Store(Mem::Int(wd, false), d2, o, t)));
-                    }
-                }
-                // (the entry returns the destination's address in the window)
-                if let Some(r) = ret {
-                    out.push(Inst::Mov(r, d2));
-                }
-            }
-            opos.extend(std::iter::repeat(p).take(out.len() - at));
-        }
-        f.blocks[bi].insts = out;
-        f.blocks[bi].pos = opos;
-    }
-    changed
-}
-
-/// An indirect call's target masked into the sandbox thunk table.
+/// An indirect call's target masked into unit `u`'s sandbox thunk table. (The span is the code
+/// area's slots' (Unit::exec_size, a compile-time constant): an immediate like any other.) In
+/// no-codegen mode the table holds no code: the call goes to the target of the entry the mask
+/// lands on (`sb_nc_fn`).
 fn mask_fn(u: &Unit, f: &mut Func, insts: &mut Vec<Inst>, pos: &mut Vec<u64>, p: u64, v: VReg) -> VReg {
-    // no-codegen mode: no table to mask into, the runtime checks the target (`Fns`)
-    if with_sb(|s| s.fns.is_some()) {
-        let check = u.syms.intern(SymKind::Rt("sb_fn_value"), sb_fn_value as *const () as u64);
-        let t = f.vreg(Cls::I);
-        insts.push(Inst::Call(Callee::Host(check), vec![v], vec![t]));
-        pos.push(p);
-        return t;
-    }
-    let (base, ts) = with_sb(|s| (s.sbt_base, jit::thunk_size() as u64));
-    let span = SBT_N as u64 * ts;
+    let span = with_sb(u, |s| s.sbt_span);
+    let ts = jit::thunk_size() as u64;
     let b = f.vreg(Cls::I);
     let t1 = f.vreg(Cls::I);
     let t2 = f.vreg(Cls::I);
     let t3 = f.vreg(Cls::I);
-    insts.push(Inst::Iconst(b, base as i64));
+    insts.push(Inst::Addr(b, table_sym(u)));
     insts.push(Inst::IBin(IOp::Sub, U64, t1, v, b));
     insts.push(Inst::IBinI(IOp::And, U64, t2, t1, ((span - 1) & !(ts - 1)) as i64));
     insts.push(Inst::IBin(IOp::Add, U64, t3, t2, b));
     for _ in 0..4 {
         pos.push(p);
     }
-    t3
+    if !u.prog.session.options.no_codegen {
+        return t3;
+    }
+    let target = f.vreg(Cls::I);
+    let nc = host_sym(u, "rt:nc_fn").expect("rt_policy has nc_fn");
+    insts.push(Inst::Call(Callee::Host(nc), vec![t3], vec![target]));
+    pos.push(p);
+    target
 }
 
 /// What a call to slot `id` from a twin goes to: the host's own function for a host API
 /// crate (non-generic only), else the callee's twin.
-unsafe fn call_target(up: *mut Unit, id: u32, sandboxed: &HashSet<u32>) -> Result<u32, String> {
+unsafe fn call_target(up: *mut Unit, id: u32, sandboxed: &HashSet<u32>, allow: Allow) -> Result<u32, String> {
     let u = &*up;
-    match &u.fns[id as usize].key {
+    match u.fns[id as usize].key() {
         FnKey::Inst(d, args) => {
             let def = u.prog.def(*d);
             if def.kind == DefKind::ForeignFn {
                 // a foreign fn reached through its slot: only allow-listed math
                 let name = u.prog.syms.str(def.name).to_string();
-                return match c_policy(&name) {
+                return match c_policy(allow, &name) {
                     Some(None) => Ok(id),
-                    _ => Err(format!("reaches the C function `{}`, which sandboxed modules cannot call", name)),
+                    _ => Err(format!("reaches the C function `{}`, which sandboxed code cannot call", name)),
                 };
             }
             if !sandboxed.contains(&def.krate) {
@@ -2934,6 +2738,7 @@ unsafe fn call_target(up: *mut Unit, id: u32, sandboxed: &HashSet<u32>) -> Resul
             Ok(twin(up, id))
         }
         FnKey::Sandbox(_) => Ok(id),
+        FnKey::Ctfe(_) => Err("a constant-evaluation twin cannot be part of a sandboxed module".into()),
         _ => Ok(twin(up, id)),
     }
 }
@@ -2949,21 +2754,21 @@ fn host_api_escape(u: &Unit, d: crate::program::DefId) -> Option<String> {
     // (keyed by the collect epoch too: a host edit may change the signature)
     let key = (d.0, u.tcx.collect_epoch.load(std::sync::atomic::Ordering::Relaxed));
     {
-        let g = SB.lock().unwrap_or_else(|e| e.into_inner());
+        let g = u.sandbox.sb.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(r) = g.as_ref().and_then(|s| s.api_checked.get(&key)) {
             return r.clone();
         }
     }
     let r = match u.tcx.fn_sig(&u.prog, d) {
         None => Some(format!("calls the host API fn `{}`, whose signature is not known", u.prog.def_path(d))),
-        Some(sig) => sig.params.iter().enumerate().find_map(|(k, &t)| {
+        Some(sig) => sig.params(&u.tcx.tys).iter().enumerate().find_map(|(k, &t)| {
             let mut seen = HashSet::new();
             carries_code(u, t, &mut seen).map(|what| format!(
                 "passes {} to the host API fn `{}` (parameter {}, `{}`): module code cannot be handed to the host -- pass data, and let the host call the module through its exports",
                 what, u.prog.def_path(d), k + 1, crate::typeck::type_name(&u.prog, &u.tcx, t)))
         }),
     };
-    let mut g = SB.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = u.sandbox.sb.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = g.as_mut() {
         s.api_checked.insert(key, r.clone());
     }
@@ -2998,7 +2803,7 @@ fn carries_code(u: &Unit, t: crate::types::TyId, seen: &mut HashSet<crate::types
 /// A fn value in a twin: the twin's sandbox thunk (host API fns cannot be taken as values).
 unsafe fn fn_target(up: *mut Unit, id: u32, sandboxed: &HashSet<u32>) -> Result<u32, String> {
     let u = &*up;
-    if let FnKey::Inst(d, _) = &u.fns[id as usize].key {
+    if let FnKey::Inst(d, _) = u.fns[id as usize].key() {
         let def = u.prog.def(*d);
         if def.kind == DefKind::ForeignFn || !sandboxed.contains(&def.krate) {
             return Err(format!("takes `{}` as a fn value: host and C functions cannot be fn values in a sandboxed module", u.prog.def_path(*d)));
@@ -3036,7 +2841,7 @@ fn add_fuel(f: &mut Func, words: VReg, site: Sym, panic_site: Sym, pos0: u64, co
 
 fn sandbox_dump() -> Option<&'static str> {
     static VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    VALUE.get_or_init(|| crate::zone_alloc::kept_with(|| std::env::var("MAKEPAD_RUN_SANDBOX_DUMP").ok())).as_deref()
+    VALUE.get_or_init(|| crate::zone_alloc::kept_with(|| std::env::var("RELAX_SANDBOX_DUMP").ok())).as_deref()
 }
 
 /// The code of a twin (on the owner thread): the base slot's RIR, transformed.
@@ -3046,7 +2851,7 @@ pub unsafe fn twin_rir(up: *mut Unit, id: u32, base: u32) -> Result<Func, String
     }
     {
         let u = &*up;
-        if let FnKey::Inst(d, _) = &u.fns[base as usize].key {
+        if let FnKey::Inst(d, _) = u.fns[base as usize].key() {
             if u.prog.def(*d).kind == DefKind::ForeignFn {
                 return Err(format!("a sandboxed module reached the C function `{}`", u.prog.def_path(*d)));
             }
@@ -3055,18 +2860,9 @@ pub unsafe fn twin_rir(up: *mut Unit, id: u32, base: u32) -> Result<Func, String
     // Keep base-slot dependency/type-check metadata used by reload invalidation.
     // Metering itself never uses that tier-dependent optimized body.
     jit::build_rir(up, base)?;
-    let mut f = jit::sandbox_source_rir(up, base)?;
-    transform(up, &mut f, id, false)?;
-    // (the early form of the body before: its base may have changed)
-    with_sb(|s| s.early.remove(&id));
-    // What the inliner prices this body by (Func::priced): its base's, as the host's inliner
-    // prices the base -- by its O1 body (the canonical one is not optimised) -- though not under
-    // a quarter of its own size: a twin's O3 build stays within four times a host build's size.
-    // (Pricing by the canonical body's size left the sort's partition loop a call per element.)
-    let own = relax_codegen::opt::inst_count(&f) as u32;
-    let host = (&*up).fns[base as usize].rir.as_ref().map_or(own, |r| relax_codegen::opt::inst_count(r) as u32);
-    f.confined = Some((host.max(own / 4).min(own), own));
-    // MAKEPAD_RUN_SANDBOX_DUMP=<substring>: the transformed RIR of matching twins
+    let mut f = jit::source_rir(up, base)?;
+    transform(up, &mut f, id)?;
+    // RELAX_SANDBOX_DUMP=<substring>: the transformed RIR of matching twins
     if let Some(pat) = sandbox_dump() {
         if f.name.contains(pat) {
             eprintln!("sandbox twin {} ({} insts):\n{}", f.name, relax_codegen::opt::inst_count(&f), f.dump());
@@ -3075,66 +2871,108 @@ pub unsafe fn twin_rir(up: *mut Unit, id: u32, base: u32) -> Result<Func, String
     Ok(f)
 }
 
-/// Twin `id`'s body in the early form, the input of a twin's O3 build (on the owner thread, made
-/// when a build first asks and kept until the twin is built again). The transform confines the
-/// canonical body before any optimizer runs, and what is confined stays so: a local whose
-/// address is passed to a callee is shadow-frame memory behind a masked address, and after the
-/// callee is inlined nothing can prove it private any more. So the iterator, the hasher and the
-/// table of a word count kept their state in memory at every tier, ten times the host's time.
-/// The early form does everything of the transform that decides what a module may reach or
-/// what it is charged -- the meters, on the canonical blocks, so fuel is what it was; calls to
-/// twins and to the entries the domain allows; data, fn values and thread-locals at their
-/// places in the window -- and leaves loads, stores and copies as the base has them and the
-/// frame as slots. The inliner and scalar replacement then work as on host code, and `confine`
-/// masks every access that is left and makes the shadow frame of the slots that are left.
-/// Such a body never runs: `Func::unconfined` says so, the backends refuse it, and it is kept
-/// here, not in the slot.
-pub unsafe fn early_rir(up: *mut Unit, id: u32) -> Result<Arc<Func>, String> {
-    if let Some(f) = with_sb(|s| s.early.get(&id).cloned()) {
-        return Ok(f);
-    }
-    let base = match (&*up).fns[id as usize].key {
-        FnKey::Sandbox(b) if b != u32::MAX => b,
-        _ => return Err(format!("slot {} is not a twin", id)),
-    };
-    let mut f = jit::sandbox_source_rir(up, base)?;
-    transform(up, &mut f, id, true)?;
-    // (priced as twin_rir prices the confined body)
-    let own = relax_codegen::opt::inst_count(&f) as u32;
-    let host = (&*up).fns[base as usize].rir.as_ref().map_or(own, |r| relax_codegen::opt::inst_count(r) as u32);
-    f.confined = Some((host.max(own / 4).min(own), own));
-    // (kept past the build that asked: out of its job's arena)
-    Ok(crate::zone_alloc::copy_out(|| {
-        let f = Arc::new(f.clone());
-        with_sb(|s| s.early.insert(id, f.clone()));
-        f
-    }))
-}
-
 /// Rewrites a wrapper (host code)'s calls into sandboxed crates to their twins.
-pub unsafe fn redirect_wrapper(up: *mut Unit, f: &mut Func) {
+pub unsafe fn redirect_wrapper(up: *mut Unit, f: &mut Func) -> bool {
+    let mut changed = false;
     for b in f.blocks.iter_mut() {
         for i in b.insts.iter_mut() {
             if let Inst::Call(Callee::Fn(id), _, _) = i {
                 let u = &*up;
                 if is_sandboxed_slot(u, *id) {
                     *id = twin(up, *id);
+                    changed = true;
                 }
             }
         }
     }
+    changed
 }
 
-/// Bytes of image (read-only, read-write) and arenas live (memory report).
-pub fn stats() -> (usize, usize, usize) {
-    let g = SB.lock().unwrap_or_else(|e| e.into_inner());
+/// Bytes of unit `u`'s image (read-only, read-write) and its arenas live (memory report).
+pub fn stats(u: &Unit) -> (usize, usize, usize) {
+    let g = u.sandbox.sb.lock().unwrap_or_else(|e| e.into_inner());
     g.as_ref().map_or((0, 0, 0), |s| (s.ro.len(), s.rw.len(), s.arenas.len()))
 }
 
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
 pub(crate) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
-    reset(&SB, Mutex::new(None));
     reset(&TLS_OFF, std::sync::atomic::AtomicU32::new(0));
+    reset(&DEAD, Mutex::new(Vec::new()));
     reset(&ARENAS, [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; MAX_MODULES]);
+    script::reset_statics();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_confinement_entry_hands_back_only_addresses_in_its_window() {
+        // a host address (this stack's), and the window after the one it lies in: a fixed window
+        // held the stack when a thread's stack sat at 0x7_xxxx_xxxx (base 7 * WINDOW handed it back)
+        let probe = 0u64;
+        let host = &probe as *const u64 as u64;
+        let base = (host / WINDOW + 1) * WINDOW;
+        assert_eq!(ret_in(base, base + 0x1000), base + 0x1000, "an address in the window is handed back as it is");
+        assert_eq!(ret_in(base, base + WINDOW - 1), base + WINDOW - 1, "the window's last byte is in it");
+        assert_eq!(ret_in(base, host), 0, "a host address becomes NULL, never the window's bytes at its masked offset");
+        assert_eq!(ret_in(base, base + WINDOW), 0, "the next window is not this one");
+        assert_eq!(ret_in(0, host), 0, "with no arena nothing is handed back");
+    }
+}
+
+#[cfg(test)]
+mod pointer_words_tests {
+    use super::*;
+
+    #[test]
+    fn a_placed_value_takes_its_pointer_words_from_its_type() {
+        isolated_test!(a_placed_value_takes_its_pointer_words_from_its_type);
+        // (with std: a slice, a trait object and an Option need core's items to be evaluated)
+        std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+        let sess = &Arc::new(crate::Session::default());
+        let root = std::env::temp_dir().join(format!("relax-sandbox-words-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("fixture.rs");
+        std::fs::write(&source, r#"
+static S: u64 = 7;
+static INTS: [u64; 2] = [1, 2];
+static REFS: [&u64; 2] = [&S, &S];
+static DYN: &(dyn std::fmt::Debug + Sync) = &S;
+static FNP: fn() = main;
+static SLICE: &[u64] = &[1, 2];
+static OPT: Option<&u64> = Some(&S);
+union U { a: [u64; 2], b: &'static u64 }
+static UN: U = U { a: [1, 2] };
+fn main() {}
+"#).unwrap();
+        let (prog, core, krate) = crate::load_with_std(sess, source.to_str().unwrap(), "fixture", false).unwrap();
+        let mut tcx = crate::tcx::Tcx::new();
+        tcx.collect(&prog);
+        let mut u = Unit::new(prog, tcx, core);
+        let [s, ints, refs, dyn_ref, fnp, slice, opt, un] =
+            ["S", "INTS", "REFS", "DYN", "FNP", "SLICE", "OPT", "UN"].map(|name| {
+                let def = crate::program::DefId(u.prog.defs.iter().position(|d| d.krate == krate && u.prog.syms.str(d.name) == name).unwrap() as u32);
+                let sym = u.static_sym(def);
+                assert_ne!(u.syms.addr(sym), 0, "static `{name}` has no storage: its initializer did not run");
+                sym
+            });
+        let at = u.syms.addr(s);
+        let bytes = |words: &[u64]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+        let mixed = bytes(&[1, at]);
+        let both = bytes(&[at, at]);
+        let one = at.to_le_bytes();
+        let pairs = |words: Vec<(u32, Sym)>| words.into_iter().map(|(o, s)| (o, s.id)).collect::<Vec<_>>();
+
+        assert_eq!(pairs(provenance_words(&u, &mixed)), vec![(8, s.id)], "provenance finds the word equal to the static's address");
+        assert_eq!(pairs(pointer_words(&u, ints.id, &mixed)), vec![], "an integer equal to an address is no reference");
+        assert_eq!(pairs(pointer_words(&u, refs.id, &both)), vec![(0, s.id), (8, s.id)], "a reference array has two pointer words");
+        assert_eq!(pairs(pointer_words(&u, dyn_ref.id, &both)), vec![(0, s.id), (8, s.id)], "a trait object reference has a data pointer and a vtable pointer");
+        assert_eq!(pairs(pointer_words(&u, fnp.id, &one)), vec![(0, s.id)], "a function pointer has one pointer word");
+        assert_eq!(pairs(pointer_words(&u, slice.id, &both)), vec![(0, s.id)], "a slice length is no reference");
+        assert_eq!(pairs(pointer_words(&u, opt.id, &one)), vec![(0, s.id)], "an optional reference has one pointer word");
+        assert_eq!(pairs(pointer_words(&u, un.id, &both)), vec![(0, s.id), (8, s.id)], "a union falls back to the provenance scan");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

@@ -33,9 +33,10 @@
 use super::*;
 
 use crate::env_map::prepare::{prepare_ibl_until, KeyRemoval, PrepareSizes, PreparedIbl, ATLAS_WIDTH, DOME_MAX_WIDTH, LIGHTING_MAX_WIDTH};
-use makepad_draw::makepad_platform::thread::{CancellationToken, Class, SubmitError, TaskHandle};
-use makepad_render_material::ibl::{EnvMap, EnvPreset};
-use makepad_scene::{Background, EnvSun, Environment, IblSource, TextureRef};
+use makepad_draw::makepad_platform::thread::{checkpoint, CancellationToken, Class, SubmitError, TaskHandle};
+use crate::reflection_probes::FillKey;
+use makepad_render_material::ibl::{prefilter_octahedral_probe, EnvMap, EnvPreset, IblTexture, OctProbe};
+use makepad_scene::{Background, EnvSun, Environment, IblSource, KeyReflection, RoomBox, TextureRef};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -56,7 +57,7 @@ script_mod! {
     // hash dither against banding, as the analytic dome has.
     mod.draw.DrawEnvBackground = mod.std.set_type_default() do #(DrawEnvBackground::script_shader(vm)){
         alpha_blend: false
-        backface_culling: false
+        cull_mode: @None
         vertex_pos: vertex_position(vec4f)
         fb0: fragment_output(0, vec4f)
         draw_call: uniform_buffer(draw.DrawCallUniforms)
@@ -75,6 +76,7 @@ script_mod! {
         mat_ibl_meta: mod.draw.mat_ibl_meta
         mat_ibl_dir: mod.draw.mat_ibl_dir
         mat_ibl_level: mod.draw.mat_ibl_level
+        mat_ibl_lookup: mod.draw.mat_ibl_lookup
         mat_ibl_sky_env: mod.draw.mat_ibl_sky_env
         // The dome, bilinear by hand (float textures are unfiltered): u
         // wraps, v clamps, texel centres. The texel coordinates are in the
@@ -105,7 +107,8 @@ script_mod! {
         vertex: fn() {
             let p = self.geom.pos * 2.0 - vec2(1.0, 1.0)
             self.v_ndc = p
-            self.vertex_pos = vec4(p.x, p.y, 0.9999, 1.0)
+            // On the far plane (depth 1, the cleared value): it fills what nothing nearer covers.
+            self.vertex_pos = vec4(p.x, p.y, 1.0, 1.0)
         }
         pixel: fn() {
             // The view ray through this pixel, in world space.
@@ -180,10 +183,15 @@ pub(super) enum EnvScope {
     /// map): its world's environment is not looked at, so a world that
     /// names none cannot drop what the scene's draws prepared.
     Aux,
+    /// The frame's scene seen again (a mirror, the frame behind glass):
+    /// it resolves nothing and shows the environment and the sun cascades
+    /// the scene's own draw of this drawing left bound.
+    View,
 }
 
-/// What a preparation is for: the source, the sun its lighting copy is
-/// made without, and the map's own sun the world reports for the daylight
+/// What a preparation is for: the source, whether its key stays in the
+/// reflection atlas, the sun its diffuse lighting copy is made without,
+/// and the map's own sun the world reports for the daylight
 /// switches (`Environment.daylight_sun`: it changes nothing in the
 /// preparation, but it is the map's, so it binds with it and the switches
 /// follow the sky that is drawn). Intensity and rotation are not here: they
@@ -191,6 +199,7 @@ pub(super) enum EnvScope {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PrepareKey {
     source: IblSource,
+    key_reflection: KeyReflection,
     sun: Option<EnvSun>,
     daylight_sun: Option<Vec3f>,
 }
@@ -259,6 +268,36 @@ struct JobStanding {
     registered: bool,
 }
 
+/// The background job that prefilters the bound environment into the local
+/// reflection probes' content, and the key whose job failed (not retried
+/// every frame).
+#[derive(Default)]
+pub(super) struct ProbeFill {
+    job: Option<(TaskHandle<Arc<OctProbe>>, FillKey)>,
+    failed: Option<FillKey>,
+}
+
+/// Hammersley draws per rough texel of a probe: the background job's, and the
+/// closed pool's synchronous one (small, as `SYNC_SIZES`).
+const PROBE_FILL_SAMPLES: u32 = 64;
+const SYNC_PROBE_FILL_SAMPLES: u32 = 16;
+
+/// The environment as local probes hold it: the map turned by the lane's
+/// rotation (`mat_ibl_dir`) and at its intensity, prefiltered over the
+/// octahedron. Black for a procedural index that names no look.
+fn prefilter_environment_probe(map: Option<Arc<EnvMap>>, procedural: Option<u32>, intensity: f32, rotation_deg: f32, samples: u32) -> Arc<OctProbe> {
+    let map = map.or_else(|| procedural.and_then(procedural_env_map).map(Arc::new));
+    let (s, c) = rotation_deg.to_radians().sin_cos();
+    let radiance = move |d: [f32; 3]| match &map {
+        Some(map) => {
+            let v = map.sample([d[0] * c - d[2] * s, d[1], d[0] * s + d[2] * c]);
+            [v[0] * intensity, v[1] * intensity, v[2] * intensity]
+        }
+        None => [0.0; 3],
+    };
+    Arc::new(prefilter_octahedral_probe(&radiance, samples))
+}
+
 #[derive(Default)]
 pub(super) struct IblState {
     /// Host-registered HDR environments, by the handle documents name.
@@ -294,6 +333,10 @@ pub(super) struct IblState {
     horizon_rgb: Vec3f,
     /// The sun the bound lighting copy was made without: the declared one.
     filled_sun: Option<EnvSun>,
+    /// The bound atlas's keyed level count and total level count, if Map retains a key.
+    key_levels: Option<(u32, u32)>,
+    /// The bound Map preparation's key tint (`PreparedIbl::key_tint`); zero without keyed levels.
+    key_tint: [f32; 4],
     /// The bound map's own sun for the daylight switches: the one the world
     /// reported.
     daylight_sun: Option<Vec3f>,
@@ -310,6 +353,16 @@ pub(super) struct IblState {
 }
 
 impl IblState {
+    /// While the full map prepares, its atlas can show through only in a world
+    /// without a regular dome. Paint whichever background the viewer can see.
+    fn painted_background<'a>(
+        &self, cx: &Cx, hook: Option<&'a mut crate::custom_sky::SkyHook>, has_dome: bool, control: Vec4f,
+    ) -> Option<&'a mut DrawEnvBackground> {
+        let hook = hook?;
+        if self.texture.is_none() || (self.dome.is_none() && has_dome) { return None; }
+        hook.environment(cx, control)
+    }
+
     /// Take `live`'s registered maps and bound preparation, exactly as they
     /// are: the same `Arc`s and texture handles (nothing is copied but
     /// pointers and numbers), the numbers, the key and the daylight report
@@ -329,6 +382,8 @@ impl IblState {
             mean_luminance,
             horizon_rgb,
             filled_sun,
+            key_levels,
+            key_tint,
             daylight_sun,
             registrations: _,
             wanted: _,
@@ -349,6 +404,8 @@ impl IblState {
         self.mean_luminance = *mean_luminance;
         self.horizon_rgb = *horizon_rgb;
         self.filled_sun = *filled_sun;
+        self.key_levels = *key_levels;
+        self.key_tint = *key_tint;
         self.daylight_sun = *daylight_sun;
         self.mirror = true;
     }
@@ -394,8 +451,8 @@ fn procedural_env_map(i: u32) -> Option<EnvMap> {
 }
 
 /// Build everything for one key: the map (registered, or painted for a
-/// procedural index), then `prepare_ibl_until` without the key the
-/// directional light carries. Pure apart from `stop`, so the job and the
+/// procedural index), then `prepare_ibl_until` with the requested key
+/// reflection mode. Pure apart from `stop`, so the job and the
 /// synchronous fallback share it. `None` when the source cannot be built or
 /// `stop` said so.
 #[allow(clippy::too_many_arguments)]
@@ -406,7 +463,8 @@ fn build_ibl(
     intensity: f32,
     rotation_deg: f32,
     sizes: PrepareSizes,
-    stop: &dyn Fn() -> bool,
+    stop: &(dyn Fn() -> bool + Sync),
+    run: &dyn Fn(usize, &(dyn Fn(usize) + Sync)),
 ) -> Option<IblJobResult> {
     // The keyless copy is the map without the key the host declares for the
     // copy it registered.
@@ -422,15 +480,17 @@ fn build_ibl(
     }
     // The key the lighting copy is made without: the one the world declares.
     // The directional light carries it (`ibl_sun`, renderer/env_sun.rs) and
-    // the SH, the atlas and the meter do not. A generated map loses exactly
-    // that key's light (N3); a key the map has no keyless copy for (a file's
+    // the SH and the meter do not; Map retains it only in the atlas.
+    // A generated map loses exactly that key's light (N3); a key the map
+    // has no keyless copy for (a file's
     // detected sun) has its covering cone filled.
     let removal = match (key.sun.as_ref(), keyless.as_deref()) {
         (Some(_), Some(keyless)) => KeyRemoval::Exact(keyless),
         (Some(sun), None) => KeyRemoval::Fill(sun),
         (None, _) => KeyRemoval::Nothing,
     };
-    let prepared = prepare_ibl_until(&map, removal, intensity, rotation_deg, sizes, stop)?;
+    let keep_key = key.sun.as_ref().filter(|_| key.key_reflection == KeyReflection::Map);
+    let prepared = prepare_ibl_until(&map, removal, keep_key, intensity, rotation_deg, sizes, stop, run)?;
     Some(IblJobResult { generation, key, intensity, rotation_deg, prepared })
 }
 
@@ -595,6 +655,22 @@ impl Renderer {
     /// at once.
     pub fn mirror_environment_from(&mut self, live: &Renderer) {
         self.ibl.mirror_from(&live.ibl);
+        // The star panorama comes from a pool job: a fork made before it was in takes the
+        // live renderer's once it is, the same texture, never a copy.
+        if live.star_map_loaded && live.star_texture.as_ref().map(Texture::texture_id) != self.star_texture.as_ref().map(Texture::texture_id) {
+            self.star_texture = live.star_texture.clone();
+            self.star_map_loaded = true;
+        }
+    }
+
+    /// The full-resolution HDR map behind the bound environment, once the
+    /// world's wanted preparation is the bound one. None for a procedural
+    /// source, no environment, or a preparation still on its way. Compare by
+    /// `Arc` identity: a re-bake reuses the texture handle.
+    pub fn bound_environment_map(&self) -> Option<Arc<EnvMap>> {
+        if self.environment_pending() { return None; }
+        let IblSource::Hdri(texture) = self.ibl.bound?.0.source else { return None };
+        self.ibl.maps.get(&texture).map(|registered| registered.map.clone())
     }
 
     /// The IBL lane texture for this frame, when the environment asks for one.
@@ -655,6 +731,16 @@ impl Renderer {
         live || s.wanted.is_some_and(|w| s.prepared_for != Some(w) && s.failed_for != Some(w))
     }
 
+    /// Whether the environment waits for the host's next draw: a preparation
+    /// that ended is taken there, or the next one submitted
+    /// (`environment_pending` turns false then, unless a newer key prepares
+    /// next). A job's end wakes the UI (`Event::Signal`), so a host that
+    /// waits on `items_ready` asks this after its draw and on a signal, and
+    /// draws again only then, never every frame while a job runs.
+    pub fn environment_needs_draw(&self) -> bool {
+        self.environment_pending() && self.ibl.job.as_ref().is_none_or(|job| job.handle.is_finished())
+    }
+
     /// How many preparations were submitted so far, the synchronous ones of
     /// a closed pool included (tests: a key change prepares exactly once).
     pub fn environment_preparations(&self) -> u64 {
@@ -693,6 +779,19 @@ impl Renderer {
         self.ibl.sh.and(self.ibl.filled_sun)
     }
 
+    /// The bound Map preparation's `(keyed levels, total levels)`, or None
+    /// without a retained key. Old textures stay bound until a job lands,
+    /// so this flips with them, never with the wanted IBL.
+    pub fn ibl_key_levels(&self) -> Option<(u32, u32)> {
+        self.ibl.key_levels
+    }
+
+    /// The bound Map preparation's key tint: (colour at unit luminance, fit).
+    /// Flips with the textures, like `ibl_key_levels`.
+    pub fn ibl_key_tint(&self) -> [f32; 4] {
+        self.ibl.key_tint
+    }
+
     /// The bound map's own sun for the daylight switches, in the map's frame:
     /// the `Environment.daylight_sun` the job saw. `None` when the map knows no sun of its own (a
     /// studio, a loaded file, an engine look) or nothing is bound: the
@@ -708,7 +807,7 @@ impl Renderer {
     pub(super) fn resolve_ibl_for(&mut self, cx: &mut Cx, env: &Environment, scope: EnvScope) {
         match scope {
             EnvScope::Scene if !self.ibl.mirror => self.resolve_ibl(cx, env),
-            EnvScope::Scene | EnvScope::Aux => {}
+            EnvScope::Scene | EnvScope::Aux | EnvScope::View => {}
         }
     }
 
@@ -721,7 +820,7 @@ impl Renderer {
         };
         let sun = env.sun.filter(|s| s.validate().is_ok());
         let daylight_sun = env.daylight_sun.filter(|d| d.is_finite() && d.length() >= 1.0e-3);
-        let wanted = PrepareKey { source: ibl.source, sun, daylight_sun };
+        let wanted = PrepareKey { source: ibl.source, key_reflection: ibl.key_reflection, sun, daylight_sun };
         // Set before the submit: a source that cannot be built drops it again.
         self.ibl.wanted = Some(wanted);
         // Another environment named is a change of map: the job in flight is
@@ -780,7 +879,10 @@ impl Renderer {
         s.mean_luminance = 0.0;
         s.horizon_rgb = Vec3f::default();
         s.filled_sun = None;
+        s.key_levels = None;
+        s.key_tint = [0.0; 4];
         s.daylight_sun = None;
+        self.reflection_probes.texture_replaced();
     }
 
     /// Submit the Heavy job for `wanted` (only called with no job in
@@ -808,16 +910,18 @@ impl Renderer {
         let token = cancel.clone();
         let job_map = map.clone();
         let work_map = map.clone();
+        let work_pool = pool.clone();
         let submitted = pool.submit(Class::Background, move || {
-            // Inside a Background job: the stages poll the token.
-            let stop = || token.is_cancelled();
-            build_ibl(generation, wanted, work_map, intensity, rotation_deg, JOB_SIZES, &stop)
+            // Stage and row boundaries yield the permit when higher-class work waits.
+            let stop = || token.is_cancelled() || checkpoint().is_err();
+            let run = |n, f: &(dyn Fn(usize) + Sync)| work_pool.fan_out(n, f);
+            build_ibl(generation, wanted, work_map, intensity, rotation_deg, JOB_SIZES, &stop, &run)
         });
         match submitted {
             Ok(handle) => self.ibl.job = Some(IblJob { handle, key: wanted, map: job_map, cancel }),
             Err(SubmitError::Closed) => {
                 let map = map.map(|r| RegisteredMap { map: shrunk_for_sync(r.map), keyless: r.keyless.map(shrunk_for_sync), bakes: r.bakes });
-                let result = build_ibl(self.ibl.generation, wanted, map, intensity, rotation_deg, SYNC_SIZES, &|| false);
+                let result = build_ibl(self.ibl.generation, wanted, map, intensity, rotation_deg, SYNC_SIZES, &|| false, &|n, f| (0..n).for_each(f));
                 match result {
                     Some(r) => self.adopt_ibl(cx, r),
                     None => self.ibl.failed_for = Some(wanted),
@@ -913,7 +1017,10 @@ impl Renderer {
         s.mean_luminance = p.mean_luminance;
         s.horizon_rgb = p.horizon_rgb;
         s.filled_sun = r.key.sun;
+        s.key_levels = (p.key_levels > 0).then_some((p.key_levels, p.levels));
+        s.key_tint = if p.key_levels > 0 { p.key_tint } else { [0.0; 4] };
         s.daylight_sun = r.key.daylight_sun;
+        self.reflection_probes.texture_replaced();
     }
 
     /// Rewrite meta texel 9's intensity and rotation in the resident lane
@@ -931,19 +1038,130 @@ impl Renderer {
         texture.put_back_vec_f32(cx, data, Some(RectUsize::new(PointUsize::new(9, 0), SizeUsize::new(1, 1))));
     }
 
+    /// Turn the local reflection probes on or off: each room then gets a
+    /// box-projected probe. The probes hold the bound environment until a
+    /// capture of their own room replaces it (`ReflectionProbes::set_probe`),
+    /// so a host opts in. Off, no job runs, no upload happens and every lane
+    /// reads none (`ibl_active_probes` -1).
+    pub fn set_reflection_probes_enabled(&mut self, on: bool) {
+        self.reflection_probes.set_enabled(on);
+        if !on {
+            if let Some((handle, _)) = self.reflection_fill.job.take() {
+                handle.cancel();
+            }
+        }
+    }
+
+    /// Probes captured over probes placed, `None` while the probes are off or
+    /// the world has no rooms.
+    pub fn reflection_probes_progress(&self) -> Option<f32> {
+        self.reflection_probes.progress()
+    }
+
+    /// Once per scene draw, after the environment resolved: place the rooms'
+    /// probes, fill them from the bound environment in the background, pack
+    /// what is filled into the lane texture and choose the probes this eye
+    /// reads. Nothing happens while the probes are off and none are packed.
+    pub(super) fn update_reflection_probes(&mut self, cx: &mut Cx, rooms: &[RoomBox], rooms_rev: u64, eye: Vec3f) {
+        if self.ibl.mirror {
+            return;
+        }
+        self.reflection_probes.sync_placement(rooms, rooms_rev, eye);
+        self.adopt_probe_fill();
+        self.submit_probe_fill(cx);
+        self.pack_reflection_probes(cx);
+        self.reflection_probes.update_active(eye);
+    }
+
+    /// What the probes would be filled from now: the bound preparation's
+    /// source, at the intensity and rotation its meta row holds. `None`
+    /// while nothing is bound or its map is still preparing.
+    fn probe_fill_request(&self) -> Option<(FillKey, Option<Arc<EnvMap>>, Option<u32>, f32, f32)> {
+        let (prepared, generation) = self.ibl.bound?;
+        let (source, intensity, rotation) = self.ibl.key?;
+        let key = FillKey { source, intensity, rotation, generation };
+        let (map, procedural) = match prepared.source {
+            IblSource::Hdri(_) => (Some(self.bound_environment_map()?), None),
+            IblSource::Procedural(i) => (None, Some(i)),
+        };
+        Some((key, map, procedural, f32::from_bits(intensity), f32::from_bits(rotation)))
+    }
+
+    fn adopt_probe_fill(&mut self) {
+        let Some((handle, _)) = self.reflection_fill.job.as_mut() else { return };
+        let Some(result) = handle.try_take() else { return };
+        let Some((_, key)) = self.reflection_fill.job.take() else { return };
+        match result {
+            Ok(probe) if self.reflection_probes.enabled() => self.reflection_probes.set_fill(key, probe),
+            Ok(_) => {}
+            Err(e) => {
+                log!("reflection probes: filling from the environment failed: {e:?}");
+                self.reflection_fill.failed = Some(key);
+            }
+        }
+    }
+
+    fn submit_probe_fill(&mut self, cx: &mut Cx) {
+        if self.reflection_fill.job.is_some() {
+            return;
+        }
+        let Some((key, map, procedural, intensity, rotation_deg)) = self.probe_fill_request() else { return };
+        if !self.reflection_probes.wants_fill(key) || self.reflection_fill.failed == Some(key) {
+            return;
+        }
+        let (work_map, work_procedural) = (map.clone(), procedural);
+        let submitted = cx.task_pool().submit(Class::Background, move || {
+            prefilter_environment_probe(work_map, work_procedural, intensity, rotation_deg, PROBE_FILL_SAMPLES)
+        });
+        match submitted {
+            Ok(handle) => self.reflection_fill.job = Some((handle, key)),
+            Err(SubmitError::Closed) => {
+                let probe = prefilter_environment_probe(map, procedural, intensity, rotation_deg, SYNC_PROBE_FILL_SAMPLES);
+                self.reflection_probes.set_fill(key, probe);
+            }
+        }
+    }
+
+    /// Put the filled probes into the lane texture: a new texture of the
+    /// packed size (the old one's data, the meta row untouched), bound from
+    /// the next draw on. Nothing is uploaded unless the probes changed.
+    fn pack_reflection_probes(&mut self, cx: &mut Cx) {
+        if !self.reflection_probes.needs_pack() {
+            return;
+        }
+        let Some(old) = self.ibl.texture.clone() else { return };
+        let TextureFormat::VecRGBAf32 { width, height, data: Some(data), .. } = old.get_format(cx) else { return };
+        let mut ibl = IblTexture { width: *width, height: *height, data: data.clone() };
+        self.reflection_probes.pack(&mut ibl);
+        self.ibl.texture = Some(Texture::new_with_format(cx, TextureFormat::VecRGBAf32 {
+            width: ibl.width,
+            height: ibl.height,
+            data: Some(ibl.data),
+            updated: TextureUpdated::Full,
+        }));
+    }
+
+    /// `ibl_active_probes` for a draw that takes the lane's local reflection
+    /// lookup: the probes this frame's eye reads, none off.
+    pub(super) fn bind_ibl_probes(&self, cx: &Cx, vars: &mut DrawVars) {
+        vars.set_uniform(cx, live_id!(ibl_active_probes), &self.reflection_probes.active());
+    }
+
     /// Draw the environment as the background when the world asks for it
     /// (first in the scene pass: everything after draws over it). Returns
     /// true when the full-resolution dome was drawn: the frame then skips
     /// its analytic or gradient dome. Until the dome lands, the atlas
     /// background draws under the dome exactly as before; an MR stage
     /// never shows an environment (the room supplies the horizon).
-    pub(super) fn draw_environment_background(&mut self, cx: &mut Cx3d, env: &Environment, projection: &Mat4f, exposure_ev: f32) -> bool {
+    pub(super) fn draw_environment_background(&mut self, cx: &mut Cx3d, world: &World, projection: &Mat4f, exposure_ev: f32, sky_control: Vec4f) -> bool {
+        let env = &world.environment;
         let Background::Environment { blur, intensity } = env.background else { return false };
         if !self.stage.shows_sky() {
             return false;
         }
         let Some(texture) = self.ibl.texture.clone() else { return false };
-        if self.ibl.background.is_none() {
+        let painted = self.ibl.painted_background(cx.cx, self.sky_hook.as_mut(), world.sky.is_some(), sky_control);
+        if painted.is_none() && self.ibl.background.is_none() {
             // Held VM (a script-driven draw is mid-apply): try again next
             // frame rather than drawing a sky with no shader.
             self.ibl.background = cx.cx.try_with_vm(|vm| {
@@ -968,7 +1186,7 @@ impl Renderer {
         // meters the rig on the same product).
         let ibl_scale = env.ibl.map_or(0.0, |i| if i.intensity.is_finite() { i.intensity.max(0.0) } else { 0.0 });
         let (bg, bg2) = env_dome_controls(blur, intensity, projection, self.hdr_output, self.ibl.mean_luminance * ibl_scale, exposure_ev, dome_size);
-        let Some(d) = self.ibl.background.as_mut() else { return false };
+        let Some(d) = painted.or(self.ibl.background.as_deref_mut()) else { return false };
         d.bg = bg;
         d.bg2 = bg2;
         d.draw_vars.options.depth_write = false;
@@ -1018,7 +1236,7 @@ mod tests {
 
     fn env_of(source: IblSource, intensity: f32, rotation_deg: f32) -> Environment {
         Environment {
-            ibl: Some(Ibl { source, intensity, rotation_deg }),
+            ibl: Some(Ibl { key_reflection: makepad_scene::KeyReflection::Light, source, intensity, rotation_deg }),
             background: Background::Environment { blur: 0.0, intensity: 1.0 },
             ..Default::default()
         }
@@ -1060,6 +1278,56 @@ mod tests {
     }
     fn meta_texel(texture: &Texture, cx: &mut Cx) -> [f32; 4] {
         meta_texel_at(texture, cx, 9)
+    }
+
+    /// Local reflection probes ride the lane texture: off, nothing is added
+    /// and no lane reads one; on, each room's probe is filled in the
+    /// background, packed below the atlas (meta row intact), and the eye's
+    /// rooms are named to the lanes; a new preparation replaces the texture
+    /// and the probes are packed into the new one; off again, the texture is
+    /// as it was.
+    #[test]
+    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+    fn reflection_probes_are_filled_packed_and_named_for_the_eye() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut renderer = Renderer::default();
+        renderer.register_environment(TextureRef(1), grey(32, 0.25));
+        let env = env_of(IblSource::Hdri(TextureRef(1)), 1.0, 0.0);
+        settle(&mut renderer, &mut cx, &env);
+        let rooms = vec![
+            RoomBox::new("a", vec3f(0.0, 0.0, 0.0), vec3f(8.0, 4.0, 8.0)),
+            RoomBox::new("b", vec3f(10.0, 0.0, 0.0), vec3f(18.0, 4.0, 8.0)),
+        ];
+        let eye = vec3f(14.0, 1.6, 4.0);
+        let lane = renderer.ibl_texture().cloned().unwrap();
+        let plain = size_of(&lane, &mut cx);
+        renderer.update_reflection_probes(&mut cx, &rooms, 1, eye);
+        assert_eq!((renderer.reflection_probes_progress(), renderer.reflection_probes.active()), (None, [-1.0; 4]), "off: nothing placed, nothing named");
+        assert_eq!(renderer.ibl_texture().map(Texture::texture_id), Some(lane.texture_id()), "off: no upload");
+
+        renderer.set_reflection_probes_enabled(true);
+        let start = std::time::Instant::now();
+        while renderer.reflection_probes_progress() != Some(1.0) {
+            renderer.update_reflection_probes(&mut cx, &rooms, 1, eye);
+            assert!(start.elapsed().as_secs() < 180, "the probes did not fill within 180 s");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        renderer.update_reflection_probes(&mut cx, &rooms, 1, eye);
+        let packed = renderer.ibl_texture().cloned().unwrap();
+        assert_eq!(size_of(&packed, &mut cx), (plain.0, plain.1 + crate::reflection_probes::LOCAL_SLOT_ROWS), "two probes share one band under the atlas");
+        assert_eq!(meta_texel(&packed, &mut cx), [6.0, 128.0, 1.0, 0.0], "the global meta texel is as it was");
+        assert_eq!(meta_texel_at(&packed, &mut cx, 10), [2.0, plain.1 as f32, 128.0, 68.0], "count, first slot row, slot size");
+        assert_eq!(renderer.reflection_probes.active(), [1.0, 0.0, -1.0, -1.0], "the room holding the eye leads");
+
+        renderer.update_reflection_probes(&mut cx, &rooms, 1, vec3f(4.0, 1.6, 4.0));
+        assert_eq!(renderer.reflection_probes.active(), [0.0, 1.0, -1.0, -1.0], "the eye moved to the other room");
+        assert_eq!(renderer.ibl_texture().map(Texture::texture_id), Some(packed.texture_id()), "and nothing was uploaded for it");
+
+        renderer.unbind_ibl();
+        assert_eq!(renderer.reflection_probes.active(), [-1.0; 4], "no texture, none named");
+        renderer.set_reflection_probes_enabled(false);
+        renderer.update_reflection_probes(&mut cx, &rooms, 1, eye);
+        assert_eq!(renderer.reflection_probes_progress(), None);
     }
 
     /// The whole life of one environment: nothing until a world asks; a
@@ -1489,13 +1757,20 @@ mod tests {
     fn the_dome_replaces_the_sky_only_once_it_is_ready_and_never_in_mr() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut renderer = Renderer::default();
+        let control = vec4(0.0, 1.0, 0.0, 1.0);
+        let mut hook = cx.with_vm(|vm| crate::shaders::test_sky_hook(vm, &[crate::custom_sky::SkyKind::Environment]));
+        let shader = hook.environment(&cx, control).unwrap().draw_vars.draw_shader_id.unwrap();
+        renderer.set_sky_hook(Some(hook));
         assert!(!renderer.environment_dome_ready());
         renderer.register_environment(TextureRef(3), grey(16, 0.4));
         let env = env_of(IblSource::Hdri(TextureRef(3)), 1.0, 0.0);
         renderer.resolve_ibl(&mut cx, &env);
         assert!(!renderer.environment_dome_ready(), "preparing: the analytic dome still draws");
+        assert!(renderer.ibl.painted_background(&cx, renderer.sky_hook.as_mut(), true, control).is_none(), "the ordinary dome owns the visible sky while the map prepares");
         settle(&mut renderer, &mut cx, &env);
         assert!(renderer.environment_dome_ready());
+        let painted = renderer.ibl.painted_background(&cx, renderer.sky_hook.as_mut(), true, control).expect("the ready map owns the visible sky");
+        assert_eq!(painted.draw_vars.draw_shader_id, Some(shader), "the ready map uses the host's environment shader");
         assert!(renderer.stage.shows_environment(), "a flat stage shows it");
         renderer.stage.mode = crate::stage::StageMode::MrDiorama;
         assert!(!renderer.stage.shows_environment(), "MR: the room is the horizon");
@@ -1594,7 +1869,7 @@ mod tests {
             if let Some((key, generation)) = renderer.ibl.bound {
                 if last != Some(generation) {
                     let source = env.ibl.unwrap().source;
-                    landed.push(Landing { generation, key, mean: renderer.ibl_mean_luminance().unwrap(), declared: PrepareKey { source, sun: env.sun, daylight_sun: env.daylight_sun } });
+                    landed.push(Landing { generation, key, mean: renderer.ibl_mean_luminance().unwrap(), declared: PrepareKey { key_reflection: KeyReflection::Light, source, sun: env.sun, daylight_sun: env.daylight_sun } });
                     last = Some(generation);
                 }
             }
@@ -1645,7 +1920,7 @@ mod tests {
 
         // The key holds: the last declared one lands.
         settle(&mut renderer, &mut cx, &env);
-        assert_eq!(renderer.ibl.bound.map(|b| b.0), Some(PrepareKey { source: IblSource::Hdri(TextureRef(5)), sun: env.sun, daylight_sun: env.daylight_sun }));
+        assert_eq!(renderer.ibl.bound.map(|b| b.0), Some(PrepareKey { key_reflection: KeyReflection::Light, source: IblSource::Hdri(TextureRef(5)), sun: env.sun, daylight_sun: env.daylight_sun }));
         assert!(!renderer.environment_pending());
     }
 
@@ -1855,21 +2130,22 @@ mod tests {
     /// told to stop it builds nothing.
     #[test]
     fn a_build_asks_to_stop_after_its_map() {
-        let key = PrepareKey { source: IblSource::Procedural(0), sun: None, daylight_sun: None };
-        let asked = std::cell::Cell::new(0usize);
+        let key = PrepareKey { key_reflection: KeyReflection::Light, source: IblSource::Procedural(0), sun: None, daylight_sun: None };
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        use std::sync::atomic::Ordering;
         let at_once = || {
-            asked.set(asked.get() + 1);
+            asked.fetch_add(1, Ordering::Relaxed);
             true
         };
-        assert!(build_ibl(1, key, None, 1.0, 0.0, SYNC_SIZES, &at_once).is_none());
-        assert_eq!(asked.get(), 1, "asked once, right after the map");
-        asked.set(0);
+        assert!(build_ibl(1, key, None, 1.0, 0.0, SYNC_SIZES, &at_once, &|n, f| (0..n).for_each(f)).is_none());
+        assert_eq!(asked.load(Ordering::Relaxed), 1, "asked once, right after the map");
+        asked.store(0, Ordering::Relaxed);
         let never = || {
-            asked.set(asked.get() + 1);
+            asked.fetch_add(1, Ordering::Relaxed);
             false
         };
-        assert!(build_ibl(1, key, None, 1.0, 0.0, SYNC_SIZES, &never).is_some());
-        assert!(asked.get() > 1, "and again inside the preparation");
+        assert!(build_ibl(1, key, None, 1.0, 0.0, SYNC_SIZES, &never, &|n, f| (0..n).for_each(f)).is_some());
+        assert!(asked.load(Ordering::Relaxed) > 1, "and again inside the preparation");
     }
 
     /// N1: the sky's own sun the world reports for the daylight switches
@@ -1879,12 +2155,12 @@ mod tests {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let mut renderer = Renderer::default();
         assert_eq!(renderer.ibl_daylight_sun(), None, "nothing bound");
-        let look = PrepareKey { source: IblSource::Procedural(0), sun: None, daylight_sun: None };
-        renderer.adopt_ibl(&mut cx, build_ibl(1, look, None, 1.0, 0.0, SYNC_SIZES, &|| false).unwrap());
+        let look = PrepareKey { key_reflection: KeyReflection::Light, source: IblSource::Procedural(0), sun: None, daylight_sun: None };
+        renderer.adopt_ibl(&mut cx, build_ibl(1, look, None, 1.0, 0.0, SYNC_SIZES, &|| false, &|n, f| (0..n).for_each(f)).unwrap());
         assert_eq!(renderer.ibl_daylight_sun(), None, "a look reports no sun");
         let reported = vec3f(0.0, -1.0, 0.0);
         let key = PrepareKey { daylight_sun: Some(reported), ..look };
-        renderer.adopt_ibl(&mut cx, build_ibl(2, key, None, 1.0, 0.0, SYNC_SIZES, &|| false).unwrap());
+        renderer.adopt_ibl(&mut cx, build_ibl(2, key, None, 1.0, 0.0, SYNC_SIZES, &|| false, &|n, f| (0..n).for_each(f)).unwrap());
         assert_eq!(renderer.ibl_daylight_sun(), Some(reported), "the world's report binds");
         renderer.unbind_ibl();
         assert_eq!(renderer.ibl_daylight_sun(), None);
@@ -1922,10 +2198,10 @@ mod tests {
         let mut filled = map.clone();
         remove_sun(&mut filled, &sun);
         assert!(sh9(&filled) != sh9(&keyless), "premise: the cone fill takes more than the key");
-        let build = |key: PrepareKey, map: Option<RegisteredMap>| build_ibl(1, key, map, 1.0, 0.0, SYNC_SIZES, &|| false).expect("built").prepared;
+        let build = |key: PrepareKey, map: Option<RegisteredMap>| build_ibl(1, key, map, 1.0, 0.0, SYNC_SIZES, &|| false, &|n, f| (0..n).for_each(f)).expect("built").prepared;
 
         // A registered generated map: the keyless copy while a key is declared.
-        let hdri = PrepareKey { source: IblSource::Hdri(TextureRef(5)), sun: Some(sun), daylight_sun: None };
+        let hdri = PrepareKey { key_reflection: KeyReflection::Light, source: IblSource::Hdri(TextureRef(5)), sun: Some(sun), daylight_sun: None };
         let generated = RegisteredMap { map: Arc::new(map.clone()), keyless: Some(Arc::new(keyless.clone())), bakes: 1 };
         let lit = build(hdri, Some(generated.clone()));
         assert_eq!((lit.sh, lit.mean_luminance), (sh9(&keyless), crate::env_map::mean_luminance(&keyless)));

@@ -15,6 +15,7 @@ use crate::skin::{ mat4_mul_point, oct_encode, trs_to_mat4, Accessors, JsonParse
 use makepad_draw::makepad_math::{Mat4f, Quat, Vec3f};
 use makepad_gltf::VisualWheelMotion;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Floats per packed vertex — matches `geom.GameMeshVertex` and the skinned
 /// stream, so both paths feed the same shader.
@@ -23,7 +24,21 @@ use std::collections::BTreeMap;
 /// Matches `geom.GameMeshVertexAo` — a separate POD from GameMeshVertex so
 /// the shadow mesh, which shares that layout and has no AO, does not pay four
 /// bytes a vertex for a lane it never reads.
+///
+/// The last float, the AO lane ([`AO_LANE`], `geom.ao_uv`), carries one of:
+/// the AO-atlas chart (unorm16 x 2, [`pack_ao_uv`]; the lightmap reuses it),
+/// a morph source index (a model with morph targets), a CAD element index
+/// (the skinned lane's `elem_ctl`, a host's opt-in), or, on a primitive whose
+/// paint material carries a band (a worn road part: `makepadSplat.band`),
+/// its band coordinates from TEXCOORD_1 (unorm16 x 2, read only by the paint
+/// lane: shaders/splat.rs `splat_band_coords`). A band never takes the lane
+/// from an atlas or morphs: such a model keeps its AO and draws without the
+/// band ([`PrimSpan::band`]). A primitive's `_MATERIAL_BYTES` (VEC4 UNSIGNED_BYTE):
+/// four exact bytes per vertex that its material reads with `unpack4u8`. An AO atlas,
+/// morph indices or a road band take precedence over these bytes.
 pub const MODEL_VERTEX_FLOATS: usize = 7;
+/// The AO lane's float in a packed vertex ([`MODEL_VERTEX_FLOATS`]).
+pub const AO_LANE: usize = 6;
 
 /// A loaded prop: packed vertices ready for upload, plus where its texture
 /// lives relative to the GLB.
@@ -57,6 +72,8 @@ pub struct StaticModel {
     /// PNG per tile; the walk viewer and the GPU thumbnailer both draw these
     /// through Renderer so they stay in lockstep.
     pub draw_layers: Vec<StaticDrawLayer>,
+    /// The glTF material name shared by all primitives, or empty. A one-layer draw uses this name.
+    pub material_name: Arc<str>,
     /// Single-layer Q3 / Unreal detail overlay (empty `draw_layers`).
     pub detail_png: Option<Vec<u8>>,
     pub detail_scale: [f32; 2],
@@ -130,6 +147,8 @@ fn liquid_of(node: &Val) -> Option<(String, f32)> {
 /// wrap the GPU shader uses.
 #[derive(Clone)]
 pub struct StaticDrawLayer {
+    /// The glTF material name, empty for an unnamed material or a merged stream.
+    pub name: Arc<str>,
     pub vertices: Vec<f32>,
     pub indices: Vec<u32>,
     pub uvs: Vec<[f32; 2]>,
@@ -160,18 +179,44 @@ pub struct PbrMaterial {
     /// glTF `pbrMetallicRoughness.roughnessFactor`.
     pub roughness: f32,
     /// `pbrMetallicRoughness.metallicRoughnessTexture`, embedded in the BIN
-    /// chunk. glTF packs occlusion/roughness/metallic as R/G/B — the "ORM"
+    /// chunk, carrying the material's occlusion in R (`gltf_material_orm`).
+    /// glTF packs occlusion/roughness/metallic as R/G/B — the "ORM"
     /// convention — and the factors multiply the sampled channels.
     pub orm_png: Option<Vec<u8>>,
     /// The base-colour texture's glTF sampler says `magFilter: NEAREST`
     /// (9728): magnified texels draw as hard squares — the pixel-art look of
     /// the classic games' textures. Minification stays filtered.
     pub mag_nearest: bool,
+    /// `KHR_materials_transmission`: 0..1.
+    pub transmission: f32,
+    /// `KHR_materials_ior`, at least 1.
+    pub ior: f32,
+    /// `KHR_materials_volume`: thickness in mesh units, 0 = a thin sheet.
+    pub thickness: f32,
+    /// What white light keeps after `attenuation_distance` metres inside.
+    pub attenuation_color: Vec3f,
+    /// Metres; infinity absorbs nothing.
+    pub attenuation_distance: f32,
+    /// `KHR_materials_diffuse_transmission`: the share of diffuse light that
+    /// leaves through the far side of a thin sheet.
+    pub subsurface: f32,
+    pub subsurface_color: Vec3f,
+    /// Perceptual roughness of the clear coat (its strength is
+    /// `MaterialSurface::clearcoat`).
+    pub clearcoat_roughness: f32,
+    /// The weather's grip on it (`weather_mat`, shaders/weathering.rs):
+    /// porosity and wear 0..1, negative where it sets none.
+    pub weathering: [f32; 4],
 }
 
 impl Default for PbrMaterial {
     fn default() -> Self {
-        Self { metallic: 1.0, roughness: 1.0, orm_png: None, surface: None, mag_nearest: false }
+        Self {
+            metallic: 1.0, roughness: 1.0, orm_png: None, surface: None, mag_nearest: false,
+            transmission: 0.0, ior: 1.5, thickness: 0.0, attenuation_color: vec3f(1.0, 1.0, 1.0), attenuation_distance: f32::INFINITY,
+            subsurface: 0.0, subsurface_color: vec3f(1.0, 1.0, 1.0), clearcoat_roughness: 0.03,
+            weathering: [-1.0, -1.0, 0.0, 0.0],
+        }
     }
 }
 
@@ -193,9 +238,76 @@ impl PbrMaterial {
     /// So: a map, or a roughness the file actually narrowed. Everything else
     /// keeps the existing diffuse shader, unchanged.
     pub fn is_shiny(&self) -> bool {
-        self.surface.is_some() || self.orm_png.is_some() || self.roughness < 0.99
+        self.surface.is_some() || self.orm_png.is_some() || self.roughness < 0.99 || self.has_optics()
+    }
+
+    /// Whether any glass, sheet or coat-roughness term differs from its default.
+    pub fn has_optics(&self) -> bool {
+        let white = vec3f(1.0, 1.0, 1.0);
+        self.transmission != 0.0 || self.ior != 1.5 || self.thickness != 0.0 || self.attenuation_color != white
+            || self.attenuation_distance != f32::INFINITY || self.subsurface != 0.0 || self.subsurface_color != white
+            || self.clearcoat_roughness != 0.03
     }
 }
+
+/// Material `index`'s glass, sheet and coat-roughness terms over the defaults.
+/// A value outside its range keeps the default and is logged.
+fn gltf_material_optics(json: &Val, index: usize, into: &mut PbrMaterial) {
+    let Some(material) = json.get("materials").and_then(|m| m.idx(index)) else { return };
+    let extension = |name: &str| material.get("extensions").and_then(|e| e.get(name));
+    let number = |owner: Option<&Val>, key: &str, valid: fn(f32) -> bool| -> Option<f32> {
+        let value = owner?.get(key)?;
+        match value.f64().map(|v| v as f32).filter(|v| v.is_finite() && valid(*v)) {
+            Some(v) => Some(v),
+            None => {
+                makepad_draw::log!("model: material {index}: {key} is out of range; using the default");
+                None
+            }
+        }
+    };
+    let triple = |owner: Option<&Val>, key: &str| -> Option<Vec3f> {
+        let value = owner?.get(key)?;
+        let channel = |i: usize| value.idx(i).and_then(Val::f64).map(|v| v as f32).filter(|v| v.is_finite());
+        match (channel(0), channel(1), channel(2), value.idx(3)) {
+            (Some(x), Some(y), Some(z), None) => Some(vec3f(x.clamp(0.0, 1.0), y.clamp(0.0, 1.0), z.clamp(0.0, 1.0))),
+            _ => {
+                makepad_draw::log!("model: material {index}: {key} needs three finite numbers; using the default");
+                None
+            }
+        }
+    };
+    let any: fn(f32) -> bool = |_| true;
+    let transmission = extension("KHR_materials_transmission");
+    if let Some(v) = number(transmission, "transmissionFactor", any) { into.transmission = v.clamp(0.0, 1.0); }
+    if let Some(v) = number(extension("KHR_materials_ior"), "ior", |v| v >= 1.0) { into.ior = v; }
+    let volume = extension("KHR_materials_volume");
+    if let Some(v) = number(volume, "thicknessFactor", |v| v >= 0.0) { into.thickness = v; }
+    if let Some(v) = triple(volume, "attenuationColor") { into.attenuation_color = v; }
+    if let Some(v) = number(volume, "attenuationDistance", |v| v > 0.0) { into.attenuation_distance = v; }
+    let sheet = extension("KHR_materials_diffuse_transmission");
+    if let Some(v) = number(sheet, "diffuseTransmissionFactor", any) { into.subsurface = v.clamp(0.0, 1.0); }
+    if let Some(v) = triple(sheet, "diffuseTransmissionColorFactor") { into.subsurface_color = v; }
+    let shading = material.get("extras").and_then(|e| e.get("makepadShading"));
+    let coat = number(extension("KHR_materials_clearcoat"), "clearcoatRoughnessFactor", any)
+        .or_else(|| number(shading, "clearcoat_roughness", any));
+    // The raster coat keeps its 0.03 floor.
+    if let Some(v) = coat { into.clearcoat_roughness = v.clamp(0.03, 1.0); }
+    for (owner, key) in [
+        (transmission, "transmissionTexture"), (volume, "thicknessTexture"),
+        (sheet, "diffuseTransmissionTexture"), (sheet, "diffuseTransmissionColorTexture"),
+        (extension("KHR_materials_clearcoat"), "clearcoatTexture"), (extension("KHR_materials_clearcoat"), "clearcoatRoughnessTexture"),
+    ] {
+        if owner.is_some_and(|o| o.get(key).is_some()) {
+            makepad_draw::log!("model: material {index}: {key} is not supported; only its factor is used");
+        }
+    }
+}
+
+/// The extensions [`gltf_material_optics`] and the coat read.
+const GLTF_OPTICS_EXTENSIONS: [&str; 5] = [
+    "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_volume",
+    "KHR_materials_diffuse_transmission", "KHR_materials_clearcoat",
+];
 
 /// Sampled rigid keyframes for one animated node: the node's ABSOLUTE local
 /// TRS at each key time, in the node's own parent space.
@@ -1183,6 +1295,11 @@ impl StaticModel {
         };
         let mut vert_total = 0usize;
         let mut parts: Vec<(Vec3f, Vec3f)> = Vec::new();
+        // A far stand-in's extent (impostor.rs: a camera-facing picture of the body, square
+        // around its centre, so it reaches past the body). It is not the body: placement,
+        // culling, colliders and occluders take the body's bounds, unless it is all there is.
+        let mut stand_min = Vec3f { x: f32::MAX, y: f32::MAX, z: f32::MAX };
+        let mut stand_max = Vec3f { x: f32::MIN, y: f32::MIN, z: f32::MIN };
         // Kept alongside the packed stream purely so AO can be baked once the
         // whole mesh is known — occlusion needs every triangle, and primitives
         // arrive one at a time. Dropped at the end of this function.
@@ -1190,8 +1307,9 @@ impl StaticModel {
         let mut raw_nrm: Vec<Vec3f> = Vec::new();
         let mut raw_tint: Vec<[f32; 3]> = Vec::new();
         let mut raw_alpha: Vec<f32> = Vec::new();
-        let mut raw_source:Vec<usize>=Vec::new();
         let mut raw_uv: Vec<[f32; 2]> = Vec::new();
+        let mut raw_lane = Vec::new();
+        let mut lanes = AoLaneUsage { atlas: ao_atlas.is_some(), morphs: has_morphs, ..Default::default() };
         // (image, detail_image, detail_scale, v0, v1, i0, i1)
         let mut prim_spans: Vec<PrimSpan> = Vec::new();
 
@@ -1256,6 +1374,7 @@ impl StaticModel {
                     .map(|a| acc.read_f32(a))
                     .transpose()?
                     .map(|(v, _)| v);
+                let lane = lanes.primitive(&acc, prim, attrs, pos.len() / 3, source_offset)?;
                 // COLOR_0 vertex colors (e.g. trellis-generated meshes carry
                 // their PBR base color here): multiplied into the material
                 // tint per vertex, exactly like the shader multiplies tint
@@ -1271,6 +1390,7 @@ impl StaticModel {
                 let prim_image = gltf_prim_image_index(&json, prim);
                 let (detail_image, detail_scale) = gltf_prim_detail(&json, prim);
                 let prim_pbr = gltf_prim_pbr(&json, prim);
+                let stand_in = gltf_prim_is_stand_in(&json, prim);
                 let prim_v0 = vert_total;
                 let prim_i0 = indices.len();
                 // Reflection reverses winding. Authored normals follow the
@@ -1314,12 +1434,13 @@ impl StaticModel {
                         nrm.y /= len;
                         nrm.z /= len;
                     }
-                    min.x = min.x.min(p.x);
-                    min.y = min.y.min(p.y);
-                    min.z = min.z.min(p.z);
-                    max.x = max.x.max(p.x);
-                    max.y = max.y.max(p.y);
-                    max.z = max.z.max(p.z);
+                    let (lo, hi) = if stand_in { (&mut stand_min, &mut stand_max) } else { (&mut min, &mut max) };
+                    lo.x = lo.x.min(p.x);
+                    lo.y = lo.y.min(p.y);
+                    lo.z = lo.z.min(p.z);
+                    hi.x = hi.x.max(p.x);
+                    hi.y = hi.y.max(p.y);
+                    hi.z = hi.z.max(p.z);
                     pmin.x = pmin.x.min(p.x);
                     pmin.y = pmin.y.min(p.y);
                     pmin.z = pmin.z.min(p.z);
@@ -1336,12 +1457,12 @@ impl StaticModel {
                         None => [tint[0], tint[1], tint[2]],
                     };
                     raw_pos.push(p);
-                    raw_source.push(source_offset+i);
                     raw_nrm.push(nrm);
                     raw_tint.push(vt);
                     let surface=prim.get("material").and_then(Val::usize).is_some_and(|i|gltf_material_is_surface(&json,i));
                     raw_alpha.push(if surface { vcolor.as_ref().and_then(|(values,lanes)|(*lanes==4).then(||values.get(i*lanes+3).copied()).flatten()).unwrap_or(1.0) }else{1.0});
                     raw_uv.push([g(&uv, 2, 0, 0.0), g(&uv, 2, 1, 0.0)]);
+                    if !lanes.atlas { raw_lane.push(lane.pack(i)); }
                     vertices.extend_from_slice(&[
                         p.x,
                         p.y,
@@ -1378,12 +1499,18 @@ impl StaticModel {
                 }
                 vert_total += count;
                 if count > 0 && liquid_nodes[node_index].is_some() {
+                    if matches!(lane, PrimitiveLane::MaterialBytes { .. }) && !lanes.reported_bytes {
+                        lanes.reported_bytes = true;
+                        makepad_draw::log!("model: _MATERIAL_BYTES left off the liquid draw stream: it has no AO lane");
+                    }
                     liquid_spans.push((node_index, prim_i0, indices.len()));
                 }
                 if count > 0 {
-                    parts.push((pmin, pmax));
+                    if !stand_in { parts.push((pmin, pmax)); }
                     prim_spans.push(PrimSpan {
+                        stand_in,
                         material: prim.get("material").and_then(Val::usize),
+                        band: matches!(lane, PrimitiveLane::Band(_)),
                         image: prim_image,
                         detail_image,
                         detail_scale,
@@ -1399,11 +1526,18 @@ impl StaticModel {
                 }
             }
         }
+        let materials = json.get("materials").map(Val::arr).unwrap_or_default();
+        let material_names: Vec<Arc<str>> = materials.iter().map(|material| {
+            match material.get("name").and_then(Val::str) {
+                Some(name) if !name.is_empty() => Arc::from(name),
+                _ => Arc::default(),
+            }
+        }).collect();
         let anim_parts = if anim_defs.is_empty() {
             Vec::new()
         } else {
             build_anim_parts(
-                &json, &acc, bin_chunk, node_vals, &rests, &parents, anim_defs, &anim_owner,
+                &json, &acc, bin_chunk, node_vals, &rests, &parents, anim_defs, &anim_owner, &material_names, &mut lanes,
             )?
         };
         let driven_parts = if driven_defs.is_empty() {
@@ -1418,12 +1552,14 @@ impl StaticModel {
                 &parents,
                 driven_defs,
                 &driven_owner,
+                &material_names,
+                &mut lanes,
             )?
         };
         let sky = if sky_owner.is_empty() {
             None
         } else {
-            build_sky_part(&json, &acc, bin_chunk, node_vals, &rests, &parents, &sky_owner)?
+            build_sky_part(&json, &acc, bin_chunk, node_vals, &rests, &parents, &sky_owner, &mut lanes)?
         };
         // The parts belong to the model's silhouette even though they are not
         // in its stream: bounds drive frustum culling and ground placement,
@@ -1477,8 +1613,19 @@ impl StaticModel {
             max.y = max.y.max(s.max.y);
             max.z = max.z.max(s.max.z);
         }
+        // Nothing but a stand-in: its own extent is the model's.
+        let body = min.x <= max.x;
+        if !body && stand_min.x <= stand_max.x { (min, max) = (stand_min, stand_max); }
+        // The AO bake takes the whole mesh it bakes, as before.
+        let (bake_min, bake_max) = if body && stand_min.x <= stand_max.x {
+            (vec3f(min.x.min(stand_min.x), min.y.min(stand_min.y), min.z.min(stand_min.z)), vec3f(max.x.max(stand_max.x), max.y.max(stand_max.y), max.z.max(stand_max.z)))
+        } else { (min, max) };
         if vertices.is_empty() && anim_parts.is_empty() && driven_parts.is_empty() && sky.is_none() {
-            return Err("no mesh primitives found".into());
+            // A distance variant can intentionally drop every visible owner.
+            let empty_lod = node_vals.iter().enumerate().any(|(i,n)| active_nodes[i]
+                && n.get("mesh").is_none() && n.get("extensions").and_then(|e|e.get("MSFT_lod")).is_some());
+            if !empty_lod || node_vals.iter().enumerate().any(|(i,n)| active_nodes[i] && n.get("mesh").is_some()) { return Err("no mesh primitives found".into()); }
+            min = vec3f(0.,0.,0.); max = min;
         }
 
         // Bake self-occlusion into the colour's alpha lane. This is the whole
@@ -1514,11 +1661,11 @@ impl StaticModel {
                 let mut raw_authored = raw_nrm.clone();
                 resolve_corner_normals(
                     &mut raw_pos, &mut raw_nrm, &mut raw_authored, &mut raw_uv, &mut raw_tint,
-                    &mut indices, min, max,
+                    &mut indices, bake_min, bake_max,
                 );
                 let baked = crate::ao_atlas::bake_into_authored(
                     atlas, &mut raw_pos, &mut raw_nrm, Some(&raw_authored), &mut indices,
-                    min, max,
+                    bake_min, bake_max,
                 );
                 let mut uv = Vec::with_capacity(raw_pos.len());
                 let mut tint = Vec::with_capacity(raw_pos.len());
@@ -1528,9 +1675,9 @@ impl StaticModel {
                 }
                 raw_uv = uv;
                 raw_tint = tint;
-                (baked.ao_uv, baked.vertex_ao, baked.ground)
+                (Some(baked.ao_uv), baked.vertex_ao, baked.ground)
             }
-            None => (vec![[0.0, 0.0]; raw_pos.len()], vec![1.0; raw_pos.len()], None),
+            None => (None, vec![1.0; raw_pos.len()], None),
         };
 
         vertices.clear();
@@ -1546,7 +1693,7 @@ impl StaticModel {
                 makepad_draw::pack_pair_f16(ox, oy),
                 makepad_draw::pack_pair_f16(raw_uv[i][0], raw_uv[i][1]),
                 makepad_draw::pack_unorm8x4(t[0], t[1], t[2], if !baked_ao {raw_alpha[i]}else{vertex_ao[i]}),
-                if has_morphs&&!baked_ao{raw_source[i]as f32}else{pack_ao_uv(ao_uv[i][0], ao_uv[i][1])},
+                match &ao_uv { Some(uv) => pack_ao_uv(uv[i][0], uv[i][1]), None => raw_lane[i] },
             ]);
         }
 
@@ -1608,13 +1755,27 @@ impl StaticModel {
         // every surface instead of smearing image 0. AO bake un-indexes the
         // whole mesh into one atlas, so that path stays a single layer.
         let draw_layers = if !baked_ao {
-            split_draw_layers(&vertices, &indices, &raw_uv, &prim_spans, &json, bin_chunk)
+            split_draw_layers(&vertices, &indices, &raw_uv, &prim_spans, &json, bin_chunk, &material_names)
         } else {
             Vec::new()
         };
+        // A stand-in draws from its own layer; the merged mesh is the body's (colliders,
+        // occluders, the lightmap raycaster), so a tree's far picture is no wall through it.
+        // A model drawn from the merged mesh (one layer, an AO atlas) or morphed keeps it whole.
+        let mut liquid_ranges = liquid_ranges;
+        if body && !draw_layers.is_empty() && !has_morphs && prim_spans.iter().any(|s| s.stand_in) {
+            strip_stand_ins(&mut vertices, &mut indices, &mut liquid_ranges, &prim_spans);
+        }
         let (detail_png, detail_scale) = first_detail_layer(&draw_layers, &prim_spans, &json, bin_chunk);
         let prelit = materials_have_lightmap(&json);
         let pbr = model_level_pbr(&prim_spans, &json, bin_chunk);
+        let material_name = prim_spans
+            .first()
+            .and_then(|span| span.material)
+            .filter(|&index| prim_spans.iter().all(|span| span.material == Some(index)))
+            .and_then(|index| material_names.get(index))
+            .cloned()
+            .unwrap_or_default();
 
         Ok(StaticModel {
             vertices,
@@ -1626,6 +1787,7 @@ impl StaticModel {
             parts,
             ground_ao,
             draw_layers,
+            material_name,
             detail_png,
             detail_scale,
             prelit,
@@ -1641,7 +1803,13 @@ impl StaticModel {
 
 #[derive(Clone)]
 struct PrimSpan {
+    /// A far stand-in's quad (`makepadShading.impostor`): drawn, not part of the body.
+    stand_in: bool,
     material: Option<usize>,
+    /// Its vertices carry their band coordinates in the AO lane (a worn
+    /// road part on a model whose lane is free): its paint keeps its band.
+    /// Otherwise a band its material declares is left off.
+    band: bool,
     image: usize,
     detail_image: Option<usize>,
     detail_scale: [f32; 2],
@@ -1659,6 +1827,11 @@ struct PrimSpan {
     liquid: bool,
 }
 
+/// Does material `index` paint a worn road part (`makepadSplat.band`)?
+fn gltf_material_has_band(json:&Val,index:usize)->bool {
+    json.get("materials").and_then(|m|m.idx(index)).and_then(|m|m.get("extras")).and_then(|e|e.get("makepadSplat")).and_then(|s|s.get("band")).is_some()
+}
+
 pub(crate) fn gltf_material_is_surface(json:&Val,index:usize)->bool {
     let Some(material)=json.get("materials").and_then(|m|m.idx(index))else{return false};
     material.get("normalTexture").is_some()||material.get("occlusionTexture").is_some()
@@ -1666,7 +1839,8 @@ pub(crate) fn gltf_material_is_surface(json:&Val,index:usize)->bool {
         ||material.get("emissiveFactor").is_some_and(|v|v.arr().iter().any(|v|v.f64().unwrap_or(0.0)>0.0))
         ||matches!(material.get("alphaMode").and_then(Val::str),Some("MASK"|"BLEND"))
         ||matches!(material.get("doubleSided"),Some(Val::Bool(true)))
-        ||material.get("extras").is_some_and(|e|e.get("makepadMips").is_some()||matches!(e.get("makepadSurface"),Some(Val::Bool(true))))
+        ||material.get("extensions").is_some_and(|e|GLTF_OPTICS_EXTENSIONS.iter().any(|name|e.get(name).is_some()))
+        ||material.get("extras").is_some_and(|e|e.get("makepadMips").is_some()||e.get("makepadShading").and_then(|s|s.get("msdf")).and_then(Val::f64).is_some_and(|v|v>0.5)||matches!(e.get("makepadSurface"),Some(Val::Bool(true))))
 }
 
 /// Does material `index`'s base-colour texture sample with `magFilter:
@@ -1684,6 +1858,29 @@ pub(crate) fn gltf_mag_nearest(json: &Val, index: usize) -> bool {
         let sampler = json.get("textures")?.idx(texture)?.get("sampler")?.usize()?;
         json.get("samplers")?.idx(sampler)?.get("magFilter")?.usize()
     })() == Some(9728)
+}
+
+/// A primitive whose material is a far stand-in (impostor.rs, `makepadShading.impostor`).
+fn gltf_prim_is_stand_in(json: &Val, prim: &Val) -> bool {
+    prim.get("material").and_then(Val::usize)
+        .and_then(|m| json.get("materials")?.idx(m)?.get("extras")?.get("makepadShading")?.get("impostor")?.f64())
+        .is_some_and(|distance| distance > 0.0)
+}
+
+/// Drop the stand-in spans' vertices and triangles from the merged mesh, keeping every
+/// other span in order (a span's triangles index only its own vertices).
+fn strip_stand_ins(vertices: &mut Vec<f32>, indices: &mut Vec<u32>, liquid_ranges: &mut [(usize, usize)], spans: &[PrimSpan]) {
+    let mut kept_vertices = Vec::with_capacity(vertices.len());
+    let mut kept_indices = Vec::with_capacity(indices.len());
+    for span in spans.iter().filter(|span| !span.stand_in) {
+        let v0 = (kept_vertices.len() / MODEL_VERTEX_FLOATS) as u32;
+        kept_vertices.extend_from_slice(&vertices[span.v0 * MODEL_VERTEX_FLOATS..span.v1 * MODEL_VERTEX_FLOATS]);
+        let i0 = kept_indices.len();
+        kept_indices.extend(indices[span.i0..span.i1].iter().map(|&i| i - span.v0 as u32 + v0));
+        for range in liquid_ranges.iter_mut().filter(|range| **range == (span.i0, span.i1)) { *range = (i0, kept_indices.len()); }
+    }
+    *vertices = kept_vertices;
+    *indices = kept_indices;
 }
 
 pub(crate) fn gltf_material_surface(json:&Val,bin:&[u8],index:usize)->Option<crate::material_surface::MaterialSurface> {
@@ -1706,14 +1903,43 @@ pub(crate) fn gltf_material_surface(json:&Val,bin:&[u8],index:usize)->Option<cra
     });
     let shading=material.get("extras").and_then(|e|e.get("makepadShading"));
     let term=|key:&str|value(shading,key,0.0).clamp(0.0,1.0);
+    let impostor=value(shading,"impostor",0.0).max(0.0);
+    let occlusion_png=image("occlusionTexture");
+    // Every stand-in the bake writes carries its depth atlas in the occlusion
+    // slot (impostor.rs `ImpostorBake::depth`); one without draws at the front
+    // of its bounds (the white fallback reads as the nearest depth).
+    if impostor>0.0&&occlusion_png.is_none(){makepad_draw::log!("model: a far stand-in without its depth atlas (a bake bug): it draws at the front of its bounds");}
+    // Occlusion is read from the ORM image's red channel (gltf_material_orm),
+    // which without an occlusion map holds nothing to read: strength 0.
+    let occlusion_strength=if material.get("occlusionTexture").is_some()||gltf_occlusion_slot_kept(material){value(material.get("occlusionTexture"),"strength",1.0)}else{0.0};
     Some(crate::material_surface::MaterialSurface {
-        wind:term("wind"),clearcoat:term("clearcoat"),flake:term("flake"),rim:term("rim"),
-        impostor:value(shading,"impostor",0.0).max(0.0),
+        wind:term("wind"),
+        clearcoat:material.get("extensions").and_then(|e|e.get("KHR_materials_clearcoat"))
+            .map_or_else(||term("clearcoat"),|coat|value(Some(coat),"clearcoatFactor",0.0).clamp(0.0,1.0)),
+        flake:term("flake"),rim:term("rim"),
+        crown:value(shading,"crown",0.0)>0.5,
+        impostor,
         plate:value(shading,"plate",0.0)>0.5,
+        msdf:shading.filter(|s|value(Some(s),"msdf",0.0)>0.5).and_then(|s| {
+            let rgba = |key: &str| -> Option<[f32; 4]> {
+                let a = s.get(key)?;
+                let mut c = [0.0; 4];
+                for (i, v) in c.iter_mut().enumerate() {
+                    *v = a.idx(i)?.f64()? as f32;
+                    if !v.is_finite() { return None; }
+                }
+                Some(c)
+            };
+            let range = value(Some(s), "msdf_range", 0.0);
+            let border_width = value(Some(s), "msdf_border_width", 0.0);
+            if !range.is_finite() || range <= 0.0 || !border_width.is_finite() || border_width < 0.0 { return None; }
+            let plate_cells = rgba("msdf_plate_cells").filter(|c| c[1] > 0.0 && c[3] > 0.0);
+            Some(crate::material_surface::MsdfText { fill: rgba("msdf_fill")?, border: rgba("msdf_border")?, border_width, range, plate_cells })
+        }),
         lamp:shading.and_then(|s|s.get("lamp")).and_then(Val::str).and_then(makepad_gltf::GlbLamp::from_name),
         fur,
         normal_png:image("normalTexture"),normal_scale:value(material.get("normalTexture"),"scale",1.0),
-        occlusion_png:image("occlusionTexture"),occlusion_strength:value(material.get("occlusionTexture"),"strength",1.0),
+        occlusion_png,occlusion_strength,
         emissive_png:image("emissiveTexture"),emissive,
         alpha_mode:match material.get("alphaMode").and_then(Val::str){Some("MASK")=>1,Some("BLEND")=>2,_=>0},
         alpha_cutoff:value(Some(material),"alphaCutoff",0.5),base_alpha:alpha,
@@ -1726,35 +1952,113 @@ pub(crate) fn gltf_material_surface(json:&Val,bin:&[u8],index:usize)->Option<cra
     })
 }
 
+/// Does a material keep its occlusion slot for data of its own: a far
+/// stand-in (its depth atlas, impostor.rs `ImpostorBake::depth`) or splat
+/// paint (`makepadSplat`)? Their slot never moves into the ORM image.
+fn gltf_occlusion_slot_kept(material:&Val)->bool {
+    let extras=material.get("extras");
+    extras.and_then(|e|e.get("makepadShading")).and_then(|s|s.get("impostor")).and_then(Val::f64).is_some_and(|d|d>0.0)
+        ||extras.and_then(|e|e.get("makepadSplat")).is_some()
+}
+
+/// Material `material`'s ORM image with its occlusion in red (glTF's
+/// packing: R occlusion, G roughness, B metallic), the one image the PBR
+/// lanes sample for all three; `orm_image` is its metallic-roughness image
+/// ([`gltf_factors`]). An occlusion map that is that image is already
+/// packed; another is packed into it here
+/// ([`crate::texture_pack::repack_occlusion_png`], green and blue white
+/// without a metallic-roughness map), which the builder does once instead
+/// (texture_pack.rs `embed_load_ready_images`). Either way `surface` keeps
+/// no occlusion image; without an occlusion map its strength is 0. Far
+/// stand-ins and splat paint ([`gltf_occlusion_slot_kept`]) are left as
+/// they are.
+pub(crate) fn gltf_material_orm(json:&Val,bin:&[u8],material:Option<usize>,orm_image:Option<usize>,surface:Option<&mut crate::material_surface::MaterialSurface>)->Option<Vec<u8>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let orm=orm_image.and_then(|i|gltf_embedded_png(json,bin,i));
+    let Some(surface)=surface else{return orm};
+    let definition=material.and_then(|i|json.get("materials")?.idx(i));
+    if surface.impostor>0.0||definition.is_some_and(gltf_occlusion_slot_kept){return orm}
+    let Some(occlusion)=surface.occlusion_png.take() else{
+        surface.occlusion_strength=0.0;
+        return orm;
+    };
+    let occlusion_image=definition.and_then(|m|m.get("occlusionTexture")?.get("index")?.usize())
+        .and_then(|i|json.get("textures")?.idx(i)?.get("source")?.usize());
+    if (orm_image.is_some()&&occlusion_image==orm_image)||orm.as_deref()==Some(occlusion.as_slice()){return orm}
+    match crate::texture_pack::repack_occlusion_png(orm.as_deref(),&occlusion) {
+        Ok(packed)=>{
+            static LOGGED:AtomicBool=AtomicBool::new(false);
+            if !LOGGED.swap(true,Ordering::Relaxed){
+                makepad_draw::log!("model: an occlusion map was packed into its material's ORM image at load; a GLB built through texture_pack's embed_load_ready_images carries it packed (logged once)");
+            }
+            Some(packed)
+        }
+        Err(error)=>{
+            makepad_draw::log!("model: material {material:?} draws without its occlusion map, which did not pack into its ORM image: {error}");
+            surface.occlusion_strength=0.0;
+            orm
+        }
+    }
+}
+
 /// A generated terrain tile's paint (gen level glb.rs `splat_material`):
 /// `weights` (a texture index), `map` [x, z, cell, width, rows] and per
 /// layer its `albedo` (or flat sRGB `color`), `normal` and `bump`, `scale`
-/// (1/metres), `roughness`, `metallic`.
+/// (1/metres), `roughness`, `metallic`, and `macro` [brightness, hue,
+/// roughness, size metres] (world macro variation; absent = none), plus
+/// `tiling` ("stochastic" for hex-tiled reads; absent or "repeat" = repeat).
+/// A worn road part adds `band` (gen level glb.rs): its band map (`map`, a
+/// texture index), the spans its TEXCOORD_1 decodes over (`lateral`,
+/// `span` past `base`), the map's layout (`cell` metres per texel, `row`,
+/// `rows`), the carriageway's `half` width, a closed road's `length` (0:
+/// open) and the `wear` amounts (line, seams, repairs, edges).
 fn gltf_splat(json:&Val,bin:&[u8],splat:&Val)->Option<crate::material_surface::SplatSurface> {
     let texture=|v:Option<&Val>|v.and_then(Val::usize).and_then(|i|json.get("textures")?.idx(i)?.get("source")?.usize()).and_then(|i|gltf_embedded_png(json,bin,i));
     let num=|v:&Val,key:&str,default:f32|v.get(key).and_then(Val::f64).map_or(default,|f|f as f32);
-    let map=splat.get("map")?;
-    let m=|i:usize|map.idx(i).and_then(Val::f64).map(|v|v as f32);
+    let m=|i:usize,default:f32|splat.get("map").and_then(|map|map.idx(i)).and_then(Val::f64).map_or(default,|v|v as f32);
     let layers=splat.get("layers")?.arr().iter().map(|l|crate::material_surface::SplatLayer{
         albedo_png:texture(l.get("albedo")),
         color:std::array::from_fn(|i|l.get("color").and_then(|c|c.idx(i)).and_then(Val::f64).unwrap_or(0.5) as f32),
         normal_png:texture(l.get("normal")),
         scale:num(l,"scale",1.0),roughness:num(l,"roughness",0.9),metallic:num(l,"metallic",0.0),bump:num(l,"bump",0.0),
+        relief:num(l,"relief",0.0).clamp(0.0,0.12),
+        wet:num(l,"wet",0.0).clamp(0.0,1.0),puddles:num(l,"puddles",0.0).clamp(0.0,1.0),
+        macro_variation:{
+            let v=|i:usize|l.get("macro").and_then(|m|m.idx(i)).and_then(Val::f64).map_or(0.0,|v|v as f32);
+            if v(3)>0.0 {[v(0).clamp(0.0,1.0),v(1).clamp(0.0,1.0),v(2).clamp(0.0,1.0),v(3)]} else {[0.0;4]}
+        },
+        stochastic:l.get("tiling").and_then(Val::str)==Some("stochastic"),
     }).collect::<Vec<_>>();
-    Some(crate::material_surface::SplatSurface{layers,weights_png:texture(splat.get("weights"))?,origin:[m(0)?,m(1)?],cell:m(2)?,width:m(3)?,rows:m(4)?})
+    // A worn road part: its band (the map rides the weight slot: a single
+    // mesh surface reads no weights).
+    let band=splat.get("band").map(|b|crate::material_surface::SplatBand{
+        base:num(b,"base",0.0),span:num(b,"span",0.0),lateral:num(b,"lateral",0.0),cell:num(b,"cell",1.0).max(1e-3),
+        row:num(b,"row",1.0).max(2.0),rows:num(b,"rows",1.0).max(1.0),half:num(b,"half",0.0),length:num(b,"length",0.0),
+        wear:std::array::from_fn(|i|b.get("wear").and_then(|w|w.idx(i)).and_then(Val::f64).map_or(0.0,|v|(v as f32).clamp(0.0,1.0))),
+    });
+    let weights=band.as_ref().map_or(splat.get("weights"),|_|splat.get("band").and_then(|b|b.get("map")));
+    // A heightfield may opt in to distance levels. Invalid hints keep the authored mesh.
+    let lod = splat.get("lod").and_then(|levels| {
+        let [a, b, c] = levels.arr() else { return None };
+        let distances = [a.f64()? as f32, b.f64()? as f32, c.f64()? as f32];
+        let pins = match splat.get("pins") {
+            None => Vec::new(),
+            Some(Val::Arr(values)) => values.iter().map(|v| {
+                let index = v.f64()?;
+                (index as u32 as f64 == index).then_some(index as u32)
+            }).collect::<Option<Vec<_>>>()?,
+            _ => return None,
+        };
+        Some(crate::material_surface::TerrainLod { distances, pins })
+    });
+    Some(crate::material_surface::SplatSurface{layers,weights_png:texture(weights).unwrap_or_default(),origin:[m(0,0.0),m(1,0.0)],cell:m(2,1.0),width:m(3,1.0),rows:m(4,1.0),band,lod})
 }
 
 impl PrimSpan {
     /// Resolve this span's material, pulling the ORM bytes out of the BIN
     /// chunk once (see [`PbrMaterial`]).
     fn pbr(&self, json: &Val, bin: &[u8]) -> PbrMaterial {
-        PbrMaterial {
-            surface: self.material.and_then(|i|gltf_material_surface(json,bin,i)).map(std::sync::Arc::new),
-            metallic: self.metallic,
-            roughness: self.roughness,
-            orm_png: self.orm_image.and_then(|i| gltf_embedded_png(json, bin, i)),
-            mag_nearest: self.material.is_some_and(|i| gltf_mag_nearest(json, i)),
-        }
+        gltf_pbr_material(json, bin, self.material, (self.metallic, self.roughness, self.orm_image), self.band)
     }
 
     /// Is this span shiny WITHOUT decoding the ORM bytes? Same rule as
@@ -1770,12 +2074,15 @@ impl PrimSpan {
 /// present but the field is not, and the whole block defaults to the same
 /// when the material omits it. Both cases land on 1.0/1.0 here.
 fn gltf_prim_pbr(json: &Val, prim: &Val) -> (f32, f32, Option<usize>) {
-    let pbr = prim
-        .get("material")
+    prim.get("material")
         .and_then(Val::usize)
         .and_then(|mi| json.get("materials").and_then(|m| m.idx(mi)))
-        .and_then(|m| m.get("pbrMetallicRoughness"));
-    let Some(pbr) = pbr else {
+        .map_or((1.0, 1.0, None), |material| gltf_factors(json, material))
+}
+
+/// A material's metallic and roughness factors and ORM image index.
+fn gltf_factors(json: &Val, material: &Val) -> (f32, f32, Option<usize>) {
+    let Some(pbr) = material.get("pbrMetallicRoughness") else {
         return (1.0, 1.0, None);
     };
     let metallic = pbr
@@ -1799,6 +2106,31 @@ fn gltf_prim_pbr(json: &Val, prim: &Val) -> (f32, f32, Option<usize>) {
     (metallic.clamp(0.0, 1.0), roughness.clamp(0.0, 1.0), orm)
 }
 
+/// A material's [`PbrMaterial`] from its index and its metallic-roughness
+/// half ([`gltf_factors`]).
+fn gltf_pbr_material(json: &Val, bin: &[u8], material: Option<usize>, (metallic, roughness, orm_image): (f32, f32, Option<usize>), band: bool) -> PbrMaterial {
+    let mut surface = material.and_then(|i| gltf_material_surface(json, bin, i));
+    if let (Some(surface), false) = (surface.as_mut(), band) { surface.drop_band(); }
+    let orm_png = gltf_material_orm(json, bin, material, orm_image, surface.as_mut());
+    let mut pbr = PbrMaterial {
+        surface: surface.map(std::sync::Arc::new),
+        metallic,
+        roughness,
+        orm_png,
+        mag_nearest: material.is_some_and(|i| gltf_mag_nearest(json, i)),
+        ..Default::default()
+    };
+    if let Some(index) = material { gltf_material_optics(json, index, &mut pbr); }
+    // Weathering (shaders/weathering.rs): extras `makepadShading.porosity`
+    // and `.wear`, each 0..1; unset works it out from the material.
+    if let Some(m) = material.and_then(|i| json.get("materials").and_then(|ms| ms.idx(i))) {
+        let shading = m.get("extras").and_then(|e| e.get("makepadShading"));
+        let term = |key: &str| shading.and_then(|s| s.get(key)).and_then(|v| v.f64()).map(|v| v as f32);
+        pbr.weathering = crate::shaders::weathering::weather_material(term("porosity"), term("wear"));
+    }
+    pbr
+}
+
 /// The material of the merged single-layer stream: the first primitive's,
 /// falling back to `materials[0]` for a model with no spans at all. This is
 /// the same choice `texture_png` makes for the base-colour image, so the two
@@ -1807,34 +2139,10 @@ fn model_level_pbr(spans: &[PrimSpan], json: &Val, bin: &[u8]) -> PbrMaterial {
     if let Some(span) = spans.first() {
         return span.pbr(json, bin);
     }
-    let fake = json.get("materials").and_then(|m| m.idx(0));
-    let Some(mat) = fake else {
+    let Some(material) = json.get("materials").and_then(|m| m.idx(0)) else {
         return PbrMaterial::default();
     };
-    // No primitive to ask, so read materials[0] directly through the same
-    // shape gltf_prim_pbr uses.
-    let Some(pbr) = mat.get("pbrMetallicRoughness") else {
-        return PbrMaterial::default();
-    };
-    PbrMaterial {
-        mag_nearest: gltf_mag_nearest(json, 0),
-        surface: gltf_material_surface(json,bin,0).map(std::sync::Arc::new),
-        metallic: (pbr.get("metallicFactor").and_then(Val::f64).unwrap_or(1.0) as f32)
-            .clamp(0.0, 1.0),
-        roughness: (pbr.get("roughnessFactor").and_then(Val::f64).unwrap_or(1.0) as f32)
-            .clamp(0.0, 1.0),
-        orm_png: pbr
-            .get("metallicRoughnessTexture")
-            .and_then(|t| t.get("index"))
-            .and_then(Val::usize)
-            .and_then(|ti| {
-                json.get("textures")
-                    .and_then(|t| t.idx(ti))
-                    .and_then(|t| t.get("source"))
-                    .and_then(Val::usize)
-            })
-            .and_then(|i| gltf_embedded_png(json, bin, i)),
-    }
+    gltf_pbr_material(json, bin, Some(0), gltf_factors(json, material), true)
 }
 
 // ------------------------------------------------------- animated nodes
@@ -2197,12 +2505,13 @@ impl PartStream {
 
     /// The stream's draw layers, guaranteed non-empty for a drawable stream:
     /// a one-image part still needs a layer to upload and draw through.
-    fn layers(&self, json: &Val, bin: &[u8]) -> Vec<StaticDrawLayer> {
+    fn layers(&self, json: &Val, bin: &[u8], material_names: &[Arc<str>]) -> Vec<StaticDrawLayer> {
         let mut layers =
-            split_draw_layers(&self.vertices, &self.indices, &self.uvs, &self.spans, json, bin);
+            split_draw_layers(&self.vertices, &self.indices, &self.uvs, &self.spans, json, bin, material_names);
         if layers.is_empty() {
             let span = self.spans.first();
             layers.push(StaticDrawLayer {
+                name: Arc::default(),
                 vertices: self.vertices.clone(),
                 indices: self.indices.clone(),
                 uvs: self.uvs.clone(),
@@ -2218,9 +2527,102 @@ impl PartStream {
     }
 }
 
+/// The two primitive packers share the model's lane policy and conflict diagnostics.
+#[derive(Default)]
+struct AoLaneUsage {
+    atlas: bool,
+    morphs: bool,
+    reported_band: bool,
+    reported_bytes: bool,
+}
+
+enum PrimitiveLane<'a> {
+    Neutral,
+    Morph(usize),
+    Band(Vec<f32>),
+    MaterialBytes { bytes: &'a [u8], stride: usize },
+}
+
+impl PrimitiveLane<'_> {
+    fn pack(&self, vertex: usize) -> f32 {
+        match self {
+            Self::Neutral => 0.0,
+            Self::Morph(offset) => (offset + vertex) as f32,
+            Self::Band(uv) => pack_ao_uv(uv.get(vertex * 2).copied().unwrap_or(0.0),
+                uv.get(vertex * 2 + 1).copied().unwrap_or(0.0)),
+            Self::MaterialBytes { bytes, stride } => {
+                let start = vertex * stride;
+                f32::from_bits(u32::from_le_bytes(bytes[start..start + 4].try_into().unwrap()))
+            }
+        }
+    }
+}
+
+impl AoLaneUsage {
+    fn primitive<'a>(&mut self, acc: &Accessors<'a>, prim: &Val, attrs: &Val, count: usize,
+        source_offset: usize) -> Result<PrimitiveLane<'a>, String> {
+        let bytes = attrs.get("_MATERIAL_BYTES").map(|attr| material_byte_view(acc, attr, count)).transpose()?;
+        let band = prim.get("material").and_then(Val::usize).is_some_and(|i| gltf_material_has_band(acc.json, i));
+        let owner = if self.atlas { Some("its AO atlas") } else if self.morphs { Some("morph indices") } else { None };
+        if let Some(owner) = owner {
+            if band && !self.reported_band {
+                self.reported_band = true;
+                makepad_draw::log!("model: a worn road primitive's band left off: the model's AO lane carries {}", owner);
+            }
+        }
+        if let Some(owner) = owner.or(band.then_some("a road band")) {
+            if bytes.is_some() && !self.reported_bytes {
+                self.reported_bytes = true;
+                makepad_draw::log!("model: _MATERIAL_BYTES left off: the AO lane carries {}", owner);
+            }
+        }
+        if self.morphs { return Ok(PrimitiveLane::Morph(source_offset)); }
+        if self.atlas { return Ok(PrimitiveLane::Neutral); }
+        if band {
+            return Ok(match attrs.get("TEXCOORD_1").and_then(Val::usize) {
+                Some(a) => PrimitiveLane::Band(acc.read_f32(a)?.0),
+                None => PrimitiveLane::Neutral,
+            });
+        }
+        Ok(match bytes {
+            Some((bytes, stride)) => PrimitiveLane::MaterialBytes { bytes, stride },
+            None => PrimitiveLane::Neutral,
+        })
+    }
+}
+
+/// Borrow the raw vertex elements, including any interleaving, after checking the
+/// complete range against its buffer view. No float conversion touches the payload.
+fn material_byte_view<'a>(acc: &Accessors<'a>, attr: &Val, count: usize) -> Result<(&'a [u8], usize), String> {
+    fn uint(value: &Val) -> Option<usize> {
+        value.f64().filter(|n| *n >= 0.0 && *n < usize::MAX as f64 && n.fract() == 0.0).map(|n| n as usize)
+    }
+    let index = uint(attr).ok_or("_MATERIAL_BYTES: invalid accessor index")?;
+    let a = acc.json.get("accessors").and_then(|v| v.idx(index)).ok_or("_MATERIAL_BYTES: missing accessor")?;
+    if a.get("type").and_then(Val::str) != Some("VEC4") || a.get("componentType").and_then(uint) != Some(5121)
+        || !matches!(a.get("normalized"), None | Some(Val::Bool(false))) {
+        return Err("_MATERIAL_BYTES: expected non-normalized VEC4 UNSIGNED_BYTE".into());
+    }
+    if a.get("count").and_then(uint) != Some(count) { return Err("_MATERIAL_BYTES: count differs from POSITION".into()); }
+    if a.get("sparse").is_some() { return Err("_MATERIAL_BYTES: sparse accessors unsupported".into()); }
+    let view = a.get("bufferView").and_then(uint).and_then(|i| acc.json.get("bufferViews")?.idx(i))
+        .ok_or("_MATERIAL_BYTES: missing bufferView")?;
+    if view.get("buffer").and_then(uint) != Some(0) { return Err("_MATERIAL_BYTES: expected embedded buffer".into()); }
+    let optional = |v: &Val, key, default| v.get(key).map_or(Ok(default), |n| uint(n).ok_or("_MATERIAL_BYTES: invalid offset or stride"));
+    let start = optional(view, "byteOffset", 0)?;
+    let length = view.get("byteLength").and_then(uint).ok_or("_MATERIAL_BYTES: invalid view length")?;
+    let bytes = acc.bin.get(start..).and_then(|v| v.get(..length)).ok_or("_MATERIAL_BYTES: view exceeds buffer")?;
+    let bytes = bytes.get(optional(a, "byteOffset", 0)?..).ok_or("_MATERIAL_BYTES: offset exceeds view")?;
+    let stride = optional(view, "byteStride", 4)?;
+    if stride < 4 || (count > 0 && (bytes.len() < 4 || count - 1 > (bytes.len() - 4) / stride)) {
+        return Err("_MATERIAL_BYTES: vertex elements exceed view or overlap".into());
+    }
+    Ok((bytes, stride))
+}
+
 /// Pack one mesh node's primitives into `out`, placed by `place`.
 ///
-/// The same packing the static stream does, minus the AO lanes: geometry that
+/// The same packing the static stream does, without baking occlusion: geometry that
 /// leaves the level stream (a door, a sky surface) is either moving or unlit,
 /// and in both cases a baked occlusion term would be a lie. `place` is the
 /// matrix baked into the vertices — the node's transform relative to whatever
@@ -2232,6 +2634,7 @@ fn pack_node_stream(
     place: &Mat4f,
     mirrored: bool,
     out: &mut PartStream,
+    lanes: &mut AoLaneUsage,
 ) -> Result<(), String> {
     let node_index=json.get("nodes").map(Val::arr).unwrap_or(&[]).iter().position(|n|std::ptr::eq(n,node)).unwrap_or(0);
     if !crate::asset_morph::active_nodes(json)?.get(node_index).copied().unwrap_or(false){return Ok(())}
@@ -2242,8 +2645,7 @@ fn pack_node_stream(
         .get("meshes")
         .and_then(|m| m.idx(mesh_index))
         .ok_or("bad mesh index")?;
-    let node_index=json.get("nodes").map(Val::arr).unwrap_or(&[]).iter().position(|n|std::ptr::eq(n,node)).unwrap_or(0);
-    let has_morphs=crate::asset_morph::has_morphs(json);
+    let has_morphs = lanes.morphs;
     for (primitive_index,prim) in mesh.get("primitives").map(|p| p.arr()).unwrap_or(&[]).iter().enumerate() {
         let source_offset=if has_morphs{crate::asset_morph::vertex_offset(json,node_index,primitive_index)}else{0};
         let attrs = prim
@@ -2287,6 +2689,15 @@ fn pack_node_stream(
             .transpose()?;
         let base = out.vert_total as u32;
         let count = pos.len() / 3;
+        // Node streams historically carry just the morph index or zero. Resolve
+        // competing uses when a primitive asks for the material-byte lane.
+        let lane = if attrs.get("_MATERIAL_BYTES").is_some() {
+            lanes.primitive(acc, prim, attrs, count, source_offset)?
+        } else if has_morphs {
+            PrimitiveLane::Morph(source_offset)
+        } else {
+            PrimitiveLane::Neutral
+        };
         let prim_v0 = out.vert_total;
         let prim_i0 = out.indices.len();
         for i in 0..count {
@@ -2340,10 +2751,8 @@ fn pack_node_stream(
                 p.z,
                 makepad_draw::pack_pair_f16(ox, oy),
                 makepad_draw::pack_pair_f16(tex_uv[0], tex_uv[1]),
-                // AO lane neutral: this geometry moves or is unlit, so a
-                // baked occlusion term could never stay true.
                 makepad_draw::pack_unorm8x4(vt[0], vt[1], vt[2], vcolor.as_ref().filter(|(_,lanes)|*lanes==4).and_then(|(v,_)|v.get(i*4+3)).copied().unwrap_or(1.0)),
-                if has_morphs{(source_offset+i)as f32}else{pack_ao_uv(0.0, 0.0)},
+                lane.pack(i),
             ]);
         }
         if let Some(idx_acc) = prim.get("indices").and_then(Val::usize) {
@@ -2372,7 +2781,9 @@ fn pack_node_stream(
             let (detail_image, detail_scale) = gltf_prim_detail(json, prim);
             let (metallic, roughness, orm_image) = gltf_prim_pbr(json, prim);
             out.spans.push(PrimSpan {
+                stand_in: false,
                 material: prim.get("material").and_then(Val::usize),
+                band: matches!(lane, PrimitiveLane::Band(_)),
                 image: gltf_prim_image_index(json, prim),
                 detail_image,
                 detail_scale,
@@ -2465,6 +2876,7 @@ fn build_sky_part(
     rests: &[NodeTrs],
     parents: &[Option<usize>],
     owner_of: &[bool],
+    lanes: &mut AoLaneUsage,
 ) -> Result<Option<SkyPart>, String> {
     let mut stream = PartStream::new();
     // (projection, repeat, speeds, offset, texture, v_span)
@@ -2476,7 +2888,7 @@ fn build_sky_part(
         }
         let place = node_world(node_index, parents, rests);
         let mirrored = node_is_mirrored(node_index, parents, rests);
-        pack_node_stream(json, acc, n, &place, mirrored, &mut stream)?;
+        pack_node_stream(json, acc, n, &place, mirrored, &mut stream, lanes)?;
         // The first node that carries a projection sets the sky; the rest
         // contribute geometry. A map has many sky brushes but one sky.
         if params.is_some() {
@@ -2557,6 +2969,8 @@ fn build_anim_parts(
     parents: &[Option<usize>],
     defs: Vec<AnimNodeDef>,
     owner_of: &[Option<usize>],
+    material_names: &[Arc<str>],
+    lanes: &mut AoLaneUsage,
 ) -> Result<Vec<AnimPart>, String> {
     let mut out = Vec::with_capacity(defs.len());
     for (part_index, def) in defs.into_iter().enumerate() {
@@ -2569,14 +2983,14 @@ fn build_anim_parts(
             // node's own transform is what the clip replaces per frame.
             let local = node_local_under(node_index, def.node, parents, rests);
             let mirrored = node_is_mirrored(node_index, parents, rests);
-            pack_node_stream(json, acc, n, &local, mirrored, &mut stream)?;
+            pack_node_stream(json, acc, n, &local, mirrored, &mut stream, lanes)?;
         }
         // A marked node with no geometry under it is a trigger volume, not a
         // moving part — nothing to draw and nothing to collide with.
         if !stream.is_drawable() {
             continue;
         }
-        let layers = stream.layers(json, bin);
+        let layers = stream.layers(json, bin, material_names);
         out.push(AnimPart {
             name: def.name,
             states: def.states,
@@ -2609,6 +3023,8 @@ fn build_driven_parts(
     parents: &[Option<usize>],
     defs: Vec<DrivenNodeDef>,
     owner_of: &[Option<usize>],
+    material_names: &[Arc<str>],
+    lanes: &mut AoLaneUsage,
 ) -> Result<Vec<DrivenPart>, String> {
     let mut out = Vec::with_capacity(defs.len());
     for (part_index, def) in defs.into_iter().enumerate() {
@@ -2619,15 +3035,27 @@ fn build_driven_parts(
             }
             let local = node_local_under(node_index, def.node, parents, rests);
             let mirrored = node_is_mirrored(node_index, parents, rests);
-            pack_node_stream(json, acc, node, &local, mirrored, &mut stream)?;
+            pack_node_stream(json, acc, node, &local, mirrored, &mut stream, lanes)?;
         }
         if !stream.is_drawable() {
+            // A distance level that hides the part's geometry (an LOD owner
+            // without its mesh) leaves it out of this level only: its pivot
+            // and drive stay with the full-detail model, which the owning
+            // object queries and poses. Anything else is an authoring error.
+            let hidden = node_vals.iter().enumerate().any(|(node_index, node)| {
+                owner_of.get(node_index).copied().flatten() == Some(part_index)
+                    && node.get("mesh").is_none()
+                    && node.get("extensions").and_then(|e| e.get("MSFT_lod")).is_some()
+            });
+            if hidden {
+                continue;
+            }
             return Err(format!(
                 "driven part {} has no drawable geometry",
                 def.connection
             ));
         }
-        let layers = stream.layers(json, bin);
+        let layers = stream.layers(json, bin, material_names);
         out.push(DrivenPart {
             connection: def.connection.into(),
             pivot: def.pivot,
@@ -2813,6 +3241,7 @@ fn split_draw_layers(
     prim_spans: &[PrimSpan],
     json: &Val,
     bin: &[u8],
+    material_names: &[Arc<str>],
 ) -> Vec<StaticDrawLayer> {
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     struct LayerKey {
@@ -2862,8 +3291,7 @@ fn split_draw_layers(
             )
         }),
     };
-    let mut by_img: BTreeMap<LayerKey, (Vec<f32>, Vec<u32>, Vec<[f32; 2]>, PrimSpan)> =
-        BTreeMap::new();
+    let mut by_img = BTreeMap::new();
     let has_liquid = prim_spans.iter().any(|s| s.liquid);
     for span in prim_spans {
         if span.v1 <= span.v0 || span.i1 <= span.i0 || span.liquid {
@@ -2874,16 +3302,19 @@ fn split_draw_layers(
         if v_end <= v_start {
             continue;
         }
-        let dest = by_img.entry(key_of(span)).or_insert_with(|| {
-            (Vec::new(), Vec::new(), Vec::new(), span.clone())
-        });
-        let base = (dest.0.len() / MODEL_VERTEX_FLOATS) as u32;
-        dest.0.extend_from_slice(&vertices[v_start..v_end]);
+        let (verts, inds, uvs, first, sole_material) = by_img.entry(key_of(span))
+            .or_insert_with(|| (Vec::new(), Vec::new(), Vec::new(), span, span.material));
+        // The first span supplies the shading. Only a material shared by every span can name the layer.
+        if span.material != first.material {
+            *sole_material = None;
+        }
+        let base = (verts.len() / MODEL_VERTEX_FLOATS) as u32;
+        verts.extend_from_slice(&vertices[v_start..v_end]);
         if span.v1 <= raw_uv.len() {
-            dest.2.extend_from_slice(&raw_uv[span.v0..span.v1]);
+            uvs.extend_from_slice(&raw_uv[span.v0..span.v1]);
         }
         for &idx in &indices[span.i0.min(indices.len())..span.i1.min(indices.len())] {
-            dest.1.push(idx - span.v0 as u32 + base);
+            inds.push(idx - span.v0 as u32 + base);
         }
     }
     // One layer draws as the merged stream — unless liquids must be left
@@ -2892,11 +3323,12 @@ fn split_draw_layers(
         return Vec::new();
     }
     let mut layers = Vec::with_capacity(by_img.len());
-    for (_key, (verts, inds, uvs, span)) in by_img {
+    for (_key, (verts, inds, uvs, span, sole_material)) in by_img {
         if inds.len() < 3 || verts.len() < MODEL_VERTEX_FLOATS * 3 {
             continue;
         }
         layers.push(StaticDrawLayer {
+            name: sole_material.and_then(|i| material_names.get(i)).cloned().unwrap_or_default(),
             vertices: verts,
             indices: inds,
             uvs,
@@ -2920,10 +3352,14 @@ fn split_draw_layers(
 fn plain_surface_signature(json: &Val, bin: &[u8], index: usize) -> Option<Vec<u32>> {
     let s = gltf_material_surface(json, bin, index)?;
     let material = json.get("materials")?.idx(index)?;
+    // Glass, sheet and coat terms keep their own layer: a colour cannot stand in.
+    let mut optics = PbrMaterial::default();
+    gltf_material_optics(json, index, &mut optics);
+    if optics.has_optics() { return None; }
     let textured = material.get("pbrMetallicRoughness").is_some_and(|p| p.get("baseColorTexture").is_some() || p.get("metallicRoughnessTexture").is_some())
         || material.get("extras").is_some_and(|e| e.get("makepadMips").is_some());
     // A lamp keeps its own layer too: its emission changes per copy.
-    if textured || s.fur.is_some() || s.normal_png.is_some() || s.occlusion_png.is_some() || s.emissive_png.is_some() || s.impostor > 0.0 || s.plate || s.lamp.is_some() {
+    if textured || s.fur.is_some() || s.normal_png.is_some() || s.occlusion_png.is_some() || s.emissive_png.is_some() || s.impostor > 0.0 || s.plate || s.msdf.is_some() || s.lamp.is_some() {
         return None;
     }
     let factor = |key: &str| material.get("pbrMetallicRoughness").and_then(|p| p.get(key)).and_then(Val::f64).unwrap_or(1.0) as f32;
@@ -2931,7 +3367,7 @@ fn plain_surface_signature(json: &Val, bin: &[u8], index: usize) -> Option<Vec<u
     Some(vec![
         s.emissive[0].to_bits(), s.emissive[1].to_bits(), s.emissive[2].to_bits(), s.alpha_mode as u32, s.alpha_cutoff.to_bits(),
         s.base_alpha.to_bits(), s.double_sided as u32, s.triplanar.to_bits(), s.wind.to_bits(), s.clearcoat.to_bits(),
-        s.flake.to_bits(), s.rim.to_bits(), metallic.to_bits(), roughness.to_bits(),
+        s.flake.to_bits(), s.rim.to_bits(), s.crown as u32, metallic.to_bits(), roughness.to_bits(),
     ])
 }
 
@@ -3267,6 +3703,7 @@ impl StaticModel {
             parts,
             ground_ao,
             draw_layers: Vec::new(),
+            material_name: Arc::default(),
             detail_png: None,
             detail_scale: [0.0, 0.0],
             prelit: false,
@@ -3290,6 +3727,7 @@ mod sidecar_tests {
 
     fn sample() -> StaticModel {
         StaticModel {
+            material_name: Arc::default(),
             anim_parts: Vec::new(),
             driven_parts: Vec::new(),
             sky: None,
@@ -3372,6 +3810,98 @@ mod sidecar_tests {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn material_optics_import_without_a_metallic_roughness_block() {
+        let json = r#"{"materials":[
+            {"extensions":{
+                "KHR_materials_transmission":{"transmissionFactor":0.75},
+                "KHR_materials_ior":{"ior":1.33},
+                "KHR_materials_volume":{"thicknessFactor":0.5,"attenuationColor":[0.5,0.25,1.0],"attenuationDistance":2.0},
+                "KHR_materials_diffuse_transmission":{"diffuseTransmissionFactor":0.4,"diffuseTransmissionColorFactor":[0.2,0.8,0.1]}},
+             "extras":{"makepadShading":{"clearcoat_roughness":0.3}}},
+            {"extensions":{
+                "KHR_materials_transmission":{"transmissionFactor":0.0},
+                "KHR_materials_clearcoat":{"clearcoatRoughnessFactor":0.6}},
+             "extras":{"makepadShading":{"clearcoat_roughness":0.3}}},
+            {}]}"#;
+        let parsed = JsonParser::parse(json.as_bytes()).unwrap();
+        let material = |index| gltf_pbr_material(&parsed, &[], Some(index), (1.0, 1.0, None), true);
+        let glass = material(0);
+        assert_eq!((glass.transmission, glass.ior, glass.thickness, glass.attenuation_distance), (0.75, 1.33, 0.5, 2.0));
+        assert_eq!(glass.attenuation_color, vec3f(0.5, 0.25, 1.0));
+        assert_eq!((glass.subsurface, glass.subsurface_color), (0.4, vec3f(0.2, 0.8, 0.1)));
+        assert_eq!(glass.clearcoat_roughness, 0.3, "the extras coat without the extension");
+        let coated = material(1);
+        assert_eq!((coated.transmission, coated.clearcoat_roughness), (0.0, 0.6), "the extension comes first");
+        assert_eq!(material(2).clearcoat_roughness, 0.03);
+    }
+
+    #[test]
+    fn crown_extras_keep_normal_modes_separate_when_layers_merge() {
+        let positions = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let bin: Vec<u8> = positions.into_iter().flat_map(f32::to_le_bytes).collect();
+        let json = r#"{"asset":{"version":"2.0"},
+            "nodes":[{"mesh":0}],
+            "meshes":[{"primitives":[
+                {"attributes":{"POSITION":0},"material":0},
+                {"attributes":{"POSITION":0},"material":1},
+                {"attributes":{"POSITION":0},"material":2}]}],
+            "materials":[
+                {"extras":{"makepadSurface":true}},
+                {"extras":{"makepadSurface":true,"makepadShading":{"crown":0.5}}},
+                {"extras":{"makepadSurface":true,"makepadShading":{"crown":1.0}}}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],
+            "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],
+            "buffers":[{"byteLength":36}]}"#;
+        let parsed = JsonParser::parse(json.as_bytes()).unwrap();
+        for (index, crown) in [(0, false), (1, false), (2, true)] {
+            assert_eq!(gltf_material_surface(&parsed, &bin, index).unwrap().crown, crown, "crown is enabled only above 0.5 on material {index}");
+        }
+        let model = StaticModel::parse_glb(&glb_from(json.into(), bin)).unwrap();
+        assert_eq!(model.draw_layers.len(), 2, "crown and card normals must keep separate draws");
+        for crown in [false, true] {
+            let layer = model.draw_layers.iter().find(|l| l.pbr.surface.as_ref().unwrap().crown == crown).unwrap();
+            assert_eq!(layer.indices.len(), if crown { 3 } else { 6 }, "only matching normal modes merge");
+        }
+    }
+
+    #[test]
+    fn msdf_extras_roundtrip_colours_and_plate_geometry() {
+        let shading = makepad_gltf::GlbShading {
+            msdf: 1.0, plate: 1.0, msdf_fill: [0.25, 0.5, 0.75, 0.5],
+            msdf_border: [0.75, 0.125, 0.25, 1.0], msdf_border_width: 3.0, msdf_range: 8.0,
+            msdf_plate_cells: Some([0.5, 0.1, 0.0, 0.1]), ..Default::default()
+        };
+        let material = makepad_gltf::GlbPbrMaterial {
+            fur: None, shading: Some(shading), base_color: [0.1, 0.1, 0.1, 1.0], metallic: 0.0, roughness: 0.6,
+            normal_scale: 1.0, occlusion_strength: 1.0, emissive: [0.0; 3], emissive_strength: 1.0,
+            alpha_mode: "MASK".into(), alpha_cutoff: 0.5, double_sided: false,
+            base_color_texture: None, metallic_roughness_texture: None, normal_texture: None,
+            occlusion_texture: None, emissive_texture: None,
+        };
+        let mesh = makepad_gltf::write_glb_mesh(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], &[0, 1, 2]);
+        let glb = makepad_gltf::augment_glb_pbr(&mesh, &[material], &[makepad_gltf::GlbPbrPrimitive {
+            mesh: 0, primitive: 0, material: 0, colors: Vec::new(), tangents: Vec::new(),
+        }]).unwrap();
+        let len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let json = JsonParser::parse(&glb[20..20 + len]).unwrap();
+        let index = json.get("meshes").unwrap().idx(0).unwrap().get("primitives").unwrap().idx(0).unwrap().get("material").unwrap().usize().unwrap();
+        let surface = gltf_material_surface(&json, &[], index).unwrap();
+        let msdf = surface.msdf.unwrap();
+        assert_eq!(msdf.fill, shading.msdf_fill.map(|v|v as f32));
+        assert_eq!(msdf.border, shading.msdf_border.map(|v|v as f32));
+        assert_eq!((msdf.border_width, msdf.range), (3.0, 8.0));
+        assert_eq!(msdf.plate_cells, shading.msdf_plate_cells.map(|c|c.map(|v|v as f32)));
+        assert!(matches!(surface.base_semantic(), crate::material_surface::PixelSemantic::Data));
+        assert_eq!((surface.alpha_mode, surface.alpha_cutoff), (1, 0.5));
+        for (mode, expected) in [("OPAQUE", 0), ("MASK", 1), ("BLEND", 2)] {
+            let json = JsonParser::parse(format!(r#"{{"materials":[{{"alphaMode":"{mode}","extras":{{"makepadSurface":true}}}}]}}"#).as_bytes()).unwrap();
+            let old = gltf_material_surface(&json, &[], 0).unwrap();
+            assert!(old.msdf.is_none());
+            assert_eq!(old.alpha_mode, expected);
+        }
+    }
 
     #[test]
     fn driven_wheel_visual_metadata_is_optional_and_validated() {
@@ -3476,6 +4006,51 @@ pub(crate) mod tests {
         out.extend_from_slice(b"BIN\0");
         out.extend_from_slice(&bin);
         out
+    }
+
+    /// A bush (wide, short, standing on y = 0) with its far stand-in: the bake's square
+    /// quad around the bush's centre reaches below the ground. A copy is grounded by the
+    /// model's bounds, so the quad must not be in them, nor in the collider mesh (a tree's
+    /// stand-in was a wall through it); it still draws, from its own layer. A model that is
+    /// nothing but a stand-in keeps the stand-in's own bounds.
+    #[test]
+    fn a_far_stand_in_draws_but_is_not_part_of_the_body() {
+        let body: [[f32; 3]; 12] = [
+            [-2.0, 0.0, -2.0], [2.0, 0.0, -2.0], [0.0, 1.0, 0.0], [2.0, 0.0, -2.0], [2.0, 0.0, 2.0], [0.0, 1.0, 0.0],
+            [2.0, 0.0, 2.0], [-2.0, 0.0, 2.0], [0.0, 1.0, 0.0], [-2.0, 0.0, 2.0], [-2.0, 0.0, -2.0], [0.0, 1.0, 0.0],
+        ];
+        let quad: [[f32; 3]; 6] = [[-2.0, -1.5, 0.0], [2.0, -1.5, 0.0], [2.0, 2.5, 0.0], [-2.0, -1.5, 0.0], [2.0, 2.5, 0.0], [-2.0, 2.5, 0.0]];
+        let glb = |parts: &[&[[f32; 3]]], materials: &[&str]| {
+            let mut bin = Vec::new();
+            let (mut views, mut accessors, mut primitives) = (Vec::new(), Vec::new(), Vec::new());
+            for (i, part) in parts.iter().enumerate() {
+                views.push(format!(r#"{{"buffer":0,"byteOffset":{},"byteLength":{}}}"#, bin.len(), part.len() * 12));
+                accessors.push(format!(r#"{{"bufferView":{i},"componentType":5126,"count":{},"type":"VEC3"}}"#, part.len()));
+                primitives.push(format!(r#"{{"attributes":{{"POSITION":{i}}},"material":{i}}}"#));
+                for p in part.iter() { for f in p { bin.extend_from_slice(&f.to_le_bytes()); } }
+            }
+            let json = format!(r#"{{"asset":{{"version":"2.0"}},"nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{}]}}],"materials":[{}],"accessors":[{}],"bufferViews":[{}],"buffers":[{{"byteLength":{}}}]}}"#,
+                primitives.join(","), materials.join(","), accessors.join(","), views.join(","), bin.len());
+            glb_from(json, bin)
+        };
+        let leaves = r#"{"name":"leaves"}"#;
+        let stand_in = r#"{"name":"stand-in","alphaMode":"MASK","extras":{"makepadShading":{"impostor":50.0}}}"#;
+        let close = |a: Vec3f, b: [f32; 3]| (a.x - b[0]).abs() < 1e-6 && (a.y - b[1]).abs() < 1e-6 && (a.z - b[2]).abs() < 1e-6;
+
+        let bush = StaticModel::parse_glb(&glb(&[&body, &quad], &[leaves, stand_in])).unwrap();
+        assert!(close(bush.min, [-2.0, 0.0, -2.0]) && close(bush.max, [2.0, 1.0, 2.0]),
+            "bounds are the body's, so a grounded copy stands on its base: {:?}..{:?}", bush.min, bush.max);
+        assert_eq!(bush.parts.len(), 1, "the stand-in is no collider or occluder part");
+        assert_eq!((bush.vertices.len() / MODEL_VERTEX_FLOATS, bush.indices.len()), (12, 12), "the merged (collision) mesh is the body's");
+        assert!(bush.vertices.chunks_exact(MODEL_VERTEX_FLOATS).all(|v| v[1] >= 0.0), "no stand-in corner in the merged mesh");
+        assert_eq!(bush.draw_layers.len(), 2, "the stand-in still draws, from its own layer");
+        assert!(bush.draw_layers.iter().any(|l| l.indices.len() == 6 && l.pbr.surface.as_ref().is_some_and(|s| s.impostor > 0.0)),
+            "the drawn stand-in layer keeps its two triangles");
+
+        let alone = StaticModel::parse_glb(&glb(&[&quad], &[stand_in])).unwrap();
+        assert!(close(alone.min, [-2.0, -1.5, 0.0]) && close(alone.max, [2.0, 2.5, 0.0]),
+            "a model that is only a stand-in keeps its bounds: {:?}..{:?}", alone.min, alone.max);
+        assert_eq!(alone.indices.len(), 6, "and its mesh");
     }
 
     /// Two rooms and a door, the shape the classic-map importer exports:
@@ -3844,6 +4419,83 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn splat_surface_parameters_parse_with_legacy_defaults() {
+        let json = JsonParser::parse(br#"{"layers":[{"relief":0.04,"wet":0.6,"puddles":0.25}]}"#).unwrap();
+        let splat = gltf_splat(&json, &[], &json).unwrap();
+        assert_eq!((splat.layers[0].relief, splat.layers[0].wet, splat.layers[0].puddles), (0.04, 0.6, 0.25));
+        assert_eq!((splat.width, splat.rows), (1.0, 1.0), "a single surface needs no weight grid");
+        let old = JsonParser::parse(br#"{"layers":[{}]}"#).unwrap();
+        let old = gltf_splat(&old, &[], &old).unwrap();
+        assert_eq!((old.layers[0].relief, old.layers[0].wet, old.layers[0].puddles), (0.0, 0.0, 0.0));
+        assert_eq!(old.layers[0].macro_variation, [0.0; 4], "no macro variation unless a layer asks");
+        assert!(!old.layers[0].stochastic, "legacy layers keep repeat tiling");
+        let varied = JsonParser::parse(br#"{"layers":[{"macro":[0.2,0.05,0.1,14]}]}"#).unwrap();
+        assert_eq!(gltf_splat(&varied, &[], &varied).unwrap().layers[0].macro_variation, [0.2, 0.05, 0.1, 14.0]);
+        let tiling = JsonParser::parse(br#"{"layers":[{"tiling":"stochastic"},{"tiling":"repeat"}]}"#).unwrap();
+        let tiling = gltf_splat(&tiling, &[], &tiling).unwrap();
+        assert!(tiling.layers[0].stochastic, "stochastic tiling enables hex-tiled reads");
+        assert!(!tiling.layers[1].stochastic, "explicit repeat keeps ordinary tiling");
+    }
+
+    #[test]
+    fn material_bytes_reach_the_shader_lane_bit_exact() {
+        let patterns = [[0; 4], [255; 4], [0, 0, 0xc0, 0x7f], [1, 0, 0x80, 0x7f],
+            [0, 0, 0, 0x80], [1, 0, 0, 0], [13, 49, 129, 253]];
+        let positions = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.],
+            [-1., 1., 0.], [-1., 0., 0.], [0., -1., 0.]];
+        let part = makepad_gltf::GlbTexturedPart {
+            positions: &positions, indices: &[0, 1, 2, 0, 3, 4, 0, 5, 6], normals: None, uvs: &[],
+            material_bytes: Some(&patterns), colors: None, base_color_png: b"base", base_color_factor: None,
+            lightmap_png: Some(b"light"), lightmap_uvs: Some(&[[0.25, 0.75]; 7]), detail_png: None, detail_scale: [0.; 2],
+        };
+        let glb = makepad_gltf::write_glb_mesh_textured_parts(&[part], false);
+        let chunks = makepad_gltf::split_glb(&glb).unwrap();
+        let with = |from: &str, to: &str| {
+            assert!(chunks.json.contains(from), "writer fixture contains {from}");
+            glb_from(chunks.json.replace(from, to), chunks.bin.to_vec())
+        };
+        let check = |stream: &[f32]| {
+            assert_eq!(stream.len(), positions.len() * MODEL_VERTEX_FLOATS, "every source vertex reaches the packed stream");
+            for (position, bytes) in positions.iter().zip(patterns) {
+                let v = stream.chunks_exact(MODEL_VERTEX_FLOATS).find(|v| &v[..3] == position)
+                    .expect("source position present in packed stream");
+                let bits = v[AO_LANE].to_bits();
+                assert_eq!(bits, u32::from_le_bytes(bytes), "raw AO-lane bits at {position:?}");
+                let decoded = [0, 8, 16, 24].map(|shift| {
+                    let channel = ((bits >> shift) & 255u32) as f32 / 255.0;
+                    (channel * 255.0).round() as u8
+                });
+                assert_eq!(decoded, bytes, "unpack4u8 channel order and values at {position:?}");
+            }
+        };
+        check(&StaticModel::parse_glb(&glb).expect("valid raw byte stream").vertices);
+        let sky = with(r#""mesh":0"#, r#""mesh":0,"extras":{"kind":"sky","projection":"cylinder"}"#);
+        check(&StaticModel::parse_glb(&sky).unwrap().sky.expect("sky uses the node packer").vertices);
+
+        for (from, to) in [(r#""type":"VEC4""#, r#""type":"VEC3""#),
+            (r#""componentType":5121"#, r#""componentType":5123"#),
+            (r#""componentType":5121"#, r#""componentType":5121,"normalized":true"#)] {
+            let err = StaticModel::parse_glb(&with(from, to)).err().expect("invalid material accessor rejected");
+            assert!(err.contains("_MATERIAL_BYTES"), "malformed attribute is named in {err}");
+        }
+        let json = JsonParser::parse(chunks.json.as_bytes()).unwrap();
+        let acc = Accessors { json: &json, bin: chunks.bin };
+        let prim = json.get("meshes").unwrap().idx(0).unwrap().get("primitives").unwrap().idx(0).unwrap();
+        let mut atlas = AoLaneUsage { atlas: true, ..Default::default() };
+        let lane = atlas.primitive(&acc, prim, prim.get("attributes").unwrap(), positions.len(), 0).unwrap();
+        assert!(matches!(lane, PrimitiveLane::Neutral) && atlas.reported_bytes, "an atlas reserves the lane and reports the omitted bytes");
+        let band = with(r#""lightmapTexture":"#, r#""makepadSplat":{"band":{}},"lightmapTexture":"#);
+        let band = StaticModel::parse_glb(&band).unwrap();
+        assert!(band.vertices.chunks_exact(MODEL_VERTEX_FLOATS).all(|v| v[AO_LANE].to_bits() == pack_ao_uv(0.25, 0.75).to_bits()),
+            "a road band keeps its coordinates when the primitive also carries material bytes");
+        let morph = with(r#""mode":4"#, r#""mode":4,"targets":[{}]"#);
+        let morph = StaticModel::parse_glb(&morph).unwrap();
+        for (i, v) in morph.vertices.chunks_exact(MODEL_VERTEX_FLOATS).enumerate() {
+            assert_eq!(v[AO_LANE].to_bits(), (i as f32).to_bits(), "morph source index takes precedence at vertex {i}");
+        }
+    }
+
+    #[test]
     fn parses_a_static_mesh_without_a_skin() {
         let m = StaticModel::parse_glb(&tiny_glb(false)).unwrap();
         assert_eq!(m.vertex_count(), 3);
@@ -3862,6 +4514,7 @@ pub(crate) mod tests {
         let glb = makepad_gltf::write_glb_mesh_textured_parts(
             &[
                 makepad_gltf::GlbTexturedPart {
+                    material_bytes: None,
                     positions: &positions_a,
                     uvs: &uvs,
                     indices: &indices,
@@ -3875,6 +4528,7 @@ pub(crate) mod tests {
                     detail_scale: [1.0, 1.0],
                 },
                 makepad_gltf::GlbTexturedPart {
+                    material_bytes: None,
                     positions: &positions_b,
                     uvs: &uvs,
                     indices: &indices,
@@ -4038,8 +4692,8 @@ pub(crate) mod tests {
         for f in positions {
             bin.extend_from_slice(&f.to_le_bytes());
         }
-        let material = |rgb: &str, rough: f32, extra: &str| format!(
-            r#"{{"pbrMetallicRoughness":{{"baseColorFactor":[{rgb},1],"roughnessFactor":{rough},"metallicFactor":0}}{extra},"extras":{{"makepadSurface":true}}}}"#);
+        let material = |name: &str, rgb: &str, rough: f32, extra: &str| format!(
+            r#"{{"name":"{name}","pbrMetallicRoughness":{{"baseColorFactor":[{rgb},1],"roughnessFactor":{rough},"metallicFactor":0}}{extra},"extras":{{"makepadSurface":true}}}}"#);
         let json = format!(
             r#"{{"asset":{{"version":"2.0"}},
             "nodes":[{{"mesh":0}}],
@@ -4052,10 +4706,10 @@ pub(crate) mod tests {
             "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],
             "bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}}],
             "buffers":[{{"byteLength":{}}}]}}"#,
-            material("0.1,0.1,0.1", 0.9, ""),
-            material("0.8,0.8,0.8", 0.9, ""),
-            material("0.1,0.1,0.1", 0.5, ""),
-            material("0.9,0.1,0.1", 0.9, r#","emissiveFactor":[1,0,0]"#),
+            material("Dark trim", "0.1,0.1,0.1", 0.9, ""),
+            material("Light trim", "0.8,0.8,0.8", 0.9, ""),
+            material("Gloss", "0.1,0.1,0.1", 0.5, ""),
+            material("Lamp", "0.9,0.1,0.1", 0.9, r#","emissiveFactor":[1,0,0]"#),
             bin.len()
         );
         let mut json_bytes = json.into_bytes();
@@ -4080,6 +4734,7 @@ pub(crate) mod tests {
         assert!(tris.contains(&2));
         // The merged layer still carries both colours in its vertex tint.
         let merged = m.draw_layers.iter().find(|l| l.indices.len() == 6).unwrap();
+        assert!(merged.name.is_empty(), "a layer containing both trim materials cannot be addressed by name");
         let reds: std::collections::BTreeSet<u32> = merged.vertices.chunks_exact(MODEL_VERTEX_FLOATS).map(|v| v[5].to_bits() & 0xff).collect();
         assert_eq!(reds.len(), 2, "two tints in one layer");
     }
@@ -4110,8 +4765,8 @@ pub(crate) mod tests {
               {{"attributes":{{"POSITION":0}},"material":0}},
               {{"attributes":{{"POSITION":0,"COLOR_0":1}},"material":1}}]}}],
             "materials":[
-              {{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}},"roughnessFactor":1,"metallicFactor":0}},"extras":{{"makepadMips":true,"makepadTriplanar":0.25}}}},
-              {{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}},"roughnessFactor":1,"metallicFactor":0}},"alphaMode":"MASK","alphaCutoff":0.5,"extras":{{"makepadMips":true,"makepadTriplanar":0.25}}}}],
+              {{"name":"Rock","pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}},"roughnessFactor":1,"metallicFactor":0}},"extras":{{"makepadMips":true,"makepadTriplanar":0.25}}}},
+              {{"name":"Moss","pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}},"roughnessFactor":1,"metallicFactor":0}},"alphaMode":"MASK","alphaCutoff":0.5,"extras":{{"makepadMips":true,"makepadTriplanar":0.25}}}}],
             "textures":[{{"source":0}}],
             "images":[{{"bufferView":2,"mimeType":"image/png"}}],
             "accessors":[
@@ -4146,6 +4801,8 @@ pub(crate) mod tests {
 
         let m = StaticModel::parse_glb(&glb).unwrap();
         assert_eq!(m.draw_layers.len(), 2);
+        assert_eq!(m.draw_layers[0].name.as_ref(), "Rock");
+        assert_eq!(m.draw_layers[1].name.as_ref(), "Moss");
         let modes: Vec<_> = m.draw_layers.iter().map(|l| l.pbr.surface.as_ref().map(|s| s.alpha_mode)).collect();
         assert_eq!(modes, vec![Some(0), Some(1)], "base first, the MASK overlay after it");
         let alpha = |l: &StaticDrawLayer| l.vertices.chunks_exact(MODEL_VERTEX_FLOATS).map(|v| (v[5].to_bits() >> 24) as u8).collect::<Vec<_>>();
@@ -4181,6 +4838,7 @@ pub(crate) mod tests {
     #[test]
     fn collider_parts_keep_structure_and_drop_trim() {
         let model = StaticModel {
+            material_name: Arc::default(),
             anim_parts: Vec::new(),
             driven_parts: Vec::new(),
             sky: None,
@@ -4221,6 +4879,7 @@ pub(crate) mod tests {
     #[test]
     fn collider_parts_keep_posts_and_drop_hanging_trim() {
         let model = StaticModel {
+            material_name: Arc::default(),
             anim_parts: Vec::new(),
             driven_parts: Vec::new(),
             sky: None,
@@ -4263,6 +4922,7 @@ pub(crate) mod tests {
             ));
         }
         let model = StaticModel {
+            material_name: Arc::default(),
             anim_parts: Vec::new(),
             driven_parts: Vec::new(),
             sky: None,

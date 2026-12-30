@@ -144,7 +144,14 @@ bitset! {
         VERTICAL = 22, "vertical";
         HORIZONTAL = 23, "horizontal";
         ACTIVE = 24, "active";
+        SUBMIT_ON_ENTER = 25, "submit_on_enter";
     }
+}
+
+#[cfg(test)]
+#[test]
+fn submit_on_enter_wire_bit() {
+    assert!(wire_js::javascript().contains("states.submit_on_enter = 33554432n;"));
 }
 
 bitset! {
@@ -416,6 +423,8 @@ impl ActionResult {
 }
 
 /// Which consumers want the tree (the builder runs while any bit is set).
+/// OS and HOST are continuous; REMOTE, TEST and AUTOMATION are snapshot consumers,
+/// held by a request while it runs.
 pub mod consumer {
     pub const OS: u32 = 1;
     pub const REMOTE: u32 = 2;

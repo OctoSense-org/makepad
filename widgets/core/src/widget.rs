@@ -5,8 +5,8 @@ use {
     crate::widget_async::{ScriptAsyncId, ScriptAsyncResult},
     crate::widget_tree::{set_ui_root, CxWidgetExt, WidgetTree},
     std::any::{Any, TypeId},
-    std::cell::RefCell,
-    std::collections::BTreeMap,
+    std::cell::{Cell, RefCell},
+    std::collections::{BTreeMap, BTreeSet},
     std::fmt,
     std::fmt::{Debug, Error, Formatter},
     std::rc::{Rc, Weak},
@@ -15,6 +15,90 @@ use {
 };
 
 static WIDGET_UID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy)]
+struct DescentState {
+    depth: usize,
+    origin: usize,
+    limit: usize,
+}
+
+thread_local! {
+    static WIDGET_DESCENT: Cell<DescentState> = const { Cell::new(DescentState { depth: 0, origin: 0, limit: 0 }) };
+    static REFUSAL_LOG: RefCell<Vec<(&'static str, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Restores the outer traversal's depth and stack bounds on return or unwind.
+struct StackDescent(DescentState);
+
+impl StackDescent {
+    fn enter(resuming: impl FnOnce() -> bool) -> Option<Self> {
+        let marker = 0u8;
+        let here = std::hint::black_box(&marker) as *const u8 as usize;
+        WIDGET_DESCENT.with(|slot| {
+            let previous = slot.get();
+            let mut state = previous;
+            if state.depth == 0 || here > state.origin {
+                let budget = makepad_stack_budget::native_stack_budget(here);
+                #[cfg(test)]
+                let budget = WIDGET_STACK_BUDGET.get().map_or(budget, |bytes| bytes.min(budget));
+                state.origin = here;
+                state.limit = here.saturating_sub(budget);
+            } else if here <= state.limit && !resuming() {
+                return None;
+            }
+            state.depth += 1;
+            slot.set(state);
+            Some(Self(previous))
+        })
+    }
+
+    #[cold]
+    fn refused(op: &'static str, ty: ScriptTypeId, name: impl FnOnce() -> String) {
+        static REPORTED: std::sync::Mutex<BTreeSet<(&'static str, ScriptTypeId)>> =
+            std::sync::Mutex::new(BTreeSet::new());
+        #[cfg(test)]
+        WIDGET_STACK_REFUSALS.with_borrow_mut(|ops| *ops.entry(op).or_default() += 1);
+        let first = REPORTED.lock().unwrap_or_else(|e| e.into_inner()).insert((op, ty));
+        if first {
+            REFUSAL_LOG.with_borrow_mut(|pending| pending.push((op, name())));
+        }
+    }
+
+    fn flush_log() {
+        let pending = REFUSAL_LOG.take();
+        for (op, name) in pending {
+            log!("widget tree nested too deeply for the stack: {} of {} refused", op, name);
+        }
+    }
+}
+
+impl Drop for StackDescent {
+    fn drop(&mut self) {
+        WIDGET_DESCENT.set(self.0);
+        if self.0.depth == 0 {
+            Self::flush_log();
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static WIDGET_STACK_BUDGET: Cell<Option<usize>> = const { Cell::new(None) };
+    static WIDGET_STACK_REFUSALS: RefCell<BTreeMap<&'static str, usize>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_widget_stack_budget<R>(bytes: usize, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WIDGET_STACK_BUDGET.set(self.0);
+        }
+    }
+    let _restore = Restore(WIDGET_STACK_BUDGET.replace(Some(bytes)));
+    f()
+}
 
 #[derive(Clone, Debug, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WidgetUid(pub u64);
@@ -27,14 +111,40 @@ impl WidgetUid {
 
 pub trait WidgetNode: ScriptApply {
     fn widget_uid(&self) -> WidgetUid;
+
+    #[doc(hidden)]
+    fn delegate_node(&self) -> Option<&dyn Widget> {
+        None
+    }
+    #[doc(hidden)]
+    fn delegate_node_mut(&mut self) -> Option<&mut dyn Widget> {
+        None
+    }
+    #[doc(hidden)]
+    fn delegate_wrap(&self) -> Option<&WidgetRef> {
+        None
+    }
+
     /// Enumerate direct children for widget-tree indexing.
-    fn children(&self, _visit: &mut dyn FnMut(LiveId, WidgetRef)) {}
+    fn children(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) {
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.children(visit);
+        } else if let Some(node) = self.delegate_node() {
+            node.children(visit);
+        }
+    }
     /// Forwarding hook generated for widget fields. Runtime overrides belong in
     /// [`Widget::visit_cancel`]. Structural `children` still includes cached branches.
     #[doc(hidden)]
     fn cancel_children_impl(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) -> bool {
         if !self.visible() {
             return false;
+        }
+        if let Some(wrap) = self.delegate_wrap() {
+            return wrap.visit_cancel(visit);
+        }
+        if let Some(node) = self.delegate_node() {
+            return node.visit_cancel(visit);
         }
         self.children(visit);
         true
@@ -66,10 +176,21 @@ pub trait WidgetNode: ScriptApply {
     /// If true, global widget-tree search/flood will not traverse this node's descendants.
     /// The node is still indexed and can still be matched directly by name/path.
     fn search_scope(&self) -> bool {
-        false
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.search_scope()
+        } else if let Some(node) = self.delegate_node() {
+            node.search_scope()
+        } else {
+            false
+        }
     }
     /// Find all widgets whose area contains the given point. Calls the closure for each found widget.
-    fn find_widgets_from_point(&self, _cx: &Cx, _point: DVec2, _found: &mut dyn FnMut(&WidgetRef)) {
+    fn find_widgets_from_point(&self, cx: &Cx, point: DVec2, found: &mut dyn FnMut(&WidgetRef)) {
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.find_widgets_from_point(cx, point, found);
+        } else if let Some(node) = self.delegate_node() {
+            node.find_widgets_from_point(cx, point, found);
+        }
     }
     /// Find the first interactive widget at the given point, or None.
     fn find_interactive_widget_from_point(&self, cx: &Cx, point: DVec2) -> Option<WidgetRef> {
@@ -88,10 +209,38 @@ pub trait WidgetNode: ScriptApply {
         let area = self.area();
         area.is_valid(cx) && area.clipped_rect(cx).contains(point)
     }
-    fn walk(&mut self, _cx: &mut Cx) -> Walk;
-    fn area(&self) -> Area; //{return Area::Empty;}
-    fn redraw(&mut self, _cx: &mut Cx);
-    fn set_scroll_pos(&mut self, _cx: &mut Cx, _v: Vec2d) {}
+    fn walk(&mut self, cx: &mut Cx) -> Walk {
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.walk(cx)
+        } else if let Some(node) = self.delegate_node_mut() {
+            node.walk(cx)
+        } else {
+            Walk::default()
+        }
+    }
+    fn area(&self) -> Area {
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.area()
+        } else if let Some(node) = self.delegate_node() {
+            node.area()
+        } else {
+            Area::Empty
+        }
+    }
+    fn redraw(&mut self, cx: &mut Cx) {
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.redraw(cx);
+        } else if let Some(node) = self.delegate_node_mut() {
+            node.redraw(cx);
+        }
+    }
+    fn set_scroll_pos(&mut self, cx: &mut Cx, v: Vec2d) {
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.set_scroll_pos(cx, v);
+        } else if let Some(node) = self.delegate_node_mut() {
+            node.set_scroll_pos(cx, v);
+        }
+    }
     fn set_action_data(&mut self, _data: Arc<dyn ActionTrait>) {}
     fn action_data(&self) -> Option<Arc<dyn ActionTrait>> {
         None
@@ -103,9 +252,21 @@ pub trait WidgetNode: ScriptApply {
         None
     }
 
-    fn set_visible(&mut self, _cx: &mut Cx, _visible: bool) {}
+    fn set_visible(&mut self, cx: &mut Cx, visible: bool) {
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.set_visible(cx, visible);
+        } else if let Some(node) = self.delegate_node_mut() {
+            node.set_visible(cx, visible);
+        }
+    }
     fn visible(&self) -> bool {
-        true
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.visible()
+        } else if let Some(node) = self.delegate_node() {
+            node.visible()
+        } else {
+            true
+        }
     }
 
 
@@ -113,19 +274,61 @@ pub trait WidgetNode: ScriptApply {
     // Containers should delegate to children (the derive macro does this
     // automatically for #[deref], #[wrap], and #[find] fields).
     fn selection_text_len(&self) -> usize {
-        0
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.selection_text_len()
+        } else if let Some(node) = self.delegate_node() {
+            node.selection_text_len()
+        } else {
+            0
+        }
     }
-    fn selection_point_to_char_index(&self, _cx: &Cx, _abs: DVec2) -> Option<usize> {
-        None
+    fn selection_point_to_char_index(&self, cx: &Cx, abs: DVec2) -> Option<usize> {
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.selection_point_to_char_index(cx, abs)
+        } else if let Some(node) = self.delegate_node() {
+            node.selection_point_to_char_index(cx, abs)
+        } else {
+            None
+        }
     }
-    fn selection_set(&mut self, _anchor: usize, _cursor: usize) {}
-    fn selection_clear(&mut self) {}
-    fn selection_select_all(&mut self) {}
-    fn selection_get_text_for_range(&self, _start: usize, _end: usize) -> String {
-        String::new()
+    fn selection_set(&mut self, anchor: usize, cursor: usize) {
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.selection_set(anchor, cursor);
+        } else if let Some(node) = self.delegate_node_mut() {
+            node.selection_set(anchor, cursor);
+        }
+    }
+    fn selection_clear(&mut self) {
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.selection_clear();
+        } else if let Some(node) = self.delegate_node_mut() {
+            node.selection_clear();
+        }
+    }
+    fn selection_select_all(&mut self) {
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.selection_select_all();
+        } else if let Some(node) = self.delegate_node_mut() {
+            node.selection_select_all();
+        }
+    }
+    fn selection_get_text_for_range(&self, start: usize, end: usize) -> String {
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.selection_get_text_for_range(start, end)
+        } else if let Some(node) = self.delegate_node() {
+            node.selection_get_text_for_range(start, end)
+        } else {
+            String::new()
+        }
     }
     fn selection_get_full_text(&self) -> String {
-        String::new()
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.selection_get_full_text()
+        } else if let Some(node) = self.delegate_node() {
+            node.selection_get_full_text()
+        } else {
+            String::new()
+        }
     }
 
     fn script_call_live(
@@ -241,13 +444,13 @@ fn child_by_path_in(
 /// The body of [`WidgetNode::child`], shared by every widget type.
 #[inline(never)]
 fn child_in(id: LiveId, children: &mut dyn FnMut(&mut dyn FnMut(LiveId, WidgetRef))) -> WidgetRef {
-    let mut found = WidgetRef::empty();
+    let mut found: Option<WidgetRef> = None;
     children(&mut |name, child| {
-        if found.is_empty() && name == id {
-            found = child;
+        if name == id && found.as_ref().is_none_or(WidgetRef::is_empty) {
+            found = Some(child);
         }
     });
-    found
+    found.unwrap_or_else(WidgetRef::empty)
 }
 
 /// The body of [`WidgetNode::find_interactive_widget_from_point`], shared by
@@ -325,6 +528,11 @@ pub trait Widget: WidgetNode {
         self.cancel_children_impl(visit)
     }
 
+    /// Like [`Self::visit_cancel()`], but for finding who owns a swipe that starts in `window_id`.
+    fn visit_cancel_for_swipe(&self, _window_id: WindowId, visit: &mut dyn FnMut(LiveId, WidgetRef)) -> bool {
+        self.visit_cancel(visit)
+    }
+
     fn handle_event_with(
         &mut self,
         cx: &mut Cx,
@@ -361,6 +569,11 @@ pub trait Widget: WidgetNode {
     /// Defaults to true. Override to return false for non-interactive widgets.
     fn is_interactive(&self) -> bool {
         true
+    }
+
+    /// Whether a containing list may offer its row menu on a secondary press over this widget.
+    fn lets_secondary_press_through(&self) -> bool {
+        false
     }
 
     /// Whether this widget deliberately shows only part of its content
@@ -437,6 +650,12 @@ pub trait Widget: WidgetNode {
     /// redraws and reordering; the builder supplies the wire id and routes actions to this widget.
     fn semantics_parts(&self, _cx: &Cx, _out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {}
 
+    /// Content this widget draws without nodes, answered on request: parts matching `lookup`,
+    /// in the same (key, parent key, node) form and with the same stable keys as `semantics_parts`.
+    /// Runs only on a frame built for a lookup. Bounds have a centre that presses the item now;
+    /// an item out of view has no bounds, `States::OFFSCREEN` and `Actions::SCROLL_INTO_VIEW`.
+    fn semantics_lookup(&self, _cx: &Cx, _lookup: &SemanticLookup, _out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {}
+
     /// The area part `key` (of [`Widget::semantics_parts`]) drew as, when it drew as one of its
     /// own (a list's row): the builder then takes its bounds from that area once the frame's
     /// turtles finish, clipped by every clip it drew under, and reports it offscreen when
@@ -481,6 +700,11 @@ pub trait Widget: WidgetNode {
 
 
 
+
+    #[doc(hidden)]
+    fn widget_type_name(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
 
     fn ref_cast_type_id(&self) -> TypeId
     where
@@ -670,6 +894,28 @@ pub struct WidgetRefInner {
     pub widget: Box<dyn Widget>,
     // Widgets implemented without a source field still retain their override object.
     a11y_source: Option<ScriptObjectRef>,
+    // A yielded draw may have a turtle open until the next step of this drawing.
+    pending_draw: Option<u64>,
+}
+
+impl WidgetRefInner {
+    /// The redraw after an apply. An `Eval` made while the frame draws, on a
+    /// widget that has not drawn in this drawing (its list is recording anew
+    /// and has not reached it, as a draw that tints a row before drawing it),
+    /// asks for nothing: the drawing under way draws it if it is drawn at all,
+    /// and asking would record the list again in the next frame, so a draw that
+    /// does this on every frame would never let the app idle. A widget the
+    /// apply shows or hides, one already drawn in this drawing and one without
+    /// an area are redrawn as before.
+    fn redraw_after_apply(&mut self, cx: &mut Cx, apply: &Apply, was_visible: bool) {
+        if apply.is_eval() && cx.in_draw_event() && self.widget.visible() == was_visible {
+            let area = self.widget.area();
+            if !area.is_empty() && !area.is_valid(cx) {
+                return;
+            }
+        }
+        self.widget.redraw(cx);
+    }
 }
 #[derive(Clone, Default)]
 pub struct WidgetRef(Rc<RefCell<Option<WidgetRefInner>>>);
@@ -829,6 +1075,24 @@ impl OptionWidgetRefExt for Option<WidgetRef> {
 }
 
 impl WidgetRef {
+    fn descend(&self, op: &'static str, drawing: Option<u64>) -> Option<StackDescent> {
+        let guard = StackDescent::enter(|| drawing.is_some_and(|id| {
+            self.0.try_borrow().ok().is_some_and(|r| r.as_ref().is_some_and(|w| w.pending_draw == Some(id)))
+        }));
+        if guard.is_none() {
+            self.note_stack_refusal(op);
+        }
+        guard
+    }
+
+    #[cold]
+    fn note_stack_refusal(&self, op: &'static str) {
+        let Ok(inner) = self.0.try_borrow() else { return };
+        if let Some(inner) = inner.as_ref() {
+            StackDescent::refused(op, inner.widget.script_type_id(), || inner.widget.widget_type_name().to_owned());
+        }
+    }
+
     pub fn value_is_newable_widget(vm: &mut ScriptVm, value: ScriptValue) -> bool {
         let Some(obj) = value.as_object() else {
             return false;
@@ -863,7 +1127,7 @@ impl WidgetRef {
     }
 
     pub fn new_with_inner(widget: Box<dyn Widget>) -> Self {
-        Self(Rc::new(RefCell::new(Some(WidgetRefInner { widget, a11y_source: None }))))
+        Self(Rc::new(RefCell::new(Some(WidgetRefInner { widget, a11y_source: None, pending_draw: None }))))
     }
 
     pub fn downgrade(&self) -> WidgetWeakRef {
@@ -904,6 +1168,7 @@ impl WidgetRef {
         scope: &mut Scope,
         sweep_area: Area,
     ) {
+        let Some(_descent) = self.descend("handle_event_with", None) else { return };
         if let Event::Scan(scan) = event {
             return crate::scan::scan_widget(self, cx, scan, event, scope);
         }
@@ -923,6 +1188,7 @@ impl WidgetRef {
     }
 
     pub fn handle_event(&self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        let Some(_descent) = self.descend("handle_event", None) else { return };
         if let Event::Scan(scan) = event {
             return crate::scan::scan_widget(self, cx, scan, event, scope);
         }
@@ -937,6 +1203,7 @@ impl WidgetRef {
     /// after runtime applies — the `#[source]` object only holds what the
     /// DSL originally applied. The tweaker's reflection reads this.
     pub fn current_to_value(&self, vm: &mut ScriptVm) -> ScriptValue {
+        let Some(_descent) = self.descend("current_to_value", None) else { return ScriptValue::NIL };
         if let Some(inner) = self.0.borrow().as_ref() {
             inner.widget.script_to_value(vm)
         } else {
@@ -1022,6 +1289,7 @@ impl WidgetRef {
     }
 
     pub fn area(&self) -> Area {
+        let Some(_descent) = self.descend("area", None) else { return Area::Empty };
         if let Some(inner) = self.0.borrow().as_ref() {
             return inner.widget.area();
         }
@@ -1043,13 +1311,7 @@ impl WidgetRef {
     */
     pub fn set_action_data<T: ActionTrait + PartialEq>(&self, data: T) {
         if let Some(inner) = self.0.borrow_mut().as_mut() {
-            if let Some(v) = inner.widget.action_data() {
-                if let Some(v) = v.downcast_ref::<T>() {
-                    if v.ne(&data) {
-                        inner.widget.set_action_data(Arc::new(data));
-                    }
-                }
-            } else {
+            if inner.widget.action_data().is_none_or(|v| v.downcast_ref::<T>() != Some(&data)) {
                 inner.widget.set_action_data(Arc::new(data));
             }
         }
@@ -1072,6 +1334,7 @@ impl WidgetRef {
     }
 
     pub fn visit_cancel(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) -> bool {
+        let Some(_descent) = self.descend("visit_cancel", None) else { return false };
         if let Ok(inner) = self.0.try_borrow() {
             if let Some(inner) = inner.as_ref() {
                 return inner.widget.visit_cancel(visit);
@@ -1080,13 +1343,22 @@ impl WidgetRef {
         false
     }
 
-    pub(crate) fn resolve_cancel_scope(&self, candidate: &dyn Fn(u64) -> Option<u64>) -> Option<u64> {
+    pub(crate) fn resolve_cancel_scope(
+        &self,
+        swipe_window: Option<WindowId>,
+        candidate: &dyn Fn(u64) -> Option<u64>,
+    ) -> Option<u64> {
+        let Some(_descent) = self.descend("resolve_cancel_scope", None) else { return None };
         let inner = self.0.try_borrow().ok()?;
         let inner = inner.as_ref()?;
         let mut descendant = None;
-        let active = inner.widget.visit_cancel(&mut |_, child| {
-            descendant = descendant.max(child.resolve_cancel_scope(candidate));
-        });
+        let mut visit = |_: LiveId, child: WidgetRef| {
+            descendant = descendant.max(child.resolve_cancel_scope(swipe_window, candidate));
+        };
+        let active = match swipe_window {
+            Some(window_id) => inner.widget.visit_cancel_for_swipe(window_id, &mut visit),
+            None => inner.widget.visit_cancel(&mut visit),
+        };
         if active {
             descendant.or_else(|| candidate(inner.widget.widget_uid().0))
         } else {
@@ -1095,6 +1367,7 @@ impl WidgetRef {
     }
 
     pub(crate) fn find_active_widget(&self, uid: WidgetUid, path: &mut Vec<WidgetWeakRef>) -> bool {
+        let Some(_descent) = self.descend("find_active_widget", None) else { return false };
         let Ok(inner) = self.0.try_borrow() else { return false; };
         let Some(inner) = inner.as_ref() else { return false; };
         let mut found = inner.widget.widget_uid() == uid;
@@ -1175,6 +1448,7 @@ impl WidgetRef {
         point: DVec2,
         found: &mut dyn FnMut(&WidgetRef),
     ) {
+        let Some(_descent) = self.descend("find_widgets_from_point", None) else { return };
         if let Some(inner) = self.0.borrow().as_ref() {
             if inner.widget.point_hits_area(cx, point) {
                 found(self);
@@ -1192,6 +1466,7 @@ impl WidgetRef {
     }
 
     pub fn find_interactive_widget_from_point(&self, cx: &Cx, point: DVec2) -> Option<WidgetRef> {
+        let Some(_descent) = self.descend("find_interactive_widget_from_point", None) else { return None };
         if let Some(inner) = self.0.borrow().as_ref() {
             inner.widget.find_interactive_widget_from_point(cx, point)
         } else {
@@ -1211,7 +1486,12 @@ impl WidgetRef {
         }
     }
 
+    pub fn lets_secondary_press_through(&self) -> bool {
+        self.0.borrow().as_ref().is_some_and(|inner| inner.widget.lets_secondary_press_through())
+    }
+
     pub fn selection_text_len(&self) -> usize {
+        let Some(_descent) = self.descend("selection_text_len", None) else { return 0 };
         if let Some(inner) = self.0.borrow().as_ref() {
             inner.widget.selection_text_len()
         } else {
@@ -1220,6 +1500,7 @@ impl WidgetRef {
     }
 
     pub fn selection_point_to_char_index(&self, cx: &Cx, abs: DVec2) -> Option<usize> {
+        let Some(_descent) = self.descend("selection_point_to_char_index", None) else { return None };
         if let Some(inner) = self.0.borrow().as_ref() {
             inner.widget.selection_point_to_char_index(cx, abs)
         } else {
@@ -1228,24 +1509,28 @@ impl WidgetRef {
     }
 
     pub fn selection_set(&self, anchor: usize, cursor: usize) {
+        let Some(_descent) = self.descend("selection_set", None) else { return };
         if let Some(inner) = self.0.borrow_mut().as_mut() {
             inner.widget.selection_set(anchor, cursor)
         }
     }
 
     pub fn selection_clear(&self) {
+        let Some(_descent) = self.descend("selection_clear", None) else { return };
         if let Some(inner) = self.0.borrow_mut().as_mut() {
             inner.widget.selection_clear()
         }
     }
 
     pub fn selection_select_all(&self) {
+        let Some(_descent) = self.descend("selection_select_all", None) else { return };
         if let Some(inner) = self.0.borrow_mut().as_mut() {
             inner.widget.selection_select_all()
         }
     }
 
     pub fn selection_get_text_for_range(&self, start: usize, end: usize) -> String {
+        let Some(_descent) = self.descend("selection_get_text_for_range", None) else { return String::new() };
         if let Some(inner) = self.0.borrow().as_ref() {
             inner.widget.selection_get_text_for_range(start, end)
         } else {
@@ -1254,6 +1539,7 @@ impl WidgetRef {
     }
 
     pub fn selection_get_full_text(&self) -> String {
+        let Some(_descent) = self.descend("selection_get_full_text", None) else { return String::new() };
         if let Some(inner) = self.0.borrow().as_ref() {
             inner.widget.selection_get_full_text()
         } else {
@@ -1358,6 +1644,7 @@ impl WidgetRef {
     }
 
     pub fn draw_walk(&self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let Some(_descent) = self.descend("draw_walk", Some(cx.redraw_id())) else { return DrawStep::done() };
         let _phase = makepad_draw::makepad_platform::thread::ui_phase(
             makepad_draw::makepad_platform::thread::UiPhase::WidgetDraw,
         );
@@ -1386,6 +1673,7 @@ impl WidgetRef {
                 crate::draw_times::exit(timed);
             }
             cx.exit_nesting_depth();
+            inner.pending_draw = step.as_ref().map(|_| cx.redraw_id());
             if let Some(nd) = step {
                 if nd.is_empty() {
                     return DrawStep::make_step_here(self.clone());
@@ -1397,6 +1685,7 @@ impl WidgetRef {
     }
 
     pub fn draw_walk_all(&self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) {
+        let Some(_descent) = self.descend("draw_walk_all", Some(cx.redraw_id())) else { return };
         let _phase = makepad_draw::makepad_platform::thread::ui_phase(
             makepad_draw::makepad_platform::thread::UiPhase::WidgetDraw,
         );
@@ -1415,6 +1704,7 @@ impl WidgetRef {
             } else {
                 inner.widget.draw_walk_all(cx, scope, walk);
             }
+            inner.pending_draw = None;
             if cx.text_runs.is_some() {
                 cx.exit_text_owner(text_owner);
             }
@@ -1429,14 +1719,19 @@ impl WidgetRef {
     }
 
     pub fn draw_3d_all(&self, cx: &mut Cx3d, scope: &mut Scope) {
+        let Some(_descent) = self.descend("draw_3d_all", Some(cx.redraw_id())) else { return };
         if let Some(inner) = self.0.borrow_mut().as_mut() {
-            inner.widget.draw_3d_all(cx, scope)
+            inner.widget.draw_3d_all(cx, scope);
+            inner.pending_draw = None;
         }
     }
 
     pub fn draw_3d(&mut self, cx: &mut Cx3d, scope: &mut Scope) -> DrawStep {
+        let Some(_descent) = self.descend("draw_3d", Some(cx.redraw_id())) else { return DrawStep::done() };
         if let Some(inner) = self.0.borrow_mut().as_mut() {
-            if let Some(nd) = inner.widget.draw_3d(cx, scope).step() {
+            let step = inner.widget.draw_3d(cx, scope).step();
+            inner.pending_draw = step.as_ref().map(|_| cx.redraw_id());
+            if let Some(nd) = step {
                 if nd.is_empty() {
                     return DrawStep::make_step_here(self.clone());
                 }
@@ -1447,6 +1742,7 @@ impl WidgetRef {
     }
 
     pub fn draw(&mut self, cx: &mut Cx2d, scope: &mut Scope) -> DrawStep {
+        let Some(_descent) = self.descend("draw", Some(cx.redraw_id())) else { return DrawStep::done() };
         if let Some(inner) = self.0.borrow_mut().as_mut() {
             cx.enter_nesting_depth();
             let text_owner = if cx.text_runs.is_some() { cx.enter_text_owner(inner.widget.widget_uid().0) } else { 0 };
@@ -1470,6 +1766,7 @@ impl WidgetRef {
                 crate::draw_times::exit(timed);
             }
             cx.exit_nesting_depth();
+            inner.pending_draw = step.as_ref().map(|_| cx.redraw_id());
             if let Some(nd) = step {
                 if nd.is_empty() {
                     return DrawStep::make_step_here(self.clone());
@@ -1481,6 +1778,7 @@ impl WidgetRef {
     }
 
     pub fn draw_unscoped(&mut self, cx: &mut Cx2d) -> DrawStep {
+        let Some(_descent) = self.descend("draw_unscoped", Some(cx.redraw_id())) else { return DrawStep::done() };
         if let Some(inner) = self.0.borrow_mut().as_mut() {
             cx.enter_nesting_depth();
             let text_owner = if cx.text_runs.is_some() { cx.enter_text_owner(inner.widget.widget_uid().0) } else { 0 };
@@ -1502,6 +1800,7 @@ impl WidgetRef {
                 crate::draw_times::exit(timed);
             }
             cx.exit_nesting_depth();
+            inner.pending_draw = step.as_ref().map(|_| cx.redraw_id());
             if let Some(nd) = step {
                 if nd.is_empty() {
                     return DrawStep::make_step_here(self.clone());
@@ -1513,6 +1812,7 @@ impl WidgetRef {
     }
 
     pub fn walk(&self, cx: &mut Cx) -> Walk {
+        let Some(_descent) = self.descend("walk", None) else { return Walk::default() };
         if let Some(inner) = self.0.borrow_mut().as_mut() {
             return inner.widget.walk(cx);
         }
@@ -1521,6 +1821,7 @@ impl WidgetRef {
 
     // forwarding Widget trait
     pub fn redraw(&self, cx: &mut Cx) {
+        let Some(_descent) = self.descend("redraw", None) else { return };
         if let Some(inner) = self.0.borrow_mut().as_mut() {
             return inner.widget.redraw(cx);
         }
@@ -1554,6 +1855,7 @@ impl WidgetRef {
         cx: &mut Cx2d,
         over: Option<&crate::width_override::WidthOverride>,
     ) -> Option<f64> {
+        let Some(_descent) = self.descend("measure_width", None) else { return None };
         self.0.borrow_mut().as_mut()?.widget.measure_width(cx, over)
     }
 
@@ -1607,10 +1909,11 @@ impl WidgetRef {
 
 
     pub fn draw_all(&self, cx: &mut Cx2d, scope: &mut Scope) {
+        let Some(_descent) = self.descend("draw_all", Some(cx.redraw_id())) else { return };
         if let Some(inner) = self.0.borrow_mut().as_mut() {
             if cx.a11y.on { let _ = semantic_draw(&mut *inner.widget, inner.a11y_source.as_ref(), cx, scope, SemanticDraw::All); }
             else { inner.widget.draw_all(cx, scope); }
-            return;
+            inner.pending_draw = None;
         }
     }
 
@@ -1629,8 +1932,10 @@ impl WidgetRef {
     }
 
     pub fn draw_all_unscoped(&self, cx: &mut Cx2d) {
+        let Some(_descent) = self.descend("draw_all_unscoped", Some(cx.redraw_id())) else { return };
         if let Some(inner) = self.0.borrow_mut().as_mut() {
-            return inner.widget.draw_all_unscoped(cx);
+            inner.widget.draw_all_unscoped(cx);
+            inner.pending_draw = None;
         }
     }
 
@@ -1711,15 +2016,26 @@ impl WidgetRef {
         scope: &mut Scope,
         value: ScriptValue,
     ) {
-        let mut inner = self.0.borrow_mut();
-        let mut set_ui_after_apply = false;
-
         // Get the TypeId from the value if it's an object with a registered type
         let type_id = if let Some(obj) = value.as_object() {
             vm.heap().object_type_id(obj)
         } else {
             None
         };
+
+        let Some(_descent) = StackDescent::enter(|| false) else {
+            if let Some(ty) = type_id {
+                StackDescent::refused("script_apply", ty, || {
+                    vm.cx().components.get::<WidgetRegistry>().map.get(&ty)
+                        .map_or_else(|| format!("{ty:?}"), |(info, _)| info.name.to_string())
+                });
+            } else {
+                self.note_stack_refusal("script_apply");
+            }
+            return;
+        };
+        let mut inner = self.0.borrow_mut();
+        let mut set_ui_after_apply = false;
 
         // Check if we already have a widget
         if let Some(component) = &mut *inner {
@@ -1730,22 +2046,22 @@ impl WidgetRef {
                     *inner = None;
                 } else {
                     // Type matches, apply to existing widget and redraw
+                    let was_visible = component.widget.visible();
                     component.widget.script_apply(vm, apply, scope, value);
                     if component.widget.script_source() == ScriptObject::ZERO && !apply.is_eval() && apply.is_from_script() {
                         component.a11y_source = value.as_object().map(|object| vm.new_object_ref(object));
                     }
-                    let cx = vm.cx_mut();
-                    component.widget.redraw(cx);
+                    component.redraw_after_apply(vm.cx_mut(), apply, was_visible);
                     return;
                 }
             } else {
                 // No type_id in value, apply to existing widget anyway
+                let was_visible = component.widget.visible();
                 component.widget.script_apply(vm, apply, scope, value);
-                    if component.widget.script_source() == ScriptObject::ZERO && !apply.is_eval() && apply.is_from_script() {
-                        component.a11y_source = value.as_object().map(|object| vm.new_object_ref(object));
-                    }
-                let cx = vm.cx_mut();
-                component.widget.redraw(cx);
+                if component.widget.script_source() == ScriptObject::ZERO && !apply.is_eval() && apply.is_from_script() {
+                    component.a11y_source = value.as_object().map(|object| vm.new_object_ref(object));
+                }
+                component.redraw_after_apply(vm.cx_mut(), apply, was_visible);
                 return;
             }
         }
@@ -1760,7 +2076,7 @@ impl WidgetRef {
             let new_widget = components.get::<WidgetRegistry>().script_new(vm, type_id);
 
             if let Some(new_widget) = new_widget {
-                *inner = Some(WidgetRefInner { widget: new_widget, a11y_source: None });
+                *inner = Some(WidgetRefInner { widget: new_widget, a11y_source: None, pending_draw: None });
                 if type_id == crate::Root::script_type_id_static() {
                     set_ui_after_apply = true;
                 }
@@ -1788,6 +2104,7 @@ impl WidgetRef {
     /// already borrowed, such as the calling widget's own ref from inside its
     /// `handle_event`) answers `false` and is left untouched.
     pub(crate) fn script_apply_animate(&self, vm: &mut ScriptVm, value: ScriptValue) -> bool {
+        let Some(_descent) = self.descend("script_apply_animate", None) else { return false };
         let Ok(mut inner) = self.0.try_borrow_mut() else {
             return false;
         };
@@ -2328,10 +2645,30 @@ fn register_widget_factory(cx: &mut Cx, type_id: ScriptTypeId, type_name: &str, 
         .insert(type_id, (ComponentInfo { name }, factory));
 }
 
+#[doc(hidden)]
+#[inline(never)]
+pub fn finish_widget_register(
+    vm: &mut ScriptVm,
+    proto: fn(&mut ScriptVm) -> ScriptValue,
+) -> ScriptValue {
+    let value = proto(vm);
+    ScriptValue::script_proto(vm);
+    vm.heap_mut().define_type_property(
+        value.into(),
+        live_id!(a11y),
+        ScriptValue::script_type_id_static(),
+    );
+    vm.heap_mut().freeze_component(value.into());
+    value
+}
+
 #[macro_export]
 macro_rules! register_widget {
-    ( $ cx: expr, $ ty: ty) => {
+    ($cx:expr, $ty:ty) => {
         $crate::widget::register_widget_type::<$ty>($cx, stringify!($ty))
+    };
+    (@finish $vm:expr, $proto:expr) => {
+        $crate::widget::finish_widget_register($vm, $proto)
     };
 }
 
@@ -2372,6 +2709,172 @@ pub(crate) fn apply_draw_twin<T: ScriptApply + ScriptNew>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fold_header::FoldHeader;
+
+    #[derive(Script, ScriptHook, crate::Widget)]
+    struct OuterFold {
+        #[deref]
+        fold: FoldHeader,
+        #[redraw]
+        #[rust]
+        redraw_area: Area,
+        #[visible]
+        #[live(true)]
+        shown: bool,
+    }
+
+    impl Widget for OuterFold {
+        fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+            self.fold.draw_walk(cx, scope, walk)
+        }
+    }
+
+    #[test]
+    fn deref_keeps_its_area_and_cancel_uses_outer_visibility() {
+        crate::test_cx::on_test_cx(|| {
+            let mut cx = crate::checkout_test_cx();
+            let root = cx.with_vm(|vm| WidgetRef::new_with_inner(Box::new(OuterFold::script_new(vm))));
+            let pass = DrawPass::new(&mut cx);
+            let mut list = DrawList2d::new(&mut cx);
+            draw_nested_views(&mut cx, &root, &pass, &mut list);
+
+            let mut outer = root.borrow_mut::<OuterFold>().unwrap();
+            let fold_area = outer.fold.area();
+            assert_ne!(fold_area, Area::Empty, "drawing the fold gives it an area");
+            assert_ne!(fold_area, outer.redraw_area, "the redraw field has a distinct area");
+            assert_eq!(outer.area(), fold_area, "the deref field supplies the widget area");
+
+            outer.set_visible(&mut cx, false);
+            assert!(!outer.visible() && outer.fold.visible(), "only the outer widget is hidden");
+            assert!(!outer.cancel_children_impl(&mut |_, _| panic!("hidden fold visited a child")));
+
+            outer.set_visible(&mut cx, true);
+            let mut children = Vec::new();
+            assert!(outer.cancel_children_impl(&mut |id, _| children.push(id)));
+            assert_eq!(children.first(), Some(&id!(header)), "cancel uses FoldHeader's active children");
+        });
+    }
+
+    fn nested_views(cx: &mut Cx, depth: usize) -> WidgetRef {
+        let source = format!("use mod.widgets.*\nView{{branch := {}{} sibling := View{{width: 8 height: 8}}}}",
+            "View{".repeat(depth), "}".repeat(depth));
+        cx.with_vm(|vm| {
+            vm.capture_errors();
+            let module = ScriptMod::new("", "nested-views", "nested-views", 0, 0, "", &[]);
+            let value = vm.eval_with_append_source(module, &source, ScriptObject::ZERO);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty() && value.is_object(), "nested views should evaluate: {errors:?}");
+            WidgetRef::script_from_value(vm, value)
+        })
+    }
+
+    fn draw_nested_views(cx: &mut Cx, root: &WidgetRef, pass: &DrawPass, list: &mut DrawList2d) {
+        let size = dvec2(100., 100.);
+        pass.set_size(cx, size);
+        let event = DrawEvent::default();
+        let mut draw = crate::makepad_draw::cx_draw::CxDraw::new(cx, &event);
+        let mut cx = Cx2d::new(&mut draw);
+        cx.begin_pass(pass, None);
+        list.begin_always(&mut cx);
+        cx.begin_root_turtle(size, Layout::flow_down());
+        root.draw_walk_all(&mut cx, &mut Scope::empty(), Walk::fixed(size.x, size.y));
+        cx.end_pass_sized_turtle();
+        list.end(&mut cx);
+        cx.end_pass(pass);
+    }
+
+    fn first_child_chain(root: &WidgetRef) -> Vec<WidgetRef> {
+        let mut chain = Vec::new();
+        let mut node = root.child(live_id!(branch));
+        while !node.is_empty() {
+            let next = node.child(LiveId(0));
+            chain.push(node);
+            node = next;
+        }
+        chain
+    }
+
+    #[test]
+    fn a_tree_nested_past_the_stack_is_refused() {
+        std::thread::Builder::new().stack_size(2 * 1024 * 1024).spawn(|| {
+            let mut cx = crate::checkout_test_cx();
+            let pass = DrawPass::new(&mut cx);
+            let mut list = DrawList2d::new(&mut cx);
+            with_widget_stack_budget(48 * 1024, || {
+                let root = nested_views(&mut cx, 200);
+                let sibling = root.child(live_id!(sibling));
+                let scan = ScanEvent::default();
+                root.handle_event(&mut cx, &Event::Scan(scan.clone()), &mut Scope::empty());
+                draw_nested_views(&mut cx, &root, &pass, &mut list);
+                let depth = first_child_chain(&root).len();
+                assert!((1..200).contains(&depth), "expected a nonempty prefix, built {depth} of 200 levels");
+                assert!(!sibling.is_empty() && !scan.first_visit(sibling.widget_uid().0), "the sibling received the event");
+                assert!(sibling.area().is_valid(&cx), "the sibling drew");
+                assert_eq!(WIDGET_STACK_REFUSALS.with_borrow(|ops| ops.get("script_apply").copied()), Some(1),
+                    "the end of the branch refused its apply");
+                let last = first_child_chain(&root).last().unwrap().downgrade();
+                drop(root);
+                assert!(last.upgrade().is_none(), "dropping the root released the last view of the built prefix");
+            });
+            let root = nested_views(&mut cx, 64);
+            let chain = first_child_chain(&root);
+            assert_eq!(chain.len(), 64, "the normal apply built every view");
+            let sibling = root.child(live_id!(sibling));
+            WIDGET_STACK_REFUSALS.with_borrow_mut(BTreeMap::clear);
+            with_widget_stack_budget(12 * 1024, || {
+                root.handle_event(&mut cx, &Event::Signal, &mut Scope::empty());
+                draw_nested_views(&mut cx, &root, &pass, &mut list);
+                WIDGET_STACK_REFUSALS.with_borrow(|ops| {
+                    assert_eq!(ops.get("handle_event"), Some(&1), "event descent refused once on the existing branch");
+                    assert_eq!(ops.get("draw_walk"), Some(&1), "draw descent refused once on the existing branch");
+                });
+                assert!(!chain.last().unwrap().area().is_valid(&cx), "the refused leaf did not draw");
+                assert!(sibling.area().is_valid(&cx), "drawing continued with the sibling");
+            });
+            WIDGET_STACK_REFUSALS.with_borrow_mut(BTreeMap::clear);
+            let scan = ScanEvent::default();
+            root.handle_event(&mut cx, &Event::Scan(scan.clone()), &mut Scope::empty());
+            draw_nested_views(&mut cx, &root, &pass, &mut list);
+            for view in &chain {
+                assert!(!scan.first_visit(view.widget_uid().0), "every admitted view received the event");
+                assert!(view.area().is_valid(&cx), "every admitted view drew");
+            }
+            assert!(WIDGET_STACK_REFUSALS.with_borrow(BTreeMap::is_empty), "the normal budget admitted the whole traversal");
+        }).unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn action_data_reuses_equal_values_and_replaces_changed_values_or_types() {
+        struct DataWidget(WidgetActionData);
+
+        impl ScriptApply for DataWidget {}
+        impl Widget for DataWidget {}
+        impl WidgetNode for DataWidget {
+            fn widget_uid(&self) -> WidgetUid { WidgetUid(1) }
+            fn walk(&mut self, _cx: &mut Cx) -> Walk { Walk::default() }
+            fn area(&self) -> Area { Area::Empty }
+            fn redraw(&mut self, _cx: &mut Cx) {}
+
+            fn set_action_data(&mut self, data: Arc<dyn ActionTrait>) { self.0.set_box(data); }
+            fn action_data(&self) -> Option<Arc<dyn ActionTrait>> { self.0.clone_data() }
+        }
+
+        let widget = WidgetRef::new_with_inner(Box::new(DataWidget(WidgetActionData::default())));
+        widget.set_action_data(1u32);
+        let first = widget.action_data().expect("setting an empty widget stores action data");
+        assert_eq!(first.downcast_ref::<u32>(), Some(&1), "the first set stores the supplied value");
+
+        widget.set_action_data(1u32);
+        assert!(Arc::ptr_eq(&first, &widget.action_data().unwrap()), "equal data keeps the original Arc");
+
+        widget.set_action_data(2u32);
+        assert_eq!(widget.action_data().unwrap().downcast_ref::<u32>(), Some(&2),
+            "a different value of the same type replaces the old value");
+
+        widget.set_action_data(2i32);
+        assert_eq!(widget.action_data().unwrap().downcast_ref::<i32>(), Some(&2),
+            "a different type replaces the old payload even for the same number");
+    }
 
     #[test]
     fn source_less_widgets_keep_generic_semantic_overrides() {
@@ -2484,10 +2987,22 @@ mod tests {
 fn semantic_action(widget: &mut dyn Widget, cx: &mut Cx, event: &Event, scope: &mut Scope) {
     if let Event::A11yAction(req) = event {
         if cx.a11y.action_owner(req.node).uid() == widget.widget_uid().0 {
+            let area = widget.area();
+            if area.is_valid(cx) {
+                cx.a11y.refresh_node_area(req.node, area);
+            }
             let result = widget.handle_action(cx, req, scope);
             cx.a11y.record_action(req.req, result);
         }
     }
+}
+
+/// What a semantic lookup asks a widget ([`Widget::semantics_lookup`]).
+pub enum SemanticLookup<'a> {
+    /// A query naming items (`Query::is_lookup`); narrow candidates, then check `Query::matches`.
+    Terms(&'a a11y_tree::query::Query),
+    /// One part this widget answered before, resolved from its node id to its stable key.
+    Key(u64),
 }
 
 enum SemanticDraw { Walk(Walk), WalkAll(Walk), Draw, All }
@@ -2548,6 +3063,19 @@ fn semantic_draw(widget: &mut (dyn Widget + 'static), source: Option<&ScriptObje
     widget.semantics_parts(cx, &mut parts);
     for (key, parent, part) in parts {
         cx.a11y.set_part(token, key, parent, part, widget.semantics_part_area(key), || WidgetUid::new().0);
+    }
+    let mut looked = Vec::new();
+    for (query, key) in cx.a11y.lookups_for(token) {
+        let lookup = match key { Some(key) => SemanticLookup::Key(key), None => SemanticLookup::Terms(query) };
+        widget.semantics_lookup(cx, &lookup, &mut looked);
+    }
+    if !looked.is_empty() {
+        // Lookups of one frame (the app's own and a host's) can answer the same part: the first wins.
+        let mut keys = std::collections::HashSet::new();
+        looked.retain(|(key, _, _)| keys.insert(*key));
+        for (key, parent, part) in looked {
+            cx.a11y.set_lookup_part(token, key, parent, part, widget.semantics_part_area(key), || WidgetUid::new().0);
+        }
     }
     cx.a11y.end_node(token, node, widget.area());
     step

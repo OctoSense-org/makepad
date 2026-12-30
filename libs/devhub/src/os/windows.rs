@@ -29,6 +29,8 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, SetHandleInformation_raw, FILETIME, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT};
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows::Win32::System::Diagnostics::Debug::{GetErrorMode, SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX, THREAD_ERROR_MODE};
+use windows::Win32::System::ErrorReporting::{WerSetFlags, WER_FAULT_REPORTING, WER_FAULT_REPORTING_NO_UI};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, Thread32First, Thread32Next, PROCESSENTRY32W, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
@@ -41,6 +43,33 @@ use windows::Win32::System::Threading::{
     GetProcessTimes, GetSystemTimes, OpenProcess, OpenThread, QueryFullProcessImageNameW, ResumeThread, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
     PROCESS_TERMINATE, THREAD_SUSPEND_RESUME,
 };
+
+/// The error modes no process the hub starts may leave out: no window for a fault, a missing
+/// DLL or an unreadable drive.
+const QUIET: u32 = SEM_FAILCRITICALERRORS.0 | SEM_NOGPFAULTERRORBOX.0 | SEM_NOOPENFILEERRORBOX.0;
+
+/// This process and every process it starts from now show no error window: a fault ends its
+/// program with the fault's code, a missing DLL or drive fails the call that wanted it. The
+/// error mode is inherited by each child; the system's error report shows no window for this
+/// process either. A test's access violation left its window on the person's desktop for two
+/// days (11-04 to 11-06), and a fault waiting in that window holds its program until someone
+/// clicks it away.
+pub fn quiet_errors() {
+    unsafe {
+        SetErrorMode(THREAD_ERROR_MODE(GetErrorMode() | QUIET));
+        let _ = WerSetFlags(WER_FAULT_REPORTING(WER_FAULT_REPORTING_NO_UI));
+    }
+}
+
+/// Windows command-line limits are not advertised for submission checks yet.
+pub fn exec_limits() -> Result<Option<super::ExecLimits>, String> { Ok(None) }
+
+/// Windows limits the command line alone; its separate environment does not count.
+pub fn exec_over(cmd: &Command) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    let units: usize = std::iter::once(cmd.get_program()).chain(cmd.get_args()).map(|arg| arg.encode_wide().count() + 3).sum();
+    (units > 32767).then(|| format!("the command line is {units} UTF-16 units, and Windows execs at most 32767 UTF-16 units"))
+}
 
 /// A handle closed on drop.
 struct Owned(HANDLE);
@@ -187,8 +216,18 @@ fn job_name(exit: &Path) -> Vec<u16> {
 }
 
 /// The argv a lease run executes: as given (priority is the creation class; no pinning).
-pub fn lease_argv(argv: Vec<String>, _unit: Option<&str>, _nice: i32, _cpus: &str, _share: Option<crate::lease::Cost>, _ram_max_gb: Option<f64>) -> Vec<String> {
+pub fn lease_argv(argv: Vec<String>, _unit: Option<&str>, _nice: i32, _cpus: &str, _weight: Option<u32>, _ram_max_gb: Option<f64>, _cpu_quota: Option<f64>) -> Vec<String> {
     argv
+}
+
+/// No scopes on Windows: no run has a unit to weigh.
+pub fn set_cpu_weight(_unit: &str, _weight: u32) -> Result<(), String> {
+    Ok(())
+}
+
+/// No run scopes here: a call's cores are its JIT's own business.
+pub fn set_cpu_quota(_unit: &str, _cores: Option<f64>) -> Result<(), String> {
+    Ok(())
 }
 
 /// The handles this process got from its parent stay its own: none is inheritable from here on,
@@ -255,7 +294,7 @@ static IMAGE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 /// runs natively, so the tests of those roles run under `cargo test`, which `devhub test` uses here.
 #[cfg(test)]
 pub fn no_image_roles() -> bool {
-    let jit = std::env::var_os("MAKEPAD_RUN_SELF_EXEC").is_some();
+    let jit = std::env::var_os("RELAX_SELF_EXEC").is_some();
     if jit { eprintln!("not under the JIT: this tests the image's roles before main"); }
     jit
 }
@@ -270,8 +309,9 @@ static WRAPPER: extern "C" fn() = before_main;
 extern "C" fn before_main() {
     let mut args = std::env::args_os().skip(1);
     match args.next() {
-        Some(first) if first == WRAP => wrapper(args),
-        Some(first) if first == LOG => log_start(args),
+        Some(first) if first == WRAP => { quiet_errors(); wrapper(args) }
+        Some(first) if first == LOG => { quiet_errors(); log_start(args) }
+        Some(first) if first == STAMP => { quiet_errors(); stamp_to(args) }
         _ => {}
     }
 }
@@ -285,19 +325,41 @@ const LOG: &str = "--makepad-devhub-log";
 /// process the hub starts can never hold the loop's own redirect open (cmd's `>>` shares no
 /// writing; a run that outlived its hub held it, and the loop started no hub, 11-04). The file is
 /// opened shared (Rust's default): whoever else has it open never keeps a new hub from writing.
+///
+/// Its output goes through a stamper ([`stamp_to`]): each line with the UTC time it came in, as
+/// the master's log has them (`crate::logstamp`). A Windows hub's restart took 73 s where a Linux
+/// one's takes 15, and its log, with no times, could not say where they went (11-26). The stamper
+/// ends when the pipe's last writer has, a run that outlived its hub included, never before:
+/// this start exits with its hub. Without one the output goes to the file as it is, said there.
 fn log_start(mut args: impl Iterator<Item = std::ffi::OsString>) -> ! {
+    use std::io::Write as _;
     let Some(file) = args.next() else {
         eprintln!("devhub: {LOG} needs its file");
         std::process::exit(2);
     };
-    let log = match std::fs::OpenOptions::new().create(true).append(true).open(&file) {
+    let mut log = match std::fs::OpenOptions::new().create(true).append(true).open(&file) {
         Ok(log) => log,
         Err(e) => {
             eprintln!("devhub: {}: {e}", file.to_string_lossy());
             std::process::exit(1);
         }
     };
-    let started = std::env::current_exe().and_then(|exe| Command::new(exe).args(args).stdout(log.try_clone()?).stderr(log).status());
+    let started = std::env::current_exe().and_then(|exe| {
+        let stamped = std::io::pipe().and_then(|(reader, writer)| {
+            Command::new(&exe).arg(STAMP).arg(&file).stdin(reader).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()?;
+            Ok(writer)
+        });
+        match stamped {
+            Ok(mut writer) => {
+                let _ = writeln!(writer, "devhub: the hub starts (its start, pid {})", std::process::id());
+                Command::new(&exe).args(args).stdout(writer.try_clone()?).stderr(writer).status()
+            }
+            Err(e) => {
+                let _ = writeln!(log, "devhub: its log goes on without times: its stamper did not start: {e}");
+                Command::new(&exe).args(args).stdout(log.try_clone()?).stderr(log).status()
+            }
+        }
+    });
     std::process::exit(match started {
         Ok(status) => exit_code(status),
         Err(e) => {
@@ -305,6 +367,37 @@ fn log_start(mut args: impl Iterator<Item = std::ffi::OsString>) -> ! {
             1
         }
     });
+}
+
+/// The stamper of the node's start ([`log_start`]): `<image> --makepad-devhub-log-stamp <file>`.
+const STAMP: &str = "--makepad-devhub-log-stamp";
+
+/// Appends its stdin to `<file>`, each line with the UTC time it came in
+/// ([`crate::logstamp::copy_stamped`]), until the pipe's last writer ends.
+fn stamp_to(mut args: impl Iterator<Item = std::ffi::OsString>) -> ! {
+    let Some(file) = args.next() else { std::process::exit(2) };
+    let code = match std::fs::OpenOptions::new().create(true).append(true).open(&file) {
+        Ok(log) => match crate::logstamp::copy_stamped(std::io::stdin().lock(), log, &crate::proto::wall_ms) {
+            Ok(()) => 0,
+            Err(_) => 1,
+        },
+        Err(_) => 1,
+    };
+    std::process::exit(code)
+}
+
+/// The wrapper's line for a command it could not start ([`super::NEVER_STARTED`]). A shell's name
+/// says that a Windows run is plain argv: four of a lane's Windows checks ran `sh -c ...`, started
+/// nothing, and were read as 0 warnings (11-27).
+fn never_started_line(program: &str, e: &std::io::Error) -> String {
+    let what = if e.kind() == std::io::ErrorKind::NotFound {
+        let shell = matches!(program.to_ascii_lowercase().trim_end_matches(".exe"), "sh" | "bash" | "zsh");
+        let hint = if shell { " (a Windows box has no POSIX shell: give a Windows run its program and its arguments as plain argv, one command per run)" } else { "" };
+        format!("`{program}` is not on this box's PATH{hint}")
+    } else {
+        format!("`{program}`: {e}")
+    };
+    format!("{}{what}", super::NEVER_STARTED)
 }
 
 /// A run's wrapper ([`metered_argv`]): `<image> --makepad-devhub-run-wrapper <usage> <program>
@@ -336,7 +429,7 @@ fn wrapper(mut args: impl Iterator<Item = std::ffi::OsString>) -> ! {
             child.wait().map_or(-1, exit_code)
         }
         Err(e) => {
-            eprintln!("devhub: {}: {e}", program.to_string_lossy());
+            eprintln!("{}", never_started_line(&program.to_string_lossy(), &e));
             127
         }
     };
@@ -360,13 +453,23 @@ pub fn groups_held(_groups: &[(u32, u64)]) -> Option<u64> { None }
 
 pub fn scope_now(_pid: u32, _start: u64, _unit: Option<&str>, _usage: &Path) -> Option<u64> { None }
 
+pub fn scope_procs(_pid: u32, _start: u64, _unit: Option<&str>, _usage: &Path) -> Vec<(u32, String)> { Vec::new() }
+
+pub fn scope_runnable(_pid: u32, _start: u64, _unit: Option<&str>, _usage: &Path) -> u32 { 0 }
+pub fn scope_cap(_pid: u32, _start: u64, _unit: Option<&str>, _usage: &Path) -> Option<(f64, f64)> { None }
+
+pub fn procs_running() -> Option<u32> { None }
+
 /// What a run has done so far ([`super::Activity`]): its job's CPU (its I/O is not counted).
 /// None: a run taken back from the ledger has no job to ask.
 pub fn activity(_pid: u32, _start: u64, _unit: Option<&str>, _usage: &Path, hold: &Hold) -> Option<super::Activity> {
-    Some(super::Activity { cpu_us: hold.0.as_ref()?.cpu()? / 10, io_bytes: 0 })
+    Some(super::Activity { cpu_us: hold.0.as_ref()?.cpu()? / 10, io_bytes: 0, wait_us: 0 })
 }
 
 pub fn wait_usage(child: &mut Child) -> std::io::Result<(ExitStatus, Option<f64>, Option<u64>)> { child.wait().map(|s| (s, None, None)) }
+
+/// [`wait_usage`] without waiting: None while the child runs.
+pub fn try_wait_usage(child: &mut Child) -> std::io::Result<Option<(ExitStatus, Option<f64>, Option<u64>)>> { child.try_wait().map(|s| s.map(|s| (s, None, None))) }
 
 /// Resumes the (one) thread of a process created suspended.
 fn resume(pid: u32) -> std::io::Result<()> {
@@ -427,13 +530,33 @@ pub fn in_group(pid: u32, leader: u32, hold: &Hold) -> bool {
 }
 
 /// The processes in the run's job (none for a run with no job left).
+/// No unit watches on Windows (land_gate.sh's run on Linux).
+pub fn watched_sessions(_pids: &[u32]) -> Vec<(u32, Vec<u32>)> {
+    Vec::new()
+}
+
 pub fn group_pids(_pid: u32, _start: u64, hold: &Hold) -> Vec<u32> {
     job_pids(hold)
+}
+
+/// None here: a run's job holds every process it starts, wherever it goes, and ends with it.
+pub fn groups_beside(sets: &[(Vec<(u32, u64)>, Vec<(u32, u64)>)]) -> Vec<Vec<(u32, u64)>> {
+    sets.iter().map(|_| Vec::new()).collect()
+}
+
+/// (No groups beside a run's job: [`groups_beside`].)
+pub fn groups_left(_groups: &[(u32, u64)]) -> Vec<u32> {
+    Vec::new()
 }
 
 /// (No thread view here: the processes alone.)
 pub fn processes_view(pids: &[u32]) -> String {
     pids.iter().map(|p| format!("pid {p}\n")).collect()
+}
+
+/// (No process table read here: unix.rs `stuck_in`.)
+pub fn stuck_in(_pids: &[u32]) -> Option<(String, u32, u64)> {
+    None
 }
 
 pub fn job_pids(hold: &Hold) -> Vec<u32> {
@@ -472,12 +595,61 @@ pub fn background(program: &std::ffi::OsStr) -> Command {
     cmd
 }
 
+pub fn background_scoped(program: &std::ffi::OsStr, _scope: Option<(&str, u32)>) -> Command {
+    background(program)
+}
+
+pub fn scoped_build(program: &std::ffi::OsStr, _nice: i32, _scope: Option<(&str, u32)>) -> Command {
+    let mut cmd = Command::new(program);
+    windows::process::no_window(&mut cmd, 0);
+    cmd
+}
+
 pub fn pid_alive(pid: u32) -> bool {
     proc_start(pid).is_some()
 }
 
+/// `name` as a spawn names it: the bare name, which CreateProcess searches with its own rules (the
+/// application directory and PATHEXT besides PATH); the unix side resolves it to one file once.
+pub fn tool(name: &'static str) -> PathBuf {
+    PathBuf::from(name)
+}
+
 pub fn home_dir() -> PathBuf {
     std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\"))
+}
+
+/// The account's home (the unix side asks the password database): the profile folder, as
+/// USERPROFILE names it.
+/// The account's profile folder as the shell has it (`SHGetKnownFolderPath` of FOLDERID_Profile),
+/// never the environment: see the Unix one. None: no answer, or no absolute path.
+pub fn account_home() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    const FOLDERID_PROFILE: windows::core::GUID = windows::core::GUID::from_u128(0x5e6c858f_0e22_4760_9afe_ea3317b67173);
+    // SAFETY: on success the call hands back a NUL-terminated wide string it allocated, read up
+    // to its NUL here and freed once with CoTaskMemFree, as its contract asks
+    let path = unsafe { SHGetKnownFolderPath(&FOLDERID_PROFILE, KF_FLAG_DEFAULT, None) }.ok()?;
+    if path.is_null() {
+        return None;
+    }
+    let wide = unsafe {
+        let p = path.as_ptr();
+        let mut n = 0;
+        while *p.add(n) != 0 {
+            n += 1;
+        }
+        let wide = std::slice::from_raw_parts(p, n).to_vec();
+        CoTaskMemFree(Some(p as *const _));
+        wide
+    };
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&wide))).filter(|p| p.is_absolute())
+}
+
+/// No account here has a uid (unix.rs's `account_uid`).
+pub fn account_uid(_name: &str) -> Option<u32> {
+    None
 }
 
 pub fn login() -> Option<String> {
@@ -697,9 +869,32 @@ mod tests {
         assert_eq!(code, Some(0xC000_0005u32 as i32), "after {:?}", t0.elapsed());
     }
 
+    /// Every process the hub starts inherits its error mode ([`quiet_errors`]): a program that
+    /// faults outside any run's job ends at once with its fault's code, and no window waits for
+    /// someone on the desktop (a test's access violation left one there for two days, 11-04). This
+    /// test's program is the one that faults: the system's own handling is what is tested.
+    #[test]
+    fn a_child_that_faults_shows_no_window() {
+        const FAULT: &str = "DEVHUB_TEST_PLAIN_FAULT";
+        if std::env::var_os(FAULT).is_some() {
+            println!("error mode {}", unsafe { GetErrorMode() });
+            unsafe { (8usize as *mut u8).write_volatile(1) };
+        }
+        if no_image_roles() {
+            return;
+        }
+        quiet_errors();
+        let out = Command::new(std::env::current_exe().unwrap()).args(["a_child_that_faults_shows_no_window", "--nocapture"]).env(FAULT, "1").stderr(std::process::Stdio::null()).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        // STATUS_ACCESS_VIOLATION, and the mode it ran with
+        assert_eq!(out.status.code(), Some(0xC000_0005u32 as i32), "{said}");
+        let mode: Option<u32> = said.lines().find_map(|l| l.trim().strip_prefix("error mode ")).and_then(|m| m.trim().parse().ok());
+        assert_eq!(mode.map(|m| m & QUIET), Some(QUIET), "{said}");
+    }
+
     /// The node's start (`--makepad-devhub-log <file> <args..>`): this image runs with `<args..>`,
-    /// its output appended to the file, and the start exits with its code. Here the image is this
-    /// test program, listing its tests.
+    /// its output appended to the file, each line with its time, and the start exits with its code.
+    /// Here the image is this test program, listing its tests.
     #[test]
     fn the_hub_writes_its_own_log() {
         if super::no_image_roles() { return; }
@@ -709,8 +904,20 @@ mod tests {
         std::fs::write(&log, "earlier\n").unwrap();
         let status = Command::new(std::env::current_exe().unwrap()).arg(LOG).arg(&log).arg("--list").stdout(std::process::Stdio::null()).status().unwrap();
         assert!(status.success(), "{status:?}");
-        let text = std::fs::read_to_string(&log).unwrap();
-        assert!(text.starts_with("earlier\n") && text.contains("the_hub_writes_its_own_log: test"), "{text}");
+        // (the stamper writes on after the start exits, until its pipe's last writer ends)
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let listed = |text: &str| text.lines().find(|l| l.ends_with("the_hub_writes_its_own_log: test")).map(str::to_string);
+        let mut text = std::fs::read_to_string(&log).unwrap();
+        while listed(&text).is_none() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            text = std::fs::read_to_string(&log).unwrap();
+        }
+        assert!(text.starts_with("earlier\n"), "{text}");
+        let line = listed(&text).unwrap_or_else(|| panic!("the listing reached the log: {text}"));
+        // `2026-11-26T15:26:27.613Z the_hub_writes_its_own_log: test`
+        let (at, _) = line.split_once(' ').unwrap();
+        assert!(at.len() == 24 && at.ends_with('Z') && at.as_bytes()[10] == b'T', "each line has its time: {line}");
+        assert!(text.lines().any(|l| l.contains("Z devhub: the hub starts (its start, pid ")), "and its start is said: {text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

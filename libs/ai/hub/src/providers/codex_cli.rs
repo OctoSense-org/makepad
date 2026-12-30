@@ -7,15 +7,21 @@
 //! authoritative on resumed turns (a prefix in the first user message would
 //! not). No streaming deltas exist in this protocol: the reply lands as one
 //! `agent_message` item; reasoning items are forwarded as a think block.
+//! Audio needs the app-server protocol. Resume the same thread there with
+//! local files, then use its id on the next ordinary exec turn.
 
 use crate::chat_wire::{ProviderAvailability, ProviderKind};
 use crate::providers::claude::build_prompt_only;
 use crate::providers::cli::{
     categorize_cli_error, cli_command, find_cli, toml_basic_string, turn_dir, CliTurn,
 };
-use crate::providers::provider::{ChatProvider, ProviderEvent, TurnInput, ToolImage, validate_tool_images};
+use crate::providers::codex_app::{ChatTurn, CodexAppWorker, CodexEvent};
+use crate::providers::provider::{
+    tool_image_media_type, validate_tool_audio_payloads, validate_tool_image_payloads,
+    ChatProvider, ProviderEvent, ToolAudio, ToolImage, TurnInput,
+};
 use makepad_strict_json::{self as json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 pub struct ParseState {
@@ -24,17 +30,107 @@ pub struct ParseState {
     pub session_id: Option<String>,
 }
 
+enum Active {
+    Exec(CliTurn, ParseState),
+    App {
+        worker: CodexAppWorker,
+        thread: Option<String>,
+        // Keep the text and pictures until the server accepts the audio.
+        prompt: String,
+        system: String,
+    },
+}
+
 pub struct CodexCliChatProvider {
     cli: Option<PathBuf>,
     model: Option<String>,
     resume: Option<String>,
-    turn: Option<(CliTurn, ParseState)>,
+    turn: Option<Active>,
+    audio: Vec<ToolAudio>,
     images: Vec<ToolImage>,
 }
 
 impl CodexCliChatProvider {
     pub fn new(model: Option<String>) -> CodexCliChatProvider {
-        CodexCliChatProvider { cli: find_codex(), model, resume: None, turn: None, images: Vec::new() }
+        let model = match model.as_deref() {
+            Some("gpt-6.3") => Some(crate::codex_hub::CHAT_MODEL.into()),
+            _ => model,
+        };
+        CodexCliChatProvider { cli: find_codex(), model, resume: None, turn: None, audio: Vec::new(), images: Vec::new() }
+    }
+
+    fn begin_exec(&mut self, cli: &Path, mut prompt: String, system: &str) -> Result<(), String> {
+        let cwd = turn_dir("codex");
+        let mut args = build_args(&self.model, &self.resume, system, &cwd.to_string_lossy());
+        args.pop(); // Image flags apply to exec or exec resume before stdin '-'.
+        self.stage_images(&cwd, &mut args, &mut prompt)?;
+        args.push("-".into());
+        let mut command = cli_command(cli, &cwd);
+        command.args(&args);
+        let turn = CliTurn::spawn(command, Some(prompt), "codex", Some(cwd))?;
+        self.turn = Some(Active::Exec(turn, ParseState::default()));
+        Ok(())
+    }
+
+    fn poll_app(&mut self) -> Vec<ProviderEvent> {
+        let Some(Active::App { worker, thread, .. }) = &mut self.turn else { return Vec::new() };
+        // As with exec, deliver only the completed answer. A rejected attachment
+        // must never replay a partial tool call.
+        let result = loop {
+            let Some((_, event)) = worker.try_recv() else { return Vec::new() };
+            match event {
+                CodexEvent::Ready { thread_id } => *thread = Some(thread_id),
+                CodexEvent::TurnDone { text, .. } => break Ok(text),
+                CodexEvent::Error(reason) => break Err(reason),
+                CodexEvent::Cancelled => break Err("cancelled".into()),
+                _ => {}
+            }
+        };
+        let Some(Active::App { worker, thread, prompt, system }) = self.turn.take() else { unreachable!() };
+        worker.retire();
+        match result {
+            Ok(text) => {
+                self.images.clear();
+                self.resume = thread;
+                vec![ProviderEvent::Delta(text.clone()), ProviderEvent::Done { text }]
+            }
+            Err(reason) => {
+                let lower = reason.to_ascii_lowercase();
+                let unsupported = lower.contains("localaudio")
+                    || ((lower.contains("audio") || lower.contains("model"))
+                        && ["unsupported", "not supported", "does not support", "not available", "not found"].iter().any(|s| lower.contains(s)));
+                if unsupported {
+                    eprintln!("Codex declined audio. Continuing with the text and pictures.");
+                    let cli = self.cli.clone().expect("active Codex executable");
+                    return match self.begin_exec(&cli, prompt, &system) {
+                        Ok(()) => Vec::new(),
+                        Err(error) => vec![ProviderEvent::Error(categorize_cli_error("codex", &error, false))],
+                    };
+                }
+                self.images.clear();
+                vec![ProviderEvent::Error(categorize_cli_error("codex", &reason, false))]
+            }
+        }
+    }
+
+    fn stage_images(&mut self, cwd: &Path, args: &mut Vec<String>, prompt: &mut String) -> Result<(), String> {
+        if self.images.is_empty() {
+            return Ok(());
+        }
+        for (index, image) in std::mem::take(&mut self.images).into_iter().enumerate() {
+            let ext = match tool_image_media_type(&image.png) { Some("image/jpeg") => "jpg", _ => "png" };
+            let path = cwd.join(format!("tool-image-{index}.{ext}"));
+            if let Err(error) = std::fs::write(&path, &image.png) {
+                let _ = std::fs::remove_dir_all(cwd);
+                return Err(format!("tool image staging failed: {error}"));
+            }
+            args.push("--image".into());
+            args.push(path.to_string_lossy().into_owned());
+            prompt.push_str(&format!("\nAttached reference image {}: {}. Inspect the image before judging the model.\n", index + 1, image.label));
+        }
+        // --image is variadic; terminate its values before the stdin sentinel.
+        args.push("--".into());
+        Ok(())
     }
 }
 
@@ -140,8 +236,20 @@ pub fn parse_line(v: &Value, state: &mut ParseState) -> (Vec<ProviderEvent>, boo
 }
 
 impl ChatProvider for CodexCliChatProvider {
+    fn takes_audio(&self) -> bool {
+        matches!(self.model.as_deref(), None | Some(crate::codex_hub::CHAT_MODEL))
+    }
+
+    fn attach_audio(&mut self, audio: Vec<ToolAudio>) -> Result<(), String> {
+        if self.turn.is_some() { return Err("a turn is already in flight".into()); }
+        if !audio.is_empty() && !self.takes_audio() { return Err("this model does not take audio".into()); }
+        validate_tool_audio_payloads(&audio)?;
+        self.audio = audio;
+        Ok(())
+    }
+
     fn attach_tool_images(&mut self, images: Vec<ToolImage>) -> Result<(), String> {
-        validate_tool_images(&images)?;
+        validate_tool_image_payloads(&images)?;
         if self.turn.is_some(){return Err("image continuation requested while provider is active".into());}
         self.images=images;Ok(())
     }
@@ -156,7 +264,7 @@ impl ChatProvider for CodexCliChatProvider {
                 detail: p.display().to_string(),
             },
             None => ProviderAvailability::Unavailable {
-                reason: "codex CLI not found on this host (set CODEX_CLI_PATH or install codex)".to_string(),
+                reason: super::unavailable_reason("codex CLI not found on this host (set CODEX_CLI_PATH or install codex)"),
             },
         }
     }
@@ -166,32 +274,33 @@ impl ChatProvider for CodexCliChatProvider {
             return Err("a turn is already in flight".to_string());
         }
         let Some(cli) = self.cli.clone() else {
-            return Err("codex CLI not found".to_string());
+            return Err(super::unavailable_reason("codex CLI not found"));
         };
-        let mut prompt = build_prompt_only(input, self.resume.is_some());
-        let cwd = turn_dir("codex");
-        let mut args = build_args(&self.model, &self.resume, &input.system_with_dynamic(), &cwd.to_string_lossy());
-        args.pop(); // Image flags apply to exec or exec resume before stdin '-'.
-        let with_images = !self.images.is_empty();
-        for (index,image) in std::mem::take(&mut self.images).into_iter().enumerate(){
-            let path=cwd.join(format!("tool-image-{index}.png"));
-            if let Err(error)=std::fs::write(&path,&image.png){let _=std::fs::remove_dir_all(&cwd);return Err(format!("tool image staging failed: {error}"));}
-            args.push("--image".into());args.push(path.to_string_lossy().into_owned());
-            prompt.push_str(&format!("\nAttached reference image {}: {}. Inspect the image before judging the model.\n",index+1,image.label));
+        let prompt = build_prompt_only(input, self.resume.is_some());
+        let system = input.system_with_dynamic();
+        if !self.audio.is_empty() {
+            let chat = ChatTurn {
+                resume: self.resume.clone(), system: system.clone(),
+                images: self.images.clone(), audio: std::mem::take(&mut self.audio),
+            };
+            let worker = match CodexAppWorker::start_chat(cli.clone(), chat, prompt.clone()) {
+                Ok(worker) => worker,
+                Err(why) => {
+                    eprintln!("Codex audio unavailable ({why}). Continuing with the text and pictures.");
+                    return self.begin_exec(&cli, prompt, &system);
+                }
+            };
+            self.turn = Some(Active::App { worker, thread: None, prompt, system });
+            return Ok(());
         }
-        // --image is variadic; terminate its values so the stdin sentinel
-        // cannot be parsed as another image filename (observed in chat logs).
-        if with_images { args.push("--".into()); }
-        args.push("-".into());
-        let mut command = cli_command(&cli, &cwd);
-        command.args(&args);
-        let turn = CliTurn::spawn(command, Some(prompt), "codex", Some(cwd))?;
-        self.turn = Some((turn, ParseState::default()));
-        Ok(())
+        self.begin_exec(&cli, prompt, &system)
     }
 
     fn poll(&mut self) -> Vec<ProviderEvent> {
-        let Some((cli, parse)) = self.turn.as_mut() else {
+        if matches!(self.turn, Some(Active::App { .. })) {
+            return self.poll_app();
+        }
+        let Some(Active::Exec(cli, parse)) = self.turn.as_mut() else {
             return Vec::new();
         };
         let mut events = Vec::new();
@@ -221,7 +330,7 @@ impl ChatProvider for CodexCliChatProvider {
             cli.finished = true;
         }
         if cli.finished {
-            if let Some((cli, mut parse)) = self.turn.take() {
+            if let Some(Active::Exec(cli, mut parse)) = self.turn.take() {
                 if let Some(sid) = parse.session_id.take() {
                     self.resume = Some(sid);
                 }
@@ -233,8 +342,14 @@ impl ChatProvider for CodexCliChatProvider {
 
     fn cancel(&mut self) {
         self.images.clear();
-        if let Some((cli, _)) = self.turn.take() {
-            cli.kill_group();
+        self.audio.clear();
+        match self.turn.take() {
+            Some(Active::Exec(cli, _)) => cli.kill_group(),
+            Some(Active::App { worker, .. }) => {
+                worker.cancel();
+                worker.retire();
+            }
+            None => {}
         }
     }
 }
@@ -248,6 +363,43 @@ impl Drop for CodexCliChatProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_is_scoped_to_the_capable_model_and_current_turn() {
+        let clip = super::super::provider::test_clip();
+        let mut other = CodexCliChatProvider::new(Some("other".into()));
+        assert!(!other.takes_audio());
+        assert!(other.attach_audio(vec![clip.clone()]).is_err());
+        for model in [None, Some("gpt-6.3".into()), Some("gpt-6.3-astra".into())] {
+            let mut provider = CodexCliChatProvider::new(model);
+            assert!(provider.takes_audio());
+            provider.attach_audio(vec![clip.clone()]).unwrap();
+            assert_eq!(provider.audio, [clip.clone()]);
+            provider.cancel();
+            assert!(provider.audio.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_six_picture_line_reaches_codex_image_arguments_in_order() {
+        let pictures = super::super::provider::six_cli_pictures();
+        let mut provider = CodexCliChatProvider::new(None);
+        provider.attach_tool_images(pictures.clone()).expect("Codex must accept all six pictures");
+        let dir = turn_dir("codex-pictures-test");
+        let mut args = Vec::new();
+        let mut prompt = String::new();
+        provider.stage_images(&dir, &mut args, &mut prompt).expect("Codex must stage the six picture files");
+        let received: Vec<_> = args.windows(2).filter(|pair| pair[0] == "--image")
+            .map(|pair| std::fs::read(&pair[1]).expect("each Codex --image must name a readable file")).collect();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(received.len(), pictures.len(), "Codex must receive one --image path per picture");
+        let mut labels = prompt.lines().filter(|l| !l.is_empty());
+        for (i, (bytes, picture)) in received.iter().zip(&pictures).enumerate() {
+            assert_eq!(bytes.as_slice(), &*picture.png, "Codex must receive the staged picture bytes in selection order");
+            assert!(labels.next().is_some_and(|line| line.contains(&format!("image {}: {}.", i + 1, picture.label))),
+                "the Codex prompt must label each file in the same order as the --image arguments");
+        }
+    }
 
     #[test]
     fn policy_flags_precede_resume_and_the_prompt_is_never_in_argv() {

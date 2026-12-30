@@ -1,6 +1,5 @@
 //! io::Cursor over anything that is AsRef<[u8]>.
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use super::{BufRead, Error, ErrorKind, IoSlice, Read, Result, Seek, SeekFrom, Write};
@@ -105,17 +104,26 @@ fn slice_write(pos: &mut u64, slice: &mut [u8], buf: &[u8]) -> Result<usize> {
     Ok(n)
 }
 
-/// Every buffer in turn, up to the first that does not fit whole.
+/// rustc's slice_write_vectored: buffer after buffer until one does not fit
 fn slice_write_vectored(pos: &mut u64, slice: &mut [u8], bufs: &[IoSlice<'_>]) -> Result<usize> {
-    let mut written = 0;
-    for buf in bufs.iter() {
-        let n = slice_write(pos, slice, &**buf)?;
-        written += n;
-        if n < buf.len() {
+    let mut n = 0;
+    for b in bufs {
+        let k = slice_write(pos, slice, &**b)?;
+        n += k;
+        if k < b.len() {
             break;
         }
     }
-    Ok(written)
+    Ok(n)
+}
+
+/// rustc's vec_write_vectored: every buffer, in order
+fn vec_write_vectored(pos: &mut u64, vec: &mut Vec<u8>, bufs: &[IoSlice<'_>]) -> Result<usize> {
+    let mut n = 0;
+    for b in bufs {
+        n += vec_write(pos, vec, &**b)?;
+    }
+    Ok(n)
 }
 
 fn vec_write(pos: &mut u64, vec: &mut Vec<u8>, buf: &[u8]) -> Result<usize> {
@@ -130,14 +138,6 @@ fn vec_write(pos: &mut u64, vec: &mut Vec<u8>, buf: &[u8]) -> Result<usize> {
     Ok(buf.len())
 }
 
-fn vec_write_vectored(pos: &mut u64, vec: &mut Vec<u8>, bufs: &[IoSlice<'_>]) -> Result<usize> {
-    let mut written = 0;
-    for buf in bufs.iter() {
-        written += vec_write(pos, vec, &**buf)?;
-    }
-    Ok(written)
-}
-
 impl Write for Cursor<&mut [u8]> {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
         slice_write(&mut self.pos, self.inner, buf)
@@ -145,29 +145,8 @@ impl Write for Cursor<&mut [u8]> {
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
         slice_write_vectored(&mut self.pos, self.inner, bufs)
     }
-    fn flush(&mut self) -> Result<()> {
-        Ok(())
-    }
-}
-
-impl<const N: usize> Write for Cursor<[u8; N]> {
-    fn write(&mut self, buf: &[u8]) -> Result<usize> {
-        slice_write(&mut self.pos, &mut self.inner, buf)
-    }
-    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
-        slice_write_vectored(&mut self.pos, &mut self.inner, bufs)
-    }
-    fn flush(&mut self) -> Result<()> {
-        Ok(())
-    }
-}
-
-impl Write for Cursor<Box<[u8]>> {
-    fn write(&mut self, buf: &[u8]) -> Result<usize> {
-        slice_write(&mut self.pos, &mut self.inner, buf)
-    }
-    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
-        slice_write_vectored(&mut self.pos, &mut self.inner, bufs)
+    fn is_write_vectored(&self) -> bool {
+        true
     }
     fn flush(&mut self) -> Result<()> {
         Ok(())
@@ -181,6 +160,39 @@ impl Write for Cursor<&mut Vec<u8>> {
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
         vec_write_vectored(&mut self.pos, self.inner, bufs)
     }
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl Write for Cursor<Box<[u8]>> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize> {
+        slice_write(&mut self.pos, &mut self.inner, buf)
+    }
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        slice_write_vectored(&mut self.pos, &mut self.inner, bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl<const N: usize> Write for Cursor<[u8; N]> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize> {
+        slice_write(&mut self.pos, &mut self.inner, buf)
+    }
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+        slice_write_vectored(&mut self.pos, &mut self.inner, bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
     fn flush(&mut self) -> Result<()> {
         Ok(())
     }
@@ -192,6 +204,9 @@ impl Write for Cursor<Vec<u8>> {
     }
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize> {
         vec_write_vectored(&mut self.pos, &mut self.inner, bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        true
     }
     fn flush(&mut self) -> Result<()> {
         Ok(())

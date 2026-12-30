@@ -94,6 +94,7 @@ fn context<'a>(prog: &'a Program, tcx: &'a Tcx, state: &'a crate::tcx::EvalState
         in_loop_condition: false,
         diverges: false,
         ret_stack: Vec::new(),
+        try_stack: Vec::new(),
         closure_depth: Vec::new(),
         in_const: false,
         inline_const_floor: Vec::new(),
@@ -106,11 +107,11 @@ fn context<'a>(prog: &'a Program, tcx: &'a Tcx, state: &'a crate::tcx::EvalState
         diverging: Vec::new(),
         deferred_dyn: Vec::new(),
         deferred_casts: Vec::new(),
+        open_source_casts: Vec::new(),
         cast_checks: Vec::new(),
         pat_nest: 0,
         bind_mode: 0,
         pat_depth: 0,
-        pat_path_pre: None,
         pending_captures: Vec::new(),
         deferred_call_resolutions: Vec::new(),
         deferred_sized_obligations: Vec::new(),
@@ -123,6 +124,8 @@ fn context<'a>(prog: &'a Program, tcx: &'a Tcx, state: &'a crate::tcx::EvalState
         extra_arg: None,
         soft: false,
         last_lo: 0,
+        trait_item_paths: HashMap::default(),
+        desugared_spans: Default::default(),
         known_method_args: None,
         value_path_lifetimes: Vec::new(),
         value_path_enum_lifetimes: Vec::new(),
@@ -358,7 +361,7 @@ fn round28_writeback_rejects_new_opaque_definitions() {
     let mut fcx = context(&prog, &tcx, &state);
     fcx.checked_opaque_types_storage_entries = Some(fcx.infcx.inner.borrow_mut().opaque_types().num_entries());
     fcx.infcx.inner.borrow_mut().opaque_types().register(
-        crate::infer::opaque_types::OpaqueTypeKey { def_id: def, args: Vec::new().into() },
+        crate::infer::opaque_types::OpaqueTypeKey { def_id: def, args: crate::types::List::EMPTY },
         crate::infer::opaque_types::ProvisionalHiddenType::new(tcx.tys.u32_));
     fcx.detect_opaque_types_added_during_writeback();
 }

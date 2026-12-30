@@ -3,8 +3,8 @@
 //! the window it is dropped on. The state and the overlay are `screenshot.rs`.
 
 use crate::screenshot::{
-    bgra_to_frame, crop, pixel_rect, save_async, selection_rect, thumb_rect, Frame, Kind, Phase, Saved, Select, Thumb, ThumbDrag,
-    DRAG_SLOP, SWIPE_EDGE, THUMB_EASE, THUMB_LIFE,
+    crop, pixel_rect, save, selection_rect, thumb_rect, Frame, Kind, Phase, Saved, Select, Thumb, ThumbClock, ThumbDrag,
+    window_frame, DRAG_SLOP, SWIPE_EDGE, THUMB_LIFE,
 };
 use crate::*;
 use makepad_widgets::makepad_platform::screen_capture::{add_screen_capture, remove_screen_capture, ScreenCaptureOptions};
@@ -42,7 +42,7 @@ impl App {
                 }
                 _ => {}
             }
-            self.redraw_all(cx);
+            self.shot_redraw(cx);
             // The keyboard is the selection's while it is up.
             return true;
         }
@@ -77,8 +77,8 @@ impl App {
             }
         });
         self.state_mut().shot.phase = Phase::Grabbing { kind, sink, slot, tries: 0, screen };
-        self.shot_next = cx.new_next_frame();
-        self.redraw_all(cx);
+        self.shot_frames(cx);
+        self.shot_redraw(cx);
     }
 
     pub(super) fn shot_cancel(&mut self, cx: &mut Cx) {
@@ -87,7 +87,37 @@ impl App {
             remove_screen_capture(*sink);
         }
         shot.phase = Phase::Idle;
-        self.redraw_all(cx);
+        self.shot_redraw(cx);
+    }
+
+    /// The overlay is all a screenshot changes on screen.
+    fn shot_redraw(&mut self, cx: &mut Cx) {
+        self.ui.widget(cx, ids!(shot_overlay)).redraw(cx);
+    }
+
+    /// The frame clock runs only while something moves by the frame (`Shot::needs_frames`).
+    fn shot_frames(&mut self, cx: &mut Cx) {
+        if self.state_mut().shot.needs_frames() {
+            self.shot_next = cx.new_next_frame();
+        } else {
+            self.shot_last = 0.0;
+        }
+    }
+
+    /// The thumbnail's life runs while nothing holds it, on one timer for what is left of it.
+    fn shot_thumb_clock(&mut self, cx: &mut Cx) {
+        let Some(thumb) = self.state_mut().shot.thumb.as_mut() else { return };
+        match thumb.clock(Cx::time_now()) {
+            ThumbClock::Start(left) => {
+                cx.stop_timer(self.shot_timer);
+                self.shot_timer = cx.start_timeout(left);
+            }
+            ThumbClock::Stop => {
+                cx.stop_timer(self.shot_timer);
+                self.shot_timer = Timer::empty();
+            }
+            ThumbClock::Keep => {}
+        }
     }
 
     /// While picking a window: the one under the pointer.
@@ -126,72 +156,66 @@ impl App {
             self.show_osd(cx, shell::osd::OsdShow::message("Screenshot failed: no frame"));
         } else if matches!(self.state_mut().shot.phase, Phase::Grabbing { tries, .. } if tries % 6 == 5) {
             // The readback rides on a presented frame: ask for one.
-            self.redraw_all(cx);
+            self.shot_redraw(cx);
         }
-        // 1b. A picked window's own texture, read back once a frame has gone by.
-        let mut captured = None;
-        let mut capture_failed = false;
-        if let Phase::Capturing { texture, px, tries } = &mut self.state_mut().shot.phase {
-            *tries += 1;
-            captured = Some((texture.texture_id(), *px));
-            capture_failed = *tries > GRAB_TRIES;
-        }
-        if let Some((id, px)) = captured {
-            let got = cx.take_render_texture_captures().into_iter().find(|(t, ..)| *t == id);
-            if let Some((_, w, h, bytes)) = got {
+        // 1b. A picked window's own texture: its readback's answer, or the window gone.
+        self.shot_ask_capture(cx);
+        let capturing = match &self.state_mut().shot.phase {
+            Phase::Capturing { ticket: Some(ticket), client, px, .. } => Some((*ticket, *client, *px)),
+            _ => None,
+        };
+        if let Some((ticket, client, px)) = capturing {
+            if let Some(read) = cx.try_take_texture_readbacks_for(&[ticket]).into_iter().next() {
                 self.state_mut().shot.phase = Phase::Idle;
-                match bgra_to_frame(&bytes, w, h, px) {
-                    Some(frame) => self.shot_save(frame),
-                    None => self.show_osd(cx, shell::osd::OsdShow::message("Screenshot failed: odd window size")),
+                match read.data {
+                    Ok(rgba) => match window_frame(&rgba, read.width, read.height, px) {
+                        Some(frame) => self.shot_save(cx, frame),
+                        None => {
+                            log!("wm: screenshot of a window: its {}x{} frame is not inside the {}x{} readback", px.0, px.1, read.width, read.height);
+                            self.show_osd(cx, shell::osd::OsdShow::message("Screenshot failed: odd window size"));
+                        }
+                    },
+                    Err(error) => {
+                        log!("wm: screenshot of a window: {error}");
+                        self.show_osd(cx, shell::osd::OsdShow::message(&format!("Screenshot failed: {error:?}")));
+                    }
                 }
-            } else if capture_failed {
+            } else if !self.desk(cx).borrow::<WmDesk>().is_some_and(|d| d.has_window(client)) {
+                cx.cancel_texture_readback(ticket);
                 self.state_mut().shot.phase = Phase::Idle;
-                self.show_osd(cx, shell::osd::OsdShow::message("Screenshot failed: no window image"));
+                self.show_osd(cx, shell::osd::OsdShow::message("Screenshot failed: the window closed"));
+            } else {
+                // The readback rides on a submitted frame.
+                self.shot_redraw(cx);
             }
         }
-        // 2. The writer's answer.
-        let saved = self.state_mut().shot.saving.as_ref().and_then(|slot| slot.lock().unwrap().take());
-        if let Some(result) = saved {
-            self.state_mut().shot.saving = None;
-            match result {
-                Ok(saved) => self.shot_show_thumb(cx, saved),
-                Err(why) => {
-                    log!("wm: screenshot: {why}");
-                    self.show_osd(cx, shell::osd::OsdShow::message("Screenshot not saved"));
-                }
-            }
-        }
-        // 3. The thumbnail's clock.
+        // 2. The thumbnail's ease in or out.
         let dt = if self.shot_last > 0.0 { (time - self.shot_last).clamp(0.0, 0.05) } else { 0.0 };
         self.shot_last = time;
-        let mut gone = false;
-        if let Some(thumb) = &mut self.state_mut().shot.thumb {
-            let step = dt / THUMB_EASE;
-            let dragging = thumb.drag.as_ref().is_some_and(|d| d.moved);
-            let held = thumb.hovered || dragging;
-            if !thumb.leaving && !held {
-                thumb.left -= dt;
-                if thumb.left <= 0.0 {
-                    thumb.leaving = true;
-                }
-            }
-            if thumb.leaving {
-                thumb.shown -= step;
-                gone = thumb.shown <= 0.0;
-            } else {
-                thumb.shown = (thumb.shown + step).min(1.0);
-            }
-        }
+        let (moved, gone) = match &mut self.state_mut().shot.thumb {
+            Some(thumb) => (thumb.ease(dt), thumb.leaving && thumb.shown <= 0.0),
+            None => (false, false),
+        };
         if gone {
             self.state_mut().shot.thumb = None;
         }
-        let shot = &self.state_mut().shot;
-        if shot.animating() {
-            self.shot_next = cx.new_next_frame();
-            self.redraw_all(cx);
-        } else {
-            self.shot_last = 0.0;
+        if moved || gone {
+            self.shot_redraw(cx);
         }
+        self.shot_frames(cx);
+    }
+
+    /// The writer's answer: a task-pool job raises a signal when it is done.
+    fn shot_saved(&mut self, cx: &mut Cx) {
+        let Some(result) = self.state_mut().shot.saving.as_mut().and_then(|task| task.try_take()) else { return };
+        self.state_mut().shot.saving = None;
+        let why = match result {
+            Ok(Ok(saved)) => return self.shot_show_thumb(cx, saved),
+            Ok(Err(why)) => why,
+            Err(error) => error.to_string(),
+        };
+        log!("wm: screenshot: {why}");
+        self.show_osd(cx, shell::osd::OsdShow::message("Screenshot not saved"));
     }
 
     fn shot_got_frame(&mut self, cx: &mut Cx, kind: Kind, frame: Frame, screen: Rect) {
@@ -201,7 +225,7 @@ impl App {
         match kind {
             Kind::Screen => match pixel_rect(screen, scale, frame.width, frame.height) {
                 Some(px) => {
-                    self.shot_save(crop(&frame, px));
+                    self.shot_save(cx, crop(&frame, px));
                     self.state_mut().shot.phase = Phase::Idle;
                     self.shot_thumb_screen = screen;
                 }
@@ -222,13 +246,17 @@ impl App {
                 cx.set_cursor(MouseCursor::Crosshair);
             }
         }
-        self.redraw_all(cx);
+        self.shot_redraw(cx);
     }
 
-    fn shot_save(&mut self, frame: Frame) {
-        let slot = Arc::new(Mutex::new(None));
-        save_async(frame, slot.clone());
-        self.state_mut().shot.saving = Some(slot);
+    fn shot_save(&mut self, cx: &mut Cx, frame: Frame) {
+        match cx.task_pool().submit(Class::Background, move || save(frame)) {
+            Ok(task) => self.state_mut().shot.saving = Some(task),
+            Err(error) => {
+                log!("wm: screenshot: {error}");
+                self.show_osd(cx, shell::osd::OsdShow::message("Screenshot not saved"));
+            }
+        }
     }
 
     fn shot_show_thumb(&mut self, cx: &mut Cx, saved: Saved) {
@@ -244,18 +272,31 @@ impl App {
             texture,
             thumb_size,
             left: THUMB_LIFE,
+            counting: None,
             hovered: false,
             shown: 0.0,
             leaving: false,
             drag: None,
             screen,
         });
+        self.shot_thumb_clock(cx);
+        self.shot_frames(cx);
     }
 
     /// The pointer, while a selection or a thumbnail wants it. True: taken.
     pub(super) fn shot_event(&mut self, cx: &mut Cx, event: &Event) -> bool {
         if let Some(ne) = self.shot_next.is_event(event) {
             self.shot_tick(cx, ne.time);
+        }
+        if let Event::Signal = event {
+            self.shot_saved(cx);
+        }
+        if self.shot_timer.is_event(event).is_some() {
+            self.shot_timer = Timer::empty();
+            if let Some(thumb) = self.state_mut().shot.thumb.as_mut() {
+                thumb.leave();
+            }
+            self.shot_frames(cx);
         }
         let p = match event {
             Event::MouseDown(e) => e.abs,
@@ -279,7 +320,7 @@ impl App {
                 }
                 self.shot_update_window(cx);
                 cx.set_cursor(MouseCursor::Crosshair);
-                self.redraw_all(cx);
+                self.shot_redraw(cx);
             }
             Event::MouseDown(e) if e.button.contains(MouseButton::PRIMARY) => {
                 if let Phase::Selecting(s) = &mut self.state_mut().shot.phase {
@@ -289,7 +330,7 @@ impl App {
                     }
                 }
                 self.shot_update_window(cx);
-                self.redraw_all(cx);
+                self.shot_redraw(cx);
             }
             Event::MouseUp(e) if e.button.contains(MouseButton::PRIMARY) => {
                 self.shot_finish_selection(cx, p);
@@ -305,12 +346,14 @@ impl App {
         let Phase::Selecting(s) = std::mem::replace(&mut self.state_mut().shot.phase, Phase::Idle) else { return };
         if s.pick_window {
             // The window's own image: the texture its app presented.
-            let image = self.desk(cx).borrow::<WmDesk>().and_then(|d| d.window_image_at(p));
-            match image {
-                Some((texture, px)) if cx.request_render_texture_capture(&texture) => {
-                    self.state_mut().shot.phase = Phase::Capturing { texture, px: (px[0], px[1]), tries: 0 };
+            let picked = self.desk(cx).borrow::<WmDesk>().and_then(|d| d.window_image_at(p));
+            match picked {
+                Some((client, Some((texture, px)))) => {
+                    self.state_mut().shot.phase = Phase::Capturing { texture, ticket: None, wait_logged: false, client, px: (px[0], px[1]) };
+                    self.shot_ask_capture(cx);
                 }
-                _ => self.show_osd(cx, shell::osd::OsdShow::message("That window cannot be captured")),
+                Some((_, None)) => self.show_osd(cx, shell::osd::OsdShow::message("That window cannot be captured: its app has shown no frame yet")),
+                None => self.show_osd(cx, shell::osd::OsdShow::message("No window there to capture")),
             }
         } else {
             let chosen = s
@@ -320,11 +363,34 @@ impl App {
                 .filter(|(_, _, w, h)| *w >= 4 && *h >= 4);
             // A click without a drag takes nothing.
             if let Some(px) = chosen {
-                self.shot_save(crop(&s.frame, px));
+                self.shot_save(cx, crop(&s.frame, px));
             }
         }
-        self.shot_next = cx.new_next_frame();
-        self.redraw_all(cx);
+        self.shot_frames(cx);
+        self.shot_redraw(cx);
+    }
+
+    fn shot_ask_capture(&mut self, cx: &mut Cx) {
+        let Phase::Capturing { texture, ticket, wait_logged, .. } = &mut self.state_mut().shot.phase else { return };
+        if ticket.is_some() { return; }
+        match texture.read_back(cx, ReadbackRequest::default()) {
+            Ok(requested) => {
+                *wait_logged = false;
+                *ticket = Some(requested);
+            }
+            Err(ReadbackError::Backpressure) => {
+                if !*wait_logged {
+                    log!("wm: context readback request limit reached; window screenshot waits");
+                    *wait_logged = true;
+                }
+                // Capturing keeps shot_tick's NextFrame loop running.
+            }
+            Err(error) => {
+                self.state_mut().shot.phase = Phase::Idle;
+                log!("wm: screenshot of a window: {error}");
+                self.show_osd(cx, shell::osd::OsdShow::message(&format!("That window cannot be captured: {error:?}")));
+            }
+        }
     }
 
     fn shot_thumb_pointer(&mut self, cx: &mut Cx, event: &Event, p: Vec2d) -> bool {
@@ -335,6 +401,8 @@ impl App {
         let home = thumb_rect(thumb.screen, thumb.thumb_size, thumb.shown);
         let over = home.contains(p);
         let mut taken = over;
+        // Only a carried thumbnail changes the picture; hovering holds its life and no more.
+        let mut carried = false;
         match event {
             Event::MouseMove(_) => {
                 thumb.hovered = over || thumb.drag.is_some();
@@ -343,6 +411,7 @@ impl App {
                     if !drag.moved && ((p.x - drag.from.x).powi(2) + (p.y - drag.from.y).powi(2)).sqrt() >= DRAG_SLOP {
                         drag.moved = true;
                     }
+                    carried = drag.moved;
                     taken = true;
                 }
                 if over || thumb.drag.is_some() {
@@ -356,10 +425,11 @@ impl App {
             Event::MouseUp(e) if e.button.contains(MouseButton::PRIMARY) && thumb.drag.is_some() => {
                 let drag = thumb.drag.take().unwrap();
                 taken = true;
+                carried = drag.moved;
                 if !drag.moved {
                     // A click opens the picture.
                     let path = thumb.path.clone();
-                    thumb.leaving = true;
+                    thumb.leave();
                     self.shot_open(cx, path);
                 } else {
                     let (path, screen) = (thumb.path.clone(), thumb.screen);
@@ -368,8 +438,11 @@ impl App {
             }
             _ => {}
         }
-        self.shot_next = cx.new_next_frame();
-        self.redraw_all(cx);
+        self.shot_thumb_clock(cx);
+        self.shot_frames(cx);
+        if carried {
+            self.shot_redraw(cx);
+        }
         taken
     }
 
@@ -381,9 +454,9 @@ impl App {
         if let Some(thumb) = thumb {
             if let Some(client) = target {
                 log!("wm: screenshot {} dropped on client {client}", path.display());
-                thumb.leaving = true;
+                thumb.leave();
             } else if p.x >= screen.pos.x + screen.size.x - SWIPE_EDGE {
-                thumb.leaving = true;
+                thumb.leave();
             } else {
                 thumb.hovered = false;
                 thumb.left = THUMB_LIFE;

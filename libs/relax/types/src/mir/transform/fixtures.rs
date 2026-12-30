@@ -10,6 +10,7 @@ use crate::types::TyKind;
 /// Items every fixture program has.
 pub(crate) const PRELUDE: &str = r#"
 #[lang = "sized"] pub trait Sized {}
+#[lang = "sync"] pub unsafe auto trait Sync {}
 #[lang = "drop"] pub trait Drop { fn drop(&mut self); }
 #[lang = "unsafe_cell"] pub struct UnsafeCell<T>(T);
 pub struct D; impl Drop for D { fn drop(&mut self) {} }
@@ -122,7 +123,8 @@ pub(crate) fn borrow(kind: BorrowKind, place: Place) -> Rvalue {
 /// A body of kind `kind` owned by `owner`: `_0` has type `ret`, the next `args` locals are arguments,
 /// the rest `locals` are temporaries.
 pub(crate) fn body(owner: DefId, kind: crate::mir::BodyKind, ret: TyId, args: &[TyId], locals: &[TyId], blocks: Vec<BasicBlockData>) -> Body {
-    let mut local_decls = vec![decl(ret, LocalKind::Return)];
+    let mut local_decls = LocalDecls::with_capacity(1 + args.len() + locals.len());
+    local_decls.push(decl(ret, LocalKind::Return));
     local_decls.extend(args.iter().map(|&ty| decl(ty, LocalKind::Arg)));
     local_decls.extend(locals.iter().map(|&ty| decl(ty, LocalKind::Temp)));
     Body {
@@ -139,6 +141,6 @@ pub(crate) fn body(owner: DefId, kind: crate::mir::BodyKind, ret: TyId, args: &[
         arg_count: args.len() as u32,
         spread_arg: None,
         promoted: Vec::new(),
-        coroutine: None,
+        coroutine: None, projs: crate::mir::place_table::fixture::projs(),
     }
 }

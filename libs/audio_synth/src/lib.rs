@@ -7,8 +7,14 @@
 //! Layers, bottom up:
 //! - [`dsp`], [`delay`], [`svf`]: oscillators (PolyBLEP), ADSR, SVF/ladder
 //!   filters, noise colours, delay lines, combs and all-passes.
-//! - [`reverb`], [`spatial`], [`dynamics`]: rooms, 3D placement (distance,
-//!   air absorption, ITD/ILD, doppler, occlusion) and the master bus.
+//! - [`reverb`], [`spatial`], [`dynamics`]: rooms (with a parallel-wall
+//!   slap-back), 3D placement (distance, air absorption, ITD/ILD, doppler,
+//!   occlusion, per-voice early reflections) and the master bus.
+//! - [`acoustics`]: room boxes and portals solved on the control thread into
+//!   the bus's reverb, slap-back, early reflections and occlusion: Eyring
+//!   RT60, a doorway crossfade, first-order image sources, and portal paths.
+//! - [`foley`]: deterministic footsteps on seven surfaces, wet or dry, a
+//!   shoe-wetness tracker, and looping rain and draught beds.
 //! - [`recipe`]: a small modular sound-recipe format (layers of oscillator/
 //!   noise/FM/pluck through filter and envelope) with a built-in library,
 //!   writable as text or built field by field from a script object.
@@ -27,17 +33,23 @@
 //!
 //! Nothing in the render path allocates, locks or does I/O.
 
+pub mod acoustics;
 pub mod bus;
+#[cfg(feature = "instruments")]
+pub mod concert_piano;
 pub mod delay;
 pub mod dsp;
 pub mod dynamics;
 pub mod engine;
+pub mod foley;
 pub mod instrument;
 #[cfg(feature = "instruments")]
 pub mod instruments;
 pub mod ironfish;
 pub mod kit;
 pub mod morph;
+#[cfg(feature = "instruments")]
+pub mod phys_adapter;
 pub mod poly;
 pub mod recipe;
 pub mod reverb;
@@ -46,5 +58,7 @@ pub mod tandem;
 pub mod svf;
 pub mod vehicle;
 pub mod wav;
+#[cfg(feature = "instruments")]
+pub mod waveguide_piano;
 
 pub use instrument::{Control, Instrument};

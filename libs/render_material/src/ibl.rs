@@ -16,11 +16,13 @@
 //! dir = (sin θ sin φ, cos θ, -sin θ cos φ)   φ = (u - 0.5)·2π, θ = v·π
 //! ```
 //!
-//! Pixels are linear RGB radiance (alpha 1). Everything here is a pure
-//! function of its inputs: the same map prefilters to the same bits.
+//! Pixels are linear RGB radiance (alpha 1 unless carrying keyless luminance).
+//! Everything here is a pure function of its inputs: the same map prefilters
+//! to the same bits.
 
 use makepad_draw::makepad_platform::resource_resolver::DecodeBudget;
 use std::f32::consts::{PI, TAU};
+use std::sync::{atomic::{AtomicBool, Ordering}, Mutex};
 
 fn hash64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -52,6 +54,18 @@ fn any_perpendicular(n: [f32; 3]) -> [f32; 3] {
     normalize_or_up(cross3(helper, n))
 }
 
+/// Hand each row to at most one invocation, releasing its lock before work.
+/// `run` joins all invocations before the borrowed output is used again.
+fn spread_rows<T: Send>(data: &mut [T], width: usize, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync)), row: &(dyn Fn(usize, &mut [T]) + Sync)) {
+    let rows: Vec<_> = data.chunks_mut(width).map(|slice| Mutex::new(Some(slice))).collect();
+    run(rows.len(), &|y| {
+        let slice = rows[y].lock().unwrap().take();
+        if let Some(slice) = slice {
+            row(y, slice);
+        }
+    });
+}
+
 /// A linear HDR equirectangular environment (`height = width / 2` for maps
 /// this module makes; loaded files keep their own size). Row-major, row 0 up.
 #[derive(Clone, Debug, PartialEq)]
@@ -59,6 +73,24 @@ pub struct EnvMap {
     pub width: usize,
     pub height: usize,
     pub data: Vec<[f32; 4]>,
+}
+
+/// The key's colour at unit luminance and how well that colour fits its light.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KeyTint {
+    /// The colour of full minus keyless, summed over the sphere, at unit luminance.
+    pub k: [f32; 3],
+    /// The mean chroma error of taking the key out in colour `k`, as a share of the keyless light under it.
+    pub eps: f64,
+    /// 1 while eps is at most 1%, 0 from 4% (smoothstep between): the shader's weight on `k`.
+    pub fit: f32,
+}
+
+impl KeyTint {
+    /// `(k, fit)`, the shader's `key_tint`.
+    pub fn uniform(&self) -> [f32; 4] {
+        [self.k[0], self.k[1], self.k[2], self.fit]
+    }
 }
 
 /// Direction (need not be unit) to equirect uv (see the module docs).
@@ -95,9 +127,12 @@ pub fn equirect_uv_to_dir(uv: [f32; 2]) -> [f32; 3] {
     [st * phi.sin(), ct, -st * phi.cos()]
 }
 
+/// Rec. 709 luminance weights used by the keyed atlas alpha and the shader's keyless share.
+pub const LUMINANCE: [f32; 3] = [0.2126, 0.7152, 0.0722];
+
 #[inline]
 fn luminance(c: [f32; 4]) -> f32 {
-    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    LUMINANCE[0] * c[0] + LUMINANCE[1] * c[1] + LUMINANCE[2] * c[2]
 }
 
 impl EnvMap {
@@ -183,18 +218,102 @@ impl EnvMap {
     /// Area-averaged resample to `width` x `width / 2` (box filter when
     /// shrinking, bilinear when growing).
     pub fn resized(&self, width: usize) -> EnvMap {
+        self.resized_spread(width, &|n, f| (0..n).for_each(f))
+    }
+
+    /// Writes `src`'s luminance into alpha (rgb untouched): the keyed atlas's Lk.
+    /// Matching texels are read directly; other sizes are sampled at texel centres.
+    pub fn set_alpha_luminance_of_spread(&mut self, src: &EnvMap, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync))) {
+        let (width, height) = (self.width, self.height);
+        let same_size = width == src.width && height == src.height;
+        spread_rows(&mut self.data, width, run, &|y, row| {
+            for (x, c) in row.iter_mut().enumerate() {
+                c[3] = luminance(if same_size {
+                    src.data[y * width + x]
+                } else {
+                    src.sample_uv([(x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32])
+                });
+            }
+        });
+    }
+
+    /// Fits the full-minus-keyless light: removing it gives exact keyless colour
+    /// for a key that is one colour (`D = s(texel) * k` everywhere), luminance
+    /// only otherwise, by the measured fit. Per-row f64 sums run in parallel
+    /// and reduce serially in row order, so scheduling cannot change the bits.
+    pub fn key_tint_spread(&self, keyless: &EnvMap, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync))) -> KeyTint {
+        let (width, height) = (self.width, self.height);
+        let same_size = width == keyless.width && height == keyless.height;
+        let base = |x: usize, y: usize| {
+            if same_size {
+                keyless.data[y * width + x]
+            } else {
+                keyless.sample_uv([(x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32])
+            }
+        };
+        let lum = |c: [f64; 3]| LUMINANCE[0] as f64 * c[0] + LUMINANCE[1] as f64 * c[1] + LUMINANCE[2] as f64 * c[2];
+        let mut rows = vec![[0.0f64; 3]; height];
+        spread_rows(&mut rows, 1, run, &|y, row| {
+            let w = self.texel_solid_angle(y) as f64;
+            for x in 0..width {
+                let full = self.data[y * width + x];
+                let base = base(x, y);
+                for c in 0..3 {
+                    row[0][c] += w * (full[c] as f64 - base[c] as f64);
+                }
+            }
+        });
+        let mut sum = [0.0f64; 3];
+        for row in rows {
+            for c in 0..3 {
+                sum[c] += row[c];
+            }
+        }
+        let l = lum(sum);
+        if l <= 0.0 || !l.is_finite() {
+            return KeyTint { k: [0.0; 3], eps: f64::INFINITY, fit: 0.0 };
+        }
+        let k = sum.map(|c| c / l);
+        let mut rows = vec![[0.0f64; 2]; height];
+        spread_rows(&mut rows, 1, run, &|y, row| {
+            let w = self.texel_solid_angle(y) as f64;
+            for x in 0..width {
+                let full = self.data[y * width + x];
+                let base = base(x, y);
+                let d = std::array::from_fn(|c| full[c] as f64 - base[c] as f64);
+                let l = lum(d);
+                row[0][0] += w * ((d[0] - l * k[0]).abs() + (d[1] - l * k[1]).abs() + (d[2] - l * k[2]).abs());
+                if d.iter().any(|&c| c != 0.0) {
+                    row[0][1] += w * lum([base[0] as f64, base[1] as f64, base[2] as f64]);
+                }
+            }
+        });
+        let (mut num, mut den) = (0.0f64, 0.0f64);
+        for row in rows {
+            num += row[0];
+            den += row[1];
+        }
+        let eps = if num == 0.0 { 0.0 } else if den > 0.0 { num / den } else { f64::INFINITY };
+        let t = ((eps - 0.01) / (0.04 - 0.01)).clamp(0.0, 1.0);
+        KeyTint { k: k.map(|c| c as f32), eps, fit: (1.0 - t * t * (3.0 - 2.0 * t)) as f32 }
+    }
+
+    /// [`Self::resized`] with independent output rows assigned by `run`.
+    /// The runner must finish all rows before returning. Per-texel sums keep
+    /// their serial order, so scheduling never changes the result's bits.
+    pub fn resized_spread(&self, width: usize, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync))) -> EnvMap {
         let width = width.max(2);
         let height = (width / 2).max(1);
         if width == self.width && height == self.height {
             return self.clone();
         }
-        let mut data = Vec::with_capacity(width * height);
+        let mut data = vec![[0.0; 4]; width * height];
         let sx = self.width as f32 / width as f32;
         let sy = self.height as f32 / height as f32;
-        for y in 0..height {
-            for x in 0..width {
+        spread_rows(&mut data, width, run, &|y, row| {
+            for (x, out) in row.iter_mut().enumerate() {
                 if sx <= 1.0 && sy <= 1.0 {
-                    data.push(self.sample_uv([(x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32]));
+                    *out = self.sample_uv([(x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32]);
                     continue;
                 }
                 let x0 = (x as f32 * sx).floor() as usize;
@@ -214,9 +333,9 @@ impl EnvMap {
                         n += w;
                     }
                 }
-                data.push([acc[0] / n, acc[1] / n, acc[2] / n, acc[3] / n]);
+                *out = [acc[0] / n, acc[1] / n, acc[2] / n, acc[3] / n];
             }
-        }
+        });
         EnvMap { width, height, data }
     }
 
@@ -643,12 +762,17 @@ pub fn float_to_rgbe(c: [f32; 3]) -> [u8; 4] {
 /// `lf = r * (levels - 1)`, sample levels `floor(lf)` and `ceil(lf)` at
 /// `v_atlas = (k + clamp(v, 0.5/h, 1 - 0.5/h)) / levels` (the clamp keeps the
 /// bilinear filter from bleeding across levels) and blend by `fract(lf)`.
+/// Levels `0..key_levels` read the full source. When `key_levels > 0`, alpha
+/// is keyless luminance: the first source's alpha prefiltered alongside RGB
+/// in keyed levels, and the texel's own RGB luminance in the remaining levels.
+/// With `key_levels == 0`, alpha carries no information.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EnvAtlas {
     pub width: usize,
     /// `levels * level_height`.
     pub height: usize,
     pub levels: usize,
+    pub key_levels: usize,
     pub level_height: usize,
     pub data: Vec<[f32; 4]>,
 }
@@ -737,6 +861,29 @@ fn ggx_samples(r: f32, count: u32, texel_solid_angle: f32) -> Vec<([f32; 3], f32
     out
 }
 
+/// The N.L-weighted mean of `pyr` over a GGX lobe from [`ggx_samples`] about
+/// `frame` = (normal, tangent, bitangent), each sample read at its lod but
+/// never finer than `base_lod`.
+fn lobe_mean(pyr: &Pyramid, lobe: &[([f32; 3], f32, f32)], frame: [[f32; 3]; 3], base_lod: f32) -> [f32; 4] {
+    let [n, t, b] = frame;
+    let mut acc = [0.0f32; 4];
+    let mut wsum = 0.0f32;
+    for (l, w, lod) in lobe {
+        let d = [
+            t[0] * l[0] + b[0] * l[1] + n[0] * l[2],
+            t[1] * l[0] + b[1] * l[1] + n[1] * l[2],
+            t[2] * l[0] + b[2] * l[1] + n[2] * l[2],
+        ];
+        let c = pyr.sample(dir_to_equirect_uv(d), lod.max(base_lod));
+        for (a, c) in acc.iter_mut().zip(c) {
+            *a += c * w;
+        }
+        wsum += w;
+    }
+    let inv = 1.0 / wsum.max(1e-8);
+    acc.map(|a| a * inv)
+}
+
 /// Prefilter `env` into an [`EnvAtlas`] of `levels` roughness levels, each
 /// `base_width` x `base_width / 2` (base_width >= 8, levels 1..=10). GGX
 /// lobes (split-sum, N = V = R) importance-sampled with a fixed Hammersley
@@ -750,15 +897,59 @@ pub fn prefilter(env: &EnvMap, base_width: usize, levels: usize) -> EnvAtlas {
 /// once it says so: a background preparation whose environment was replaced
 /// stops within a level instead of finishing an atlas nobody will use. The
 /// same atlas as [`prefilter`] while `stop` says no.
-pub fn prefilter_until(env: &EnvMap, base_width: usize, levels: usize, stop: &dyn Fn() -> bool) -> Option<EnvAtlas> {
+pub fn prefilter_until(env: &EnvMap, base_width: usize, levels: usize, stop: &(dyn Fn() -> bool + Sync)) -> Option<EnvAtlas> {
+    prefilter_spread(env, base_width, levels, stop, &|n, f| (0..n).for_each(f))
+}
+
+/// [`prefilter`] with each level's rows assigned by `run`, which must run
+/// every row and join before returning. Rows write disjoint output slices;
+/// the per-texel arithmetic and sample order are identical to the serial
+/// prefilter. `stop` is shared by workers and asked before each level and
+/// row. Once any call says yes, no further rows start and no atlas is returned.
+pub fn prefilter_spread(
+    env: &EnvMap,
+    base_width: usize,
+    levels: usize,
+    stop: &(dyn Fn() -> bool + Sync),
+    run: &dyn Fn(usize, &(dyn Fn(usize) + Sync)),
+) -> Option<EnvAtlas> {
+    let pyr = Pyramid::new(env, 512);
+    prefilter_pyramids_spread(&pyr, &pyr, 0, base_width, levels, stop, run)
+}
+
+/// [`prefilter_spread`] with two sources: levels below `split` read `first`,
+/// the rest read `second`. Each level is built once, through the same row
+/// path as the single-source prefilter, with bit-identical RGB to that source's
+/// level. `first`'s alpha must hold keyless luminance, written with
+/// [`EnvMap::set_alpha_luminance_of_spread`]; keyed levels then carry Lk in alpha.
+/// The extra cost is one source pyramid (at most 512 wide) and an alpha accumulator.
+pub fn prefilter_split_spread(
+    first: &EnvMap,
+    second: &EnvMap,
+    split: usize,
+    base_width: usize,
+    levels: usize,
+    stop: &(dyn Fn() -> bool + Sync),
+    run: &dyn Fn(usize, &(dyn Fn(usize) + Sync)),
+) -> Option<EnvAtlas> {
+    let first = Pyramid::new(first, 512);
+    let second = Pyramid::new(second, 512);
+    prefilter_pyramids_spread(&first, &second, split, base_width, levels, stop, run)
+}
+
+fn prefilter_pyramids_spread(
+    first: &Pyramid,
+    second: &Pyramid,
+    split: usize,
+    base_width: usize,
+    levels: usize,
+    stop: &(dyn Fn() -> bool + Sync),
+    run: &dyn Fn(usize, &(dyn Fn(usize) + Sync)),
+) -> Option<EnvAtlas> {
     let width = base_width.max(8);
     let level_height = width / 2;
     let levels = levels.clamp(1, 10);
-    let pyr = Pyramid::new(env, 512);
-    let w0 = pyr.levels[0].width as f32;
-    let texel_sa = 4.0 * PI / (w0 * w0 * 0.5);
-    let base_lod = (w0 / width as f32).log2().max(0.0);
-    let mut data = Vec::with_capacity(width * level_height * levels);
+    let mut data = vec![[0.0; 4]; width * level_height * levels];
     // Per-texel directions and tangent frames, shared by every level.
     let mut frames = Vec::with_capacity(width * level_height);
     for y in 0..level_height {
@@ -770,38 +961,43 @@ pub fn prefilter_until(env: &EnvMap, base_width: usize, levels: usize, stop: &dy
             frames.push((uv, n, t, b));
         }
     }
+    let cancelled = AtomicBool::new(false);
     for k in 0..levels {
         if stop() {
             return None;
         }
+        let pyr = if k < split { first } else { second };
+        let w0 = pyr.levels[0].width as f32;
+        let texel_sa = 4.0 * PI / (w0 * w0 * 0.5);
+        let base_lod = (w0 / width as f32).log2().max(0.0);
         let r = if levels == 1 { 0.0 } else { k as f32 / (levels - 1) as f32 };
-        if k == 0 || r <= 0.0 {
-            for (uv, ..) in &frames {
-                data.push(pyr.sample(*uv, base_lod));
+        let samples = if k == 0 || r <= 0.0 { Vec::new() } else { ggx_samples(r, 64, texel_sa) };
+        let level = &mut data[k * width * level_height..(k + 1) * width * level_height];
+        spread_rows(level, width, run, &|y, row| {
+            if cancelled.load(Ordering::Relaxed) {
+                return;
             }
-            continue;
-        }
-        let samples = ggx_samples(r, 64, texel_sa);
-        for (_, n, t, b) in &frames {
-            let mut acc = [0.0f32; 3];
-            let mut wsum = 0.0f32;
-            for (l, w, lod) in &samples {
-                let d = [
-                    t[0] * l[0] + b[0] * l[1] + n[0] * l[2],
-                    t[1] * l[0] + b[1] * l[1] + n[1] * l[2],
-                    t[2] * l[0] + b[2] * l[1] + n[2] * l[2],
-                ];
-                let c = pyr.sample(dir_to_equirect_uv(d), lod.max(base_lod));
-                acc[0] += c[0] * w;
-                acc[1] += c[1] * w;
-                acc[2] += c[2] * w;
-                wsum += w;
+            if stop() {
+                cancelled.store(true, Ordering::Relaxed);
+                return;
             }
-            let inv = 1.0 / wsum.max(1e-8);
-            data.push([acc[0] * inv, acc[1] * inv, acc[2] * inv, 1.0]);
+            for (out, (uv, n, t, b)) in row.iter_mut().zip(&frames[y * width..(y + 1) * width]) {
+                if k == 0 || r <= 0.0 {
+                    *out = pyr.sample(*uv, base_lod);
+                    continue;
+                }
+                let m = lobe_mean(pyr, &samples, [*n, *t, *b], base_lod);
+                *out = [m[0], m[1], m[2], 1.0];
+                if split > 0 {
+                    out[3] = if k < split { m[3] } else { luminance(*out) };
+                }
+            }
+        });
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
         }
     }
-    Some(EnvAtlas { width, height: level_height * levels, levels, level_height, data })
+    Some(EnvAtlas { width, height: level_height * levels, levels, key_levels: split.min(levels), level_height, data })
 }
 
 // ---------------------------------------------------------------------------
@@ -871,7 +1067,9 @@ pub fn sh9_irradiance(c: &[[f32; 3]; 9], n: [f32; 3]) -> [f32; 3] {
 /// The render lane's IBL texture (see `builtin.rs`): one meta row holding
 /// the nine SH9 irradiance coefficients (texels 0..8) and `(levels,
 /// level_height, intensity, rotation)` in texel 9, then the prefiltered
-/// atlas rows. RGBA f32, row-major, for `TextureFormat::VecRGBAf32`.
+/// atlas rows. [`pack_local_probes`] adds the local probes: their count and
+/// slot rows in texel 10, their records from texel 16, their slots below
+/// the atlas. RGBA f32, row-major, for `TextureFormat::VecRGBAf32`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IblTexture {
     pub width: usize,
@@ -937,10 +1135,367 @@ pub fn pack_ibl(atlas: &EnvAtlas, sh: &[[f32; 3]; 9], intensity: f32, rotation_d
         for x in 0..atlas.width {
             let c = atlas.data[y * atlas.width + x];
             let o = ((y + 1) * width + x) * 4;
-            data[o..o + 4].copy_from_slice(&[c[0], c[1], c[2], 1.0]);
+            data[o..o + 4].copy_from_slice(&[c[0], c[1], c[2], if atlas.key_levels > 0 { c[3] } else { 1.0 }]);
         }
     }
     IblTexture { width, height, data }
+}
+
+impl IblTexture {
+    /// Texel (x, y) held to the texture, as a clamped GPU fetch reads it.
+    fn texel(&self, x: usize, y: usize) -> [f32; 4] {
+        let o = (y.min(self.height - 1) * self.width + x.min(self.width - 1)) * 4;
+        [self.data[o], self.data[o + 1], self.data[o + 2], self.data[o + 3]]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local reflection probes.
+// ---------------------------------------------------------------------------
+
+/// A local probe's slot in the lane texture, in texels: its four levels side by side.
+pub const LOCAL_PROBE_SLOT_W: usize = 128;
+pub const LOCAL_PROBE_SLOT_H: usize = 68;
+/// Octahedral levels per probe, level k at GGX roughness `k / (LOCAL_PROBE_LEVELS - 1)`.
+pub const LOCAL_PROBE_LEVELS: usize = 4;
+/// Each level's interior edge (n x n texels).
+pub const LOCAL_PROBE_LEVEL_SIZES: [usize; LOCAL_PROBE_LEVELS] = [64, 32, 16, 8];
+/// Each level's bordered tile, top-left in the slot: a one-texel wrap border
+/// ([`fill_oct_border`]) around the interior, which starts at origin + 1.
+pub const LOCAL_PROBE_LEVEL_ORIGINS: [[usize; 2]; LOCAL_PROBE_LEVELS] = [[0, 0], [66, 0], [66, 34], [84, 34]];
+/// Local probes one texture holds.
+pub const MAX_LOCAL_PROBES: usize = 24;
+/// Meta-row texel of `(count, y0, LOCAL_PROBE_SLOT_W, LOCAL_PROBE_SLOT_H)`: all zero without local probes.
+pub const LOCAL_PROBE_META_TEXEL: usize = 10;
+/// Meta-row texel of probe 0's record; probe i takes three from `16 + 3i`.
+pub const LOCAL_PROBE_RECORD_TEXEL: usize = 16;
+
+const _: () = {
+    let mut k = 0;
+    while k < LOCAL_PROBE_LEVELS {
+        let edge = LOCAL_PROBE_LEVEL_SIZES[k] + 2;
+        assert!(LOCAL_PROBE_LEVEL_ORIGINS[k][0] + edge <= LOCAL_PROBE_SLOT_W && LOCAL_PROBE_LEVEL_ORIGINS[k][1] + edge <= LOCAL_PROBE_SLOT_H);
+        k += 1;
+    }
+    // Every record fits the meta row of a texture wide enough for one slot.
+    assert!(LOCAL_PROBE_RECORD_TEXEL + 3 * MAX_LOCAL_PROBES <= LOCAL_PROBE_SLOT_W);
+};
+
+/// The octahedral square's uv of direction `d` (need not be unit): `+z` at
+/// the centre, `-z` folded out to the corners. The same mapping as the GI
+/// probes' `gi_oct` and the lane's `mat_local_probe_sample`.
+pub fn oct_encode(d: [f32; 3]) -> [f32; 2] {
+    let s = (d[0].abs() + d[1].abs() + d[2].abs()).max(0.00001);
+    let mut o = [d[0] / s, d[1] / s];
+    if d[2] < 0.0 {
+        let sign = |v: f32| if v >= 0.0 { 1.0 } else { -1.0 };
+        o = [(1.0 - o[1].abs()) * sign(o[0]), (1.0 - o[0].abs()) * sign(o[1])];
+    }
+    [o[0] * 0.5 + 0.5, o[1] * 0.5 + 0.5]
+}
+
+/// The unit direction at octahedral `uv` (the inverse of [`oct_encode`]).
+pub fn oct_decode(uv: [f32; 2]) -> [f32; 3] {
+    let mut o = [uv[0] * 2.0 - 1.0, uv[1] * 2.0 - 1.0];
+    let z = 1.0 - o[0].abs() - o[1].abs();
+    if z < 0.0 {
+        let sign = |v: f32| if v >= 0.0 { 1.0 } else { -1.0 };
+        o = [(1.0 - o[1].abs()) * sign(o[0]), (1.0 - o[0].abs()) * sign(o[1])];
+    }
+    normalize_or_up([o[0], o[1], z])
+}
+
+/// A captured cube of radiance: six square faces of `size` x `size` texels
+/// (each face holds `size * size`), in [`CUBE_FACE_BASIS`] order, row 0 at
+/// the face's top.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CubeCapture {
+    pub size: usize,
+    pub faces: [Vec<[f32; 4]>; 6],
+}
+
+/// `(forward, right, up)` of the faces +X, -X, +Y, -Y, +Z, -Z, right-handed
+/// (`right x up = -forward`): texel (x, y) of a face looks along
+/// `normalize(forward + right * (2u - 1) + up * (1 - 2v))` with `u = (x +
+/// 0.5) / size`, `v = (y + 0.5) / size`, as the capture's cameras see it.
+pub const CUBE_FACE_BASIS: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
+    ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+    ([-1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]),
+    ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+    ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]),
+    ([0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    ([0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+];
+
+impl CubeCapture {
+    /// Radiance along `dir` (need not be unit): bilinear within the face it
+    /// points into, held to that face's edge texels.
+    pub fn sample(&self, dir: [f32; 3]) -> [f32; 3] {
+        let a = dir.map(f32::abs);
+        let face = if a[0] >= a[1] && a[0] >= a[2] {
+            if dir[0] >= 0.0 { 0 } else { 1 }
+        } else if a[1] >= a[2] {
+            if dir[1] >= 0.0 { 2 } else { 3 }
+        } else if dir[2] >= 0.0 { 4 } else { 5 };
+        let (forward, right, up) = CUBE_FACE_BASIS[face];
+        let m = dot3(dir, forward);
+        if self.size == 0 || !(m > 0.0) {
+            return [0.0; 3];
+        }
+        let size = self.size as f32;
+        let last = size - 1.0;
+        let px = ((dot3(dir, right) / m + 1.0) * 0.5 * size - 0.5).clamp(0.0, last);
+        let py = ((1.0 - dot3(dir, up) / m) * 0.5 * size - 0.5).clamp(0.0, last);
+        let (x0, y0) = (px.floor(), py.floor());
+        let (fx, fy) = (px - x0, py - y0);
+        let (x0, y0) = (x0 as usize, y0 as usize);
+        let (x1, y1) = ((x0 + 1).min(self.size - 1), (y0 + 1).min(self.size - 1));
+        let texels = &self.faces[face];
+        let at = |x: usize, y: usize| texels[y * self.size + x];
+        let (p, q, r, s) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
+        [0, 1, 2].map(|c| {
+            let top = p[c] + (q[c] - p[c]) * fx;
+            let bottom = r[c] + (s[c] - r[c]) * fx;
+            top + (bottom - top) * fy
+        })
+    }
+}
+
+/// One local probe's slot, ready for [`pack_local_probes`]:
+/// `LOCAL_PROBE_SLOT_W` x `LOCAL_PROBE_SLOT_H` RGBA texels, row-major, its
+/// levels and their wrap borders filled, alpha 1.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OctProbe {
+    pub data: Vec<[f32; 4]>,
+}
+
+/// Fill the wrap border of the octahedral level whose bordered tile starts
+/// at `origin` in `slot` (`stride` texels a row, interior `n` x `n` from
+/// origin + 1): each border texel copies the interior texel across the
+/// square's fold (an edge mirrors about its midpoint, a corner takes the
+/// opposite corner), so a bilinear read anywhere in the interior stays in
+/// the tile and sees no seam. Nothing outside the tile is written.
+pub fn fill_oct_border(slot: &mut [[f32; 4]], stride: usize, origin: [usize; 2], n: usize) {
+    if n == 0 {
+        return;
+    }
+    // Interior (x, y) and border (x, y) in tile coordinates, the interior from 1.
+    let at = |x: usize, y: usize| (origin[1] + y) * stride + origin[0] + x;
+    let last = n - 1;
+    for i in 0..n {
+        slot[at(0, 1 + i)] = slot[at(1, 1 + last - i)];
+        slot[at(n + 1, 1 + i)] = slot[at(n, 1 + last - i)];
+        slot[at(1 + i, 0)] = slot[at(1 + last - i, 1)];
+        slot[at(1 + i, n + 1)] = slot[at(1 + last - i, n)];
+    }
+    slot[at(0, 0)] = slot[at(n, n)];
+    slot[at(n + 1, 0)] = slot[at(1, n)];
+    slot[at(0, n + 1)] = slot[at(n, 1)];
+    slot[at(n + 1, n + 1)] = slot[at(1, 1)];
+}
+
+/// A local probe's slot prefiltered from `radiance` (world space, along a
+/// unit direction): level 0 the radiance along each texel's direction,
+/// levels 1.. split-sum GGX lobes (N = V = R) at roughness k / 3, `samples`
+/// Hammersley draws each weighted by N.L as [`prefilter`] does. The draws
+/// read a box-filtered pyramid of the source, each at the lod of its share
+/// of the lobe, so a small bright light does not alias into a few of them.
+/// Deterministic: the same source gives the same bits.
+pub fn prefilter_octahedral_probe(radiance: &(dyn Fn([f32; 3]) -> [f32; 3] + Sync), samples: u32) -> OctProbe {
+    let mut data = vec![[0.0, 0.0, 0.0, 1.0]; LOCAL_PROBE_SLOT_W * LOCAL_PROBE_SLOT_H];
+    // 256 wide covers the finest rough level (32 texels across the
+    // octahedron) with room for its pyramid.
+    let pyr = Pyramid::new(&EnvMap::from_fn(256, radiance), 256);
+    let w0 = pyr.levels[0].width as f32;
+    let texel_sa = 4.0 * PI / (w0 * w0 * 0.5);
+    for (k, (&n, &origin)) in LOCAL_PROBE_LEVEL_SIZES.iter().zip(&LOCAL_PROBE_LEVEL_ORIGINS).enumerate() {
+        let rough = k as f32 / (LOCAL_PROBE_LEVELS - 1) as f32;
+        let lobe = if k == 0 { Vec::new() } else { ggx_samples(rough, samples.max(1), texel_sa) };
+        // An octahedral texel covers 4π / n² on average: no draw reads finer.
+        let base_lod = (0.5 * (4.0 * PI / (n * n) as f32 / texel_sa).log2()).max(0.0);
+        for y in 0..n {
+            for x in 0..n {
+                let d = oct_decode([(x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32]);
+                let c = if k == 0 {
+                    radiance(d)
+                } else {
+                    let t = any_perpendicular(d);
+                    let m = lobe_mean(&pyr, &lobe, [d, t, cross3(d, t)], base_lod);
+                    [m[0], m[1], m[2]]
+                };
+                data[(origin[1] + 1 + y) * LOCAL_PROBE_SLOT_W + origin[0] + 1 + x] = [c[0], c[1], c[2], 1.0];
+            }
+        }
+        fill_oct_border(&mut data, LOCAL_PROBE_SLOT_W, origin, n);
+    }
+    OctProbe { data }
+}
+
+/// A local probe as the lane reads it: captured at `pos`, its reflections
+/// box-projected onto `box_min..box_max`, weighted in over `blend_margin`
+/// inside the box's faces, its radiance scaled by `gain`. `flags` is the
+/// host's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocalProbeRecord {
+    pub pos: [f32; 3],
+    pub blend_margin: f32,
+    pub box_min: [f32; 3],
+    pub flags: f32,
+    pub box_max: [f32; 3],
+    pub gain: f32,
+}
+
+/// Pack local probes into a lane texture from [`pack_ibl`], replacing any
+/// packed before: texel 10 = `(count, y0, LOCAL_PROBE_SLOT_W,
+/// LOCAL_PROBE_SLOT_H)`; per probe i, texels `16 + 3i ..` = `(pos,
+/// blend_margin)`, `(box_min, flags)`, `(box_max, gain)`; the slots appended
+/// from row `y0` (the height without probes), `width / LOCAL_PROBE_SLOT_W` to
+/// a band, probe i at `((i % per_band) * LOCAL_PROBE_SLOT_W, y0 + (i /
+/// per_band) * LOCAL_PROBE_SLOT_H)`. The texture never gets wider, so one
+/// narrower than a slot packs none. Returns how many were packed (at most
+/// [`MAX_LOCAL_PROBES`]).
+pub fn pack_local_probes(ibl: &mut IblTexture, probes: &[(LocalProbeRecord, &OctProbe)]) -> usize {
+    let width = ibl.width;
+    if width < LOCAL_PROBE_SLOT_W {
+        return 0;
+    }
+    let meta = LOCAL_PROBE_META_TEXEL * 4;
+    let [count, y0] = [ibl.data[meta], ibl.data[meta + 1]];
+    if count > 0.0 && y0 >= 1.0 && (y0 as usize) < ibl.height {
+        ibl.height = y0 as usize;
+        ibl.data.truncate(ibl.height * width * 4);
+    }
+    ibl.data[meta..(LOCAL_PROBE_RECORD_TEXEL + 3 * MAX_LOCAL_PROBES) * 4].fill(0.0);
+    let count = probes.len().min(MAX_LOCAL_PROBES);
+    if count == 0 {
+        return 0;
+    }
+    let y0 = ibl.height;
+    let per_band = width / LOCAL_PROBE_SLOT_W;
+    ibl.height = y0 + count.div_ceil(per_band) * LOCAL_PROBE_SLOT_H;
+    ibl.data.resize(ibl.height * width * 4, 0.0);
+    ibl.data[meta..meta + 4].copy_from_slice(&[count as f32, y0 as f32, LOCAL_PROBE_SLOT_W as f32, LOCAL_PROBE_SLOT_H as f32]);
+    let finite_or_zero = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    for (i, (record, probe)) in probes[..count].iter().enumerate() {
+        assert_eq!(probe.data.len(), LOCAL_PROBE_SLOT_W * LOCAL_PROBE_SLOT_H, "a local probe's slot is LOCAL_PROBE_SLOT_W x LOCAL_PROBE_SLOT_H");
+        let r = (LOCAL_PROBE_RECORD_TEXEL + 3 * i) * 4;
+        let [p, lo, hi] = [record.pos, record.box_min, record.box_max];
+        ibl.data[r..r + 12].copy_from_slice(&[
+            p[0], p[1], p[2], finite_or_zero(record.blend_margin),
+            lo[0], lo[1], lo[2], record.flags,
+            hi[0], hi[1], hi[2], finite_or_zero(record.gain),
+        ]);
+        let (sx, sy) = ((i % per_band) * LOCAL_PROBE_SLOT_W, y0 + (i / per_band) * LOCAL_PROBE_SLOT_H);
+        for (y, row) in probe.data.chunks(LOCAL_PROBE_SLOT_W).enumerate() {
+            let o = ((sy + y) * width + sx) * 4;
+            for (dst, c) in ibl.data[o..o + LOCAL_PROBE_SLOT_W * 4].chunks_mut(4).zip(row) {
+                dst.copy_from_slice(c);
+            }
+        }
+    }
+    count
+}
+
+/// Lagarde's box projection: the direction from the probe at `probe_pos` to
+/// where the ray from `wp` along `r` leaves the box (at least 0.01 along
+/// it), so a probe's reflection lines up with the room it was captured in.
+pub fn box_project(wp: [f32; 3], r: [f32; 3], box_min: [f32; 3], box_max: [f32; 3], probe_pos: [f32; 3]) -> [f32; 3] {
+    let mut t = f32::MAX;
+    for a in 0..3 {
+        let inv = 1.0 / (r[a] + if r[a] >= 0.0 { 1e-5 } else { -1e-5 });
+        t = t.min(((box_min[a] - wp[a]) * inv).max((box_max[a] - wp[a]) * inv));
+    }
+    let t = t.max(0.01);
+    normalize_or_up([0, 1, 2].map(|a| wp[a] + r[a] * t - probe_pos[a]))
+}
+
+/// A local probe's weight at `wp`: 1 deeper than `blend_margin` inside its
+/// box, smoothly 0 at the box's faces and outside.
+pub fn local_probe_weight(wp: [f32; 3], box_min: [f32; 3], box_max: [f32; 3], blend_margin: f32) -> f32 {
+    let mut inner = f32::MAX;
+    for a in 0..3 {
+        inner = inner.min((wp[a] - box_min[a]).min(box_max[a] - wp[a]));
+    }
+    smoothstep(0.0, blend_margin.max(0.001), inner)
+}
+
+/// One level of an octahedral tile, bilinear by hand inside its wrap border:
+/// `tile` the bordered tile's top-left in `fetch`'s texels, `n` its interior edge.
+fn oct_level_bilinear(fetch: &dyn Fn(usize, usize) -> [f32; 4], tile: [usize; 2], n: usize, uv: [f32; 2]) -> [f32; 3] {
+    let px = (tile[0] + 1) as f32 + uv[0] * n as f32 - 0.5;
+    let py = (tile[1] + 1) as f32 + uv[1] * n as f32 - 0.5;
+    let (x0, y0) = (px.floor(), py.floor());
+    let (fx, fy) = (px - x0, py - y0);
+    let (x0, y0) = (x0.max(0.0) as usize, y0.max(0.0) as usize);
+    let (a, b, c, d) = (fetch(x0, y0), fetch(x0 + 1, y0), fetch(x0, y0 + 1), fetch(x0 + 1, y0 + 1));
+    [0, 1, 2].map(|i| {
+        let top = a[i] + (b[i] - a[i]) * fx;
+        let bottom = c[i] + (d[i] - c[i]) * fx;
+        top + (bottom - top) * fy
+    })
+}
+
+/// Probe `index`'s prefiltered radiance along world `dir` at `rough`, read
+/// from a packed lane texture as the lane's `mat_local_probe_sample` reads
+/// it: the two nearest levels, each bilinear inside its wrap border, mixed
+/// by roughness. No rotation: probes are captured in world space. Black for
+/// a probe the texture does not hold.
+pub fn sample_local_probe(ibl: &IblTexture, index: usize, dir: [f32; 3], rough: f32) -> [f32; 3] {
+    let meta = ibl.texel(LOCAL_PROBE_META_TEXEL, 0);
+    let (slot_w, slot_h) = (meta[2] as usize, meta[3] as usize);
+    if index as f32 >= meta[0] || slot_w == 0 || ibl.width < slot_w {
+        return [0.0; 3];
+    }
+    let per_band = ibl.width / slot_w;
+    let slot = [(index % per_band) * slot_w, meta[1] as usize + (index / per_band) * slot_h];
+    let uv = oct_encode(dir);
+    let lf = rough.clamp(0.0, 1.0) * (LOCAL_PROBE_LEVELS - 1) as f32;
+    let k0 = lf.floor();
+    let k1 = (k0 + 1.0).min((LOCAL_PROBE_LEVELS - 1) as f32);
+    let fetch = |x: usize, y: usize| ibl.texel(x, y);
+    let level = |k: f32| {
+        let k = k as usize;
+        let origin = LOCAL_PROBE_LEVEL_ORIGINS[k];
+        oct_level_bilinear(&fetch, [slot[0] + origin[0], slot[1] + origin[1]], LOCAL_PROBE_LEVEL_SIZES[k], uv)
+    };
+    let (a, b) = (level(k0), level(k1));
+    [0, 1, 2].map(|c| a[c] + (b[c] - a[c]) * (lf - k0))
+}
+
+/// The local probes' share of the reflection at `wp` along `r`, exactly as
+/// the lane's `mat_local_probe_lookup` takes it from a packed lane texture:
+/// `active` names up to four probes (-1 none); each holding `wp` adds its
+/// box-projected sample x its weight x gain. Returns `(rgb, w)`: summed
+/// weights above 1 are normalized to 1; below, the caller fills `1 - w`
+/// from the global map. Zero without local probes.
+pub fn local_probe_lookup(ibl: &IblTexture, wp: [f32; 3], r: [f32; 3], rough: f32, active: [f32; 4]) -> [f32; 4] {
+    let meta = ibl.texel(LOCAL_PROBE_META_TEXEL, 0);
+    if meta[0] < 0.5 || ibl.width < LOCAL_PROBE_SLOT_W {
+        return [0.0; 4];
+    }
+    let mut sum = [0.0f32; 3];
+    let mut sum_w = 0.0f32;
+    for pick in active {
+        if !(pick > -0.5 && pick < meta[0] - 0.5) {
+            continue;
+        }
+        let index = (pick + 0.5).floor() as usize;
+        let t = LOCAL_PROBE_RECORD_TEXEL + 3 * index;
+        let (at, lo, hi) = (ibl.texel(t, 0), ibl.texel(t + 1, 0), ibl.texel(t + 2, 0));
+        let (pos, box_min, box_max) = ([at[0], at[1], at[2]], [lo[0], lo[1], lo[2]], [hi[0], hi[1], hi[2]]);
+        let w = local_probe_weight(wp, box_min, box_max, at[3]);
+        if w > 0.001 {
+            let c = sample_local_probe(ibl, index, box_project(wp, r, box_min, box_max, pos), rough);
+            for k in 0..3 {
+                sum[k] += c[k] * (w * hi[3]);
+            }
+            sum_w += w;
+        }
+    }
+    if sum_w > 1.0 {
+        return [sum[0] / sum_w, sum[1] / sum_w, sum[2] / sum_w, 1.0];
+    }
+    [sum[0], sum[1], sum[2], sum_w]
 }
 
 #[cfg(test)]
@@ -1137,28 +1692,149 @@ mod tests {
         assert_eq!(atlas, prefilter(&env, 128, 6));
     }
 
-    /// `prefilter_until` asks before every level: told to stop before
-    /// level k it gives up there (k + 1 questions, no atlas), and while it
-    /// is never told to stop it returns exactly `prefilter`'s atlas after
-    /// one question per level.
+    /// Cancellation at every level and row boundary returns no atlas;
+    /// an uninterrupted serial preparation retains the same result.
     #[test]
     fn prefilter_until_asks_before_every_level() {
         let env = EnvMap::procedural(&EnvPreset::Sunset, 32, 1.0, 0.0);
-        let asked = std::cell::Cell::new(0usize);
+        let asked = std::sync::atomic::AtomicUsize::new(0);
         let never = || {
-            asked.set(asked.get() + 1);
+            asked.fetch_add(1, Ordering::Relaxed);
             false
         };
         assert_eq!(prefilter_until(&env, 16, 6, &never), Some(prefilter(&env, 16, 6)));
-        assert_eq!(asked.get(), 6, "one question per level");
-        for k in 0..6 {
-            asked.set(0);
+        assert_eq!(asked.load(Ordering::Relaxed), 6 * (1 + 8), "one question per level and row");
+        for k in 0..6 * (1 + 8) {
+            asked.store(0, Ordering::Relaxed);
             let before_k = || {
-                asked.set(asked.get() + 1);
-                asked.get() > k
+                asked.fetch_add(1, Ordering::Relaxed);
+                asked.load(Ordering::Relaxed) > k
             };
-            assert_eq!(prefilter_until(&env, 16, 6, &before_k), None, "stopped before level {k}");
-            assert_eq!(asked.get(), k + 1, "nothing asked after the stop");
+            assert_eq!(prefilter_until(&env, 16, 6, &before_k), None, "stopped at boundary {k}");
+            assert_eq!(asked.load(Ordering::Relaxed), k + 1, "nothing asked after the stop");
+        }
+    }
+
+    #[test]
+    fn spread_rows_preserve_bits_and_cancel_within_a_level() {
+        use std::sync::atomic::AtomicUsize;
+        let env = EnvMap::procedural(&EnvPreset::Sunset, 32, 1.0, 0.0);
+        let serial = prefilter(&env, 16, 4);
+        let reverse = |n, f: &(dyn Fn(usize) + Sync)| (0..n).rev().for_each(f);
+        let threaded = |n, f: &(dyn Fn(usize) + Sync)| {
+            std::thread::scope(|scope| {
+                for worker in 0..2 {
+                    scope.spawn(move || (worker..n).step_by(2).for_each(f));
+                }
+            });
+        };
+        for run in [&reverse as &dyn Fn(usize, &(dyn Fn(usize) + Sync)), &threaded] {
+            assert_eq!(prefilter_spread(&env, 16, 4, &|| false, run).unwrap().data, serial.data, "row scheduling preserves every texel");
+            for width in [16, 32, 48] {
+                assert_eq!(env.resized_spread(width, run), env.resized(width), "resize preserves bits at width {width}");
+            }
+            let asked = AtomicUsize::new(0);
+            // The first level has eight rows: stop after some have started,
+            // even if workers finish in a different order.
+            let stop = || asked.fetch_add(1, Ordering::Relaxed) >= 4;
+            assert!(prefilter_spread(&env, 16, 4, &stop, run).is_none(), "a mid-level stop discards the atlas");
+        }
+    }
+
+    #[test]
+    fn split_prefilter_keeps_each_sources_bits_and_cancellation() {
+        // Different source sizes catch using the other pyramid's texel solid angle or LOD.
+        let first = EnvMap::procedural(&EnvPreset::Softbox, 64, 1.0, 0.0);
+        let second = EnvMap::procedural(&EnvPreset::Sunset, 32, 1.0, 0.0);
+        let levels = 4;
+        let a = prefilter(&first, 16, levels);
+        let b = prefilter(&second, 16, levels);
+        let reverse = |n, f: &(dyn Fn(usize) + Sync)| (0..n).rev().for_each(f);
+        let bits = |level: EnvMap| level.data.into_iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
+        for split in [0, 2, levels] {
+            let got = prefilter_split_spread(&first, &second, split, 16, levels, &|| false, &reverse).unwrap();
+            assert_eq!(got.key_levels, split, "split {split}: the atlas reports its keyed levels");
+            for k in 0..levels {
+                let source = if k < split { &a } else { &b };
+                let level = got.level(k);
+                let mut expected = source.level(k);
+                if split > 0 && k > 0 {
+                    for (c, out) in expected.data.iter_mut().zip(&level.data) {
+                        if k < split {
+                            assert!((out[3] - c[3]).abs() <= 1e-6, "split {split}, level {k}: prefiltering constant source alpha preserves its value");
+                            c[3] = out[3];
+                        } else {
+                            c[3] = luminance(*c);
+                        }
+                    }
+                }
+                assert_eq!(bits(level), bits(expected), "split {split}, level {k}: row order and source switching preserve RGB bits and the expected alpha");
+            }
+        }
+        // Stop partway through a keyed level and partway through a keyless level.
+        for boundary in [4, 2 * (1 + a.level_height) + 4] {
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            let stop = || asked.fetch_add(1, Ordering::Relaxed) >= boundary;
+            assert!(prefilter_split_spread(&first, &second, 2, 16, levels, &stop, &reverse).is_none(), "boundary {boundary}: a stopped split preparation returns no atlas");
+            assert_eq!(asked.load(Ordering::Relaxed), boundary + 1, "boundary {boundary}: no stop calls after cancellation");
+        }
+    }
+
+    #[test]
+    fn small_key_atlas_matches_lobe_after_prefilter_normalisation() {
+        // One key cap near the equator (where the pyramid's box filter is closest to uniform in
+        // solid angle), centred on an atlas texel so no texel interpolation enters, read from a
+        // 512-wide source as the renderer's lighting copy is.
+        let width = 64;
+        let (x, y) = (width / 4, width / 4);
+        let key_dir = equirect_uv_to_dir([(x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / (width / 2) as f32]);
+        let cap = 10.0f32.to_radians();
+        let radiance = 20.0;
+        let env = EnvMap::from_fn(512, |d| if dot3(d, key_dir) >= cap.cos() { [radiance; 3] } else { [0.0; 3] });
+        let atlas = prefilter(&env, width, 6);
+        // Three levels give roughness 0.5 exactly.
+        let half = prefilter(&env, width, 3);
+        let read = |atlas: &EnvAtlas, level: usize| atlas.data[(level * atlas.level_height + y) * atlas.width + x][0];
+        let pyramid = Pyramid::new(&env, 512);
+        let w0 = pyramid.levels[0].width as f32;
+        let texel_sa = 4.0 * PI / (w0 * w0 * 0.5);
+        // GGX D (the shaders' and the sampler's), alpha = rough^2, at n.h = c.
+        let ggx = |rough: f32, c: f32| {
+            let a2 = (rough * rough).max(1e-4).powi(2);
+            let x = c * c * (a2 - 1.0) + 1.0;
+            a2 / (PI * x * x)
+        };
+        // Over the cap, with n = v = the key's centre: theta from the centre, n.l = cos theta,
+        // n.h = cos(theta / 2), the sampler's pdf(l) = D / 4.
+        let over_cap = |f: &dyn Fn(f32) -> f32| {
+            let steps = 400;
+            (0..steps).map(|i| {
+                let theta = (i as f32 + 0.5) / steps as f32 * cap;
+                f(theta) * theta.sin() * (cap / steps as f32) * TAU
+            }).sum::<f32>()
+        };
+        let comparisons = [(0.4f32, read(&atlas, 2)), (0.5, read(&half, 1)), (0.6, read(&atlas, 3)), (0.8, read(&atlas, 4)), (1.0, read(&atlas, 5))].map(|(rough, value)| {
+            // The prefilter weights each sample by n.l and divides by the sum: E[n.l] over the
+            // same 64 draws (samples below the horizon count as zero, as they add no weight).
+            let e = ggx_samples(rough, 64, texel_sa).iter().map(|(_, w, _)| *w).sum::<f32>() / 64.0;
+            let sampled = radiance * over_cap(&|t| t.cos() * ggx(rough, (t * 0.5).cos()) / 4.0);
+            // The directional lobe's view of the same key at normal incidence (G = 1): L D / 4.
+            let lobe = radiance * over_cap(&|t| ggx(rough, (t * 0.5).cos()) / 4.0);
+            let expected = sampled / e;
+            eprintln!("small-key prefilter normalisation: roughness {rough:.1}: atlas {value:.6}, lobe {lobe:.6}, atlas / lobe {:.4}, E[n.l] {e:.4}, atlas / (lobe-side n.l integral / E) {:.4}", value / lobe, value / expected);
+            (rough, value, expected, value / lobe, e)
+        });
+        // The unit check. The prefilter's n.l weighting divided by the sum of the weights can
+        // raise a small key by at most 1 / E[n.l] over the lobe's estimate; filtered importance
+        // sampling (each draw reads a pyramid level as wide as its share of the lobe) keeps it
+        // between the two (measured 1.04, 1.11, 1.22, 1.71, 2.63 at 0.4 .. 1.0). A factor of pi
+        // or the old gain of 3 falls outside. Where the key cut cross-fades the two estimators
+        // (roughness 0.4 to 0.6 for a 22 degree key) they agree within 1.3x.
+        for (rough, value, expected, raw, e) in comparisons {
+            assert!(raw >= 0.9 && raw <= 1.1 / e, "roughness {rough}: the small-key atlas lies between the lobe and the lobe over E[n.l] (atlas/lobe {raw}, 1/E {}, atlas {value}, n.l-weighted expectation {expected})", 1.0 / e);
+            if rough <= 0.6 {
+                assert!(raw <= 1.3, "roughness {rough}: in the cut's cross-fade band the atlas and the lobe agree within 1.3x (atlas/lobe {raw})");
+            }
         }
     }
 
@@ -1270,5 +1946,346 @@ mod tests {
                 assert!((0..3).all(|c| (got[c] - want[c]).abs() <= 1e-4 * want[c].abs().max(1.0)), "level {k} ({x}, {y}): {got:?} vs {want:?}");
             }
         }
+    }
+
+    fn close3(a: [f32; 3], b: [f32; 3], tol: f32) -> bool {
+        (0..3).all(|k| (a[k] - b[k]).abs() <= tol)
+    }
+
+    #[test]
+    fn oct_round_trips_every_direction() {
+        let s = 1.0 / 3f32.sqrt();
+        let mut dirs = vec![[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
+        for i in 0..8 {
+            dirs.push([0, 1, 2].map(|k| if (i >> k) & 1 == 0 { s } else { -s }));
+        }
+        for i in 0..37 {
+            for j in 0..19 {
+                dirs.push(equirect_uv_to_dir([(i as f32 + 0.25) / 37.0, (j as f32 + 0.5) / 19.0]));
+            }
+        }
+        for d in dirs {
+            let uv = oct_encode(d);
+            assert!((0.0..=1.0).contains(&uv[0]) && (0.0..=1.0).contains(&uv[1]), "{d:?}: uv {uv:?}");
+            let back = oct_decode(uv);
+            assert!(close3(back, d, 2e-5), "{d:?} -> {uv:?} -> {back:?}");
+        }
+        let n = 64;
+        for y in 0..n {
+            for x in 0..n {
+                let uv = [(x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32];
+                let back = oct_encode(oct_decode(uv));
+                assert!((back[0] - uv[0]).abs() < 1e-5 && (back[1] - uv[1]).abs() < 1e-5, "{uv:?} -> {back:?}");
+            }
+        }
+        // The GI probes' convention: +z at the centre, -z folded out to the corners.
+        assert_eq!(oct_encode([0.0, 0.0, 1.0]), [0.5, 0.5]);
+        assert_eq!(oct_encode([0.0, 0.0, -1.0]), [1.0, 1.0]);
+        assert_eq!(oct_encode([1.0, 0.0, 0.0]), [1.0, 0.5]);
+    }
+
+    /// Every border texel is the interior texel across the octahedral fold,
+    /// so a bilinear read at the interior's very edge averages the two sides
+    /// of one seam, which decode to the same directions.
+    #[test]
+    fn the_oct_border_wraps_across_the_fold() {
+        let (n, stride, origin) = (8usize, 20usize, [3usize, 2usize]);
+        let sentinel = [-7.0f32; 4];
+        let mut slot = vec![sentinel; stride * 14];
+        let interior = |x: usize, y: usize| [x as f32, y as f32, (x * 31 + y * 7) as f32, 1.0];
+        for y in 0..n {
+            for x in 0..n {
+                slot[(origin[1] + 1 + y) * stride + origin[0] + 1 + x] = interior(x, y);
+            }
+        }
+        fill_oct_border(&mut slot, stride, origin, n);
+        let last = n as i32 - 1;
+        let fold = |x: i32, y: i32| match (x < 0, x > last, y < 0, y > last) {
+            (true, _, true, _) => (last, last),
+            (_, true, true, _) => (0, last),
+            (true, _, _, true) => (last, 0),
+            (_, true, _, true) => (0, 0),
+            (true, ..) => (0, last - y),
+            (_, true, ..) => (last, last - y),
+            (_, _, true, _) => (last - x, 0),
+            _ => (last - x, last),
+        };
+        for y in -1..=n as i32 {
+            for x in -1..=n as i32 {
+                if (0..=last).contains(&x) && (0..=last).contains(&y) {
+                    continue;
+                }
+                let (fx, fy) = fold(x, y);
+                let got = slot[(origin[1] as i32 + 1 + y) as usize * stride + (origin[0] as i32 + 1 + x) as usize];
+                assert_eq!(got, interior(fx as usize, fy as usize), "border ({x}, {y})");
+            }
+        }
+        for (i, c) in slot.iter().enumerate() {
+            let (x, y) = (i % stride, i / stride);
+            if !(origin[0]..origin[0] + n + 2).contains(&x) || !(origin[1]..origin[1] + n + 2).contains(&y) {
+                assert_eq!(*c, sentinel, "({x}, {y}) lies outside the bordered tile");
+            }
+        }
+        let fetch = |x: usize, y: usize| slot[y * stride + x];
+        let read = |uv: [f32; 2]| oct_level_bilinear(&fetch, origin, n, uv);
+        let mean = |a: [f32; 4], b: [f32; 4]| [0, 1, 2].map(|c| (a[c] + b[c]) * 0.5);
+        for i in 0..n {
+            let (v, j) = ((i as f32 + 0.5) / n as f32, n - 1 - i);
+            for (uv, mirrored, a, b) in [
+                ([0.0, v], [0.0, 1.0 - v], interior(0, i), interior(0, j)),
+                ([1.0, v], [1.0, 1.0 - v], interior(n - 1, i), interior(n - 1, j)),
+                ([v, 0.0], [1.0 - v, 0.0], interior(i, 0), interior(j, 0)),
+                ([v, 1.0], [1.0 - v, 1.0], interior(i, n - 1), interior(j, n - 1)),
+            ] {
+                assert!(close3(read(uv), mean(a, b), 1e-5), "edge {uv:?}: {:?} vs {:?}", read(uv), mean(a, b));
+                assert!(close3(read(uv), read(mirrored), 1e-5), "edge {uv:?} and {mirrored:?} read alike");
+                assert!(close3(oct_decode(uv), oct_decode(mirrored), 1e-6), "edge {uv:?} and {mirrored:?} are one direction");
+            }
+        }
+        let corners = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]].map(read);
+        let all = [0, 1, 2].map(|c| (interior(0, 0)[c] + interior(n - 1, 0)[c] + interior(0, n - 1)[c] + interior(n - 1, n - 1)[c]) * 0.25);
+        assert!(corners.iter().all(|c| close3(*c, all, 1e-5)), "the four corners are -z and read alike: {corners:?}");
+    }
+
+    fn face_texel_dir(face: usize, size: usize, x: usize, y: usize) -> [f32; 3] {
+        let (f, r, u) = CUBE_FACE_BASIS[face];
+        let (a, b) = (2.0 * (x as f32 + 0.5) / size as f32 - 1.0, 1.0 - 2.0 * (y as f32 + 0.5) / size as f32);
+        normalize_or_up([0, 1, 2].map(|k| f[k] + r[k] * a + u[k] * b))
+    }
+
+    fn capture(size: usize, source: impl Fn([f32; 3]) -> [f32; 3]) -> CubeCapture {
+        let faces = std::array::from_fn(|face| (0..size * size).map(|i| {
+            let c = source(face_texel_dir(face, size, i % size, i / size));
+            [c[0], c[1], c[2], 1.0]
+        }).collect());
+        CubeCapture { size, faces }
+    }
+
+    #[test]
+    fn cube_faces_follow_their_basis() {
+        for (face, (f, r, u)) in CUBE_FACE_BASIS.iter().enumerate() {
+            assert_eq!(cross3(*r, *u), f.map(|v| -v), "face {face}: right x up = -forward");
+            assert_eq!(f[face / 2], if face % 2 == 0 { 1.0 } else { -1.0 }, "face {face} looks along its axis");
+        }
+        let size = 8;
+        let cube = CubeCapture { size, faces: std::array::from_fn(|face| (0..size * size).map(|i| [face as f32, (i % size) as f32, (i / size) as f32, 1.0]).collect()) };
+        for face in 0..6 {
+            for y in 0..size {
+                for x in 0..size {
+                    let got = cube.sample(face_texel_dir(face, size, x, y));
+                    assert!(close3(got, [face as f32, x as f32, y as f32], 1e-3), "face {face} ({x}, {y}): {got:?}");
+                }
+            }
+        }
+        let source = |d: [f32; 3]| [0.5 + 0.5 * d[0], 0.5 + 0.5 * d[1], 0.5 + 0.5 * d[2]];
+        let cube = capture(64, source);
+        for i in 0..400 {
+            let d = equirect_uv_to_dir([((i * 37) % 400) as f32 / 400.0 + 0.001, ((i * 13) % 199) as f32 / 199.0 + 0.002]);
+            assert!(close3(cube.sample(d), source(d), 0.01), "{d:?}: {:?} vs {:?}", cube.sample(d), source(d));
+        }
+    }
+
+    fn level_texels(probe: &OctProbe, k: usize) -> Vec<[f32; 4]> {
+        let (n, o) = (LOCAL_PROBE_LEVEL_SIZES[k], LOCAL_PROBE_LEVEL_ORIGINS[k]);
+        (0..n * n).map(|i| probe.data[(o[1] + 1 + i / n) * LOCAL_PROBE_SLOT_W + o[0] + 1 + i % n]).collect()
+    }
+
+    #[test]
+    fn the_probe_prefilter_keeps_energy_and_smooths_with_roughness() {
+        let flat = prefilter_octahedral_probe(&|_| [0.25, 0.5, 2.0], 16);
+        for (k, (&n, o)) in LOCAL_PROBE_LEVEL_SIZES.iter().zip(LOCAL_PROBE_LEVEL_ORIGINS).enumerate() {
+            for y in 0..n + 2 {
+                for x in 0..n + 2 {
+                    let c = flat.data[(o[1] + y) * LOCAL_PROBE_SLOT_W + o[0] + x];
+                    assert!(close3([c[0], c[1], c[2]], [0.25, 0.5, 2.0], 2e-4) && c[3] == 1.0, "level {k} ({x}, {y}): {c:?}");
+                }
+            }
+        }
+        let sky = |d: [f32; 3]| if d[1] > 0.0 { [1.0; 3] } else { [0.0; 3] };
+        let t = std::time::Instant::now();
+        let probe = prefilter_octahedral_probe(&sky, 64);
+        eprintln!("local probe prefilter, 64 samples: {:?}", t.elapsed());
+        let stats = |k: usize| {
+            let texels = level_texels(&probe, k);
+            let mean = texels.iter().map(|c| c[0]).sum::<f32>() / texels.len() as f32;
+            (mean, texels.iter().map(|c| (c[0] - mean).powi(2)).sum::<f32>() / texels.len() as f32)
+        };
+        let (m0, v0) = stats(0);
+        assert!((m0 - 0.5).abs() < 1e-6 && (v0 - 0.25).abs() < 1e-6, "level 0 is the source: half sky, half ground ({m0}, {v0})");
+        let mut prev = v0;
+        for k in 1..LOCAL_PROBE_LEVELS {
+            let (m, v) = stats(k);
+            assert!((m - m0).abs() < 0.03, "level {k} keeps the mean: {m} vs {m0}");
+            assert!(v < prev, "level {k} is flatter than level {}: {v} vs {prev}", k - 1);
+            prev = v;
+        }
+        assert!(prev < v0 * 0.5, "the roughest level is much flatter: {prev} vs {v0}");
+        let fetch = |x: usize, y: usize| probe.data[y * LOCAL_PROBE_SLOT_W + x];
+        for k in 0..LOCAL_PROBE_LEVELS {
+            let read = |d| oct_level_bilinear(&fetch, LOCAL_PROBE_LEVEL_ORIGINS[k], LOCAL_PROBE_LEVEL_SIZES[k], oct_encode(d))[0];
+            assert!(read([0.0, 1.0, 0.0]) > 0.75 && read([0.0, -1.0, 0.0]) < 0.25, "level {k}: the sky is up");
+        }
+        assert_eq!(probe, prefilter_octahedral_probe(&sky, 64), "the same source gives the same bits");
+    }
+
+    /// A 256-wide lane texture whose atlas texels all differ, and probes whose
+    /// texels name their probe and slot position.
+    fn wide_lane_texture() -> IblTexture {
+        let atlas = EnvAtlas { width: 256, height: 8, levels: 2, key_levels: 0, level_height: 4, data: (0..256 * 8).map(|i| [i as f32, 1.0, 2.0, 1.0]).collect() };
+        pack_ibl(&atlas, &[[0.5; 3]; 9], 1.5, 30.0)
+    }
+
+    fn tagged_probe(id: usize) -> OctProbe {
+        OctProbe { data: (0..LOCAL_PROBE_SLOT_W * LOCAL_PROBE_SLOT_H).map(|i| [id as f32, (i % LOCAL_PROBE_SLOT_W) as f32, (i / LOCAL_PROBE_SLOT_W) as f32, 1.0]).collect() }
+    }
+
+    fn record(i: usize) -> LocalProbeRecord {
+        let f = i as f32;
+        LocalProbeRecord { pos: [f, f + 0.5, -f], blend_margin: 0.25, box_min: [f - 2.0, -1.0, -3.0], flags: 1.0, box_max: [f + 2.0, 3.0, 3.0], gain: 1.0 + f }
+    }
+
+    #[test]
+    fn local_probes_pack_below_the_atlas() {
+        let before = wide_lane_texture();
+        let probes: Vec<OctProbe> = (0..30).map(tagged_probe).collect();
+        let list = |n: usize| (0..n).map(|i| (record(i), &probes[i])).collect::<Vec<_>>();
+        let mut t = before.clone();
+        assert_eq!(pack_local_probes(&mut t, &list(3)), 3);
+        let y0 = before.height;
+        assert_eq!((t.width, t.height), (256, y0 + 2 * LOCAL_PROBE_SLOT_H), "two to a band");
+        assert_eq!(t.texel(LOCAL_PROBE_META_TEXEL, 0), [3.0, y0 as f32, 128.0, 68.0]);
+        for i in 0..3 {
+            let (r, at) = (record(i), LOCAL_PROBE_RECORD_TEXEL + 3 * i);
+            assert_eq!(t.texel(at, 0), [r.pos[0], r.pos[1], r.pos[2], r.blend_margin]);
+            assert_eq!(t.texel(at + 1, 0), [r.box_min[0], r.box_min[1], r.box_min[2], r.flags]);
+            assert_eq!(t.texel(at + 2, 0), [r.box_max[0], r.box_max[1], r.box_max[2], r.gain]);
+        }
+        for (i, (sx, sy)) in [(0, y0), (128, y0), (0, y0 + 68)].into_iter().enumerate() {
+            for (y, x) in [(0, 0), (5, 77), (67, 127), (33, 66)] {
+                assert_eq!(t.texel(sx + x, sy + y), [i as f32, x as f32, y as f32, 1.0], "probe {i} texel ({x}, {y})");
+            }
+        }
+        assert_eq!(t.texel(128, y0 + 68), [0.0; 4], "the band's free slot stays empty");
+        // Meta texels 0..9, the rest of the meta row past the records, and the atlas rows are untouched.
+        let row = t.width * 4;
+        assert_eq!(&t.data[..LOCAL_PROBE_META_TEXEL * 4], &before.data[..LOCAL_PROBE_META_TEXEL * 4]);
+        assert_eq!(&t.data[(LOCAL_PROBE_RECORD_TEXEL + 3 * 3) * 4..y0 * row], &before.data[(LOCAL_PROBE_RECORD_TEXEL + 3 * 3) * 4..]);
+        // Repacking replaces the probes; packing none restores the texture.
+        assert_eq!(pack_local_probes(&mut t, &list(1)), 1);
+        assert_eq!(t.height, y0 + 68);
+        assert_eq!(t.texel(LOCAL_PROBE_RECORD_TEXEL + 3, 0), [0.0; 4], "the dropped probes' records are cleared");
+        assert_eq!(pack_local_probes(&mut t, &[]), 0);
+        assert_eq!(t, before);
+        // More than the texture holds packs the first MAX_LOCAL_PROBES.
+        assert_eq!(pack_local_probes(&mut t, &list(30)), MAX_LOCAL_PROBES);
+        assert_eq!(t.height, y0 + MAX_LOCAL_PROBES / 2 * 68);
+        assert_eq!(t.texel(LOCAL_PROBE_META_TEXEL, 0)[0], MAX_LOCAL_PROBES as f32);
+        assert_eq!(t.texel(128, y0 + 11 * 68 + 9), [23.0, 0.0, 9.0, 1.0]);
+        // A texture narrower than a slot packs none and stays as it was.
+        let atlas = EnvAtlas { width: 64, height: 32, levels: 1, key_levels: 0, level_height: 32, data: vec![[1.0; 4]; 64 * 32] };
+        let narrow = pack_ibl(&atlas, &[[0.5; 3]; 9], 1.0, 0.0);
+        let mut t = narrow.clone();
+        assert_eq!(pack_local_probes(&mut t, &list(2)), 0);
+        assert_eq!(t, narrow);
+        // A non-finite gain or margin packs as zero.
+        let mut t = before.clone();
+        let bad = LocalProbeRecord { gain: f32::NAN, blend_margin: f32::INFINITY, ..record(0) };
+        pack_local_probes(&mut t, &[(bad, &probes[0])]);
+        assert_eq!((t.texel(LOCAL_PROBE_RECORD_TEXEL, 0)[3], t.texel(LOCAL_PROBE_RECORD_TEXEL + 2, 0)[3]), (0.0, 0.0));
+    }
+
+    #[test]
+    fn the_sampler_reads_each_probe_from_its_slot() {
+        let probes: Vec<OctProbe> = (0..3).map(tagged_probe).collect();
+        let mut t = wide_lane_texture();
+        pack_local_probes(&mut t, &(0..3).map(|i| (record(i), &probes[i])).collect::<Vec<_>>());
+        for i in 0..3 {
+            for k in 0..LOCAL_PROBE_LEVELS {
+                let (n, o) = (LOCAL_PROBE_LEVEL_SIZES[k], LOCAL_PROBE_LEVEL_ORIGINS[k]);
+                for (x, y) in [(0, 0), (n - 1, 0), (n / 2, n / 3), (n - 1, n - 1)] {
+                    let dir = oct_decode([(x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32]);
+                    let got = sample_local_probe(&t, i, dir, k as f32 / 3.0);
+                    let want = [i as f32, (o[0] + 1 + x) as f32, (o[1] + 1 + y) as f32];
+                    assert!(close3(got, want, 2e-3), "probe {i} level {k} ({x}, {y}): {got:?} vs {want:?}");
+                }
+            }
+        }
+        assert_eq!(sample_local_probe(&t, 3, [0.0, 1.0, 0.0], 0.0), [0.0; 3], "no probe 3");
+    }
+
+    #[test]
+    fn box_projection_follows_the_room() {
+        let (lo, hi, centre) = ([-2.0, 0.0, -3.0], [2.0, 3.0, 3.0], [0.0, 1.5, 0.0]);
+        for r in [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], normalize_or_up([1.0, -1.0, 2.0]), normalize_or_up([-0.3, 0.8, -0.5])] {
+            let d = box_project(centre, r, lo, hi, centre);
+            assert!(close3(d, r, 1e-5), "from the probe the reflection is unchanged: {r:?} -> {d:?}");
+        }
+        let wp = [1.0, 1.0, 0.5];
+        let r = normalize_or_up([1.0, 0.5, 0.0]);
+        let t = (hi[0] - wp[0]) / r[0];
+        let hit = [0, 1, 2].map(|k| wp[k] + r[k] * t);
+        assert!((hit[0] - 2.0).abs() < 1e-6 && hit[1] < hi[1], "the ray leaves through the +x wall");
+        let want = normalize_or_up([0, 1, 2].map(|k| hit[k] - centre[k]));
+        let got = box_project(wp, r, lo, hi, centre);
+        assert!(close3(got, want, 1e-4), "the probe looks at the wall hit: {got:?} vs {want:?}");
+        for r in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [-1.0, 0.0, 0.0]] {
+            let got = box_project(wp, r, lo, hi, centre);
+            assert!(got.iter().all(|v| v.is_finite()), "axis-parallel {r:?}: {got:?}");
+            let t = (0..3).filter(|&k| r[k] != 0.0).map(|k| ((if r[k] > 0.0 { hi[k] } else { lo[k] }) - wp[k]) / r[k]).fold(f32::MAX, f32::min);
+            let want = normalize_or_up([0, 1, 2].map(|k| wp[k] + r[k] * t - centre[k]));
+            assert!(close3(got, want, 1e-4), "axis-parallel {r:?}: {got:?} vs {want:?}");
+        }
+    }
+
+    #[test]
+    fn probe_weights_blend_in_from_the_walls() {
+        let (lo, hi, margin) = ([-1.0; 3], [1.0; 3], 0.25);
+        let w = |p| local_probe_weight(p, lo, hi, margin);
+        assert_eq!(w([0.0; 3]), 1.0, "deep inside");
+        assert_eq!(w([1.0, 0.0, 0.0]), 0.0, "at a wall");
+        assert_eq!(w([1.5, 0.0, 0.0]), 0.0, "outside");
+        assert_eq!(w([0.0, -1.2, 0.0]), 0.0, "outside");
+        assert_eq!(w([0.0, 0.0, 0.875]), 0.5, "half way through the margin");
+        let mut prev = 0.0;
+        for i in 0..=40 {
+            let now = w([1.0 - i as f32 * 0.01, 0.0, 0.0]);
+            assert!(now >= prev && now - prev < 0.07, "step {i}: {prev} -> {now}");
+            prev = now;
+        }
+        assert_eq!(prev, 1.0);
+        assert_eq!(local_probe_weight([0.5; 3], lo, hi, 0.0), 1.0, "no margin is a hard edge, not a division by zero");
+    }
+
+    /// `local_probe_lookup` (the shader's mirror) over two constant probes:
+    /// overlapping weights normalize, a partial weight leaves the rest to the
+    /// map, and no probes or no active ones give nothing.
+    #[test]
+    fn the_lookup_blends_local_probes_over_the_map() {
+        let solid = |c: [f32; 3]| OctProbe { data: vec![[c[0], c[1], c[2], 1.0]; LOCAL_PROBE_SLOT_W * LOCAL_PROBE_SLOT_H] };
+        let (red, green) = (solid([1.0, 0.0, 0.0]), solid([0.0, 1.0, 0.0]));
+        let a = LocalProbeRecord { pos: [0.0; 3], blend_margin: 0.5, box_min: [-2.0; 3], flags: 0.0, box_max: [2.0; 3], gain: 2.0 };
+        let b = LocalProbeRecord { pos: [2.0, 0.0, 0.0], blend_margin: 0.5, box_min: [0.0, -2.0, -2.0], flags: 0.0, box_max: [4.0, 2.0, 2.0], gain: 1.0 };
+        let map_only = wide_lane_texture();
+        let mut t = map_only.clone();
+        assert_eq!(pack_local_probes(&mut t, &[(a, &red), (b, &green)]), 2);
+        let r = normalize_or_up([0.3, 0.4, -0.5]);
+        let both = [0.0, 1.0, -1.0, -1.0];
+        let got = local_probe_lookup(&t, [1.0, 0.0, 0.0], r, 0.4, both);
+        assert!(close3([got[0], got[1], got[2]], [1.0, 0.5, 0.0], 1e-5) && got[3] == 1.0, "two full weights normalize: {got:?}");
+        let got = local_probe_lookup(&t, [-1.0, 0.0, 0.0], r, 0.9, both);
+        assert!(close3([got[0], got[1], got[2]], [2.0, 0.0, 0.0], 1e-5) && got[3] == 1.0, "one probe at full weight, with its gain: {got:?}");
+        // At 0.4329 of the margin in from a wall, smoothstep gives 0.4.
+        let wp = [-2.0 + 0.4329 * 0.5, 0.0, 0.0];
+        let w = local_probe_weight(wp, a.box_min, a.box_max, a.blend_margin);
+        assert!((w - 0.4).abs() < 1e-3, "{w}");
+        let got = local_probe_lookup(&t, wp, r, 0.2, both);
+        assert!(close3([got[0], got[1], got[2]], [2.0 * w, 0.0, 0.0], 1e-5) && got[3] == w, "partial weight: {got:?}");
+        assert!((1.0 - got[3] - 0.6).abs() < 1e-3, "0.6 is left to the global map");
+        assert_eq!(local_probe_lookup(&t, [1.0, 0.0, 0.0], r, 0.4, [-1.0; 4]), [0.0; 4], "no active probes");
+        assert_eq!(local_probe_lookup(&t, [1.0, 0.0, 0.0], r, 0.4, [2.0, 7.0, -1.0, -1.0]), [0.0; 4], "indices past the count are skipped");
+        let got = local_probe_lookup(&t, [1.0, 0.0, 0.0], r, 0.4, [-1.0, 5.0, 1.0, -1.0]);
+        assert!(close3([got[0], got[1], got[2]], [0.0, 1.0, 0.0], 1e-5) && got[3] == 1.0, "any slot of active names a probe: {got:?}");
+        assert_eq!(local_probe_lookup(&map_only, [1.0, 0.0, 0.0], r, 0.4, both), [0.0; 4], "a texture without local probes");
+        assert_eq!(local_probe_lookup(&t, [9.0, 0.0, 0.0], r, 0.4, both), [0.0; 4], "outside every box");
     }
 }

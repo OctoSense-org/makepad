@@ -29,7 +29,8 @@ pub const UNCONDITIONAL_RECURSION: Lint = lint::lint("unconditional_recursion");
 
 struct LoopCx {
     label: Option<String>,
-    /// `loop` / `while` / `for` (an unlabeled `break` targets it); false: a labeled block
+    /// `loop` / `while` / `for` (an unlabeled `break` targets it); false: a labeled block, or
+    /// without a label a `try` block (only its `?`s leave to it)
     is_loop: bool,
     brk: bool,
 }
@@ -71,10 +72,10 @@ pub fn check(prog: &Program, tcx: &Tcx, body: &Body, block: BlockId) {
     let mut found = !(r.escape || r.cycle || !r.rec_seen);
     // check_drop_recursion: `fn drop(&mut self)` of an impl of `Drop`, its one input `&mut T`
     if !found && d.kind == DefKind::AssocFn && d.parent != crate::program::NO_DEF
-        && tcx.impl_trait.get(&d.parent).is_some_and(|&t| tcx.lang_items.get(crate::lang_items::LangItem::Drop) == Some(t))
+        && tcx.impl_trait(prog, d.parent).is_some_and(|t| tcx.lang_items.get(crate::lang_items::LangItem::Drop) == Some(t))
     {
         if let Some(sig) = tcx.fn_sig(prog, body.def) {
-            if let [input] = sig.params[..] {
+            if let [input] = sig.params(&tcx.tys)[..] {
                 if let TyKind::Ref(_, dropped, _) = *tcx.tys.kind(input) {
                     let mut r = Rec { prog, tcx, body, ast, env, caller: body.def, trait_args, escape: false, cycle: false, rec_seen: false, loops: Vec::new(), drop_for: Some(tcx.tys.erase_regions(dropped)) };
                     if r.block(block) { r.escape = true; }
@@ -89,7 +90,7 @@ pub fn check(prog: &Program, tcx: &Tcx, body: &Body, block: BlockId) {
 }
 
 fn unparen(ast: &Ast, mut e: ExprId) -> ExprId {
-    while let ExprKind::Paren(x) = ast.expr(e).kind { e = x; }
+    while let ExprKind::Paren(x) = ast.expr(e).kind() { e = x; }
     e
 }
 
@@ -105,7 +106,7 @@ impl<'a> Rec<'a> {
     fn is_recursive(&self, callee: DefId, args: crate::types::TyList, n: usize) -> bool {
         // the operand count of the callee must be the caller's argument count
         let caller_sig = match self.tcx.fn_sig(self.prog, self.caller) { Some(s) => s, None => return false };
-        if n != caller_sig.params.len() { return false; }
+        if n != caller_sig.params(&self.tcx.tys).len() { return false; }
         let args_v = self.tcx.tys.list(args).to_vec();
         let mut callee = callee;
         let mut call_args = args_v.clone();
@@ -148,7 +149,7 @@ impl<'a> Rec<'a> {
     /// A value expression (a temporary when used as a statement), not a place.
     fn is_rvalue(&self, e: ExprId) -> bool {
         let e = unparen(self.ast, e);
-        match self.ast.expr(e).kind {
+        match self.ast.expr(e).kind() {
             ExprKind::Field(..) | ExprKind::TupleField(..) | ExprKind::Index(..) | ExprKind::Unary(UnOp::Deref, _) => false,
             ExprKind::Path(_) => match self.body.res.get(&e.0).copied() {
                 Some(Res::Local(_)) | Some(Res::Err) | None => false,
@@ -190,19 +191,19 @@ impl<'a> Rec<'a> {
             match *s {
                 Stmt::Let(r) => {
                     let l = *ast.row(r);
-                    if let Some(x) = l.init {
+                    if let Some(x) = l.init.get() {
                         if !self.ev(x) { return false; }
                         // `let _ = <temporary>;`: dropped at the end of the statement
                         if self.drop_for.is_some() && matches!(ast.pat(l.pat), Pat::Wild) && self.is_rvalue(x) && self.rec_drop(x) { return false; }
-                        if matches!(*ast.pat(l.pat), Pat::Ident { by_ref: false, sub: None, .. }) && self.of_drop_for(x) {
+                        if matches!(*ast.pat(l.pat), Pat::Ident { by_ref: false, sub, .. } if sub.is_none()) && self.of_drop_for(x) {
                             if let Some(&li) = self.body.pat_local.get(&l.pat.0) {
                                 if !self.body.res.iter().any(|(_, r)| matches!(r, Res::Local(x) if *x == li)) { unnamed_locals = true; }
                             }
                         }
                     }
-                    if let Some(e) = l.else_ { self.block(e); }
+                    if let Some(e) = l.else_.get() { self.block(e); }
                 }
-                Stmt::Expr(e, _) => {
+                Stmt::Expr(_, e) => {
                     if !self.ev(e) { return false; }
                     // an expression statement's value is a temporary dropped at its end
                     if self.drop_for.is_some() && self.is_rvalue(e) && self.rec_drop(e) { return false; }
@@ -219,7 +220,7 @@ impl<'a> Rec<'a> {
     fn cond(&mut self, c: ExprId) -> (bool, bool) {
         let ast = self.ast;
         let c = unparen(ast, c);
-        match ast.expr(c).kind {
+        match ast.expr(c).kind() {
             ExprKind::Binary(BinOp::And, a, b) if self.body.binops.get(&c.0).is_none() => {
                 let (ta, fa) = self.cond(a);
                 if !ta { return (false, fa); }
@@ -253,7 +254,7 @@ impl<'a> Rec<'a> {
     /// Whether control can fall through `e`.
     fn ev(&mut self, e: ExprId) -> bool {
         let ast = self.ast;
-        match ast.expr(e).kind {
+        match ast.expr(e).kind() {
             ExprKind::Lit(_) | ExprKind::Path(_) | ExprKind::Underscore | ExprKind::Closure(_) | ExprKind::Async(..) | ExprKind::ConstBlock(_) => true,
             // a borrowed value expression is a temporary (dropped at the end of its statement, or of the
             // block when the borrow is extended)
@@ -283,7 +284,7 @@ impl<'a> Rec<'a> {
             ExprKind::Assign(l, r) => {
                 if !(self.ev(r) && self.ev(l)) { return false; }
                 // the old value of a place behind a reference is dropped before the write
-                !(matches!(ast.expr(unparen(ast, l)).kind, ExprKind::Unary(UnOp::Deref, _)) && self.rec_drop(l))
+                !(matches!(ast.expr(unparen(ast, l)).kind(), ExprKind::Unary(UnOp::Deref, _)) && self.rec_drop(l))
             }
             ExprKind::AssignOp(_, l, r) => {
                 if !self.ev(l) || !self.ev(r) { return false; }
@@ -299,7 +300,7 @@ impl<'a> Rec<'a> {
                 if !self.ev(f) || !self.exprs(args) { return false; }
                 let n = ast.list(args).len();
                 let fu = unparen(ast, f);
-                if matches!(ast.expr(fu).kind, ExprKind::Path(_)) {
+                if matches!(ast.expr(fu).kind(), ExprKind::Path(_)) {
                     if let Some(Res::Def(d)) = self.body.res.get(&fu.0).copied() {
                         if matches!(self.prog.def(d).kind, DefKind::Fn | DefKind::AssocFn) {
                             let a = self.body.res_args.get(&fu.0).copied().unwrap_or(crate::types::TyList::EMPTY);
@@ -335,6 +336,12 @@ impl<'a> Rec<'a> {
                 } else { self.block(b) }
             }
             ExprKind::Unsafe(b) => self.block(b),
+            ExprKind::TryBlock(b) => {
+                self.loops.push(LoopCx { label: None, is_loop: false, brk: false });
+                let ok = self.block(b);
+                let c = self.loops.pop().unwrap();
+                ok || c.brk
+            }
             ExprKind::If(c, then, els) => {
                 let (t, f) = self.cond(c);
                 let a = t && self.block(then);
@@ -348,7 +355,7 @@ impl<'a> Rec<'a> {
                 if arms.is_empty() { return self.diverging(); }
                 let mut any = false;
                 for a in arms {
-                    if let Some(g) = a.guard {
+                    if let Some(g) = a.guard.get() {
                         let (t, _) = self.cond(g);
                         if !t { continue; }
                     }
@@ -364,7 +371,7 @@ impl<'a> Rec<'a> {
             }
             ExprKind::While(row) => {
                 let w = *ast.row(row);
-                let label = self.label_text(w.label);
+                let label = self.label_text(w.label.get());
                 self.loops.push(LoopCx { label, is_loop: true, brk: false });
                 let (t, f) = self.cond(w.cond);
                 if t && self.block(w.body) { self.cycle = true; }
@@ -377,7 +384,7 @@ impl<'a> Rec<'a> {
                 if let Some(&(d, a, _)) = self.body.for_into.get(&f.iter.0).or_else(|| self.body.for_into.get(&e.0)) {
                     if self.rec_call(d, a, 1) { return false; }
                 }
-                let label = self.label_text(f.label);
+                let label = self.label_text(f.label.get());
                 self.loops.push(LoopCx { label, is_loop: true, brk: false });
                 let mut next_ok = true;
                 if let Some(&(d, a)) = self.body.for_next.get(&f.iter.0).or_else(|| self.body.for_next.get(&e.0)) {
@@ -404,15 +411,18 @@ impl<'a> Rec<'a> {
             }
             ExprKind::Try(x) => {
                 if !self.ev(x) { return false; }
-                // the residual arm returns
-                self.escape = true;
+                // the residual arm leaves the innermost `try` block, or returns
+                match self.loops.iter_mut().rev().find(|c| !c.is_loop && c.label.is_none()) {
+                    Some(c) => c.brk = true,
+                    None => self.escape = true,
+                }
                 true
             }
             ExprKind::Await(x) => self.ev(x),
             ExprKind::Tuple(xs) | ExprKind::Array(xs) => self.exprs(xs),
             ExprKind::Struct(row) => {
                 let s = *ast.row(row);
-                for f in ast.list(s.fields) { if !self.ev(f.expr) { return false; } }
+                for f in ast.list(s.fields()) { if !self.ev(f.expr) { return false; } }
                 match s.base.get() { Some(b) => self.ev(b), None => true }
             }
             ExprKind::Range(a, b, _) => {
@@ -425,7 +435,7 @@ impl<'a> Rec<'a> {
                     let args = *ast.mac_arg(m.args);
                     if !self.exprs(args.exprs) { return false; }
                 }
-                let name = ast.segs(m.path.segs).last().map(|s| self.prog.files[self.body.file as usize].text(s.name).to_string()).unwrap_or_default();
+                let name = ast.segs(m.path.segs).last().map(|s| self.prog.files[self.body.file as usize].seg_text(*s).to_string()).unwrap_or_default();
                 match name.as_str() {
                     "panic" | "unreachable" | "todo" | "unimplemented" => self.diverging(),
                     // the failing branch panics

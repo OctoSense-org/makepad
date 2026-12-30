@@ -72,6 +72,7 @@ struct Report {
     unit: u32,
 }
 
+/// A loop, a labeled block, or (no label, not a loop) a `try` block, which only `?` leaves to.
 struct LoopCx {
     label: Option<String>,
     break_to: u32,
@@ -168,7 +169,7 @@ fn rustc_order(reports: Vec<Report>, units: &[(u32, u32)]) -> Vec<Report> {
     for (u, &(parent, _)) in units.iter().enumerate() {
         if parent != NONE { children[parent as usize].push(u as u32); }
     }
-    for c in &mut children { c.sort_by_key(|&u| std::cmp::Reverse(units[u as usize].1)); }
+    for c in &mut children { c.sort_unstable_by_key(|&u| (std::cmp::Reverse(units[u as usize].1), u)); }
     let mut rank = vec![0u32; units.len()];
     let mut next = 0;
     // (post-order: a unit after its closures; an explicit stack, closures nest deep)
@@ -301,7 +302,7 @@ impl<'c, 'a> Unit<'c, 'a> {
                         }
                     }
                 }
-                if let Some(s) = sub { self.bind_pat(s, define); }
+                if let Some(s) = sub.get() { self.bind_pat(s, define); }
             }
             Pat::Lit(_) | Pat::Range(..) | Pat::Path(_) | Pat::Wild | Pat::Rest | Pat::Mac(_) => {}
             Pat::Or(ps) => {
@@ -315,12 +316,13 @@ impl<'c, 'a> Unit<'c, 'a> {
                 }
                 self.cur = if self.nodes[join as usize].has_pred { Some(join) } else { None };
             }
-            Pat::TupleStruct(_, ps) | Pat::Tuple(ps) | Pat::Slice(ps) => {
+            Pat::TupleStruct(r) => for &x in ast.list(ast.row(r).fields) { self.bind_pat(x, define); },
+            Pat::Tuple(ps) | Pat::Slice(ps) => {
                 for &x in ast.list(ps) { self.bind_pat(x, define); }
             }
-            Pat::Struct(_, fs, _) => {
-                for f in ast.list(fs) {
-                    self.enter(f.attrs);
+            Pat::Struct(r) => {
+                for f in ast.list(ast.row(r).fields()) {
+                    self.enter(f.attrs());
                     self.bind_pat(f.pat, define);
                     self.leave();
                 }
@@ -341,13 +343,14 @@ impl<'c, 'a> Unit<'c, 'a> {
                         if !out.contains(&v) { out.push(v); }
                     }
                 }
-                if let Some(s) = sub { self.by_ref_bindings(s, out); }
+                if let Some(s) = sub.get() { self.by_ref_bindings(s, out); }
             }
             Pat::Lit(_) | Pat::Range(..) | Pat::Path(_) | Pat::Wild | Pat::Rest | Pat::Mac(_) => {}
-            Pat::Or(ps) | Pat::TupleStruct(_, ps) | Pat::Tuple(ps) | Pat::Slice(ps) => {
+            Pat::TupleStruct(r) => for &x in ast.list(ast.row(r).fields) { self.by_ref_bindings(x, out); },
+            Pat::Or(ps) | Pat::Tuple(ps) | Pat::Slice(ps) => {
                 for &x in ast.list(ps) { self.by_ref_bindings(x, out); }
             }
-            Pat::Struct(_, fs, _) => { for f in ast.list(fs) { self.by_ref_bindings(f.pat, out); } }
+            Pat::Struct(r) => { for f in ast.list(ast.row(r).fields()) { self.by_ref_bindings(f.pat, out); } }
             Pat::Ref(_, x) | Pat::Paren(x) | Pat::Box(x) => self.by_ref_bindings(x, out),
         }
     }
@@ -357,19 +360,21 @@ impl<'c, 'a> Unit<'c, 'a> {
         let ast = self.cx.ast;
         let mut q = p;
         while let Pat::Paren(x) = *ast.pat(q) { q = x; }
-        if let Pat::Ident { name, sub: None, by_ref: false, .. } = *ast.pat(q) {
-            if self.cx.body.pat_res.get(&q.0).is_none() {
-                if let Some(&l) = self.cx.body.pat_local.get(&q.0) {
-                    self.declared.insert(l);
-                    let v = self.var(l);
-                    self.vars[v as usize].own = true;
-                    self.vars[v as usize].intro.push(name.lo);
-                    let sc = self.cur_scope;
-                    self.decl_scopes.entry(v).or_insert(sc);
-                    if let Some(n) = self.step(Vec::new(), v) {
-                        self.accesses.push(Access { var: v, kind: AccessKind::Param, key: (name.lo, name.hi), node: n, at_entry: false, direct: true, scope: self.cur_scope, init: true });
+        if let Pat::Ident { name, sub, by_ref: false, .. } = *ast.pat(q) {
+            if sub.is_none() {
+                if self.cx.body.pat_res.get(&q.0).is_none() {
+                    if let Some(&l) = self.cx.body.pat_local.get(&q.0) {
+                        self.declared.insert(l);
+                        let v = self.var(l);
+                        self.vars[v as usize].own = true;
+                        self.vars[v as usize].intro.push(name.lo);
+                        let sc = self.cur_scope;
+                        self.decl_scopes.entry(v).or_insert(sc);
+                        if let Some(n) = self.step(Vec::new(), v) {
+                            self.accesses.push(Access { var: v, kind: AccessKind::Param, key: (name.lo, name.hi), node: n, at_entry: false, direct: true, scope: self.cur_scope, init: true });
+                        }
+                        return;
                     }
-                    return;
                 }
             }
         }
@@ -380,8 +385,8 @@ impl<'c, 'a> Unit<'c, 'a> {
 
     fn block(&mut self, b: BlockId) {
         let ast = self.cx.ast;
-        let blk = *ast.block(b);
-        self.enter(blk.attrs);
+        let attrs = ast.block_attrs(b);
+        self.enter(attrs);
         for s in ast.stmts(b) { self.stmt(s); }
         self.leave();
     }
@@ -390,7 +395,7 @@ impl<'c, 'a> Unit<'c, 'a> {
         let ast = self.cx.ast;
         match *s {
             Stmt::Item(_) | Stmt::Empty => {}
-            Stmt::Expr(e, _) => {
+            Stmt::Expr(_, e) => {
                 let attrs = ast.stmt_attrs(e);
                 self.enter(attrs);
                 self.expr(e);
@@ -398,17 +403,17 @@ impl<'c, 'a> Unit<'c, 'a> {
             }
             Stmt::Attrs(r) => {
                 let a = *ast.row(r);
-                self.enter(a.attrs);
+                self.enter(a.attrs());
                 self.expr(a.expr);
                 self.leave();
             }
             Stmt::Let(r) => {
                 let l = *ast.row(r);
-                self.enter(l.attrs);
-                match l.init {
+                self.enter(l.attrs());
+                match l.init.get() {
                     Some(init) => {
                         self.expr(init);
-                        if let Some(e) = l.else_ {
+                        if let Some(e) = l.else_.get() {
                             // refutable: the else block diverges
                             let start = self.cur;
                             self.block(e);
@@ -435,7 +440,7 @@ impl<'c, 'a> Unit<'c, 'a> {
         let ast = self.cx.ast;
         let mut q = pat;
         while let Pat::Paren(x) = *ast.pat(q) { q = x; }
-        if !matches!(*ast.pat(q), Pat::Ident { sub: None, by_ref: false, .. }) || self.accesses.len() != from + 1 { return; }
+        if !matches!(*ast.pat(q), Pat::Ident { sub, by_ref: false, .. } if sub.is_none()) || self.accesses.len() != from + 1 { return; }
         let mut tails = Vec::new();
         self.value_tails(init, &mut tails);
         if tails.is_empty() { return; }
@@ -450,7 +455,7 @@ impl<'c, 'a> Unit<'c, 'a> {
         let ast = self.cx.ast;
         let ex = *ast.expr(e);
         if self.is_never(e) { return; }
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Paren(x) => self.value_tails(x, out),
             ExprKind::Block(b, label) if label.get().is_none() => self.block_value_tails(b, e, out),
             ExprKind::Unsafe(b) => self.block_value_tails(b, e, out),
@@ -459,20 +464,20 @@ impl<'c, 'a> Unit<'c, 'a> {
                 if let Some(x) = els.get() { self.value_tails(x, out); }
             }
             ExprKind::Match(_, arms) => { for a in ast.list(arms) { self.value_tails(a.body, out); } }
-            _ => out.push((ex.lo, ex.hi)),
+            _ => out.push((ex.lo, ast.expr_hi(e))),
         }
     }
 
     fn block_value_tails(&self, b: BlockId, e: ExprId, out: &mut Vec<(u32, u32)>) {
         let ast = self.cx.ast;
         let tail = match ast.stmts(b).last() {
-            Some(&Stmt::Expr(t, false)) => Some(t),
-            Some(&Stmt::Attrs(r)) if !ast.row(r).semi => Some(ast.row(r).expr),
+            Some(&Stmt::Expr(false, t)) => Some(t),
+            Some(&Stmt::Attrs(r)) if !ast.row(r).semi() => Some(ast.row(r).expr),
             _ => None,
         };
         match tail {
             Some(t) => self.value_tails(t, out),
-            None => { let ex = ast.expr(e); out.push((ex.lo, ex.hi)); }
+            None => out.push(ast.expr_span(e)),
         }
     }
 
@@ -498,9 +503,9 @@ impl<'c, 'a> Unit<'c, 'a> {
     fn expr(&mut self, e: ExprId) {
         let ast = self.cx.ast;
         let ex = *ast.expr(e);
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Lit(_) | ExprKind::Continue(_) | ExprKind::Underscore => {
-                if let ExprKind::Continue(l) = ex.kind {
+                if let ExprKind::Continue(l) = ex.kind() {
                     if let Some(t) = self.find_loop(l.get()).map(|i| self.loops[i].continue_to) { self.goto(t); }
                 }
             }
@@ -511,10 +516,10 @@ impl<'c, 'a> Unit<'c, 'a> {
             | ExprKind::Field(x, _) | ExprKind::TupleField(x, _) | ExprKind::AddrOf(_, _, x) => self.expr(x),
             ExprKind::Try(x) => {
                 self.expr(x);
-                // the residual path returns
+                // the residual path leaves the innermost `try` block, or returns
                 if let Some(c) = self.cur {
-                    let ex = self.exit;
-                    self.link(c, ex);
+                    let to = self.loops.iter().rev().find(|l| !l.is_loop && l.label.is_none()).map_or(self.exit, |l| l.break_to);
+                    self.link(c, to);
                 }
             }
             ExprKind::Binary(op, a, b) => {
@@ -529,8 +534,8 @@ impl<'c, 'a> Unit<'c, 'a> {
                     self.expr(b);
                 }
             }
-            ExprKind::Assign(l, r) => self.assign(e, ex, l, r),
-            ExprKind::AssignOp(_, l, r) => self.assign_op(e, ex, l, r),
+            ExprKind::Assign(l, r) => self.assign(e, l, r),
+            ExprKind::AssignOp(_, l, r) => self.assign_op(e, l, r),
             ExprKind::Index(a, b) | ExprKind::Repeat(a, b) => {
                 self.expr(a);
                 self.expr(b);
@@ -539,7 +544,7 @@ impl<'c, 'a> Unit<'c, 'a> {
                 self.expr(f);
                 self.exprs(args);
                 // a tuple-struct or variant constructor is an aggregate, not a call (THIR `Adt`)
-                let ctor = match ast.expr(f).kind {
+                let ctor = match ast.expr(f).kind() {
                     ExprKind::Path(_) => matches!(self.cx.body.res.get(&f.0), Some(Res::Def(d)) if matches!(self.cx.prog.def(*d).kind, DefKind::Struct | DefKind::Variant)),
                     _ => false,
                 };
@@ -563,6 +568,13 @@ impl<'c, 'a> Unit<'c, 'a> {
                 }
             }
             ExprKind::Unsafe(b) => self.block(b),
+            ExprKind::TryBlock(b) => {
+                let join = self.new_node();
+                self.loops.push(LoopCx { label: None, break_to: join, continue_to: join, is_loop: false });
+                self.block(b);
+                self.loops.pop();
+                self.merge(join);
+            }
             ExprKind::ConstBlock(_) => {}
             ExprKind::Async(_, b) => self.closure_like(e, None, Some(b)),
             ExprKind::If(c, then, els) => {
@@ -644,8 +656,8 @@ impl<'c, 'a> Unit<'c, 'a> {
             ExprKind::Tuple(xs) | ExprKind::Array(xs) => self.exprs(xs),
             ExprKind::Struct(row) => {
                 let s = *ast.row(row);
-                for f in ast.list(s.fields) {
-                    self.enter(f.attrs);
+                for f in ast.list(s.fields()) {
+                    self.enter(f.attrs());
                     self.expr(f.expr);
                     self.leave();
                 }
@@ -705,7 +717,7 @@ impl<'c, 'a> Unit<'c, 'a> {
     /// `!` and `let` conditions branch as in MIR).
     fn cond(&mut self, c: ExprId, t: u32, f: u32) {
         let ast = self.cx.ast;
-        match ast.expr(c).kind {
+        match ast.expr(c).kind() {
             ExprKind::Paren(x) => self.cond(x, t, f),
             ExprKind::Unary(UnOp::Not, x) if matches!(self.ty_kind_of(c), Some(TyKind::Bool)) => self.cond(x, f, t),
             ExprKind::Binary(BinOp::And, a, b) => {
@@ -752,7 +764,7 @@ impl<'c, 'a> Unit<'c, 'a> {
             self.cur = if self.nodes[starts[i] as usize].has_pred { Some(starts[i]) } else { None };
             self.enter(a.attrs);
             self.bind_pat(a.pat, true);
-            if let Some(g) = a.guard {
+            if let Some(g) = a.guard.get() {
                 // a by-reference binding of a guarded arm is made before the guard, which gets a
                 // reference to it (rustc_mir_build bind_matched_candidate_for_guard: the guard's
                 // local is `&arm_local`), so the arm's binding is read even when nothing names it
@@ -781,40 +793,36 @@ impl<'c, 'a> Unit<'c, 'a> {
     }
 
     fn peel(&self, mut e: ExprId) -> ExprId {
-        while let ExprKind::Paren(x) = self.cx.ast.expr(e).kind { e = x; }
+        while let ExprKind::Paren(x) = self.cx.ast.expr(e).kind() { e = x; }
         e
     }
 
-    fn assign(&mut self, e: ExprId, ex: Expr, l: ExprId, r: ExprId) {
+    fn assign(&mut self, e: ExprId, l: ExprId, r: ExprId) {
         // MIR evaluates the value, then the place
         self.expr(r);
-        self.assign_to(l, (ex.lo, ex.hi));
-        let _ = e;
+        self.assign_to(l, self.cx.ast.expr_span(e));
     }
 
     /// A write to place `l` (a destructuring assignment writes each leaf).
     fn assign_to(&mut self, l: ExprId, key: (u32, u32)) {
         let ast = self.cx.ast;
         let l = self.peel(l);
-        match ast.expr(l).kind {
+        match ast.expr(l).kind() {
             ExprKind::Underscore => {}
             ExprKind::Tuple(xs) | ExprKind::Array(xs) => {
                 for &x in ast.list(xs) {
-                    let ex = ast.expr(x);
-                    self.assign_to(x, (ex.lo, ex.hi));
+                    self.assign_to(x, ast.expr_span(x));
                 }
             }
             ExprKind::Struct(row) => {
                 let s = *ast.row(row);
-                for f in ast.list(s.fields) {
-                    let ex = ast.expr(f.expr);
-                    self.assign_to(f.expr, (ex.lo, ex.hi));
+                for f in ast.list(s.fields()) {
+                    self.assign_to(f.expr, ast.expr_span(f.expr));
                 }
             }
-            ExprKind::Call(f, args) if matches!(ast.expr(f).kind, ExprKind::Path(_)) => {
+            ExprKind::Call(f, args) if matches!(ast.expr(f).kind(), ExprKind::Path(_)) => {
                 for &x in ast.list(args) {
-                    let ex = ast.expr(x);
-                    self.assign_to(x, (ex.lo, ex.hi));
+                    self.assign_to(x, ast.expr_span(x));
                 }
             }
             _ => {
@@ -840,7 +848,7 @@ impl<'c, 'a> Unit<'c, 'a> {
     fn place(&mut self, e: ExprId) -> (Option<u32>, bool, bool) {
         let ast = self.cx.ast;
         let e = self.peel(e);
-        match ast.expr(e).kind {
+        match ast.expr(e).kind() {
             ExprKind::Path(_) => match self.cx.body.res.get(&e.0) {
                 Some(Res::Local(l)) => (Some(*l), true, false),
                 _ => (None, false, false),
@@ -881,7 +889,7 @@ impl<'c, 'a> Unit<'c, 'a> {
         }
     }
 
-    fn assign_op(&mut self, e: ExprId, ex: Expr, l: ExprId, r: ExprId) {
+    fn assign_op(&mut self, e: ExprId, l: ExprId, r: ExprId) {
         self.expr(r);
         let overloaded = self.cx.body.binops.get(&e.0).is_some();
         if overloaded {
@@ -895,7 +903,7 @@ impl<'c, 'a> Unit<'c, 'a> {
         match root {
             Some(local) if !indirect => {
                 let v = self.var(local);
-                if let Some(n) = self.step(Vec::new(), NONE) { self.record(v, (ex.lo, ex.hi), n, direct); }
+                if let Some(n) = self.step(Vec::new(), NONE) { self.record(v, self.cx.ast.expr_span(e), n, direct); }
             }
             Some(local) => self.use_local(local),
             None => {}
@@ -919,7 +927,7 @@ impl<'c, 'a> Unit<'c, 'a> {
         let exprs = ast.list(args.exprs);
         let name = {
             let segs = ast.segs(m.path.segs);
-            segs.last().map(|s| self.cx.prog.files[self.cx.body.file as usize].text(s.name).to_string()).unwrap_or_default()
+            segs.last().map(|s| self.cx.prog.files[self.cx.body.file as usize].seg_text(*s).to_string()).unwrap_or_default()
         };
         // assert!(cond, msg..): the message is only evaluated when the assertion fails
         let checked = match name.as_str() {
@@ -938,23 +946,23 @@ impl<'c, 'a> Unit<'c, 'a> {
             return;
         }
         for &x in exprs { self.expr(x); }
-        if let Some(p) = args.pat {
+        if let Some(p) = args.pat.get() {
             // matches!(e, pat if guard)
             self.bind_pat(p, true);
-            if let Some(g) = args.guard {
+            if let Some(g) = args.guard.get() {
                 // by-reference bindings are read by the guard's reference to them (match_expr)
                 let mut by_ref = Vec::new();
                 self.by_ref_bindings(p, &mut by_ref);
                 if !by_ref.is_empty() { self.step(by_ref, NONE); }
                 self.expr(g);
             }
-        } else if let Some(g) = args.guard {
+        } else if let Some(g) = args.guard.get() {
             self.expr(g);
         }
-        if let Some(asm) = args.asm {
+        if let Some(asm) = args.asm.get() {
             for op in ast.list(asm.ops) {
-                if let Some(i) = op.input { self.expr(i); }
-                if let Some(o) = op.output { self.expr(o); }
+                if let Some(i) = op.input.get() { self.expr(i); }
+                if let Some(o) = op.output.get() { self.expr(o); }
             }
         }
         self.named_args(e);
@@ -1123,7 +1131,10 @@ impl<'c, 'a> Unit<'c, 'a> {
         let mut reports: Vec<Report> = Vec::new();
         let file = self.cx.body.file;
         let prog = self.cx.prog;
-        let env = crate::tcx::TypingEnv::fully_monomorphized(prog);
+        // the body's own predicates: a generic local's drop glue normalizes in them (a field
+        // `T::A` of a `W<S<N>>` needs `N: usize` to select `impl<const N: usize> Tr for S<N>`)
+        let body = self.cx.body;
+        let env = crate::tcx::TypingEnv { limit: crate::tcx::RecursionLimit::for_item(prog, body.def), param_env: body.param_env.unwrap_or_default(), mode: crate::tcx::TypingMode::PostAnalysis };
         for v in 0..nv {
             let var = &self.vars[v];
             if Self::ignored(&var.name) { continue; }

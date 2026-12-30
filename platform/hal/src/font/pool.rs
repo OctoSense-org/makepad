@@ -5,15 +5,15 @@
 
 use makepad_font_core::{
     font::{Font, FontId, GlyphId},
-    font_atlas::GlyphImageKey,
+    font_atlas::{GlyphImageKey, GlyphImageKind},
     font_face::FontFace,
     geom::{Point, Rect, Size},
     glyph_outline::GlyphOutline,
     image::{Bgra, Image},
     msdfer::Msdfer,
-    raster::{plan_color, plan_outline_msdf, plan_outline_sdf, render_msdf, OutlineRasterizationMode, Settings},
+    raster::{plan_color, plan_outline_msdf, plan_outline_raster, render_msdf, OutlineRasterizationMode, Settings},
     sdfer::Sdfer,
-    slug::slug_curves,
+    slug::{slug_curves, SlugCurves},
     MappedBytes, HostBuf,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -45,11 +45,30 @@ pub struct ReqKey {
     pub kind: u32,
 }
 
+/// Distance fields can share a rounded image size. Native coverage is scale-specific.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RasterKey {
+    pub image: GlyphImageKey,
+    coverage_dpxs: Option<u32>,
+}
+
+impl RasterKey {
+    pub fn atlas_kind(&self) -> u32 {
+        use super::wire::glyph;
+        match self.image.kind {
+            GlyphImageKind::OutlineSdf if self.coverage_dpxs.is_some() => glyph::COVERAGE,
+            GlyphImageKind::OutlineSdf => glyph::GRAY,
+            GlyphImageKind::OutlineMsdf => glyph::MSDF,
+            GlyphImageKind::Color => glyph::COLOR,
+        }
+    }
+}
+
 pub enum JobKind {
     /// Rasterise a requested glyph.
     Glyph { req: ReqKey },
     /// Upgrade a plain distance field to a multi-channel one.
-    Msdf { key: GlyphImageKey, outline: GlyphOutline, dpxs: f32, sdf_slot: u32 },
+    Msdf { key: RasterKey, outline: GlyphOutline, dpxs: f32, sdf_slot: u32 },
 }
 
 pub struct Job {
@@ -71,34 +90,30 @@ pub enum Work<T> {
 /// result, so two requests that need the same image render it once.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Claim {
-    Raster(GlyphImageKey),
+    Raster(RasterKey),
     Slug(u32, u16),
 }
 
 /// What a worker found out about a glyph.
 pub enum Payload {
-    Sdf {
-        key: GlyphImageKey,
+    Gray {
+        key: RasterKey,
         pixels: Work<Vec<u8>>,
         padding: usize,
         origin: Point<f32>,
         dpxs: f32,
-        msdf: Option<(GlyphImageKey, GlyphOutline, f32)>,
+        msdf: Option<(RasterKey, GlyphOutline, f32)>,
     },
     Color {
-        key: GlyphImageKey,
+        key: RasterKey,
         pixels: Work<Vec<u32>>,
         padding: usize,
         origin: Point<f32>,
         dpxs: f32,
     },
-    Slug {
-        origin_in_ems: Point<f32>,
-        size_in_ems: Size<f32>,
-        curves: Work<Vec<f32>>,
-    },
+    Slug(Work<SlugCurves>),
     Msdf {
-        key: GlyphImageKey,
+        key: RasterKey,
         pixels: Vec<u32>,
     },
     /// nothing to draw (no outline, no bitmap, or the font cannot be read)
@@ -119,7 +134,7 @@ pub struct Done {
 /// rendered again).
 #[derive(Default)]
 pub struct Known {
-    pub raster: HashSet<GlyphImageKey>,
+    pub raster: HashSet<RasterKey>,
     pub slug: HashSet<(u32, u16)>,
     claimed: HashSet<Claim>,
 }
@@ -155,16 +170,51 @@ enum ClaimResult {
     Mine,
 }
 
-struct Shared {
-    queue: Mutex<VecDeque<Job>>,
-    cv: Condvar,
+/// What a worker waits on, under one lock: the pool's end is set under it, so a worker that has
+/// just found no job and no end cannot miss the end's wakeup before it waits.
+struct Queue {
+    jobs: VecDeque<Job>,
+    shutdown: bool,
+}
+
+struct Mailbox {
     done: Mutex<Vec<Done>>,
-    done_count: AtomicUsize,
+    ready: AtomicBool,
+    notify: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl Mailbox {
+    fn new(notify: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        Self { done: Mutex::new(Vec::new()), ready: AtomicBool::new(false), notify }
+    }
+
+    fn publish(&self, result: Done) {
+        let mut done = lock(&self.done);
+        done.push(result);
+        // One wake reaches every session. Only the first result since the last
+        // drain needs it. Change readiness under the same lock as the drain.
+        if done.len() != 1 { return; }
+        self.ready.store(true, Ordering::Release);
+        drop(done);
+        if let Some(notify) = &self.notify {
+            notify();
+        }
+    }
+
+    fn take(&self) -> Vec<Done> {
+        let mut done = lock(&self.done);
+        self.ready.store(false, Ordering::Release);
+        std::mem::take(&mut *done)
+    }
+}
+
+struct Shared {
+    queue: Mutex<Queue>,
+    cv: Condvar,
+    mailbox: Mailbox,
     in_flight: AtomicUsize,
-    shutdown: AtomicBool,
     known: Arc<RwLock<Known>>,
     settings: Settings,
-    notify: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     busy_ns: AtomicU64,
 }
 
@@ -180,15 +230,12 @@ pub struct Pool {
 impl Pool {
     pub fn new(settings: Settings, known: Arc<RwLock<Known>>, notify: Option<Arc<dyn Fn() + Send + Sync>>) -> Pool {
         let shared = Arc::new(Shared {
-            queue: Mutex::new(VecDeque::new()),
+            queue: Mutex::new(Queue { jobs: VecDeque::new(), shutdown: false }),
             cv: Condvar::new(),
-            done: Mutex::new(Vec::new()),
-            done_count: AtomicUsize::new(0),
+            mailbox: Mailbox::new(notify),
             in_flight: AtomicUsize::new(0),
-            shutdown: AtomicBool::new(false),
             known,
             settings,
-            notify: Mutex::new(notify),
             busy_ns: AtomicU64::new(0),
         });
         let count = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 4));
@@ -203,7 +250,11 @@ impl Pool {
 
     pub fn submit(&self, job: Job) {
         self.shared.in_flight.fetch_add(1, Ordering::AcqRel);
-        lock(&self.shared.queue).push_back(job);
+        // slug curves take microseconds and a frame can be waiting on them, so they skip the queued images
+        match job.kind {
+            JobKind::Glyph { req } if req.kind == super::wire::kind::SLUG => lock(&self.shared.queue).jobs.push_front(job),
+            _ => lock(&self.shared.queue).jobs.push_back(job),
+        }
         self.shared.cv.notify_one();
     }
 
@@ -214,13 +265,11 @@ impl Pool {
 
     /// Whether a worker has finished something not taken yet.
     pub fn has_done(&self) -> bool {
-        self.shared.done_count.load(Ordering::Acquire) > 0
+        self.shared.mailbox.ready.load(Ordering::Acquire)
     }
 
     pub fn take_done(&self) -> Vec<Done> {
-        let mut done = lock(&self.shared.done);
-        self.shared.done_count.store(0, Ordering::Release);
-        let taken = std::mem::take(&mut *done);
+        let taken = self.shared.mailbox.take();
         self.shared.in_flight.fetch_sub(taken.len(), Ordering::AcqRel);
         taken
     }
@@ -233,7 +282,7 @@ impl Pool {
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        self.shared.shutdown.store(true, Ordering::Release);
+        lock(&self.shared.queue).shutdown = true;
         self.shared.cv.notify_all();
         for t in self.threads.drain(..) {
             let _ = t.join();
@@ -273,10 +322,10 @@ fn worker(shared: Arc<Shared>) {
         let job = {
             let mut q = lock(&shared.queue);
             loop {
-                if shared.shutdown.load(Ordering::Acquire) {
+                if q.shutdown {
                     return;
                 }
-                if let Some(job) = q.pop_front() {
+                if let Some(job) = q.jobs.pop_front() {
                     break job;
                 }
                 q = shared.cv.wait(q).unwrap_or_else(|e| e.into_inner());
@@ -292,13 +341,30 @@ fn worker(shared: Arc<Shared>) {
         if !cached {
             shared.busy_ns.fetch_add(ns, Ordering::Relaxed);
         }
-        lock(&shared.done).push(Done { job: kind, payload, claim, ns, cached });
-        shared.done_count.fetch_add(1, Ordering::AcqRel);
-        let notify = lock(&shared.notify).clone();
-        if let Some(notify) = notify {
-            notify();
-        }
+        shared.mailbox.publish(Done { job: kind, payload, claim, ns, cached });
     }
+}
+
+#[test]
+fn finished_glyphs_wake_once_until_drained() {
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let count = wakes.clone();
+    let mailbox = Mailbox::new(Some(Arc::new(move || { count.fetch_add(1, Ordering::Relaxed); })));
+    let glyph = |glyph| {
+        let req = ReqKey { font: 1, glyph, dpxs_bits: 0, kind: super::wire::kind::SLUG };
+        Done { job: JobKind::Glyph { req }, payload: Payload::Empty, claim: None, ns: 0, cached: false }
+    };
+    mailbox.publish(glyph(1));
+    assert!(mailbox.ready.load(Ordering::Acquire));
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    mailbox.publish(glyph(2));
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    assert_eq!(mailbox.take().len(), 2);
+    assert!(!mailbox.ready.load(Ordering::Acquire));
+    mailbox.publish(glyph(3));
+    assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    assert_eq!(mailbox.take().len(), 1);
+    assert!(!mailbox.ready.load(Ordering::Acquire));
 }
 
 fn to_image_bytes(sdf: &Image<makepad_font_core::image::R>, size: Size<usize>) -> Vec<u8> {
@@ -314,7 +380,7 @@ fn to_image_bytes(sdf: &Image<makepad_font_core::image::R>, size: Size<usize>) -
 fn run(state: &mut WorkerState, known: &RwLock<Known>, host: &HostFont, glyph: GlyphId, dpxs: f32, job: &JobKind, claim: &mut Option<Claim>) -> (Payload, bool) {
     let settings = state.settings;
     if let JobKind::Msdf { key, outline, dpxs, .. } = job {
-        let msdf = render_msdf(&mut state.msdfer, outline, *dpxs, key.size);
+        let msdf = render_msdf(&mut state.msdfer, outline, *dpxs, key.image.size);
         let pixels = msdf.into_pixels().into_iter().map(|p| p.bits).collect();
         return (Payload::Msdf { key: key.clone(), pixels }, false);
     }
@@ -328,16 +394,15 @@ fn run(state: &mut WorkerState, known: &RwLock<Known>, host: &HostFont, glyph: G
         result
     };
     if kind == super::wire::kind::SLUG {
-        let none = |curves| Payload::Slug { origin_in_ems: Point::new(0.0, 0.0), size_in_ems: Size::new(0.0, 0.0), curves };
         match take(Claim::Slug(host.id, glyph)) {
             // the service has the box of a glyph it holds
-            ClaimResult::InAtlas => return (none(Work::InAtlas), true),
-            ClaimResult::Elsewhere => return (none(Work::Elsewhere), true),
+            ClaimResult::InAtlas => return (Payload::Slug(Work::InAtlas), true),
+            ClaimResult::Elsewhere => return (Payload::Slug(Work::Elsewhere), true),
             ClaimResult::Mine => {}
         }
         let Some(font) = font_for(&mut state.fonts, host) else { return (Payload::Empty, false) };
         return match slug_curves(font, glyph) {
-            Some(c) => (Payload::Slug { origin_in_ems: c.origin_in_ems, size_in_ems: c.size_in_ems, curves: Work::Rendered(c.curves) }, false),
+            Some(c) => (Payload::Slug(Work::Rendered(c)), false),
             None => (Payload::Empty, false),
         };
     }
@@ -346,7 +411,8 @@ fn run(state: &mut WorkerState, known: &RwLock<Known>, host: &HostFont, glyph: G
     // the embedded bitmap first
     if let Some(plan) = plan_color(font, glyph, dpxs) {
         let padding = makepad_font_core::raster::COLOR_PADDING;
-        let (pixels, cached) = match take(Claim::Raster(plan.key.clone())) {
+        let key = RasterKey { image: plan.key.clone(), coverage_dpxs: None };
+        let (pixels, cached) = match take(Claim::Raster(key.clone())) {
             ClaimResult::InAtlas => (Work::InAtlas, true),
             ClaimResult::Elsewhere => (Work::Elsewhere, true),
             ClaimResult::Mine => {
@@ -356,18 +422,23 @@ fn run(state: &mut WorkerState, known: &RwLock<Known>, host: &HostFont, glyph: G
                 (Work::Rendered(image.into_pixels().into_iter().map(|p| p.bits).collect()), false)
             }
         };
-        return (Payload::Color { key: plan.key, pixels, padding, origin: plan.origin_in_dpxs, dpxs: plan.dpxs_per_em }, cached);
+        return (Payload::Color { key, pixels, padding, origin: plan.origin_in_dpxs, dpxs: plan.dpxs_per_em }, cached);
     }
     let msdf_plan = (kind == super::wire::kind::AUTO && settings.outline_rasterization_mode == OutlineRasterizationMode::Msdf)
         .then(|| plan_outline_msdf(font, glyph, dpxs, &settings))
         .flatten();
-    let Some(plan) = plan_outline_sdf(font, glyph, dpxs, &settings) else { return (Payload::Empty, false) };
-    let (pixels, cached) = match take(Claim::Raster(plan.key.clone())) {
+    let coverage = kind == super::wire::kind::COVERAGE;
+    let Some(plan) = plan_outline_raster(font, glyph, dpxs, &settings, coverage) else { return (Payload::Empty, false) };
+    let key = RasterKey { image: plan.key.clone(), coverage_dpxs: plan.coverage.then_some(plan.dpxs_per_em.to_bits()) };
+    let (pixels, cached) = match take(Claim::Raster(key.clone())) {
         ClaimResult::InAtlas => (Work::InAtlas, true),
         ClaimResult::Elsewhere => (Work::Elsewhere, true),
         ClaimResult::Mine => (Work::Rendered(to_image_bytes(&plan.render(sdfer), plan.key.size)), false),
     };
     // the multi-channel upgrade is worth a job when its slot is not there yet
-    let msdf = msdf_plan.and_then(|m| (!known.read().unwrap_or_else(|e| e.into_inner()).raster.contains(&m.key)).then(|| (m.key.clone(), m.outline(), m.dpxs_per_em)));
-    (Payload::Sdf { key: plan.key.clone(), pixels, padding: plan.padding, origin: plan.origin_in_dpxs, dpxs: plan.dpxs_per_em, msdf }, cached)
+    let msdf = msdf_plan.and_then(|m| {
+        let key = RasterKey { image: m.key.clone(), coverage_dpxs: None };
+        (!known.read().unwrap_or_else(|e| e.into_inner()).raster.contains(&key)).then(|| (key, m.outline(), m.dpxs_per_em))
+    });
+    (Payload::Gray { key, pixels, padding: plan.padding, origin: plan.origin_in_dpxs, dpxs: plan.dpxs_per_em, msdf }, cached)
 }

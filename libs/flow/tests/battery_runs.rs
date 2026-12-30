@@ -262,14 +262,20 @@ fn variant_name(value: Option<&JsonValue>) -> Option<&str> {
     }
 }
 
+/// The topic's events from `cursor` until `stop` says done, with no deadline: the server's long
+/// poll is the wait, however slow a loaded box makes it. Once `run` has finished, `what` can no
+/// longer come, so the wait fails there and names it rather than holding the test until
+/// devhub's stall capture ends it. A wait that ends on run.finished events gives no `run`:
+/// every run sends one, however it ends.
+#[track_caller]
 fn poll_events_until(
     endpoints: &Endpoints,
     topic: &str,
     mut cursor: String,
-    timeout: Duration,
+    run: Option<&str>,
+    what: &str,
     mut stop: impl FnMut(&JsonValue) -> bool,
 ) -> Vec<JsonValue> {
-    let deadline = Instant::now() + timeout;
     let mut events = Vec::new();
     loop {
         let response = json_request(
@@ -285,12 +291,19 @@ fn poll_events_until(
         cursor = page.cursor;
         for event in page.events {
             let done = stop(&event);
+            let ended = run.is_some()
+                && event_kind(&event) == "run.finished"
+                && event_str(&event, "run_id") == run;
             events.push(event);
             if done {
                 return events;
             }
+            assert!(
+                !ended,
+                "run {} finished before {what}: {events:#?}",
+                run.unwrap_or_default()
+            );
         }
-        assert!(Instant::now() < deadline, "event deadline elapsed for {topic}: {events:#?}");
     }
 }
 
@@ -306,14 +319,15 @@ fn get_run(endpoints: &Endpoints, run_id: &str) -> RunRowDto {
     RunRowDto::deserialize_json(&response.body()).unwrap()
 }
 
-fn wait_run_terminal(endpoints: &Endpoints, run_id: &str, timeout: Duration) -> RunRowDto {
-    let deadline = Instant::now() + timeout;
+/// The run's row once it has ended, with no deadline: a cold JIT or a busy
+/// box only makes it later, and a run that never ends is a hang for devhub's
+/// stall capture.
+fn wait_run_terminal(endpoints: &Endpoints, run_id: &str) -> RunRowDto {
     loop {
         let row = get_run(endpoints, run_id);
         if matches!(row.state, RunState::Done | RunState::Failed | RunState::Cancelled) {
             return row;
         }
-        assert!(Instant::now() < deadline, "run {run_id} did not finish: {row:#?}");
         std::thread::sleep(Duration::from_millis(25));
     }
 }
@@ -406,7 +420,7 @@ fn start_testpattern(label: &str) -> String {
         port: 0,
         cache_dir: cache,
         registry: Registry {
-            models: vec![ModelSpec {
+            models: vec![ModelSpec { on_demand: Vec::new(), host_load: None,
                 id: "testpattern".to_string(),
                 domain: Domain::Image,
                 backend: "testpattern".to_string(),
@@ -468,11 +482,10 @@ impl FixtureServer {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         // macOS copies the listener's nonblocking flag onto the
-                        // accepted socket; the 5s read timeout does not clear it.
+                        // accepted socket. The request is read with no time
+                        // limit: the engine's HTTP client writes it however long
+                        // a busy box takes to get there, and closes on failure.
                         stream.set_nonblocking(false).unwrap();
-                        stream
-                            .set_read_timeout(Some(Duration::from_secs(5)))
-                            .unwrap();
                         let request = read_fixture_request(&mut stream).unwrap();
                         let (status, content_type, body) = match (request.method.as_str(), request.path.as_str()) {
                             ("GET", "/today.json") => {
@@ -651,7 +664,8 @@ fn contact_sheet_end_to_end_through_http_only() {
         &endpoints,
         "run",
         run_cursor,
-        Duration::from_secs(15),
+        Some(run.run_id.as_str()),
+        "the first and second nodes started and choice waiting",
         |event| {
             if event_str(event, "run_id") == Some(run.run_id.as_str()) {
                 saw_first |= event_kind(event) == "node.started"
@@ -722,7 +736,8 @@ fn contact_sheet_end_to_end_through_http_only() {
         &endpoints,
         "run",
         resume_cursor,
-        Duration::from_secs(15),
+        Some(run.run_id.as_str()),
+        "run.finished",
         |event| {
             event_kind(event) == "run.finished"
                 && event_str(event, "run_id") == Some(run.run_id.as_str())
@@ -794,7 +809,8 @@ fn ask_edge_cases_reject_bad_answers_cancel_and_timeout() {
         &endpoints,
         "run",
         cursor,
-        Duration::from_secs(5),
+        Some(run.run_id.as_str()),
+        "node.waiting for first",
         |event| event_kind(event) == "node.waiting" && event_str(event, "node") == Some("first"),
     );
 
@@ -825,7 +841,8 @@ fn ask_edge_cases_reject_bad_answers_cancel_and_timeout() {
         &endpoints,
         "run",
         answer_cursor,
-        Duration::from_secs(5),
+        Some(run.run_id.as_str()),
+        "run.finished",
         |event| event_kind(event) == "run.finished" && event_str(event, "run_id") == Some(&run.run_id),
     );
     let twice = put_inputs(
@@ -847,7 +864,8 @@ fn ask_edge_cases_reject_bad_answers_cancel_and_timeout() {
         &endpoints,
         "run",
         delete_cursor.clone(),
-        Duration::from_secs(5),
+        Some(delete_run.run_id.as_str()),
+        "node.waiting",
         |event| {
             event_kind(event) == "node.waiting"
                 && event_str(event, "run_id") == Some(&delete_run.run_id)
@@ -866,7 +884,8 @@ fn ask_edge_cases_reject_bad_answers_cancel_and_timeout() {
         &endpoints,
         "run",
         after_wait_cursor,
-        Duration::from_secs(5),
+        Some(delete_run.run_id.as_str()),
+        "run.finished",
         |event| {
             event_kind(event) == "run.finished"
                 && event_str(event, "run_id") == Some(&delete_run.run_id)
@@ -899,13 +918,19 @@ Flow{ask, result}
         &endpoints,
         "run",
         timeout_cursor,
-        Duration::from_secs(3),
+        Some(timeout_run.run_id.as_str()),
+        "run.finished",
         |event| {
             event_kind(event) == "run.finished"
                 && event_str(event, "run_id") == Some(&timeout_run.run_id)
         },
     );
-    assert!(started.elapsed() < Duration::from_secs(2), "Ask timeout took {:?}", started.elapsed());
+    // The Ask failed by its own timeout, and not before that second was up.
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "the Ask failed before its 1 s timeout: {:?}",
+        started.elapsed()
+    );
     assert!(timeout_events.iter().any(|event| {
         event_kind(event) == "node.failed"
             && event_str(event, "node") == Some("ask")
@@ -964,12 +989,14 @@ fn inputs_validate_nodes_digests_uploads_dedup_and_body_limit() {
     );
     assert_eq!(set.status, 200, "{}", set.body());
     let run = start_run(&endpoints, &instance, None);
-    let row = wait_run_terminal(&endpoints, &run.run_id, Duration::from_secs(5));
+    let row = wait_run_terminal(&endpoints, &run.run_id);
     assert_eq!(row.state, RunState::Done);
     assert_eq!(row.outputs["result"].digest, first_digest);
 
+    // The server drains the rest of a body that is too large before it
+    // answers, so the whole upload is written and ends in that answer, not
+    // in a reset or a write that stalls.
     let oversized = vec![0x5a; 64 * 1024 * 1024 + 1];
-    let started = Instant::now();
     let too_large = request(
         endpoints.data,
         "PUT",
@@ -979,7 +1006,6 @@ fn inputs_validate_nodes_digests_uploads_dedup_and_body_limit() {
         &oversized,
     );
     assert!(matches!(too_large.status, 400 | 413), "{too_large:?}");
-    assert!(started.elapsed() < Duration::from_secs(10), "oversized upload hung: {:?}", started.elapsed());
     server.shutdown();
 }
 
@@ -1008,7 +1034,8 @@ fn concurrency_queues_parallelizes_and_finishes_twenty_seeded_instances() {
         &endpoints,
         "run",
         serial_cursor,
-        Duration::from_secs(10),
+        Some(serial_second.run_id.as_str()),
+        "run.finished",
         |event| {
             event_kind(event) == "run.finished"
                 && event_str(event, "run_id") == Some(&serial_second.run_id)
@@ -1043,7 +1070,8 @@ fn concurrency_queues_parallelizes_and_finishes_twenty_seeded_instances() {
         &endpoints,
         "run",
         parallel_cursor,
-        Duration::from_secs(10),
+        Some(parallel_second.run_id.as_str()),
+        "run.finished",
         |event| {
             // both run at once only if neither waits for the other: they end once both started
             if event_kind(event) == "run.started" {
@@ -1111,7 +1139,8 @@ fn concurrency_queues_parallelizes_and_finishes_twenty_seeded_instances() {
         &endpoints,
         "run",
         cursor,
-        Duration::from_secs(30),
+        None,
+        "every run's run.finished",
         |event| {
             if event_kind(event) == "run.finished" {
                 if let Some(run_id) = event_str(event, "run_id") {
@@ -1230,7 +1259,8 @@ Flow{choice, extra, result}
         &endpoints,
         "run",
         old_cursor,
-        Duration::from_secs(5),
+        Some(old_run.run_id.as_str()),
+        "node.waiting",
         |event| {
             event_kind(event) == "node.waiting"
                 && event_str(event, "run_id") == Some(&old_run.run_id)
@@ -1254,7 +1284,8 @@ Flow{choice, extra, result}
         &endpoints,
         "run",
         finish_cursor,
-        Duration::from_secs(5),
+        Some(old_run.run_id.as_str()),
+        "run.finished",
         |event| {
             event_kind(event) == "run.finished"
                 && event_str(event, "run_id") == Some(&old_run.run_id)
@@ -1270,7 +1301,8 @@ Flow{choice, extra, result}
         &endpoints,
         "run",
         new_cursor,
-        Duration::from_secs(5),
+        Some(new_run.run_id.as_str()),
+        "node.waiting",
         |event| {
             event_kind(event) == "node.waiting"
                 && event_str(event, "run_id") == Some(&new_run.run_id)
@@ -1295,7 +1327,8 @@ Flow{choice, extra, result}
         &endpoints,
         "run",
         delete_cursor,
-        Duration::from_secs(5),
+        Some(new_run.run_id.as_str()),
+        "run.finished",
         |event| {
             event_kind(event) == "run.finished"
                 && event_str(event, "run_id") == Some(&new_run.run_id)
@@ -1400,7 +1433,8 @@ Flow{picture, ask, result, answer}
         &endpoints,
         "run",
         cursor,
-        Duration::from_secs(5),
+        Some(run.run_id.as_str()),
+        "node.waiting",
         |event| {
             event_kind(event) == "node.waiting"
                 && event_str(event, "run_id") == Some(&run.run_id)
@@ -1414,9 +1448,9 @@ Flow{picture, ask, result, answer}
     assert_eq!(unused_upload.status, 201);
     let spilled = root.0.join("values").join(&unused_digest);
     assert!(spilled.exists(), "the value over the RAM budget was not spilled");
-    let deadline = Instant::now() + Duration::from_secs(30);
+    // No deadline: the janitor sweeps every second, and a value it never
+    // expires is a hang for devhub's stall capture.
     while spilled.exists() {
-        assert!(Instant::now() < deadline, "the unreferenced value never expired");
         std::thread::sleep(Duration::from_millis(10));
     }
     let expired = request(
@@ -1463,7 +1497,8 @@ fn events_filter_delta_page_in_order_and_signal_a_4096_event_gap() {
         &endpoints,
         "run",
         run_cursor,
-        Duration::from_secs(5),
+        Some(run.run_id.as_str()),
+        "run.finished",
         |event| {
             event_kind(event) == "run.finished"
                 && event_str(event, "run_id") == Some(&run.run_id)
@@ -1474,7 +1509,8 @@ fn events_filter_delta_page_in_order_and_signal_a_4096_event_gap() {
         &endpoints,
         "instance",
         instance_cursor,
-        Duration::from_secs(5),
+        Some(run.run_id.as_str()),
+        "run.finished",
         |event| {
             event_kind(event) == "run.finished"
                 && event_str(event, "run_id") == Some(&run.run_id)
@@ -1539,7 +1575,8 @@ fn events_filter_delta_page_in_order_and_signal_a_4096_event_gap() {
         let started = start_run(&endpoints, &burst_instance, None);
         assert_eq!(started.queued, 0);
     }
-    let deadline = Instant::now() + Duration::from_secs(15);
+    // No deadline: the nine runs fill the journal however long they take,
+    // and a gap that never comes is a hang for devhub's stall capture.
     loop {
         let response = json_request(
             endpoints.control,
@@ -1553,7 +1590,6 @@ fn events_filter_delta_page_in_order_and_signal_a_4096_event_gap() {
         if page.gap {
             break;
         }
-        assert!(Instant::now() < deadline, "subscriber never received gap=true");
         std::thread::sleep(Duration::from_millis(25));
     }
     server.shutdown();
@@ -1591,8 +1627,17 @@ fn autostart_creates_one_auto_instance_and_janitor_keeps_it() {
     assert_eq!(rows.len(), 1, "{rows:#?}");
     assert_eq!(rows[0].owner, "auto");
     let id = rows[0].instance.clone();
-    std::thread::sleep(Duration::from_millis(2_500));
-    let rows = list();
+    // An idle client instance of the same flow is past the same 1 s TTL. The
+    // sweep that drops it is one that kept the auto instance, so this waits
+    // for that sweep, with no deadline, instead of for a guessed time.
+    let idle = create_instance(&endpoints, "auto", false);
+    let rows = loop {
+        let rows = list();
+        if rows.iter().all(|row| row.instance != idle) {
+            break rows;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
     assert_eq!(rows.len(), 1, "autostart instance expired: {rows:#?}");
     assert_eq!(rows[0].instance, id);
     assert_eq!(rows[0].owner, "auto");
@@ -1600,20 +1645,15 @@ fn autostart_creates_one_auto_instance_and_janitor_keeps_it() {
 }
 
 #[test]
-fn shutdown_cancels_inflight_within_five_seconds_and_runs_do_not_persist() {
+fn shutdown_cancels_inflight_and_runs_do_not_persist() {
     let _socket_test = socket_test();
     let root = TempRoot::new("shutdown");
-    let server = start(
-        &root.0,
-        seams(
-            FakeChat {
-                pending: true,
-                ..FakeChat::done("unused")
-            },
-            FakeGen::done(),
-            FakeHttp::json(200, "{}"),
-        ),
-    );
+    let chat = FakeChat {
+        pending: true,
+        ..FakeChat::done("unused")
+    };
+    let cancelled = chat.cancelled.clone();
+    let server = start(&root.0, seams(chat, FakeGen::done(), FakeHttp::json(200, "{}")));
     let endpoints = server.endpoints();
     put_flow(&endpoints, "stalled", CHAT_FLOW_ONE);
     let instance = create_instance(&endpoints, "stalled", false);
@@ -1623,15 +1663,20 @@ fn shutdown_cancels_inflight_within_five_seconds_and_runs_do_not_persist() {
         &endpoints,
         "run",
         cursor,
-        Duration::from_secs(5),
+        Some(run.run_id.as_str()),
+        "node.started",
         |event| {
             event_kind(event) == "node.started"
                 && event_str(event, "run_id") == Some(&run.run_id)
         },
     );
-    let started = Instant::now();
+    // The chat turn never ends by itself: only the cancel that shutdown sends
+    // ends it, rather than the stop grace giving the run up.
     server.shutdown();
-    assert!(started.elapsed() < Duration::from_secs(5), "shutdown took {:?}", started.elapsed());
+    assert!(
+        cancelled.load(Ordering::SeqCst),
+        "shutdown did not cancel the in-flight chat turn"
+    );
 
     let restarted = start(
         &root.0,

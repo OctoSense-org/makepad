@@ -13,6 +13,14 @@ use std::collections::HashMap;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) enum Phase { Resolve, Early, Attrs, Wf, Typeck, Mir, Late, Post }
 
+impl Phase {
+    /// (check_reuse.rs: a stored entry's phase)
+    pub(crate) fn code(self) -> u8 { self as u8 }
+    pub(crate) fn of_code(c: u8) -> Option<Self> {
+        [Phase::Resolve, Phase::Early, Phase::Attrs, Phase::Wf, Phase::Typeck, Phase::Mir, Phase::Late, Phase::Post].get(c as usize).copied()
+    }
+}
+
 /// The steps of a body owner's MIR checks: check_unsafety, mir_borrowck (mir_built's thir
 /// check_match, mir_promoted's tail_expr_drop_order lint, then borrowck's unused_mut and its
 /// errors), check_liveness.
@@ -22,6 +30,14 @@ pub(crate) const MIR_PROMOTED: u8 = 2;
 pub(crate) const MIR_UNUSED_MUT: u8 = 3;
 pub(crate) const MIR_BORROWCK: u8 = 4;
 pub(crate) const MIR_LIVENESS: u8 = 5;
+
+/// Whether a lint's reports at one place keep the order they were reported in: a body's liveness
+/// lints (the analysis's order), and a constant's long_running_const_eval lint and progress
+/// warnings (the order rustc's evaluation meets them, const_eval machine.rs
+/// increment_const_eval_counter).
+pub(crate) fn keeps_report_order(stage: Stage, lint: &str) -> bool {
+    (stage.phase == Phase::Mir && stage.step == MIR_LIVENESS) || lint == "long_running_const_eval"
+}
 /// The steps of misc_checking_3: check_private_in_public, check_mod_deathness, the late lint
 /// pass, clashing_extern_declarations, check_mod_privacy, check_expectations.
 pub(crate) const LATE_PRIVATE_IN_PUBLIC: u8 = 0;
@@ -45,17 +61,18 @@ impl Stage {
 }
 
 /// The resolver's errors by the step that reports them (rustc_resolve resolve_crate:
-/// build_reduced_graph during expansion, finalize_imports, late_resolve_crate, report_errors),
-/// and the codes misc_checking_3 reports; wherever the check finds them.
+/// build_reduced_graph during expansion, finalize_imports, finalize_macro_resolutions (step 2,
+/// `stage_of_uncoded`), late_resolve_crate, report_errors), and the codes misc_checking_3
+/// reports; wherever the check finds them.
 pub(crate) fn stage_of_code(code: &str) -> Option<Stage> {
     let (phase, step) = match code {
         "E0428" => (Phase::Resolve, 0),
         "E0252" | "E0254" | "E0255" | "E0259" | "E0260" | "E0430" | "E0431" | "E0432" => (Phase::Resolve, 1),
-        "E0106" | "E0261" | "E0401" | "E0403" | "E0408" | "E0409" | "E0415" | "E0416" | "E0426" | "E0433" | "E0434" | "E0435" | "E0437" | "E0438" | "E0637" => (Phase::Resolve, 2),
+        "E0106" | "E0261" | "E0401" | "E0403" | "E0408" | "E0409" | "E0415" | "E0416" | "E0426" | "E0433" | "E0434" | "E0435" | "E0437" | "E0438" | "E0637" => (Phase::Resolve, 3),
         // (use_injections: the smart-resolve errors are reported once resolution is done)
-        "E0404" | "E0405" | "E0411" | "E0412" | "E0422" | "E0423" | "E0424" | "E0425" | "E0531" | "E0532" | "E0573" | "E0574" | "E0575" | "E0576" => (Phase::Resolve, 3),
-        "E0659" => (Phase::Resolve, 4),
-        "E0603" => (Phase::Resolve, 5),
+        "E0404" | "E0405" | "E0411" | "E0422" | "E0423" | "E0424" | "E0425" | "E0531" | "E0532" | "E0573" | "E0574" | "E0575" | "E0576" => (Phase::Resolve, 4),
+        "E0659" => (Phase::Resolve, 5),
+        "E0603" => (Phase::Resolve, 6),
         "E0446" => (Phase::Late, LATE_PRIVATE_IN_PUBLIC),
         "E0451" => (Phase::Late, LATE_PRIVACY),
         _ => return None,
@@ -72,10 +89,18 @@ fn floor_of_code(code: &str) -> Option<Stage> {
     }
 }
 
+/// Where rustc reports an error it words without a code (`path:l:c: error: ..`): a macro path
+/// that names no macro, in finalize_macro_resolutions.
+fn stage_of_uncoded(e: &str) -> Option<Stage> {
+    let first = e.lines().next().unwrap_or("");
+    let at = first.find(": error: ")?;
+    first[at + 9..].starts_with("cannot find macro ").then_some(Stage::new(Phase::Resolve, 2))
+}
+
 /// Where rustc reports error `e` that the check found at `stage`.
 pub(crate) fn stage_for(stage: Stage, e: &str) -> Stage {
     let code = code_of(e);
-    let s = stage_of_code(code).map_or(stage, |c| Stage { group: stage.group, ..c });
+    let s = stage_of_code(code).or_else(|| stage_of_uncoded(e)).map_or(stage, |c| Stage { group: stage.group, ..c });
     match floor_of_code(code) {
         Some(f) if (s.phase, s.step) < (f.phase, f.step) => Stage { group: s.group, ..f },
         _ => s,
@@ -140,10 +165,12 @@ struct Places<'p> {
 impl<'p> Places<'p> {
     fn new(prog: &'p Program) -> Self {
         let mut by_path = HashMap::new();
-        for (i, p) in prog.file_paths.iter().enumerate() { by_path.entry(p.as_str()).or_insert(i as u32); }
+        for (i, p) in prog.file_paths.iter().enumerate() {
+            if prog.is_current_version(i as u32) { by_path.entry(p.as_str()).or_insert(i as u32); }
+        }
         let mut decl = HashMap::new();
-        for m in prog.mods.iter() {
-            if m.parent_mod.is_none() || m.lexical_parent.is_some() || m.def == NO_DEF { continue; }
+        for (mi, m) in prog.mods.iter().enumerate() {
+            if m.parent_mod.is_none() || m.lexical_parent.is_some() || m.def == NO_DEF || !prog.is_live_mod(mi as u32) { continue; }
             let d = prog.def(m.def);
             if d.file == m.file { continue; }
             let lo = prog.files[d.file as usize].ast.item(d.item).lo;
@@ -183,12 +210,32 @@ impl<'p> Places<'p> {
     }
 
     fn of_def(&mut self, d: DefId) -> Place {
-        if d == NO_DEF || d.0 as usize >= self.prog.defs.len() { return (0, Vec::new(), 0); }
+        match self.def_at(d) {
+            Some((file, l, c)) => self.at(file, l, c),
+            None => (0, Vec::new(), 0),
+        }
+    }
+
+    /// (file, line, col) of definition `d` (None: no definition)
+    fn def_at(&self, d: DefId) -> Option<(u32, u32, u32)> {
+        if d == NO_DEF || d.0 as usize >= self.prog.defs.len() { return None; }
         let def = self.prog.def(d);
         let lo = if def.kind == DefKind::Mod && self.prog.mods.get(def.sub as usize).is_some_and(|m| m.parent_mod.is_none()) { 0 }
             else { self.prog.files[def.file as usize].ast.item(def.item).lo };
         let (l, c) = self.prog.files[def.file as usize].line_col(lo);
-        self.at(def.file, l as u32, c as u32)
+        Some((def.file, l as u32, c as u32))
+    }
+
+    /// The definition whose place groups an entry of `s`: its body owner's (the type and MIR
+    /// checks), its module's (dead code, the late lints); `At`: the entry's own place.
+    fn group_of(&self, s: Stage) -> GroupOf {
+        match (s.phase, s.step) {
+            (Phase::Typeck | Phase::Mir, _) if s.group != NO_DEF => GroupOf::Def(self.typeck_root(s.group)),
+            (Phase::Late, LATE_DEAD | LATE_LINTS) if s.group != NO_DEF => GroupOf::Def(self.module_of(s.group)),
+            // (an error of a body owner the check did not name: its own place stands for the owner's)
+            (Phase::Typeck | Phase::Mir, _) => GroupOf::At,
+            _ => GroupOf::Zero,
+        }
     }
 
     /// The body owner that type-checks `d` (a closure and a constant inside a body are checked
@@ -218,6 +265,7 @@ impl<'p> Places<'p> {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum Out {
     /// an error line of the check (`path:l:c: E0425: msg`, a lint error)
     Error(String),
@@ -225,9 +273,51 @@ pub(crate) enum Out {
     Borrow(Box<GandalfEvent>),
 }
 
+enum GroupOf { Zero, At, Def(DefId) }
+
+/// Where an entry's group stands, as the sort placed it (check_reuse.rs stores it with the
+/// entry): nowhere, at the entry's own place, or at a definition's (path, line, col).
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) enum GroupAt { Zero, At, Path(String, u32, u32) }
+
 /// `seq`: the order its analysis reported it in, where that is rustc's (the liveness lints of a
-/// body owner: lint_liveness.rs); 0 elsewhere, the place decides.
-pub(crate) struct Entry { pub stage: Stage, pub seq: u32, pub out: Out }
+/// body owner: lint_liveness.rs); 0 elsewhere, the place decides. `group_at`: a replayed entry's
+/// group (check_reuse.rs); None: the stage's.
+#[derive(Clone)]
+pub(crate) struct Entry { pub stage: Stage, pub seq: u32, pub out: Out, pub group_at: Option<GroupAt> }
+
+impl Entry {
+    pub(crate) fn new(stage: Stage, seq: u32, out: Out) -> Self { Self { stage, seq, out, group_at: None } }
+}
+
+/// The group of each of `stages` as `sort` places it, by path (check_reuse.rs stores it).
+pub(crate) fn groups_at(prog: &Program, stages: &[Stage]) -> Vec<GroupAt> {
+    let places = Places::new(prog);
+    stages.iter().map(|&s| match places.group_of(s) {
+        GroupOf::Zero => GroupAt::Zero,
+        GroupOf::At => GroupAt::At,
+        GroupOf::Def(d) => match places.def_at(d) {
+            Some((file, l, c)) => GroupAt::Path(prog.file_paths.get(file as usize).cloned().unwrap_or_default(), l, c),
+            None => GroupAt::Zero,
+        },
+    }).collect()
+}
+
+/// Every source path a check line names (`path:line:col`, its `-->` lines included), as written.
+pub(crate) fn paths_named(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let l = line.trim_start();
+        let l = l.strip_prefix("--> ").or_else(|| l.strip_prefix("::: ")).unwrap_or(l);
+        if let Some((p, _, _)) = location(l) { out.push(p); }
+    }
+    out
+}
+
+/// The path of a check line's place (`location`).
+pub(crate) fn path_of(text: &str) -> Option<&str> {
+    location(text).map(|(p, _, _)| p)
+}
 
 /// (path, line, col) of a check line or a rendered borrow error.
 fn location(text: &str) -> Option<(&str, u32, u32)> {
@@ -251,6 +341,8 @@ struct Key { krate: u32, phase: Phase, owner: Place, step: u8, group: Place, seq
 /// The entries in rustc's order, one of each error and lint text (a body checked twice reports
 /// once); the borrow errors as the borrow checker reported them.
 pub(crate) fn sort(prog: &Program, entries: Vec<Entry>) -> Vec<Entry> {
+    // (nothing to order or to fold: no place table is built)
+    if entries.len() <= 1 { return entries; }
     let mut places = Places::new(prog);
     let mut keyed: Vec<(Key, Entry)> = entries.into_iter().map(|e| {
         let text = match &e.out { Out::Error(s) | Out::Warning(s) => s.clone(), Out::Borrow(ev) => ev.error.render() };
@@ -263,12 +355,15 @@ pub(crate) fn sort(prog: &Program, entries: Vec<Entry>) -> Vec<Entry> {
             },
         };
         let s = e.stage;
-        let group = match (s.phase, s.step) {
-            (Phase::Typeck | Phase::Mir, _) if s.group != NO_DEF => { let r = places.typeck_root(s.group); places.of_def(r) }
-            (Phase::Late, LATE_DEAD | LATE_LINTS) if s.group != NO_DEF => { let m = places.module_of(s.group); places.of_def(m) }
-            // (an error of a body owner the check did not name: its own place stands for the owner's)
-            (Phase::Typeck | Phase::Mir, _) => at.clone(),
-            _ => (0, Vec::new(), 0),
+        let group = match &e.group_at {
+            Some(GroupAt::Zero) => (0, Vec::new(), 0),
+            Some(GroupAt::At) => at.clone(),
+            Some(GroupAt::Path(p, l, c)) => places.at_path(p, *l, *c),
+            None => match places.group_of(s) {
+                GroupOf::Def(d) => places.of_def(d),
+                GroupOf::At => at.clone(),
+                GroupOf::Zero => (0, Vec::new(), 0),
+            },
         };
         let krate = if s.phase == Phase::Typeck || s.phase == Phase::Mir { group.0 } else { at.0 };
         let owner = if s.phase == Phase::Mir { group.clone() } else { (0, Vec::new(), 0) };
@@ -279,8 +374,7 @@ pub(crate) fn sort(prog: &Program, entries: Vec<Entry>) -> Vec<Entry> {
     keyed.into_iter().filter(|(k, e)| matches!(e.out, Out::Borrow(_)) || seen.insert(k.text.clone())).map(|(_, e)| e).collect()
 }
 
-/// Prints the sorted entries: errors and borrow errors when `emit` (JSON lines too under
-/// `json`), warnings when `warnings`; everything on stderr, as rustc prints.
+/// Prints sorted diagnostics as JSON lines on stdout or as human-readable output on stderr.
 pub(crate) fn print(entries: &[Entry], emit: bool, warnings: bool, json: bool) {
     if !emit { return; }
     for e in entries {
@@ -288,12 +382,15 @@ pub(crate) fn print(entries: &[Entry], emit: bool, warnings: bool, json: bool) {
             Out::Error(s) => {
                 if json { crate::diag::emit(&crate::diag::from_legacy(s, "typeck")); } else { stderr_line!("{}", s); }
             }
-            Out::Warning(s) => if warnings && !json { stderr_line!("{}", s); },
+            Out::Warning(s) => if warnings {
+                if json { crate::diag::emit(&crate::diag::warning_from_legacy(s)); }
+                else { stderr_line!("{}", s); }
+            },
             Out::Borrow(ev) => {
                 if ev.origin == Origin::Gate { continue; }
                 if ev.origin != Origin::Run {
                     if ev.origin == Origin::Background {
-                        stderr_line!("makepad-run: [t={:.0} ms] borrow check failed: {} at {}:{}: {}\n{}", crate::clock::ms_since_start(), ev.error.fn_path, ev.error.file, ev.error.line, ev.error.message, ev.error.render());
+                        stderr_line!("relax: [t={:.0} ms] borrow check failed: {} at {}:{}: {}\n{}", crate::clock::ms_since_start(), ev.error.fn_path, ev.error.file, ev.error.line, ev.error.message, ev.error.render());
                     } else { stderr_line!("{}", ev.error.render()); }
                 }
                 if json { crate::diag::emit(&ev.error.to_diagnostic()); }

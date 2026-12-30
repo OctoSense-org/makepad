@@ -68,6 +68,11 @@ impl Renderer {
         out.into_slice()
     }
 
+    /// Read `id`'s driven parts in place, for a caller that needs them only while `read` runs.
+    pub fn with_driven_parts<R>(&self, id: &str, read: impl FnOnce(&[DrivenPartInfo<'_>]) -> R) -> R {
+        makepad_stack::with_frame(|f| read(&self.model_driven_parts(f, id)))
+    }
+
     /// Advance the sky clock — what the scrolling layers of a Quake sky
     /// ride. The host ticks it beside its other presentation clocks; a
     /// paused game keeps a still sky, and a capture that sets the time
@@ -86,6 +91,44 @@ impl Renderer {
 
     pub fn sky_time(&self) -> f32 {
         self.sky_time
+    }
+
+    /// The world wind: direction, mean speed and gustiness (default: a
+    /// light, gusty breeze). The shown wind eases toward a changed one.
+    pub fn set_wind(&mut self, wind: makepad_scene::WorldWind) {
+        self.wind = wind;
+    }
+
+    /// Carry the wind to the host's presentation time in seconds (a paused
+    /// game passes the same time and its wind stands still; an earlier time
+    /// than the last, a reloaded world, restarts the clock). Foliage and
+    /// grass sway only in a host that calls this every frame.
+    pub fn advance_wind(&mut self, time: f64) {
+        self.wind_clock.advance(&self.wind, time);
+    }
+
+    /// Show the wind as it blows `time` seconds into its pattern
+    /// ([`makepad_scene::WindClock::at`]): the same picture whenever it is
+    /// drawn. Returns the clock it replaced, for [`Self::set_wind_clock`] to
+    /// put back after the still.
+    pub fn show_wind_at(&mut self, time: f64) -> makepad_scene::WindClock {
+        std::mem::replace(&mut self.wind_clock, makepad_scene::WindClock::at(&self.wind, time))
+    }
+
+    pub fn set_wind_clock(&mut self, clock: makepad_scene::WindClock) {
+        self.wind_clock = clock;
+    }
+
+    /// The next [`Self::advance_wind`] takes the wind as it is: for a host
+    /// whose world was replaced.
+    pub fn restart_wind(&mut self) {
+        self.wind_clock.restart();
+    }
+
+    /// The wind as shown this frame ([`makepad_scene::WindClock::wind_at`]
+    /// reads it anywhere).
+    pub fn wind_clock(&self) -> &makepad_scene::WindClock {
+        &self.wind_clock
     }
 
     /// The map's sky definition (projection, layer count, repeat, speeds),
@@ -128,38 +171,46 @@ impl Renderer {
     /// the base cannot give the shape wanted. The members are ordinary
     /// models built and installed on their own; once all are resident they
     /// become the base's LOD levels (the draw picks by distance like any
-    /// authored LOD) and a chained base casts its shadow from its LAST
-    /// level. An empty chain removes it.
+    /// authored LOD). A still copy casts its sun shadow from the level of its
+    /// distance, a moving one from its LAST level. An empty chain removes it.
     pub fn set_model_lod_chain(&mut self, base: &str, chain: Vec<(f32, String)>) {
         let mut chain = chain;
         chain.sort_by(|a, b| a.0.total_cmp(&b.0));
         let changed = if chain.is_empty() { self.model_lod_chains.remove(base).is_some() } else { self.model_lod_chains.insert(base.to_string(), chain.clone()) != Some(chain) };
         if changed {
-            if let Some((_, m)) = self.static_models.iter_mut().find(|(k, _)| k == base) { m.lods.clear(); }
             self.model_lod_chains_dirty = true;
+            let cast = self.static_models.iter_mut().find(|(k, _)| k == base).is_some_and(|(_, m)| !std::mem::take(&mut m.lods).is_empty());
+            if cast { self.rebuild_csm_static_casters(); }
         }
     }
 
-    /// Whether `id` is the base of a LOD chain (its shadow uses the last level).
+    /// Whether `id` is the base of a LOD chain (a moving copy's shadow uses the last level).
     pub(super) fn is_lod_chain_base(&self, id: &str) -> bool { self.model_lod_chains.contains_key(id) }
 
     /// Fold resident chain members into their bases' `lods` (after any
-    /// install or chain change; free otherwise).
+    /// install or chain change; free otherwise). Still copies then cast from
+    /// the new levels.
     pub(super) fn apply_model_lod_chains(&mut self) {
         if !self.model_lod_chains_dirty { return; }
         self.model_lod_chains_dirty = false;
+        let mut folded = false;
         for (base, chain) in &self.model_lod_chains {
             let Some(at) = self.static_models.iter().position(|(k, _)| k == base) else { continue };
             let levels: Option<Vec<(f32, super::prepared::LoadedModel)>> = chain.iter().map(|(d, id)| {
                 self.static_models.iter().find(|(k, _)| k == id).map(|(_, m)| { let mut m = m.clone(); m.lods.clear(); (*d, m) })
             }).collect();
-            if let Some(levels) = levels { self.static_models[at].1.lods = levels; }
+            if let Some(levels) = levels {
+                self.static_models[at].1.lods = levels;
+                folded = true;
+            }
         }
+        if folded { self.rebuild_csm_static_casters(); }
     }
 
     pub fn set_model_casts_shadow(&mut self, id: &str, casts: bool) {
-        if self.model_casts_shadow.insert(id.to_string(), casts) != Some(casts) {
-            self.placed_scene_signature = None;
+        if self.model_casts_shadow.insert(id.to_string(), casts) != Some(casts)
+            && self.placed_models.live().any(|(_, m)| !m.dynamic && m.model == id)
+        {
             self.models_rev = self.models_rev.wrapping_add(1);
             self.rebuild_csm_static_casters();
         }
@@ -234,11 +285,16 @@ impl Renderer {
         let target=target.into();let id=self.target_model_id(&target).map(str::to_owned).ok_or("model clip target is not resident")?;
         let model=self.static_models.iter().find(|(key,_)|key==&id).map(|(_,m)|m).ok_or("model clip target is not resident")?;
         if let Some(name)=&name{if !model.anim_parts.iter().any(|p|p.def.clip.hierarchy.as_ref().is_some_and(|h|h.has_clip(name)))&&!model.morph.as_ref().is_some_and(|m|m.source.clips.iter().any(|c|&c.name==name)){return Err(format!("model has no imported clip '{name}'"))}}
-        let key=StateTarget::from(&target);
+        let key=StateTarget::resolve(&target, &id);
         if !self.model_anim_state.clips.contains_key(&key)&&self.model_anim_state.clips.len()>=1024{return Err("model clip bindings exceed1024".into())}
         self.model_anim_state.clips.insert(key,ModelClipPlayback{name,time,looping,weight});Ok(())
     }
-    pub fn remove_model_clip(&mut self,target:impl Into<ModelTarget>){self.model_anim_state.clips.remove(&StateTarget::from(&target.into()));}
+    pub fn remove_model_clip(&mut self, target: impl Into<ModelTarget>) {
+        let target = target.into();
+        let Some(id) = self.target_model_id(&target) else { return };
+        let key = StateTarget::resolve(&target, id);
+        self.model_anim_state.clips.remove(&key);
+    }
 
     pub fn set_model_state(
         &mut self,
@@ -262,7 +318,7 @@ impl Renderer {
         else {
             return false;
         };
-        self.model_anim_state.set(target, def, state, blend_secs)
+        self.model_anim_state.set(StateTarget::resolve(&target, &model_id), def, state, blend_secs)
     }
 
     /// Advance every triggered part by `dt` seconds of wall clock. Motion is
@@ -330,7 +386,7 @@ impl Renderer {
     /// a caller with many doors should reject on `min`/`max` first.
     pub fn anim_part_boxes(&self) -> Vec<AnimPartBox> {
         let mut out = Vec::new();
-        for (slot, inst) in self.placed_models.iter().enumerate() {
+        for (slot, inst) in self.placed_models.live() {
             let Some((_, loaded)) = self.static_models.iter().find(|(k, _)| *k == inst.model)
             else {
                 continue;
@@ -366,7 +422,7 @@ impl Renderer {
         let target = target.into();
         let slot = match &target {
             ModelTarget::Instance(i)|ModelTarget::Attachment(i) => *i,
-            ModelTarget::Model(id) => self.placed_models.iter().position(|m| m.model == *id)?,
+            ModelTarget::Model(id) => self.placed_models.live().find(|(_, m)| m.model == *id)?.0,
         };
         let inst = if matches!(target,ModelTarget::Attachment(_)){self.world_attachments.get(slot)?}else{self.placed_models.get(slot)?};
         let (_, loaded) = self.static_models.iter().find(|(k, _)| *k == inst.model)?;

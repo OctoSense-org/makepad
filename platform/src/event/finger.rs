@@ -4,6 +4,7 @@ use {
     crate::{
         area::Area,
         cx::Cx,
+        script::HostGrants,
         event::event::{Event, Hit},
         event::xr::XrHand,
         makepad_live_id::{live_id, live_id_num, FromLiveId},
@@ -190,6 +191,15 @@ fn axis_slot(axis: Vec2Index) -> usize {
 impl CxScrollLatch {
     pub fn owner(&self, axis: Vec2Index) -> Area {
         self.owners[axis_slot(axis)]
+    }
+
+    /// Whether `e` starts a new trackpad gesture, rather than being a wheel, momentum or more of a gesture.
+    pub(crate) fn starts_finger_gesture(&self, e: &ScrollEvent) -> bool {
+        match e.phase {
+            ScrollPhase::Began => true,
+            ScrollPhase::Changed => self.gesture != ScrollGesture::Fingers,
+            _ => false,
+        }
     }
 
     /// Ends the gesture, so the next scroll event starts a new one.
@@ -681,6 +691,9 @@ pub struct CxFingers {
     scroll_drag_locks: Vec<(DigitId, ScrollDirection)>,
     /// The presses something outside a drag scroller already held when it got them, which it never joins.
     presses_held_outside: Vec<(DigitId, Area)>,
+    /// The presses that leave the key focus where it is, see [`Self::mark_press_as_keeping_key_focus`].
+    presses_keeping_key_focus: Vec<DigitId>,
+    is_touching: bool,
     is_mouse_drag_scrolling_disabled: bool,
 }
 
@@ -923,6 +936,8 @@ impl CxFingers {
         let before = self.cancelled.len();
         self.move_to_cancelled(|v| v.digit_id == digit_id && !v.owner && Some(v.area) != partner);
         if self.cancelled.len() > before {
+            // It's a drag now, not a tap, so it only keeps the key focus if the scroller marks it again.
+            self.unmark_press_as_keeping_key_focus(digit_id);
             let abs = self.captures.iter().find(|v| v.digit_id == digit_id).map(|v| v.abs_start).unwrap_or_default();
             self.queue_cancel(digit_id, abs);
         }
@@ -1107,7 +1122,11 @@ impl CxFingers {
     /// other element may take a hover, focus or press-like state from that
     /// pointer on the way. A reorder carry, a scroll grab, or any other
     /// gesture that would start from the same press stands down while
-    /// another control holds the mouse. The one exception is drag and drop:
+    /// another control holds the mouse. A drag scroller may still take a
+    /// press over from a widget inside it that claimed no drag of its own,
+    /// like a button, once the press turns into a drag its way (see
+    /// [`Self::is_mouse_held_outside_drag_scroller`]); a continuously dragged
+    /// control claims its drag and stays locked. The one exception is drag and drop:
     /// there the source does NOT lock the pointer, because a global drag
     /// state must let other components light their drag-over states and
     /// accept the drop on release.
@@ -1144,6 +1163,20 @@ impl CxFingers {
         })
     }
 
+    /// Like [`Self::is_mouse_held_outside_scrollers`], for a drag scroller that holds the press together with
+    /// widgets inside it (see [`Self::can_take_over_press`]): those took the press before `area` did, so their
+    /// captures, ahead of its own, are inside it. A capture taken after `area`'s still counts.
+    pub fn is_mouse_held_outside_drag_scroller(&self, area: Area) -> bool {
+        let digit_id: DigitId = live_id!(mouse).into();
+        let own = self.captures.iter().position(|c| c.digit_id == digit_id && same_owner(area, c.area));
+        self.captures.iter().enumerate().any(|(i, c)| {
+            c.digit_id == digit_id
+                && own.is_none_or(|own| i > own)
+                && !same_owner(area, c.area)
+                && !self.is_scroll_drag_holder(digit_id, c.area)
+        })
+    }
+
     pub(crate) fn release_digit(&mut self, digit_id: DigitId) {
         self.cancelled.retain(|v| v.digit_id != digit_id);
         self.taken_away.retain(|d| *d != digit_id);
@@ -1159,6 +1192,7 @@ impl CxFingers {
         self.scroll_drag_holders.retain(|(id, _)| *id != digit_id);
         self.scroll_drag_locks.retain(|(id, _)| *id != digit_id);
         self.presses_held_outside.retain(|(id, _)| *id != digit_id);
+        self.presses_keeping_key_focus.retain(|id| *id != digit_id);
     }
 
     /// See [`Cx::set_mouse_drag_scrolling`].
@@ -1228,12 +1262,49 @@ impl CxFingers {
             .any(|capture| capture.digit_id == digit_id && !self.is_scroll_drag_holder(digit_id, capture.area))
     }
 
+    /// Whether `digit_id`'s press was marked as held by something outside `area`, see [`Self::mark_press_as_held_outside`].
+    pub fn is_press_held_outside(&self, digit_id: DigitId, area: Area) -> bool {
+        self.presses_held_outside.contains(&(digit_id, area))
+    }
+
     /// Marks `digit_id`'s press as already held by something outside `area` (like an overlay drawn
     /// over it), so `area` never joins it. Call it before passing the press to what's inside `area`.
     pub fn mark_press_as_held_outside(&mut self, digit_id: DigitId, area: Area) {
         if !self.presses_held_outside.contains(&(digit_id, area)) {
             self.presses_held_outside.push((digit_id, area));
         }
+    }
+
+    /// Marks `digit_id`'s press as leaving the key focus where it is, so a focused text input stays focused
+    /// (and keeps its soft keyboard up) even though the press ends outside of it. Call it before the press ends,
+    /// e.g., on `Hit::FingerDown`.
+    pub fn mark_press_as_keeping_key_focus(&mut self, digit_id: DigitId) {
+        if !self.presses_keeping_key_focus.contains(&digit_id) {
+            self.presses_keeping_key_focus.push(digit_id);
+        }
+    }
+
+    /// Undoes [`Self::mark_press_as_keeping_key_focus`], e.g., once a press that might have been a tap turns into a drag.
+    pub fn unmark_press_as_keeping_key_focus(&mut self, digit_id: DigitId) {
+        self.presses_keeping_key_focus.retain(|id| *id != digit_id);
+    }
+
+    /// Whether `digit_id`'s press leaves the key focus where it is, see [`Self::mark_press_as_keeping_key_focus`].
+    pub fn is_press_keeping_key_focus(&self, digit_id: DigitId) -> bool {
+        self.presses_keeping_key_focus.contains(&digit_id)
+    }
+
+    /// Whether a widget holds the press of a finger on the screen,
+    /// counting a finger being lifted until its touch update is done.
+    pub fn is_touch_press_held(&self) -> bool {
+        self.is_touching && !self.captures.is_empty()
+    }
+
+    /// Whether any non-mouse (touch) digit currently holds a capture, including during the
+    /// `TouchState::Stop` dispatch before `process_touch_update_end` releases it.
+    pub(crate) fn has_touch_capture(&self) -> bool {
+        let mouse: DigitId = live_id!(mouse).into();
+        self.captures.iter().any(|c| c.digit_id != mouse)
     }
 
     /// Whether two scrollers took `digit_id`'s drag, one along each axis.
@@ -1307,9 +1378,13 @@ impl CxFingers {
     }
 
     pub(crate) fn process_touch_update_start(&mut self, time: f64, touches: &[TouchPoint]) {
+        if !touches.is_empty() {
+            self.is_touching = true;
+        }
         for touch in touches {
             if let TouchState::Start = touch.state {
                 self.process_tap_count(touch.abs, time);
+                self.tap.digit_id = live_id_num!(touch, touch.uid).into();
             }
         }
     }
@@ -1322,6 +1397,10 @@ impl CxFingers {
     /// after each dispatch, and on a cancel whether or not anything is left
     /// to dispatch to.
     pub fn process_touch_update_end(&mut self, touches: &[TouchPoint]) {
+        // Only clears it, since a host's synthetic touches skip the start above and would defer a hide nothing ever flushes.
+        self.is_touching &= touches
+            .iter()
+            .any(|touch| !matches!(touch.state, TouchState::Stop | TouchState::Cancel));
         for touch in touches {
             let digit_id = live_id_num!(touch, touch.uid).into();
             match touch.state {
@@ -1332,6 +1411,11 @@ impl CxFingers {
                 TouchState::Start | TouchState::Move | TouchState::Stable => {
                     self.cycle_hover_area(digit_id);
                 }
+            }
+            // A press that moved too far to be a tap doesn't count towards a double tap, like on Android and iOS,
+            // so swiping twice from the same spot doesn't make the second swipe a double tap.
+            if digit_id == self.tap.digit_id && touch.abs.distance(&self.tap.last_pos) >= TAP_COUNT_DISTANCE {
+                self.tap.last_time = f64::NEG_INFINITY;
             }
         }
         self.switch_captures();
@@ -1802,6 +1886,15 @@ impl HitOptions {
 }
 
 impl Cx {
+    /// Nesting of scroll containers dispatching to their children, per axis.
+    pub fn scroll_container_depth(&self) -> [u32; 2] {
+        self.fingers.scroll_latch.containers
+    }
+
+    pub fn unwind_scroll_containers_to(&mut self, depth: [u32; 2]) {
+        self.fingers.scroll_latch.containers = depth;
+    }
+
     pub(crate) fn validate_scoped_sweep_locks_after_draw(&mut self) {
         self.fingers.sweep_lock_validation_event = None;
         self.validate_scoped_sweep_locks();
@@ -1829,6 +1922,33 @@ impl Cx {
         }
         self.fingers.clear_expired_sweep_locks();
     }
+
+    /// Whether the sweep lock refuses a hit on `area` (asked with `sweep_area`): every hit
+    /// the lock's owner does not claim, except one on an overlay that paints above the
+    /// owner's own overlay in the same pass. A notification opened over a modal sits above
+    /// its scrim, so it hears its presses; anything drawn under the scrim does not.
+    pub(crate) fn sweep_lock_turns_away(&mut self, area: Area, sweep_area: Area) -> bool {
+        if !self.fingers.test_sweep_lock(sweep_area) {
+            return false;
+        }
+        // The nearest overlay list an area is drawn in, through its codeflow parents.
+        let overlay_of = |area: Area| {
+            let mut id = area.draw_list_id()?;
+            loop {
+                let list = self.draw_lists.checked_index(id)?;
+                if list.overlay_z_lift > 0.0 {
+                    return Some(list);
+                }
+                id = list.codeflow_parent_id?;
+            }
+        };
+        let Some(lock) = self.fingers.sweep_lock_area().and_then(overlay_of) else {
+            return true;
+        };
+        !overlay_of(area).is_some_and(|over| {
+            over.draw_pass_id == lock.draw_pass_id && over.overlay_sort_key() > lock.overlay_sort_key()
+        })
+    }
 }
 
 impl Event {
@@ -1836,8 +1956,9 @@ impl Event {
     /// captures: the terminal `FingerUp { cancelled: true }` for the one
     /// event that shows the cancel, `Hit::Nothing` for every event after it
     /// (a cancelled press never moves, taps or long-presses again). `None`
-    /// when this event holds no cancelled capture of `area`.
-    fn cancelled_press_hit(&self, cx: &mut Cx, area: Area) -> Option<Hit> {
+    /// when this event holds no cancelled capture of `area`. With `only`, a touch update
+    /// answers for that one of its fingers.
+    fn cancelled_press_hit(&self, cx: &mut Cx, area: Area, only: Option<&TouchPoint>) -> Option<Hit> {
         let mut is_cancel_touch = false;
         let (digit_id, device, abs, time, window_id, modifiers) = match self {
             Event::FingerCancel(e) => (e.digit_id, e.device.clone(), e.abs, e.time, e.window_id, e.modifiers),
@@ -1846,12 +1967,16 @@ impl Event {
                 // answers here; a finger already told is skipped by the
                 // ordinary per-touch loop, so it never hides another finger
                 // of the same batch.
-                let t = e.touches.iter().find(|t| {
+                let is_due = |t: &&TouchPoint| {
                     let digit: DigitId = live_id_num!(touch, t.uid).into();
                     cx.fingers.cancelled.iter().any(|c| {
                         c.digit_id == digit && c.area == area && c.cancel_seen.map_or(true, |seen| seen == e.time)
                     })
-                })?;
+                };
+                let t = match only {
+                    Some(t) => Some(t).filter(is_due)?,
+                    None => e.touches.iter().find(is_due)?,
+                };
                 is_cancel_touch = t.state == TouchState::Cancel;
                 (live_id_num!(touch, t.uid).into(), DigitDevice::Touch { uid: t.uid }, t.abs, e.time, e.window_id, e.modifiers)
             }
@@ -1926,6 +2051,225 @@ impl Event {
 }
 
 impl Event {
+    /// `area`'s hit for one finger of a touch update, `None` when the finger is not its.
+    /// `own_every_finger` ([`Self::hits_all_touches`]) lets a finger landing on an area that
+    /// already holds another capture it too; without it ([`Self::hits`]) such a finger gets
+    /// the area's `FingerDown` alone, as single-finger widgets expect.
+    fn touch_point_hit(
+        cx: &mut Cx,
+        e: &TouchUpdateEvent,
+        t: &TouchPoint,
+        area: Area,
+        options: &HitOptions,
+        hit_test: &dyn Fn(Vec2d, &Rect, &Option<Inset>) -> bool,
+        own_every_finger: bool,
+    ) -> Option<Hit> {
+        let digit_id = live_id_num!(touch, t.uid).into();
+        let device = DigitDevice::Touch { uid: t.uid };
+        // A finger this area's press was taken from: it already
+        // had its terminal hit; nothing more of it here.
+        if cx.fingers.cancelled.iter().any(|c| c.digit_id == digit_id && c.area == area) {
+            return None;
+        }
+
+        match t.state {
+            TouchState::Start => {
+                // A finger landing on an area that already holds another (the second finger
+                // of a pinch), or a second call for one it holds. An area that owns every
+                // finger takes a new one like the first, below.
+                if cx.fingers.find_digit_for_captured_area(area).is_some()
+                    && (!own_every_finger || cx.fingers.find_digit_area_capture(digit_id, area).is_some())
+                {
+                    let rect = area.clipped_rect(&cx);
+                    // A second touch landing on an area that already captured one
+                    // belongs to that area (e.g. the second finger of a pinch), so
+                    // mark it handled to keep widgets behind us from capturing it.
+                    // The emptiness check preserves the claim of a widget (e.g. a
+                    // child) that already handled this touch earlier in dispatch.
+                    if t.handled.get().is_empty()
+                        && hit_test(t.abs, &rect, &options.margin_for(&device))
+                    {
+                        t.handled.set(area);
+                    }
+                    return Some(Hit::FingerDown(FingerDownEvent {
+                        window_id: e.window_id,
+                        abs: t.abs,
+                        digit_id,
+                        device,
+                        tap_count: cx.fingers.tap_count(),
+                        modifiers: e.modifiers,
+                        time: e.time,
+                        rect,
+                    }));
+                }
+
+                if !options.capture_overload && !t.handled.get().is_empty() {
+                    return None;
+                }
+
+                let rect = area.clipped_rect(&cx);
+                // Hit-test against the touch centroid only — do NOT inflate the
+                // widget rect by `t.radius`. UITouch.majorRadius (and the Android
+                // equivalent) is the contact area's radius, not a "give me extra
+                // hit padding" instruction, and inflating by it leads to surprising
+                // captures: the iOS Simulator reports a `majorRadius` of ~25-40pt
+                // for mouse-as-touch, which makes every button capture clicks ~30pt
+                // outside its visible bounds. UIKit/AppKit hit-test on the centroid;
+                // we match that. Apps that genuinely need a larger hit zone should
+                // pass it explicitly via `HitOptions::margin`.
+                if !hit_test(t.abs, &rect, &options.margin_for(&device)) {
+                    return None;
+                }
+
+                cx.fingers.capture_digit(
+                    digit_id,
+                    area,
+                    options.sweep_area,
+                    e.time,
+                    t.abs,
+                );
+
+                t.handled.set(area);
+                return Some(Hit::FingerDown(FingerDownEvent {
+                    window_id: e.window_id,
+                    abs: t.abs,
+                    digit_id,
+                    device,
+                    tap_count: cx.fingers.tap_count(),
+                    modifiers: e.modifiers,
+                    time: e.time,
+                    rect,
+                }));
+            }
+            TouchState::Stop | TouchState::Cancel => {
+                let tap_count = cx.fingers.tap_count();
+                let rect = area.clipped_rect(&cx);
+                if let Some(capture) = cx.fingers.find_digit_area_capture(digit_id, area) {
+                    // See the note in TouchState::Start above: hit-test on the
+                    // touch centroid only, without inflating by `t.radius`.
+                    let rect_check = rect.contains(t.abs);
+
+                    // Layout shift fallback: also treat as "over" if finger didn't move
+                    // significantly from start (handles keyboard dismissal moving widgets)
+                    let layout_shift_fallback = (e.time - capture.time
+                        < TAP_COUNT_TIME)
+                        && ((t.abs - capture.abs_start).length() < TAP_COUNT_DISTANCE);
+
+                    // The capture stays live for the rest of this update, so every
+                    // consumer of the area sees the same end.
+                    if t.state == TouchState::Cancel {
+                        capture.ended_by_cancel_touch = true;
+                    }
+                    let cancelled = capture.cancelled || t.state == TouchState::Cancel;
+                    let is_over = !cancelled && (rect_check || layout_shift_fallback);
+
+                    return Some(Hit::FingerUp(FingerUpEvent {
+                        abs_start: capture.abs_start,
+                        rect,
+                        window_id: e.window_id,
+                        abs: t.abs,
+                        digit_id,
+                        device,
+                        has_long_press_occurred: capture.has_long_press_occurred,
+                        tap_count,
+                        capture_time: capture.time,
+                        modifiers: e.modifiers,
+                        time: e.time,
+                        is_over,
+                        is_sweep: cancelled,
+                        cancelled,
+                    }));
+                }
+            }
+            TouchState::Move => {
+                let tap_count = cx.fingers.tap_count();
+                //let hover_last = cx.fingers.get_hover_area(digit_id);
+                let rect = area.clipped_rect(&cx);
+
+                //let handled_area = t.handled.get();
+                if !options.sweep_area.is_empty() {
+                    if let Some(capture) = cx.fingers.find_digit_capture(digit_id) {
+                        if capture.switch_capture.is_none()
+                            && hit_test(t.abs, &rect, &options.margin_for(&device))
+                        {
+                            if t.handled.get().is_empty() {
+                                t.handled.set(area);
+                                if capture.area == area {
+                                    return Some(Hit::FingerMove(FingerMoveEvent {
+                                        window_id: e.window_id,
+                                        abs: t.abs,
+                                        digit_id,
+                                        device,
+                                        has_long_press_occurred: capture
+                                            .has_long_press_occurred,
+                                        tap_count,
+                                        modifiers: e.modifiers,
+                                        time: e.time,
+                                        abs_start: capture.abs_start,
+                                        rect,
+                                        is_over: true,
+                                    }));
+                                } else if capture.sweep_area == options.sweep_area {
+                                    // take over the capture
+                                    capture.switch_capture = Some(area);
+                                    return Some(Hit::FingerDown(FingerDownEvent {
+                                        window_id: e.window_id,
+                                        abs: t.abs,
+                                        digit_id,
+                                        device,
+                                        tap_count: cx.fingers.tap_count(),
+                                        modifiers: e.modifiers,
+                                        time: e.time,
+                                        rect,
+                                    }));
+                                }
+                            }
+                        } else if capture.area == area {
+                            // we are not over the area
+                            if capture.switch_capture.is_none() {
+                                capture.switch_capture = Some(Area::Empty);
+                            }
+                            return Some(Hit::FingerUp(FingerUpEvent {
+                                abs_start: capture.abs_start,
+                                rect,
+                                window_id: e.window_id,
+                                abs: t.abs,
+                                digit_id,
+                                device,
+                                has_long_press_occurred: capture
+                                    .has_long_press_occurred,
+                                tap_count,
+                                capture_time: capture.time,
+                                modifiers: e.modifiers,
+                                time: e.time,
+                                is_sweep: true,
+                                cancelled: capture.cancelled,
+                                is_over: false,
+                            }));
+                        }
+                    }
+                } else if let Some(capture) = cx.fingers.find_digit_area_capture(digit_id, area) {
+                    let is_over = hit_test(t.abs, &rect, &options.margin_for(&device));
+                    return Some(Hit::FingerMove(FingerMoveEvent {
+                        window_id: e.window_id,
+                        abs: t.abs,
+                        digit_id,
+                        device,
+                        has_long_press_occurred: capture.has_long_press_occurred,
+                        tap_count,
+                        modifiers: e.modifiers,
+                        time: e.time,
+                        abs_start: capture.abs_start,
+                        rect,
+                        is_over,
+                    }));
+                }
+            }
+            TouchState::Stable => {}
+        }
+        None
+    }
+
     pub fn hits(&self, cx: &mut Cx, area: Area) -> Hit {
         self.hits_with_options(cx, area, HitOptions::default())
     }
@@ -1960,6 +2304,39 @@ impl Event {
         })
     }
 
+    /// Every hit `area` takes from this event, appended to `out`. For a `TouchUpdate` that is
+    /// one per finger that is the area's, in the order of its touches, where
+    /// [`Self::hits_with_options`] answers for the first alone: fingers that move or lift
+    /// together each get theirs. Each finger that lands on the area captures it, also while
+    /// the area holds another (a game pad, a piano, a pinch), so each gets its own moves and
+    /// `FingerUp`, and one the platform cancels ends with `cancelled` set. Any other event
+    /// appends the one hit `hits_with_options` gives.
+    pub fn hits_all_touches(&self, cx: &mut Cx, area: Area, options: HitOptions, out: &mut Vec<Hit>) {
+        let Event::TouchUpdate(e) = self else {
+            match self.hits_with_options(cx, area, options) {
+                Hit::Nothing => {}
+                hit => out.push(hit),
+            }
+            return;
+        };
+        cx.validate_scoped_sweep_locks();
+        // As in `hits_with_options`: a cancelled press's end is owed even to an area no longer drawn.
+        let is_reachable = area.is_valid(cx) && !cx.sweep_lock_turns_away(area, options.sweep_area);
+        for t in &e.touches {
+            let hit = match self.cancelled_press_hit(cx, area, Some(t)) {
+                Some(hit) => Some(hit),
+                None if is_reachable => {
+                    Self::touch_point_hit(cx, e, t, area, &options, &Inset::rect_contains_with_inset, true)
+                }
+                None => None,
+            };
+            match hit {
+                None | Some(Hit::Nothing) => {}
+                Some(hit) => out.push(hit),
+            }
+        }
+    }
+
     pub fn hits_with_options_and_test<F>(
         &self,
         cx: &mut Cx,
@@ -1990,7 +2367,7 @@ impl Event {
         // A cancelled press ends before anything else — even for an area
         // that is no longer drawn: its terminal FingerUp is owed to it
         // whatever became of its drawable.
-        if let Some(hit) = self.cancelled_press_hit(cx, area) {
+        if let Some(hit) = self.cancelled_press_hit(cx, area, None) {
             return hit;
         }
         // Nothing below handles a NextFrame.
@@ -2027,12 +2404,12 @@ impl Event {
             }
             // A restricted isolate's widgets can't export text to the clipboard.
             Event::TextCopy(tc) => {
-                if cx.keyboard.has_key_focus(area) && !cx.script_data.std.host_io_only() {
+                if cx.keyboard.has_key_focus(area) && cx.script_data.std.has_grant(HostGrants::CLIPBOARD) {
                     return Hit::TextCopy(tc.clone());
                 }
             }
             Event::TextCut(tc) => {
-                if cx.keyboard.has_key_focus(area) && !cx.script_data.std.host_io_only() {
+                if cx.keyboard.has_key_focus(area) && cx.script_data.std.has_grant(HostGrants::CLIPBOARD) {
                     return Hit::TextCut(tc.clone());
                 }
             }
@@ -2047,7 +2424,7 @@ impl Event {
                 }
             }
             Event::Scroll(e) => {
-                if cx.fingers.test_sweep_lock(options.sweep_area) {
+                if cx.sweep_lock_turns_away(area, options.sweep_area) {
                     return Hit::Nothing;
                 }
                 if !cx.is_scrolling_allowed_within(&area) {
@@ -2074,7 +2451,7 @@ impl Event {
                 }
             }
             Event::Pinch(e) => {
-                if cx.fingers.test_sweep_lock(options.sweep_area) {
+                if cx.sweep_lock_turns_away(area, options.sweep_area) {
                     return Hit::Nothing;
                 }
                 let rect = area.clipped_rect(&cx);
@@ -2091,218 +2468,18 @@ impl Event {
                 }
             }
             Event::TouchUpdate(e) => {
-                if cx.fingers.test_sweep_lock(options.sweep_area) {
+                if cx.sweep_lock_turns_away(area, options.sweep_area) {
                     return Hit::Nothing;
                 }
                 for t in &e.touches {
-                    let digit_id = live_id_num!(touch, t.uid).into();
-                    let device = DigitDevice::Touch { uid: t.uid };
-                    // A finger this area's press was taken from: it already
-                    // had its terminal hit; nothing more of it here.
-                    if cx.fingers.cancelled.iter().any(|c| c.digit_id == digit_id && c.area == area) {
-                        continue;
-                    }
-
-                    match t.state {
-                        TouchState::Start => {
-                            // someone did a second call on our area
-                            if cx.fingers.find_digit_for_captured_area(area).is_some() {
-                                let rect = area.clipped_rect(&cx);
-                                // A second touch landing on an area that already captured one
-                                // belongs to that area (e.g. the second finger of a pinch), so
-                                // mark it handled to keep widgets behind us from capturing it.
-                                // The emptiness check preserves the claim of a widget (e.g. a
-                                // child) that already handled this touch earlier in dispatch.
-                                if t.handled.get().is_empty()
-                                    && hit_test(t.abs, &rect, &options.margin_for(&device))
-                                {
-                                    t.handled.set(area);
-                                }
-                                return Hit::FingerDown(FingerDownEvent {
-                                    window_id: e.window_id,
-                                    abs: t.abs,
-                                    digit_id,
-                                    device,
-                                    tap_count: cx.fingers.tap_count(),
-                                    modifiers: e.modifiers,
-                                    time: e.time,
-                                    rect,
-                                });
-                            }
-
-                            if !options.capture_overload && !t.handled.get().is_empty() {
-                                continue;
-                            }
-
-                            if cx.fingers.find_area_capture(area).is_some() {
-                                continue;
-                            }
-
-                            let rect = area.clipped_rect(&cx);
-                            // Hit-test against the touch centroid only — do NOT inflate the
-                            // widget rect by `t.radius`. UITouch.majorRadius (and the Android
-                            // equivalent) is the contact area's radius, not a "give me extra
-                            // hit padding" instruction, and inflating by it leads to surprising
-                            // captures: the iOS Simulator reports a `majorRadius` of ~25-40pt
-                            // for mouse-as-touch, which makes every button capture clicks ~30pt
-                            // outside its visible bounds. UIKit/AppKit hit-test on the centroid;
-                            // we match that. Apps that genuinely need a larger hit zone should
-                            // pass it explicitly via `HitOptions::margin`.
-                            if !hit_test(t.abs, &rect, &options.margin_for(&device)) {
-                                continue;
-                            }
-
-                            cx.fingers.capture_digit(
-                                digit_id,
-                                area,
-                                options.sweep_area,
-                                e.time,
-                                t.abs,
-                            );
-
-                            t.handled.set(area);
-                            return Hit::FingerDown(FingerDownEvent {
-                                window_id: e.window_id,
-                                abs: t.abs,
-                                digit_id,
-                                device,
-                                tap_count: cx.fingers.tap_count(),
-                                modifiers: e.modifiers,
-                                time: e.time,
-                                rect,
-                            });
-                        }
-                        TouchState::Stop | TouchState::Cancel => {
-                            let tap_count = cx.fingers.tap_count();
-                            let rect = area.clipped_rect(&cx);
-                            if let Some(capture) = cx.fingers.find_digit_area_capture(digit_id, area) {
-                                // See the note in TouchState::Start above: hit-test on the
-                                // touch centroid only, without inflating by `t.radius`.
-                                let rect_check = rect.contains(t.abs);
-
-                                // Layout shift fallback: also treat as "over" if finger didn't move
-                                // significantly from start (handles keyboard dismissal moving widgets)
-                                let layout_shift_fallback = (e.time - capture.time
-                                    < TAP_COUNT_TIME)
-                                    && ((t.abs - capture.abs_start).length() < TAP_COUNT_DISTANCE);
-
-                                // The capture stays live for the rest of this update, so every
-                                // consumer of the area sees the same end.
-                                if t.state == TouchState::Cancel {
-                                    capture.ended_by_cancel_touch = true;
-                                }
-                                let cancelled = capture.cancelled || t.state == TouchState::Cancel;
-                                let is_over = !cancelled && (rect_check || layout_shift_fallback);
-
-                                return Hit::FingerUp(FingerUpEvent {
-                                    abs_start: capture.abs_start,
-                                    rect,
-                                    window_id: e.window_id,
-                                    abs: t.abs,
-                                    digit_id,
-                                    device,
-                                    has_long_press_occurred: capture.has_long_press_occurred,
-                                    tap_count,
-                                    capture_time: capture.time,
-                                    modifiers: e.modifiers,
-                                    time: e.time,
-                                    is_over,
-                                    is_sweep: cancelled,
-                                    cancelled,
-                                });
-                            }
-                        }
-                        TouchState::Move => {
-                            let tap_count = cx.fingers.tap_count();
-                            //let hover_last = cx.fingers.get_hover_area(digit_id);
-                            let rect = area.clipped_rect(&cx);
-
-                            //let handled_area = t.handled.get();
-                            if !options.sweep_area.is_empty() {
-                                if let Some(capture) = cx.fingers.find_digit_capture(digit_id) {
-                                    if capture.switch_capture.is_none()
-                                        && hit_test(t.abs, &rect, &options.margin_for(&device))
-                                    {
-                                        if t.handled.get().is_empty() {
-                                            t.handled.set(area);
-                                            if capture.area == area {
-                                                return Hit::FingerMove(FingerMoveEvent {
-                                                    window_id: e.window_id,
-                                                    abs: t.abs,
-                                                    digit_id,
-                                                    device,
-                                                    has_long_press_occurred: capture
-                                                        .has_long_press_occurred,
-                                                    tap_count,
-                                                    modifiers: e.modifiers,
-                                                    time: e.time,
-                                                    abs_start: capture.abs_start,
-                                                    rect,
-                                                    is_over: true,
-                                                });
-                                            } else if capture.sweep_area == options.sweep_area {
-                                                // take over the capture
-                                                capture.switch_capture = Some(area);
-                                                return Hit::FingerDown(FingerDownEvent {
-                                                    window_id: e.window_id,
-                                                    abs: t.abs,
-                                                    digit_id,
-                                                    device,
-                                                    tap_count: cx.fingers.tap_count(),
-                                                    modifiers: e.modifiers,
-                                                    time: e.time,
-                                                    rect,
-                                                });
-                                            }
-                                        }
-                                    } else if capture.area == area {
-                                        // we are not over the area
-                                        if capture.switch_capture.is_none() {
-                                            capture.switch_capture = Some(Area::Empty);
-                                        }
-                                        return Hit::FingerUp(FingerUpEvent {
-                                            abs_start: capture.abs_start,
-                                            rect,
-                                            window_id: e.window_id,
-                                            abs: t.abs,
-                                            digit_id,
-                                            device,
-                                            has_long_press_occurred: capture
-                                                .has_long_press_occurred,
-                                            tap_count,
-                                            capture_time: capture.time,
-                                            modifiers: e.modifiers,
-                                            time: e.time,
-                                            is_sweep: true,
-                                            cancelled: capture.cancelled,
-                                            is_over: false,
-                                        });
-                                    }
-                                }
-                            } else if let Some(capture) = cx.fingers.find_digit_area_capture(digit_id, area) {
-                                let is_over = hit_test(t.abs, &rect, &options.margin_for(&device));
-                                return Hit::FingerMove(FingerMoveEvent {
-                                    window_id: e.window_id,
-                                    abs: t.abs,
-                                    digit_id,
-                                    device,
-                                    has_long_press_occurred: capture.has_long_press_occurred,
-                                    tap_count,
-                                    modifiers: e.modifiers,
-                                    time: e.time,
-                                    abs_start: capture.abs_start,
-                                    rect,
-                                    is_over,
-                                });
-                            }
-                        }
-                        TouchState::Stable => {}
+                    if let Some(hit) = Self::touch_point_hit(cx, e, t, area, &options, hit_test, false) {
+                        return hit;
                     }
                 }
             }
             Event::MouseMove(e) => {
                 // ok so we dont get hovers
-                if cx.fingers.test_sweep_lock(options.sweep_area) {
+                if cx.sweep_lock_turns_away(area, options.sweep_area) {
                     return Hit::Nothing;
                 }
 
@@ -2473,7 +2650,7 @@ impl Event {
                     });
                 }
 
-                if cx.fingers.test_sweep_lock(options.sweep_area) {
+                if cx.sweep_lock_turns_away(area, options.sweep_area) {
                     return Hit::Nothing;
                 }
 
@@ -2512,7 +2689,7 @@ impl Event {
                 });
             }
             Event::MouseUp(e) => {
-                if cx.fingers.test_sweep_lock(options.sweep_area) {
+                if cx.sweep_lock_turns_away(area, options.sweep_area) {
                     return Hit::Nothing;
                 }
 
@@ -2546,14 +2723,16 @@ impl Event {
                         is_sweep: false,
                         cancelled: capture.cancelled,
                     });
-                    if is_over {
+                    // A `capture_overload` parent (e.g., PortalList) gets this release after the pressed item,
+                    // so only the first capture takes the hover, else the item never gets its hover-out.
+                    if is_over && cx.fingers.find_digit_capture(digit_id).is_some_and(|c| c.area == area) {
                         cx.fingers.new_hover_area(digit_id, area);
                     }
                     return event;
                 }
             }
             Event::MouseLeave(e) => {
-                if cx.fingers.test_sweep_lock(options.sweep_area) {
+                if cx.sweep_lock_turns_away(area, options.sweep_area) {
                     return Hit::Nothing;
                 }
                 let device = DigitDevice::Mouse {
@@ -2578,7 +2757,7 @@ impl Event {
                 }
             }
             Event::LongPress(e) => {
-                if cx.fingers.test_sweep_lock(options.sweep_area) {
+                if cx.sweep_lock_turns_away(area, options.sweep_area) {
                     return Hit::Nothing;
                 }
 
@@ -3300,22 +3479,130 @@ mod lock_nest_tests {
 
     /// Like [`touch_event`], at `time`, since a cancelled press gets its last FingerUp from one event only.
     fn touch_event_at(state: TouchState, abs: Vec2d, time: f64) -> Event {
+        fingers_event(time, &[(1, state, abs)])
+    }
+
+    /// One touch update of several fingers: `(uid, state, abs)` each.
+    fn fingers_event(time: f64, fingers: &[(u64, TouchState, Vec2d)]) -> Event {
         Event::TouchUpdate(TouchUpdateEvent {
             time,
             window_id: WindowId(0, 0),
             modifiers: KeyModifiers::default(),
-            touches: vec![TouchPoint {
-                state,
-                abs,
-                time,
-                uid: 1,
-                rotation_angle: 0.0,
-                force: 0.0,
-                radius: dvec2(0.0, 0.0),
-                handled: Cell::new(Area::Empty),
-                sweep_lock: Cell::new(Area::Empty),
-            }],
+            touches: fingers
+                .iter()
+                .map(|&(uid, state, abs)| TouchPoint {
+                    state,
+                    abs,
+                    time,
+                    uid,
+                    rotation_angle: 0.0,
+                    force: 0.0,
+                    radius: dvec2(0.0, 0.0),
+                    handled: Cell::new(Area::Empty),
+                    sweep_lock: Cell::new(Area::Empty),
+                })
+                .collect(),
         })
+    }
+
+    fn finger(uid: u64) -> DigitId {
+        live_id_num!(touch, uid).into()
+    }
+
+    /// What `hits_all_touches` gives `area` for `event`, as `(finger, hit)` with each hit's
+    /// point, after which the platform's bookkeeping runs as for a real update.
+    fn all_hits(cx: &mut Cx, event: &Event, area: Area) -> Vec<(DigitId, &'static str, Vec2d)> {
+        let mut hits = Vec::new();
+        event.hits_all_touches(cx, area, HitOptions::default(), &mut hits);
+        if let Event::TouchUpdate(e) = event {
+            cx.fingers.process_touch_update_end(&e.touches);
+        }
+        hits.iter()
+            .map(|hit| match hit {
+                Hit::FingerDown(fe) => (fe.digit_id, "down", fe.abs),
+                Hit::FingerMove(fe) => (fe.digit_id, "move", fe.abs),
+                Hit::FingerUp(fe) if fe.cancelled => (fe.digit_id, "cancelled", fe.abs),
+                Hit::FingerUp(fe) if fe.is_over => (fe.digit_id, "up", fe.abs),
+                Hit::FingerUp(fe) => (fe.digit_id, "up outside", fe.abs),
+                other => panic!("a touch gave {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_finger_on_one_area_is_its_own_from_press_to_lift() {
+        use TouchState::*;
+        let mut nest = Nest::new();
+        let area = nest.area(INNER);
+        let cx = &mut nest.cx;
+        let (a, b) = (dvec2(50.0, 50.0), dvec2(150.0, 50.0));
+        let (a2, b2) = (a + dvec2(5.0, 10.0), b - dvec2(5.0, 10.0));
+        assert_eq!(all_hits(cx, &fingers_event(1.0, &[(1, Start, a), (2, Start, b)]), area),
+            [(finger(1), "down", a), (finger(2), "down", b)], "two fingers landing together");
+        assert_eq!(all_hits(cx, &fingers_event(1.1, &[(1, Move, a2), (2, Move, b2)]), area),
+            [(finger(1), "move", a2), (finger(2), "move", b2)], "and moving together");
+        assert_eq!(all_hits(cx, &fingers_event(1.2, &[(1, Stop, a2), (2, Stable, b2)]), area),
+            [(finger(1), "up", a2)], "one lifts");
+        assert!(cx.fingers.find_digit_area_capture(finger(2), area).is_some(), "the other is still held");
+        assert_eq!(all_hits(cx, &fingers_event(1.3, &[(2, Move, b)]), area), [(finger(2), "move", b)]);
+        assert_eq!(all_hits(cx, &fingers_event(1.4, &[(2, Cancel, b)]), area), [(finger(2), "cancelled", b)],
+            "a finger the platform cancels ends too, and never latches");
+        assert!(!cx.fingers.any_areas_captured());
+    }
+
+    #[test]
+    fn a_second_finger_on_a_held_area_is_its_own_with_hits_all_touches_alone() {
+        use TouchState::*;
+        let mut nest = Nest::new();
+        let area = nest.area(INNER);
+        let cx = &mut nest.cx;
+        let (a, b, outside) = (dvec2(50.0, 50.0), dvec2(150.0, 50.0), OVER_OUTER);
+        let end = |cx: &mut Cx, event: &Event| {
+            if let Event::TouchUpdate(e) = event {
+                cx.fingers.process_touch_update_end(&e.touches);
+            }
+        };
+        // `hits` keeps to one finger, as single-finger widgets (a scroll view's drag) expect:
+        // a second finger on the area gets its press alone.
+        let first = fingers_event(1.0, &[(1, Start, a)]);
+        assert!(matches!(first.hits(cx, area), Hit::FingerDown(_)));
+        end(cx, &first);
+        let second = fingers_event(1.1, &[(1, Stable, a), (2, Start, b)]);
+        assert!(matches!(second.hits(cx, area), Hit::FingerDown(fe) if fe.digit_id == finger(2)));
+        end(cx, &second);
+        let moved = fingers_event(1.2, &[(1, Stable, a), (2, Move, b)]);
+        assert!(matches!(moved.hits(cx, area), Hit::Nothing));
+        let lifted = fingers_event(1.3, &[(1, Stop, a), (2, Stop, b)]);
+        assert!(matches!(lifted.hits(cx, area), Hit::FingerUp(fe) if fe.digit_id == finger(1)), "the first finger's lift only");
+        end(cx, &lifted);
+        // With `hits_all_touches` a later finger on the area captures it like the first; one
+        // landing elsewhere is not the area's.
+        assert_eq!(all_hits(cx, &fingers_event(2.0, &[(1, Start, a)]), area), [(finger(1), "down", a)]);
+        assert_eq!(all_hits(cx, &fingers_event(2.1, &[(1, Stable, a), (2, Start, b), (3, Start, outside)]), area),
+            [(finger(2), "down", b)]);
+        assert_eq!(all_hits(cx, &fingers_event(2.2, &[(1, Move, b), (2, Move, a), (3, Move, a)]), area),
+            [(finger(1), "move", b), (finger(2), "move", a)]);
+        assert_eq!(all_hits(cx, &fingers_event(2.3, &[(1, Stop, outside), (2, Stop, a), (3, Stop, a)]), area),
+            [(finger(1), "up outside", outside), (finger(2), "up", a)]);
+        assert!(!cx.fingers.any_areas_captured());
+    }
+
+    #[test]
+    fn fingers_taken_away_together_each_end_once() {
+        use TouchState::*;
+        let mut nest = Nest::new();
+        let area = nest.area(INNER);
+        let cx = &mut nest.cx;
+        let (a, b) = (dvec2(50.0, 50.0), dvec2(150.0, 50.0));
+        all_hits(cx, &fingers_event(1.0, &[(1, Start, a), (2, Start, b)]), area);
+        // The host takes both presses away (a turn of the window); both fingers stay down.
+        cx.fingers.cancel_digit(finger(1));
+        cx.fingers.cancel_digit(finger(2));
+        let moved = fingers_event(1.1, &[(1, Move, a), (2, Move, b)]);
+        assert_eq!(all_hits(cx, &moved, area), [(finger(1), "cancelled", a), (finger(2), "cancelled", b)]);
+        assert_eq!(all_hits(cx, &fingers_event(1.2, &[(1, Move, a), (2, Move, b)]), area), [], "once only");
+        all_hits(cx, &fingers_event(1.3, &[(1, Stop, a), (2, Stop, b)]), area);
+        assert!(!cx.fingers.any_areas_captured());
     }
 
     #[test]

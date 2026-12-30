@@ -1,9 +1,9 @@
-use super::{D3d11, device::hr, resources::Buffer, complete::{Batch, Ticket}};
+use super::{D3d11, resources::Buffer, complete::{Batch, Ticket}};
 use crate::{backend::exec::PipeStatus, buffers::{CmdView, PipelineBlob}, compute::{self, KernelLayout}, session::{Session, World}, types::*};
 use makepad_windows_sys::Win32::Graphics::Direct3D11::*;
 use std::sync::{Arc, OnceLock};
 
-pub(super) struct Program { layout: KernelLayout, shader: ID3D11ComputeShader }
+pub(super) struct Program { layout: KernelLayout, shader: ID3D11ComputeShader, samplers: Vec<Option<ID3D11SamplerState>> }
 pub(super) struct Pipe { pub gen: u32, state: Arc<OnceLock<Result<Program, String>>>, pub announced: bool }
 impl Pipe {
     /// What its compile job is queued under (`CompilePool::hurry`).
@@ -15,7 +15,7 @@ impl D3d11 {
         for pass in passes.iter().filter(|p| p.kind == pass_kind::COMPUTE) {
             let Some(dispatches) = compute::records::<Dispatch>(view.arena, pass.dispatches) else { return false; };
             for d in dispatches {
-                let Some(p) = self.compute.get(&(sid, d.pipeline.index)).filter(|p| p.gen == d.pipeline.gen) else { return false; };
+                let Some(p) = self.compute.get(sid, d.pipeline.index).filter(|p| p.gen == d.pipeline.gen) else { return false; };
                 if !matches!(p.state.get(), Some(Ok(_))) { return false; }
             }
         }
@@ -27,29 +27,39 @@ impl D3d11 {
         if layout.buffers.iter().any(|b| b.index >= if b.writable != 0 { 8 } else { 128 }) || layout.textures.iter().any(|t| t.index >= 8) {
             return PipeStatus::Failed("D3D11.0 compute permits eight UAV slots".into());
         }
+        if layout.sampled.iter().any(|t| t.index >= 128) || layout.samplers.len() > 16 {
+            return PipeStatus::Failed("D3D11 compute permits 128 shader-resource and 16 sampler slots".into());
+        }
         if let Err(e) = layout.validate_device(&self.info) { return PipeStatus::Failed(e); }
-        let source = match std::str::from_utf8(blob.code) { Ok(s) => s.to_owned(), Err(e) => return PipeStatus::Failed(e.to_string()) };
+        let (source, dxbc) = match crate::hlsl::decode_compute(blob.code) {
+            Ok((s, bytes)) => (s.to_owned(), bytes.to_vec()), Err(e) => return PipeStatus::Failed(e),
+        };
         let state = Arc::new(OnceLock::new());
-        self.compute.insert((s.id, id.index), Pipe { gen: id.gen, state: state.clone(), announced: false });
+        self.compute.insert(s.id, id.index, Pipe { gen: id.gen, state: state.clone(), announced: false });
+        let name = s.string(blob.desc.name).unwrap_or("").to_owned();
         let dev = self.dev.clone(); let wake = self.mailbox.wake.clone();
         self.compilers.push(Arc::as_ptr(&state) as usize, move || {
-            let result = (|| {
-                let bytes = super::pipeline::compile_stage("cs_5_0", "kernel_main", &source, layout.desc.precise_math != 0)?;
-                let mut shader = None;
-                unsafe { dev.device.CreateComputeShader(&bytes, None, Some(&mut shader)) }.map_err(|e| hr("CreateComputeShader", e))?;
-                Ok(Program { layout, shader: shader.ok_or("no compute shader")? })
-            })();
+            let t0 = std::time::Instant::now();
+            let result = super::pipeline::build_compute(&dev, &source, &dxbc, layout.desc.precise_math != 0, &name).and_then(|shader| {
+                let samplers = layout.samplers.iter().map(|s| super::pipeline::sampler_state(&dev,
+                    &crate::spirv::SpirvSampler { filter: s.filter, address: s.address, compare: false, pixel: false, anisotropy: 1 })).collect::<Result<Vec<_>, _>>()?;
+                Ok(Program { layout, shader, samplers })
+            });
+            // as a draw pipeline's: a slow FXC compile is named with its time
+            if super::win32::log_enabled() || t0.elapsed() > std::time::Duration::from_secs(2) {
+                eprintln!("[hal-d3d11] compiled `{name}` in {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+            }
             let _ = state.set(result); wake();
         });
         PipeStatus::Pending
     }
     pub(super) fn announce_compute(&mut self, world: &mut World) {
-        for ((sid, index), pipe) in &mut self.compute {
+        for ((sid, index), pipe) in self.compute.iter_mut() {
             if pipe.announced { continue; }
             let Some(result) = pipe.state.get() else { continue; };
-            let Some(s) = world.session_mut(*sid) else { continue; };
+            let Some(s) = world.session_mut(sid) else { continue; };
             pipe.announced = true; s.pipelines_pending = s.pipelines_pending.saturating_sub(1);
-            let id = Id::new(*index, pipe.gen);
+            let id = Id::new(index, pipe.gen);
             match result { Ok(_) => s.events.pipeline_ready(id), Err(e) => s.events.pipeline_failed(id, e.as_bytes()) }
         }
     }
@@ -57,6 +67,7 @@ impl D3d11 {
         let empty: [Option<ID3D11UnorderedAccessView>; 8] = Default::default();
         self.dev.ctx.CSSetUnorderedAccessViews(0, 8, Some(empty.as_ptr()), None);
         self.dev.ctx.CSSetShaderResources(0, Some(&[const { None }; 128]));
+        self.dev.ctx.CSSetSamplers(0, Some(&[const { None }; 16]));
     } }
     pub(super) fn encode_compute(&mut self, s: &mut Session, pass: &Pass, view: &CmdView, mut timer: Option<&mut super::complete::Timer>) -> Result<(), String> {
         let dispatches = compute::records::<Dispatch>(view.arena, pass.dispatches).ok_or("invalid dispatch records")?;
@@ -70,7 +81,9 @@ impl D3d11 {
         let result = (|| {
             for d in dispatches {
                 self.unbind_compute();
-                let pipe = self.compute.get(&(s.id, d.pipeline.index)).filter(|p| p.gen == d.pipeline.gen).ok_or("stale compute pipeline")?;
+                let sampled = compute::ids(view.arena, d.sampled).ok_or("invalid sampled textures")?.into_iter()
+                    .map(|id| self.resolve(s, id).ok_or("missing sampled texture")).collect::<Result<Vec<_>, _>>()?;
+                let pipe = self.compute.get(s.id, d.pipeline.index).filter(|p| p.gen == d.pipeline.gen).ok_or("stale compute pipeline")?;
                 let p = pipe.state.get().ok_or("compute pipeline pending")?.as_ref().map_err(|e| e.clone())?;
                 p.layout.validate_dispatch(s, &d, view.arena)?;
                 let ids = compute::ids(view.arena, d.buffers).ok_or("invalid buffers")?;
@@ -79,17 +92,26 @@ impl D3d11 {
                 if ids.len() != p.layout.buffers.len() || textures.len() != p.layout.textures.len() || params.len() != p.layout.desc.push_size as usize { return Err("compute resource count mismatch".into()); }
                 let mut uavs: [Option<ID3D11UnorderedAccessView>; 8] = Default::default();
                 for (id, binding) in ids.iter().zip(&p.layout.buffers) {
-                    let buffer = &self.buf.get(&(s.id, id.index)).filter(|b| b.gen == id.gen).ok_or("stale compute buffer")?.buf;
+                    let buffer = &self.buf.get(s.id, id.index).filter(|b| b.gen == id.gen).ok_or("stale compute buffer")?.buf;
                     if binding.writable != 0 { uavs[binding.index as usize] = Some(buffer.uav.clone().ok_or("buffer lacks UAV")?); }
                     else { unsafe { self.dev.ctx.CSSetShaderResources(binding.index, Some(&[buffer.words.clone()])); } }
                 }
                 for (id, binding) in textures.iter().zip(&p.layout.textures) {
-                    let texture = &self.tex.get(&(s.id, id.index)).filter(|t| t.gen == id.gen).ok_or("stale storage texture")?.tex;
+                    let texture = &self.tex.get(s.id, id.index).filter(|t| t.gen == id.gen).ok_or("stale storage texture")?.tex;
                     if texture.desc.format != binding.format { return Err("storage image format mismatch".into()); }
                     uavs[binding.index as usize] = Some(texture.uav.clone().ok_or("image lacks UAV")?);
                 }
+                // sampled textures: render targets, uploaded images, storage images written by
+                // an earlier dispatch (the UAV unbinding after each dispatch lets them be read)
+                for (texture, binding) in sampled.iter().zip(&p.layout.sampled) {
+                    let srv = texture.view(super::resources::shape::TEX2D)?;
+                    unsafe { self.dev.ctx.CSSetShaderResources(binding.index, Some(&[Some(srv)])); }
+                }
+                if !p.samplers.is_empty() {
+                    unsafe { self.dev.ctx.CSSetSamplers(0, Some(&p.samplers)); }
+                }
                 let indirect = if d.indirect_buffer.is_none() { None } else {
-                    let buffer = self.buf.get(&(s.id, d.indirect_buffer.index)).filter(|b| b.gen == d.indirect_buffer.gen).ok_or("stale indirect buffer")?.buf.clone();
+                    let buffer = self.buf.get(s.id, d.indirect_buffer.index).filter(|b| b.gen == d.indirect_buffer.gen).ok_or("stale indirect buffer")?.buf.clone();
                     if d.indirect_offset % 4 != 0 || d.indirect_offset.checked_add(12).is_none_or(|end| end > buffer.size) { return Err("invalid indirect offset".into()); }
                     Some(buffer)
                 };
@@ -146,7 +168,7 @@ impl D3d11 {
             let mut layout = Vec::with_capacity(ranges.len());
             let mut bytes = 0u64;
             for range in ranges {
-                let source = self.buf.get(&(s.id, range.id.index)).filter(|b| b.gen == range.id.gen).ok_or("stale buffer")?.buf.clone();
+                let source = self.buf.get(s.id, range.id.index).filter(|b| b.gen == range.id.gen).ok_or("stale buffer")?.buf.clone();
                 layout.push((bytes, range.len));
                 bytes = bytes.checked_add(range.len.max(1)).ok_or("lease size overflow")?;
                 sources.push(source);

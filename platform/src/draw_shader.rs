@@ -4,9 +4,10 @@ use {
     crate::{
         cx::Cx,
         draw_vars::{DrawVars, DRAW_CALL_UNIFORM_BUFFER_SLOTS},
-        geometry::GeometryId,
+        geometry::{Geometry, GeometryId},
         makepad_live_id::*,
         makepad_script::heap::ScriptHeap,
+        makepad_script::makepad_shader::FnReturnFacts,
         makepad_script::pod::{ScriptPodTy, ScriptPodVec},
         makepad_script::shader::*,
         makepad_script::shader_reflection::DrawShaderDesc,
@@ -26,6 +27,15 @@ use {
 // Re-export UniformBufferBindings for use in other modules
 pub use makepad_script::shader::UniformBufferBindings;
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CullMode {
+    #[default]
+    None = 0,
+    Back = 1,
+    Front = 2,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CxDrawShaderOptions {
     pub draw_call_group: LiveId,
@@ -33,19 +43,18 @@ pub struct CxDrawShaderOptions {
     pub depth_write: bool,
     /// Strict greater-than depth test for occluded-surface overlays; default is less-equal.
     pub depth_test_greater: bool,
-    /// Premultiplied source-over blending for this draw call. `false` makes a
-    /// fragment replace the destination, alpha included. Honoured per draw
-    /// call by every backend: Metal binds a second pipeline state with
-    /// blending disabled (BGRA8 window targets only; data formats keep their
-    /// never-blending pipeline), D3D11 binds a blend state with BlendEnable
-    /// off, Vulkan keys its pipeline on the flag, GL and WebGL toggle
-    /// GL_BLEND around the call; native backends blend only
-    /// when the target is BGRA8 AND the flag is set. With `true`, GL, WebGL,
-    /// D3D11 and Vulkan blend into any target format the pass gives them;
-    /// only Metal's data formats stay unblended. Shaders declared with
-    /// `alpha_blend: false` must output alpha 1.0 or intend a raw write.
+    /// Enable the shader's [`DrawShaderBlendOp`] for this draw call. `false`
+    /// replaces the destination, alpha included. Formats other than default
+    /// BGRA8 write raw unless the shader declares `blend_op: @Add` (see
+    /// [`DrawShaderColorFormat::blends`]). Add requires a blendable target;
+    /// unsupported targets fail the pipeline instead of writing raw.
+    /// Honoured per draw call through the HAL's `Draw::BLEND` flag, or the
+    /// WebGL blend state. Over/Max retain their backend-specific eligibility.
     pub alpha_blend: bool,
-    pub backface_culling: bool,
+    pub cull_mode: CullMode,
+    /// How many times a second a shader that animates from `draw_pass.time` needs its pass repainted,
+    /// or 0 to repaint it every frame. A small or slow animation looks the same at far fewer frames.
+    pub time_fps: f64,
     /// Scissor rectangle (x, y, width, height) in target pixels, row 0 at
     /// the top; `None` = the whole target. Fragments outside are dropped
     /// before shading, which a `discard` cannot do: a pass that renders
@@ -63,7 +72,8 @@ impl Default for CxDrawShaderOptions {
             depth_write: true,
             depth_test_greater: false,
             alpha_blend: true,
-            backface_culling: false,
+            cull_mode: CullMode::None,
+            time_fps: 0.0,
             scissor: None,
         }
     }
@@ -128,6 +138,49 @@ pub struct CxDrawShaderItem {
     pub options: CxDrawShaderOptions
 }*/
 
+/// What making a context's draw shaders cost: the draw objects that asked for one, those the
+/// in-RAM caches answered, and the compiles behind the rest, each with its count and wall time
+/// on the HAL's clock: the Splash frontend (parse, types, IR and the shader's MSL, GLSL or HLSL
+/// text) and the backend payload of the HAL's dialect (SPIR-V, or the GPU binary of a compiler
+/// a backend registered). A driver's own compile of a `PipelineCreate` runs HAL-side and is
+/// not in it. The HAL path counts; the web counts nothing. `Display` is one summary line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HalShaderCompileStats {
+    /// Draw objects that asked for a shader (`DrawVars::compile_shader`).
+    pub compile_calls: u64,
+    /// Answered by the object cache: the same draw object again.
+    pub object_hits: u64,
+    /// Answered by the function cache: another object of the same functions and fields.
+    pub function_hits: u64,
+    /// Answered by the generated-code cache after a frontend compile: other functions whose
+    /// text came out the same, so no backend compile.
+    pub code_hits: u64,
+    /// Frontend compiles, the in-place recompiles of a sampler clamp or backend change
+    /// included, and their time.
+    pub frontend_compiles: u64,
+    pub frontend_ns: u64,
+    /// Backend payload compiles (SPIR-V, a registered dialect's compiler) and their time.
+    pub backend_compiles: u64,
+    pub backend_ns: u64,
+}
+
+impl HalShaderCompileStats {
+    /// The calls the in-RAM caches answered: the object and function caches before any
+    /// compile, the code cache after the frontend's.
+    pub fn ram_cache_hits(&self) -> u64 {
+        self.object_hits + self.function_hits + self.code_hits
+    }
+}
+
+impl std::fmt::Display for HalShaderCompileStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let ms = |ns: u64| ns as f64 / 1e6;
+        write!(f, "shaders: calls={} ram_hits={} (object={} functions={} code={}) frontend={}({:.2}ms) backend={}({:.2}ms)",
+            self.compile_calls, self.ram_cache_hits(), self.object_hits, self.function_hits, self.code_hits,
+            self.frontend_compiles, ms(self.frontend_ns), self.backend_compiles, ms(self.backend_ns))
+    }
+}
+
 #[derive(Default)]
 pub struct CxDrawShaders {
     pub shaders: Vec<CxDrawShader>,
@@ -137,20 +190,28 @@ pub struct CxDrawShaders {
     /// Explicit const-table mode override; None = decide from the
     /// environment / remote bridge (see `Cx::shader_const_table_mode`).
     pub const_table_mode: Option<bool>,
+    /// The context's draw sampler clamp. The default is 16.
+    max_sampler_anisotropy: Option<u8>,
+    #[cfg(not(target_arch = "wasm32"))]
+    sampler_rebuild_pending: bool,
 
     pub cache_object_reuse_epoch_seen: u64,
     /// Keyed by (heap key, object): an isolate's objects share index space
-    /// with the app heap's and must never hit its entries.
-    pub cache_object_id_to_shader: HashMap<(usize, ScriptObject), DrawShaderId>,
+    /// with the app heap's and must never hit its entries. Each object keeps
+    /// its own geometry beside the shader: objects of the same functions
+    /// share one shader over different geometries.
+    pub cache_object_id_to_shader: HashMap<(usize, ScriptObject), (DrawShaderId, Option<GeometryId>)>,
     pub cache_functions_to_shader: LiveIdMap<LiveId, FnCachedShader>,
     /// Keyed by the generated code and the pipeline state
     /// (`DrawVars::pipeline_state_hash`): one code with another colour
     /// format or blend op is another shader.
     // Every lookup hashes whole generated shader sources, so use a fast hasher.
-    pub cache_code_to_shader: HashMap<(CxDrawShaderCode, LiveId), DrawShaderId, foldhash::fast::RandomState>,
+    pub cache_code_to_shader: HashMap<(CxDrawShaderKey, LiveId), DrawShaderId, foldhash::fast::RandomState>,
     /// Installed shader packs and, on native, a recording
     /// ([`crate::shader_pack`]).
     pub packs: crate::makepad_script::shader_pack::ShaderPacks,
+    /// What making this context's draw shaders cost (`Cx::hal_shader_compile_stats`).
+    pub(crate) compile_stats: HalShaderCompileStats,
     //pub ptr_to_item: HashMap<DrawShaderPtr, CxDrawShaderItem>,
     //pub fingerprints: Vec<DrawShaderFingerprint>,
     //pub error_set: HashSet<DrawShaderPtr>,
@@ -186,6 +247,90 @@ impl CxDrawShaders {
 }
 
 impl Cx {
+    /// What making this context's draw shaders has cost since it was made or last taken.
+    pub fn hal_shader_compile_stats(&self) -> HalShaderCompileStats {
+        self.draw_shaders.compile_stats
+    }
+
+    /// The stats so far, counting again from zero: a host's measure of one stretch (a boot).
+    pub fn take_hal_shader_compile_stats(&mut self) -> HalShaderCompileStats {
+        std::mem::take(&mut self.draw_shaders.compile_stats)
+    }
+
+    pub fn max_sampler_anisotropy(&self) -> u8 {
+        self.draw_shaders.max_sampler_anisotropy.unwrap_or(16)
+    }
+
+    /// Limit draw samplers to 1–16 anisotropic samples. Returns the number of
+    /// native programs rebuilt in place. A held VM defers that work to the
+    /// next frame. On wasm this only records the value.
+    pub fn set_max_sampler_anisotropy(&mut self, n: u8) -> usize {
+        let clamp = n.clamp(1, 16);
+        if self.max_sampler_anisotropy() == clamp {
+            return 0;
+        }
+        self.draw_shaders.max_sampler_anisotropy = Some(clamp);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.is_script_vm_held() {
+                self.draw_shaders.sampler_rebuild_pending = self.draw_shaders.shaders.iter()
+                    .any(|shader| shader.mapping.anisotropic_clamp.is_some_and(|old| old != clamp));
+                if self.draw_shaders.sampler_rebuild_pending {
+                    self.redraw_all();
+                }
+                return 0;
+            }
+            self.draw_shaders.sampler_rebuild_pending = false;
+            let rebuilt = self.rebuild_anisotropic_shaders(clamp);
+            if rebuilt > 0 {
+                self.redraw_all();
+            }
+            rebuilt
+        }
+        #[cfg(target_arch = "wasm32")]
+        { 0 }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn apply_pending_sampler_rebuild(&mut self) {
+        if self.draw_shaders.sampler_rebuild_pending {
+            if self.is_script_vm_held() {
+                self.redraw_all();
+                return;
+            }
+            self.draw_shaders.sampler_rebuild_pending = false;
+            self.rebuild_anisotropic_shaders(self.max_sampler_anisotropy());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn replace_shader_mapping(&mut self, id: DrawShaderId, pipe: LiveId, mut mapping: CxDrawShaderMapping) {
+        mapping.scope_uniforms_gen = self.next_uniform_gen();
+        let shaders = &mut self.draw_shaders;
+        let shader = &mut shaders.shaders[id.index];
+        let old = std::mem::replace(&mut shader.mapping, mapping);
+        let old_key = (old.cache_key(), pipe);
+        if shaders.cache_code_to_shader.get(&old_key) == Some(&id) {
+            shaders.cache_code_to_shader.remove(&old_key);
+        }
+        shaders.cache_code_to_shader.insert((shader.mapping.cache_key(), pipe), id);
+        shader.pipeline_id = None;
+        shaders.compile_set.insert(id.index);
+    }
+
+    /// The return facts for the unique function with this key name. An unknown shader,
+    /// a prebuilt shader, a missing function or an overloaded name yields `None`.
+    pub fn draw_shader_return_facts(
+        &self,
+        shader: DrawShaderId,
+        key_name: LiveId,
+    ) -> Option<&FnReturnFacts> {
+        let mapping = &self.draw_shaders.shaders.get(shader.index)?.mapping;
+        let mut matches = mapping.return_facts.iter().filter(|f| f.key_name == key_name);
+        let facts = matches.next()?;
+        matches.next().is_none().then_some(facts)
+    }
+
     /// Whether draw shaders compile with the constant table: annotated float
     /// literals in fn bodies become hot-patchable scope-uniform slots
     /// instead of folded code. Explicit `set_shader_const_table_mode` wins;
@@ -340,7 +485,7 @@ impl CxDrawShaders {
     /// compile whose table holds other values or sites is a shader of its
     /// own: it gets its own mapping, and the backend reuses the GPU
     /// program by its source.
-    pub fn code_hit(&self, code: &CxDrawShaderCode, pipe: LiveId, table: &[ShaderTableConst]) -> Option<DrawShaderId> {
+    pub fn code_hit(&self, code: &CxDrawShaderKey, pipe: LiveId, table: &[ShaderTableConst]) -> Option<DrawShaderId> {
         let id = *self.cache_code_to_shader.get(&(code.clone(), pipe))?;
         let have = &self.shaders.get(id.index)?.mapping.table_consts;
         let same = have.len() == table.len()
@@ -652,7 +797,7 @@ fn uniform_packing() -> DrawShaderInputPacking {
         return DrawShaderInputPacking::UniformsGLSL140;
     }
 
-    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[cfg(any(target_os = "android", target_env = "ohos", target_os = "linux"))]
     {
         return DrawShaderInputPacking::UniformsGLSL140;
     }
@@ -831,47 +976,59 @@ pub struct DrawShaderUniformBufferInput {
 
 /// The pixel format of the color attachment a shader renders into. Backends
 /// that bake the target format into their pipeline state (Metal, D3D,
-/// Vulkan) read this when building the pipeline; GL-family backends ignore
-/// it (the FBO's texture format decides). Declared in the shader DSL as
+/// Vulkan) read this when building the pipeline; GL-family backends render
+/// to the FBO's format but still use this declaration for blend eligibility
+/// and Add capability checks. Declared in the shader DSL as
 /// `color_format: @Rf32`; the default is the swapchain's BGRA8.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub enum DrawShaderColorFormat {
     #[default]
     Bgra8Unorm,
-    /// BGRA8 with blending DISABLED: raw component writes for data passes
+    /// BGRA8 with raw component writes unless `blend_op: @Add`, for data passes
     /// whose alpha channel is payload, not opacity (an SDF byte, a coverage
     /// flag). Under the default premultiplied-over pipeline dst alpha can
     /// only ever grow (`a_out = a_src + a_dst·(1-a_src)`), so alpha-as-data
     /// is unwritable without this. Declared as `color_format: @Bgra8NoBlend`.
     Bgra8NoBlend,
     /// Single-channel 32-bit float (pairs with `TextureFormat::RenderRf32`).
-    /// Blending is disabled on such pipelines — float blending is not
-    /// universally supported and the consumers are data passes.
+    /// Writes raw unless `blend_op: @Add`; Add requires device float blending.
     Rf32,
     /// Four-channel 16-bit float (pairs with `TextureFormat::RenderRGBAf16`).
-    /// Blending disabled — simulation/data passes write whole texels.
+    /// Writes raw unless `blend_op: @Add`; data passes write whole texels.
     /// Declared as `color_format: @Rgba16F`.
     Rgba16F,
     /// Four-channel 32-bit float (pairs with `TextureFormat::RenderRGBAf32`):
     /// the GPU-simulation state format (particle pos/vel, fluid fields).
-    /// Blending disabled — simulation/data passes write whole texels.
+    /// Writes raw unless `blend_op: @Add`; Add requires device float blending.
     /// Declared as `color_format: @Rgba32F`.
     Rgba32F,
     /// Single-channel 16-bit float (pairs with `TextureFormat::RenderRf16`):
-    /// a filterable data copy. Blending disabled. Declared as
+    /// a filterable data copy. Writes raw unless `blend_op: @Add`. Declared as
     /// `color_format: @Rf16`.
     Rf16,
     /// Single-channel 8-bit unorm (pairs with `TextureFormat::RenderRu8`):
     /// small per-texel data such as slot ids written as `id / 255`.
-    /// Blending disabled. Declared as `color_format: @Ru8`.
+    /// Writes raw unless `blend_op: @Add`. Declared as `color_format: @Ru8`.
     Ru8,
 }
 
+impl DrawShaderColorFormat {
+    /// Whether this format blends with Over/Max: only default BGRA8 does.
+    /// Other declared formats write raw unless `blend_op: @Add`, which opts
+    /// into blending wherever the target supports it. Every op still needs
+    /// `alpha_blend` (`Draw::BLEND`) enabled on the draw call.
+    pub fn blends(self) -> bool {
+        self == Self::Bgra8Unorm
+    }
+}
+
 /// How a blending pipeline combines a fragment with the target. Declared in
-/// the shader DSL as `blend_op: @Max`; the default is premultiplied over.
+/// the shader DSL as `blend_op: @Max` or `blend_op: @Add`; the default is
+/// premultiplied over. Add also enables blending for float-declared shaders,
+/// where supported; an unsupported target fails the pipeline.
 /// Baked into the shader's pipelines on every backend (a per-shader
-/// property, like `color_format`); `alpha_blend: false` draw calls still
-/// write raw.
+/// property, like `color_format`); blending still requires `alpha_blend`
+/// (`Draw::BLEND`). Calls with blending disabled write raw.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub enum DrawShaderBlendOp {
     /// `src + dst * (1 - src.a)` (premultiplied source-over; additive when
@@ -881,6 +1038,8 @@ pub enum DrawShaderBlendOp {
     /// Per-channel `max(src, dst)`: overlapping glows and lines keep the
     /// brightest value instead of summing.
     Max,
+    /// Per-channel `src + dst`, alpha included (ONE/ONE/ADD).
+    Add,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -891,6 +1050,14 @@ pub struct DrawShaderFlags {
     pub draw_call_nocompare: bool,
     pub draw_call_always: bool,
     pub async_compile: bool,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+pub enum CxDrawShaderKey {
+    Source(CxDrawShaderCode),
+    /// A registered native backend consumes IR directly and supplies a HAL payload.
+    #[cfg(not(target_arch = "wasm32"))]
+    DialectIr { dialect: u32, digest: [u8; 32] },
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -948,10 +1115,32 @@ pub struct DrawShaderTableConst {
     pub negated: bool,
 }
 
+/// Where a shader's vertices can land, so a draw call that changed knows which pixels it touched.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VertexExtent {
+    #[default]
+    Unknown,
+    /// Inside each instance's `rect_pos` and `rect_size`, clipped to its `draw_clip` and the draw list's clip.
+    Rect,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrawShaderGlslTextureBinding {
+    pub uniform_name: String,
+    pub texture_slot: u32,
+    pub sampler_index: u32,
+    pub stages: u8,
+}
+
 #[derive(Clone)]
 pub struct CxDrawShaderMapping {
     pub source: ScriptObjectRef,
+    /// The clamp used for a native program that requested an anisotropic sampler.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) anisotropic_clamp: Option<u8>,
     pub code: CxDrawShaderCode,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) dialect_ir: Option<(u32, [u8; 32])>,
     /// The pick variant's source (`Cx::enable_pick_variants`).
     pub pick_code: Option<String>,
     /// The `PipelineCreate` code payload of the HAL's dialect when it is not the plain combined
@@ -973,11 +1162,15 @@ pub struct CxDrawShaderMapping {
     pub storage_push_size: u32,
     pub uniform_buffers: Vec<DrawShaderUniformBufferInput>,
     pub samplers: Vec<ShaderSampler>,
-    pub texture_sampler_indices: Vec<usize>,
+    pub glsl_texture_bindings: Vec<DrawShaderGlslTextureBinding>,
     pub uses_time: bool,
+    pub return_facts: Box<[FnReturnFacts]>,
     pub rect_pos: Option<usize>,
     pub rect_size: Option<usize>,
     pub draw_clip: Option<usize>,
+    pub vertex_extent: VertexExtent,
+    /// The stock quad's geometry, which a draw call needs for `vertex_extent` to hold.
+    pub stock_rect_geometry: Option<GeometryId>,
     /// Where an instance keeps the depth it is drawn at, when it keeps one:
     /// the slot `Cx2d::lift_align_range` adds to so already-drawn ink wins
     /// the depth test against ink painted after it.
@@ -995,7 +1188,6 @@ pub struct CxDrawShaderMapping {
     /// Bumped by every patch of `scope_uniforms_buf`; backends that keep a
     /// GPU-side copy of the buffer re-upload when it moves.
     pub scope_uniforms_gen: u64,
-    pub geometry_id: Option<GeometryId>,
     /// Total f32 slots in the varying buffer (instances + explicit varyings).
     /// Produced by shader compilation for frame-packet reflection.
     pub varying_total_slots: usize,
@@ -1155,15 +1347,22 @@ impl CxDrawShaderMapping {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn cache_key(&self) -> CxDrawShaderKey {
+        match self.dialect_ir {
+            Some((dialect, digest)) => CxDrawShaderKey::DialectIr { dialect, digest },
+            None => CxDrawShaderKey::Source(self.code.clone()),
+        }
+    }
+
     pub fn from_shader_output(
         source: ScriptObjectRef,
         code: CxDrawShaderCode,
         vm: &mut ScriptVm,
         output: &crate::makepad_script::shader_compile::CompiledShader,
-        geometry_id: Option<GeometryId>,
     ) -> CxDrawShaderMapping {
         let desc = DrawShaderDesc::from_output(vm.heap(), output);
-        Self::from_desc(source, code, vm, &desc, geometry_id)
+        Self::from_desc(source, code, vm, &desc)
     }
 
     /// What is asked later about the shader's script source (where its function is written)
@@ -1195,7 +1394,6 @@ impl CxDrawShaderMapping {
         code: CxDrawShaderCode,
         vm: &mut ScriptVm,
         desc: &DrawShaderDesc,
-        geometry_id: Option<GeometryId>,
     ) -> CxDrawShaderMapping {
         let source_loc = Self::read_source(vm, source.as_object());
         let heap = vm.heap();
@@ -1232,6 +1430,7 @@ impl CxDrawShaderMapping {
         let precise_math = heap.value(source.as_object(), id!(precise_math).into(), NoTrap).as_bool() == Some(true);
         let blend_op = match heap.value(source.as_object(), id!(blend_op).into(), NoTrap).as_id() {
             Some(id) if id == id!(Max) => DrawShaderBlendOp::Max,
+            Some(id) if id == id!(Add) => DrawShaderBlendOp::Add,
             _ => DrawShaderBlendOp::Over,
         };
         let fragment_outputs = desc.io().iter().fold(0u8, |mask, io| match io.kind().fragment_output() {
@@ -1250,7 +1449,6 @@ impl CxDrawShaderMapping {
         let mut geometries = DrawShaderInputs::new(DrawShaderInputPacking::Attribute);
         let mut textures = Vec::new();
         let mut uniform_buffers = Vec::new();
-        let mut texture_sampler_indices = Vec::new();
 
         let mut rect_pos = None;
         let mut rect_size = None;
@@ -1319,7 +1517,6 @@ impl CxDrawShaderMapping {
                     id: io.name(),
                     tex_type,
                 });
-                texture_sampler_indices.push(io.sampler());
             }
         }
 
@@ -1526,12 +1723,47 @@ impl CxDrawShaderMapping {
             );
         }
 
+        // The stock `DrawQuad` and `DrawText` vertex functions keep every vertex of their stock quad inside
+        // the instance's rect, so we only trust a shader that uses them unchanged.
+        let heap = vm.heap();
+        let get_fn_ip = |object: ScriptObject, name: LiveId| {
+            heap.value(object, name.into(), NoTrap).as_object().and_then(|f| heap.fn_script_ip(f))
+        };
+        // A shader is shared by objects of different geometries here, so the stock quad is the geometry
+        // of the base whose functions it uses unchanged, and a draw call keeps the rect only with that geometry.
+        let stock_rect_geometry = if rect_pos.is_some() && rect_size.is_some() {
+            heap.value(heap.modules_root(), id!(draw).into(), NoTrap).as_object().and_then(|draw| {
+                [(id!(DrawQuad), id!(clip_and_transform_vertex)), (id!(DrawText), id!(slug_dilate))]
+                    .into_iter()
+                    .find_map(|(base, helper)| {
+                        let base = heap.value(draw, base.into(), NoTrap).as_object()?;
+                        let stock_fns = [id!(vertex), helper].into_iter().all(|name| {
+                            get_fn_ip(base, name).is_some_and(|ip| get_fn_ip(source.as_object(), name) == Some(ip))
+                        });
+                        if !stock_fns {
+                            return None;
+                        }
+                        heap.value(base, id!(geom).into(), NoTrap)
+                            .as_object()
+                            .and_then(|geom| heap.value(geom, id!(buffer).into(), NoTrap).as_handle())
+                            .and_then(|buffer| heap.handle_ref::<Geometry>(buffer))
+                            .map(Geometry::geometry_id)
+                    })
+            })
+        } else {
+            None
+        };
+        let vertex_extent = if stock_rect_geometry.is_some() { VertexExtent::Rect } else { VertexExtent::Unknown };
         CxDrawShaderMapping {
             #[cfg(not(target_arch = "wasm32"))]
             storage_buffers: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             storage_push_size: 0,
             source,
+            #[cfg(not(target_arch = "wasm32"))]
+            anisotropic_clamp: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            dialect_ir: None,
             code,
             pick_code: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1552,11 +1784,19 @@ impl CxDrawShaderMapping {
             textures,
             uniform_buffers,
             samplers: desc.samplers().to_vec(),
-            texture_sampler_indices,
+            glsl_texture_bindings: desc.glsl_texture_bindings().iter().map(|b| DrawShaderGlslTextureBinding {
+                uniform_name: b.uniform_name().to_owned(),
+                texture_slot: b.texture_slot(),
+                sampler_index: b.sampler_index(),
+                stages: b.stages(),
+            }).collect(),
             uses_time: desc.uses_time(),
+            return_facts: desc.return_facts().into(),
             rect_pos,
             rect_size,
             draw_clip,
+            vertex_extent,
+            stock_rect_geometry,
             draw_depth,
             uniform_buffer_bindings,
             scope_uniforms,
@@ -1565,7 +1805,6 @@ impl CxDrawShaderMapping {
             table_consts,
             folded_sites: desc.folded_sites().to_vec(),
             scope_uniforms_gen: 0,
-            geometry_id,
             varying_total_slots: 0,
             color_format,
             blend_op,

@@ -7,6 +7,8 @@ use core::time::Duration;
 
 pub type clockid_t = u32;
 pub const CLOCK_REALTIME: clockid_t = 0;
+/// The most buffers one writev(2) takes (real std's fd max_iov: IOV_MAX on Apple targets).
+pub const MAX_IOV: usize = 1024;
 /// What real std's Instant uses on Apple targets (does not advance while asleep, like
 /// mach_absolute_time).
 pub const CLOCK_INSTANT: clockid_t = 8; // CLOCK_UPTIME_RAW
@@ -19,6 +21,8 @@ pub const O_NONBLOCK: c_int = 0x4;
 pub const O_APPEND: c_int = 0x8;
 pub const O_NOFOLLOW: c_int = 0x100;
 pub const O_CREAT: c_int = 0x200;
+/// sys/fcntl.h: the current directory, for the *at calls.
+pub const AT_FDCWD: c_int = -2;
 pub const O_TRUNC: c_int = 0x400;
 pub const O_EXCL: c_int = 0x800;
 pub const O_DIRECTORY: c_int = 0x100000;
@@ -109,11 +113,14 @@ pub struct stat_t {
 }
 
 impl stat_t {
-    /// A stat of a file Relax's VFS serves (git runs): its type bits and size only.
-    pub fn synthetic(mode: u32, size: i64) -> stat_t {
+    /// A stat of a file Relax's VFS serves (git runs): its type bits, size and modification time
+    /// (ns since the Unix epoch).
+    pub fn synthetic(mode: u32, size: i64, mtime_ns: u64) -> stat_t {
         let mut st = stat_t::zeroed();
         st.st_mode = mode as u16;
         st.st_size = size;
+        st.st_mtime = (mtime_ns / 1_000_000_000) as _;
+        st.st_mtime_nsec = (mtime_ns % 1_000_000_000) as _;
         st
     }
     pub fn zeroed() -> stat_t {
@@ -161,9 +168,10 @@ extern "C" {
     pub fn stat(path: *const c_char, buf: *mut stat_t) -> c_int;
     pub fn lstat(path: *const c_char, buf: *mut stat_t) -> c_int;
     pub fn fstat(fd: c_int, buf: *mut stat_t) -> c_int;
-    pub fn mkstemp(template: *mut c_char) -> c_int;
     pub fn readdir(dir: *mut c_void) -> *mut dirent_t;
     fn pthread_setname_np(name: *const c_char) -> c_int;
+    fn pthread_getname_np(thread: usize, name: *mut c_char, len: usize) -> c_int;
+    fn pthread_self() -> usize;
     fn _NSGetEnviron() -> *mut *const *const c_char;
     fn _NSGetExecutablePath(buf: *mut c_char, size: *mut u32) -> c_int;
     fn pthread_threadid_np(thread: usize, id: *mut u64) -> c_int;
@@ -172,6 +180,9 @@ extern "C" {
     // Darwin's futex since macOS 10.12 (libSystem, every macOS version Relax supports).
     fn __ulock_wait(operation: u32, addr: *mut c_void, value: u64, timeout_us: u32) -> c_int;
     fn __ulock_wake(operation: u32, addr: *mut c_void, wake_value: u64) -> c_int;
+    // the loader's: a signal ended a futex wait's system call (a test's watch may end the wait)
+    #[cfg(not(relax_standalone))]
+    fn __relax_wait_interrupted();
 }
 
 const OS_CLOCK_MACH_ABSOLUTE_TIME: u32 = 32;
@@ -208,10 +219,18 @@ pub fn executable_path(buf: &mut [u8]) -> Option<usize> {
     Some(n)
 }
 
+/// Cut to 63 bytes, MAXTHREADNAMESIZE less its NUL (real std's cut).
 pub fn set_thread_name(name: *const c_char) {
+    let cut = super::cut_thread_name::<64>(name);
     unsafe {
-        pthread_setname_np(name);
+        pthread_setname_np(cut.as_ptr());
     }
+}
+
+/// The calling thread's name at the OS into `buf`: its length (0: none).
+pub fn thread_os_name(buf: &mut [u8; 64]) -> usize {
+    unsafe { pthread_getname_np(pthread_self(), buf.as_mut_ptr() as *mut c_char, buf.len()) };
+    buf.iter().position(|&c| c == 0).unwrap_or(0)
 }
 
 pub fn fill_random(buf: &mut [u8]) {
@@ -222,7 +241,7 @@ pub fn fill_random(buf: &mut [u8]) {
 // <os/os_sync_wait_on_address.h> (macOS 14.4+) is used when the running macOS has it; it is
 // looked up with dlsym (no link-time dependency, so the binary still loads on older macOS).
 // Otherwise __ulock_wait/__ulock_wake. The choice is made once and cached;
-// MAKEPAD_RUN_FORCE_ULOCK=1 forces the fallback (testing only).
+// RELAX_FORCE_ULOCK=1 forces the fallback (testing only).
 
 type OsSyncWait = unsafe extern "C" fn(*mut c_void, u64, usize, u32) -> c_int;
 type OsSyncWaitTimeout = unsafe extern "C" fn(*mut c_void, u64, usize, u32, u32, u64) -> c_int;
@@ -248,7 +267,7 @@ fn lookup(name: &[u8]) -> usize {
 
 fn force_ulock() -> bool {
     unsafe {
-        let v = super::getenv(b"MAKEPAD_RUN_FORCE_ULOCK\0".as_ptr() as *const c_char);
+        let v = super::getenv(b"RELAX_FORCE_ULOCK\0".as_ptr() as *const c_char);
         !v.is_null() && *v == b'1' as c_char && *v.add(1) == 0
     }
 }
@@ -376,6 +395,8 @@ pub fn futex_wait(futex: &AtomicU32, expected: u32, timeout: Option<Duration>) -
                     continue;
                 }
                 if e == EINTR {
+                    #[cfg(not(relax_standalone))]
+                    unsafe { __relax_wait_interrupted() };
                     continue;
                 }
                 return true;

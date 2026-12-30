@@ -75,9 +75,21 @@ impl Tcx {
         match self.tys.kind(t) {
             TyKind::Tuple(v) => self.tys.list(*v).get(fi as usize).copied(),
             TyKind::Adt(d, args, _) => {
-                let adt = self.adts.get(d)?;
-                adt.variants.get(vi as usize)?.fields.get(fi as usize)?;
-                Some(self.field_ty(prog, cx.typing_env, *d, vi, fi, self.tys.list(*args)))
+                let decl = self.adts.get(d)?.variants.get(vi as usize)?.fields.get(fi as usize)?.ty;
+                let ty = self.tys.subst(decl, self.tys.list(*args));
+                // a type check's own place (its upvar analysis walks its patterns) holds the check's
+                // inference variables, which the normalizing query's own inference context cannot
+                // read (an index past its empty table, relax#73): resolved here first, and a field
+                // type that still holds one stays as it is (erased) until the check's writeback
+                // normalizes the captured places
+                if let Some(infcx) = cx.infcx.filter(|_| self.tys.has_infer(ty)) {
+                    let ty = infcx.deeply_resolve_ignoring_regions(ty);
+                    if self.tys.has_infer(ty) {
+                        return Some(self.tys.erase_regions(ty));
+                    }
+                    return Some(self.normalize_erasing_regions(prog, cx.typing_env, ty));
+                }
+                Some(self.normalize_erasing_regions(prog, cx.typing_env, ty))
             }
             TyKind::Closure(_, _, crate::types::ClosureArgs { tupled_upvars_ty: up, .. }) => self.place_field_ty(prog, cx, *up, 0, fi),
             _ => None,
@@ -127,7 +139,7 @@ impl Tcx {
         let lifetimes = self.generic_indices_of(prog, td).lifetimes.len();
         let regions = tys.intern_region_args(&vec![crate::types::RegionId::ERASED; lifetimes]);
         let args = self.complete_args(prog, td, &compact, regions);
-        let goal = crate::next_solver::Goal { param_env: cx.typing_env.param_env, predicate: crate::next_solver::collect::trait_predicate(td, args) };
+        let goal = crate::next_solver::Goal { param_env: cx.typing_env.param_env, predicate: crate::next_solver::collect::trait_predicate(tys, td, &args) };
         match cx.infcx {
             Some(infcx) => infcx.evaluate_obligation(prog, goal),
             None => crate::infer::InferCtxt::for_item(self, prog, cx.typing_env.mode, owner).evaluate_obligation(prog, goal),

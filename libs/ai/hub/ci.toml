@@ -10,7 +10,7 @@ main = "5f4597d2fb65f354696542829214d4c6b99c39ab"
 work = "7d8695372c6cd232c174a43ee12e1ee51ba72023"
 
 [tests.linux]
-date = "2026-11-05"
-digest = "cc3401b4eb5b59ae004266662984533531d942d8c8a13d589fc3b9ddb03beaa2"
-main = "f8b30e3e6c67708763fe2bef9ae80fa8f7eb0a3a"
-work = "8ab7761fc8fcd495fc5bb589ce486a61f33965f7"
+date = "2026-12-22"
+digest = "e008a259618e76b6dad19ffbf6ac26bb81958ab9b878ff4cb810f8bfbcd5a97d"
+main = "063eb1e47e58cd71ac5e2ca2c64339dd4e5a26bd"
+work = "42cef6555fd82b3becfd15b3d4ee57d271fb0dd1"

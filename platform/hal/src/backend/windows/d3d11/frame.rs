@@ -2,9 +2,8 @@
 //! made the packet). Moved from os/windows/d3d11.rs (`render_view`, `setup_pass_render_targets`,
 //! `draw_pass_to_window` / `draw_pass_to_texture`): what stays is binding and drawing.
 //!
-//! Per frame, the transient bytes (inline instances, uniform blocks, the per-draw instance base)
-//! are laid out first and written with one discard map each; the draws then bind windows into
-//! them (`VSSetConstantBuffers1` offsets, word offsets through `_mp_inst_base`).
+//! Each packet uploads its uniform stream once. Each pass uploads its pick and instance-base
+//! windows to a separate constant buffer.
 
 use super::complete::Ticket;
 use super::pipeline::Program;
@@ -19,7 +18,7 @@ use crate::ledger::{Kind, Pool};
 use crate::session::{LentRef, Session, TextureObj, HOST};
 use crate::types::*;
 use makepad_windows_sys::Win32::Foundation::RECT;
-use makepad_windows_sys::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+use makepad_windows_sys::Win32::Graphics::Direct3D::{D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY};
 use makepad_windows_sys::Win32::Graphics::Direct3D11::*;
 use makepad_windows_sys::Win32::Graphics::Dxgi::Common::*;
 use std::sync::Arc;
@@ -42,29 +41,22 @@ fn slice(range: Range, len: usize) -> Option<std::ops::Range<usize>> {
     start.checked_add(range.len as usize).filter(|end| *end <= len).map(|end| start..end)
 }
 
-/// The frame's transient bytes, laid out before any draw is encoded.
+fn cb_window(r: Range) -> (u32, u32) {
+    (r.off / 16, r.len.max(16).next_multiple_of(CB_ALIGN as u32) / 16)
+}
+
+/// Per-pass instance bases and pick constants.
 #[derive(Default)]
 pub(super) struct FrameBytes {
     pub cb: Vec<u8>,
-    pub words: Vec<u8>,
 }
 
 impl FrameBytes {
-    fn put_cb(&mut self, bytes: &[u8]) -> (u32, u32) {
-        let at = self.cb.len().div_ceil(CB_ALIGN) * CB_ALIGN;
-        self.cb.resize(at, 0);
-        self.cb.extend_from_slice(bytes);
-        let len = bytes.len().max(16).div_ceil(CB_ALIGN) * CB_ALIGN;
-        self.cb.resize(at + len, 0);
-        ((at / 16) as u32, (len / 16) as u32)
-    }
-    /// Instance records at a whole multiple of the record stride; returns the first instance.
-    fn put_words(&mut self, bytes: &[u8], stride: usize) -> u32 {
-        let stride = stride.max(4);
-        let at = self.words.len().div_ceil(stride) * stride;
-        self.words.resize(at, 0);
-        self.words.extend_from_slice(bytes);
-        (at / stride) as u32
+    fn put_window(&mut self, words: [u32; 4]) -> u32 {
+        let at = self.cb.len();
+        self.cb.extend_from_slice(words.map(u32::to_le_bytes).as_flattened());
+        self.cb.resize(at + CB_ALIGN, 0);
+        (at / 16) as u32
     }
 }
 
@@ -86,7 +78,6 @@ pub(super) struct PassScratch {
 impl PassScratch {
     fn clear(&mut self) {
         self.bytes.cb.clear();
-        self.bytes.words.clear();
         self.prepared.clear();
         self.cbs.clear();
         self.ubufs.clear();
@@ -99,18 +90,29 @@ impl PassScratch {
 struct Prepared {
     program: Arc<Program>,
     vb: Option<ID3D11Buffer>,
-    ib: ID3D11Buffer,
+    ib: Option<ID3D11Buffer>,
+    non_indexed: bool,
     index_format: DXGI_FORMAT,
     cbs: std::ops::Range<usize>,
     ubufs: std::ops::Range<usize>,
     srvs: std::ops::Range<usize>,
-    /// the instance word view: a retained buffer's, or None = the frame arena's
-    inst_words: Option<Option<ID3D11ShaderResourceView>>,
+    inst_words: Option<ID3D11ShaderResourceView>,
     ranges: std::ops::Range<usize>,
     blend: Option<ID3D11BlendState>,
+    blend_color: [f32; 4],
     depth_state: usize,
+    depth_ext: Option<ID3D11DepthStencilState>,
+    stencil_ref: u32,
     cull: usize,
+    raster_ext: Option<ID3D11RasterizerState>,
+    topology: D3D_PRIMITIVE_TOPOLOGY,
+    ext: Option<DrawExt>,
     scissor: RECT,
+    /// the draw's own scissor (x, y, w, h), None: none. A pass's views clip it to each view.
+    draw_scissor: Option<[f32; 4]>,
+    /// the slot the program reads the pass block at (each view binds its own there)
+    pass_slot: Option<u32>,
+    pick_cb: Option<u32>,
     storage: Vec<(u32, Option<ID3D11ShaderResourceView>)>,
     index_first: u32,
     index_count: u32,
@@ -172,7 +174,7 @@ impl D3d11 {
     /// non-empty upper segment's draws into its own image at its bounds (transparent, depth
     /// cleared). Records past the budget are answered unsupported and drawn as nothing.
     #[allow(clippy::too_many_arguments)]
-    fn encode_split(&mut self, s: &mut Session, target: Id, pass: &Pass, records: &[Layer], view: &CmdView, now: u64,
+    fn encode_split(&mut self, s: &mut Session, target: Id, pass: &Pass, records: &[Layer], view: &CmdView, stream: &[u8], now: u64,
         deps: &mut Vec<LentRef>) -> Result<(Option<Arc<Texture>>, Split), String> {
         let sid = s.id;
         let mut rejected = Vec::new();
@@ -186,7 +188,7 @@ impl D3d11 {
         for g in &natives {
             self.over_budget.remove(&(sid, g.native));
         }
-        let image = self.encode_pass(s, target, true, false, pass, range_draws(view.draws, ranges[0]), view, now, deps)?;
+        let image = self.encode_pass(s, target, true, false, pass, range_draws(view.draws, ranges[0]), view, stream, now, deps)?;
         self.give_back_shared();
         let full = [0.0, 0.0, pass.viewport[2], pass.viewport[3]];
         let mut uppers = Vec::new();
@@ -229,7 +231,7 @@ impl D3d11 {
             upper.clear[0] = [0.0; 4];
             upper.load[4] = pass_load::CLEAR;
             self.segment = Some(SegTarget { origin: [rect[0], rect[1]], tex: tex.clone(), depth });
-            let encoded = self.encode_pass(s, target, true, false, &upper, draws, view, now, deps);
+            let encoded = self.encode_pass(s, target, true, false, &upper, draws, view, stream, now, deps);
             self.segment = None;
             self.give_back_shared();
             if let Err(e) = encoded {
@@ -320,7 +322,7 @@ impl D3d11 {
     pub(super) fn resolve(&mut self, s: &mut Session, id: Id) -> Option<Arc<Texture>> {
         let object = s.textures.get(s.id, id).ok()?.val.clone();
         let (sid, real) = object.lent.map_or((s.id, id), |l| (l.child, l.tex));
-        if let Some(t) = self.tex.get(&(sid, real.index)).filter(|t| t.gen == real.gen && t.tex.desc.w == object.w && t.tex.desc.h == object.h) {
+        if let Some(t) = self.tex.get(sid, real.index).filter(|t| t.gen == real.gen && t.tex.desc.w == object.w && t.tex.desc.h == object.h) {
             return Some(t.tex.clone());
         }
         if object.lent.is_some() || object.imported {
@@ -333,7 +335,7 @@ impl D3d11 {
         if let Some(row) = s.ledger.get_mut(Kind::Texture, id.index) {
             row.bytes = tex.bytes;
         }
-        self.tex.insert((sid, id.index), Tex { gen: id.gen, tex: tex.clone() });
+        self.tex.insert(sid, id.index, Tex { gen: id.gen, tex: tex.clone() });
         Some(tex)
     }
 
@@ -341,7 +343,7 @@ impl D3d11 {
     /// windows copy it into the swapchain).
     fn window_storage(&mut self, s: &mut Session, target: Id, size: [u32; 2], now: u64) -> Result<Arc<Texture>, String> {
         let (sid, id) = self.window_key(s.id, target);
-        if let Some(t) = self.win.get(&(sid, id.index)).filter(|t| t.gen == id.gen && [t.tex.desc.w, t.tex.desc.h] == size) {
+        if let Some(t) = self.win.get(sid, id.index).filter(|t| t.gen == id.gen && [t.tex.desc.w, t.tex.desc.h] == size) {
             if sid == s.id {
                 s.ledger.touch(Kind::Window, id.index, id.gen, s.frame, now);
             }
@@ -352,39 +354,65 @@ impl D3d11 {
         if sid == s.id {
             s.ledger.add(super::window_row(id, &tex, now, s.frame));
         }
-        self.win.insert((sid, id.index), Tex { gen: id.gen, tex: tex.clone() });
+        self.win.insert(sid, id.index, Tex { gen: id.gen, tex: tex.clone() });
         Ok(tex)
     }
 
     /// A window with a badge layer reads as it was last presented: with the layer.
     pub(super) fn window_image(&mut self, s: &mut Session, id: Id) -> Option<Arc<Texture>> {
+        self.window_image_for(HOST, s, id)
+    }
+
+    pub(super) fn window_image_for(&mut self, viewer: u32, s: &mut Session, id: Id) -> Option<Arc<Texture>> {
         if let Some(em) = s.windows.get(s.id, id).ok().and_then(|w| w.val.embedded) {
             return self.resolve(s, em.tex);
         }
         let (sid, id) = self.window_key(s.id, id);
-        if let Some(Some(composed)) = self.badged.get(&id.index).filter(|_| sid == HOST) {
+        if let Some(Some(composed)) = self.badged.get(&id.index).filter(|_| sid == HOST && viewer == HOST) {
             if composed.gen == id.gen { return Some(composed.tex.clone()); }
         }
-        self.win.get(&(sid, id.index)).filter(|t| t.gen == id.gen).map(|t| t.tex.clone())
+        self.win.get(sid, id.index).filter(|t| t.gen == id.gen).map(|t| t.tex.clone())
     }
 
-    /// The image a badge layer frame of host window `key` draws into: the window's retained image
-    /// copied into the window's composed image (made at its size). `None`: nothing rendered yet.
-    fn begin_compose(&mut self, key: (u32, Id)) -> Option<Arc<Texture>> {
-        let base = self.win.get(&(key.0, key.1.index)).filter(|t| t.gen == key.1.gen)?.tex.clone();
-        let fits = |c: &Tex| c.gen == key.1.gen && [c.tex.desc.w, c.tex.desc.h] == [base.desc.w, base.desc.h];
+    /// A badge layer draws at its window pass's size, which can change before the app draws
+    /// its first frame after a resize. It copies the retained image where both images have
+    /// pixels and clears the rest to transparent black. With no window pass the retained
+    /// size is used. Returns `None` when there is no retained image to compose over.
+    fn begin_compose(&mut self, key: (u32, Id), size: Option<[u32; 2]>) -> Option<Arc<Texture>> {
+        let base = self.win.get(key.0, key.1.index).filter(|t| t.gen == key.1.gen)?.tex.clone();
+        let [w, h] = size.unwrap_or([base.desc.w, base.desc.h]);
+        let fits = |c: &Tex| c.gen == key.1.gen && [c.tex.desc.w, c.tex.desc.h] == [w, h];
         let composed = match self.badged.get(&key.1.index)?.as_ref().filter(|c| fits(c)) {
             Some(c) => c.tex.clone(),
             None => {
-                let tex = Texture::new(self.dev.clone(), TextureObj { format: format::BGRA8, w: base.desc.w, h: base.desc.h, depth: 1, mips: 1,
+                let tex = Texture::new(self.dev.clone(), TextureObj { format: format::BGRA8, w, h, depth: 1, mips: 1,
                     usage: usage::RENDER_TARGET | usage::SAMPLED, bytes: 0, imported: false, uploaded: 0, lent: None })
                     .map_err(|e| eprintln!("[hal-d3d11] badge layer image: {e}")).ok()?.in_pool(Pool::WindowCopies);
                 self.badged.insert(key.1.index, Some(Tex { gen: key.1.gen, tex: tex.clone() }));
                 tex
             }
         };
-        unsafe { self.dev.ctx.CopyResource(composed.res.as_ID3D11Resource(), base.res.as_ID3D11Resource()) };
+        if w > base.desc.w || h > base.desc.h {
+            unsafe { self.dev.ctx.ClearRenderTargetView(&composed.rtv[0], &[0.0; 4]) };
+        }
+        self.copy_overlap(&base, &composed);
         Some(composed)
+    }
+
+    fn copy_overlap(&self, source: &Texture, image: &Texture) {
+        let area = D3D11_BOX { left: 0, top: 0, front: 0, right: source.desc.w.min(image.desc.w), bottom: source.desc.h.min(image.desc.h), back: 1 };
+        unsafe { self.dev.ctx.CopySubresourceRegion(image.res.as_ID3D11Resource(), 0, 0, 0, 0, source.res.as_ID3D11Resource(), 0, Some(&area)) };
+    }
+
+    /// A composed window layer's texture `layer` takes the borrower's newest frame of host window
+    /// `window` (`Gpu::layer_copy`): the window's retained image (every frame renders into it),
+    /// over the area both have.
+    pub(super) fn copy_into_layer(&mut self, s: &mut Session, window: Id, layer: Id) -> bool {
+        let Some(source) = self.win.get(HOST, window.index).filter(|t| t.gen == window.gen).map(|t| t.tex.clone()) else { return true };
+        let Some(image) = self.resolve(s, layer) else { return true };
+        if source.desc.format != image.desc.format || Arc::ptr_eq(&source, &image) { return true }
+        self.copy_overlap(&source, &image);
+        true
     }
 
     /// A 1x1 texture of a shape, sampled where a draw names no texture.
@@ -426,6 +454,7 @@ impl D3d11 {
             return None;
         }
         let Some(packet) = view.frames.get(packet as usize) else { s.bad(); return None };
+        let Some(stream) = exec::packet_uniforms(view, packet) else { s.bad(); return None };
         let (Some(pr), Some(dr)) = (slice(packet.passes, view.passes.len()), slice(packet.draws, view.draws.len())) else { s.bad(); return None };
         if view.passes[pr.clone()].iter().any(|p| slice(p.draws, view.draws.len()).is_none_or(|r| r.start < dr.start || r.end > dr.end)) {
             s.bad();
@@ -444,16 +473,16 @@ impl D3d11 {
         let layered = is_window && !pick && key.0 == HOST && self.badged.contains_key(&key.1.index);
         let badges = layered && kind & target::BADGES != 0;
         if badges {
-            self.compose = self.begin_compose(key);
-            // an opaque panel (`target::OVERLAY`) needs nothing under it: with no frame of the
-            // window kept yet (an app parked before it drew under the layer) the window's
-            // retained image is made at the panel's size and composed over as it is
-            if self.compose.is_none() && kind & target::OVERLAY != 0 {
-                if let Some(v) = view.passes[pr.clone()].first().map(|p| p.viewport) {
-                    let size = [(v[0] + v[2]).ceil().max(1.0) as u32, (v[1] + v[3]).ceil().max(1.0) as u32];
-                    if self.window_storage(s, target, size, now).is_ok() {
-                        self.compose = self.begin_compose(key);
-                    }
+            let window_pass = view.passes[pr.clone()].iter().find(|p| p.kind != crate::types::pass_kind::COMPUTE && p.color.iter().all(|c| c.is_none()));
+            let size = window_pass.map(|p| p.viewport)
+                .map(|v| [(v[0] + v[2]).ceil().max(1.0) as u32, (v[1] + v[3]).ceil().max(1.0) as u32]);
+            self.compose = self.begin_compose(key, size);
+            // an opaque panel or a window layer (`target::OVERLAY`) needs nothing under it: with
+            // no frame of the window kept yet (an app parked before it drew under the layer) the
+            // window's retained image is made at the window pass's size and composed over as it is
+            if let Some(size) = size.filter(|_| self.compose.is_none() && kind & target::OVERLAY != 0) {
+                if self.window_storage(s, target, size, now).is_ok() {
+                    self.compose = self.begin_compose(key, Some(size));
                 }
             }
             if self.compose.is_none() {
@@ -464,6 +493,14 @@ impl D3d11 {
                     self.complete.submit(batch);
                 }
                 return Some(exec::SubmittedFrame { deps: Vec::new(), window: false });
+            }
+        }
+        if !stream.is_empty() {
+            if let Err(e) = self.cb_arena.fill(&self.dev, stream) {
+                self.compose = None;
+                eprintln!("[hal-d3d11] uniform stream: {e}");
+                s.bad();
+                return None;
             }
         }
         let mut deps = Vec::new();
@@ -526,9 +563,9 @@ impl D3d11 {
             let encoded = if pass.kind == crate::types::pass_kind::COMPUTE {
                 self.encode_compute(s, pass, view, timer.as_mut()).map(|_| None)
             } else if split_pass == Some(pass_index) {
-                self.encode_split(s, target, pass, records, view, now, &mut deps).map(|(image, sp)| { split = Some(sp); image })
+                self.encode_split(s, target, pass, records, view, stream, now, &mut deps).map(|(image, sp)| { split = Some(sp); image })
             } else {
-                self.encode_pass(s, target, is_window, pick, pass, draws, view, now, &mut deps)
+                self.encode_pass(s, target, is_window, pick, pass, draws, view, stream, now, &mut deps)
             };
             if let (Some(q), Some(t)) = (stamps, &timer) {
                 unsafe { self.dev.ctx.End(t.stamp(q + 1).as_ID3D11Asynchronous()) };
@@ -543,7 +580,7 @@ impl D3d11 {
                         b.pass(session.string(pass.name).unwrap_or("compute"), makepad_gpu_trace::kind::COMPUTE, 0, 0, "", 0)
                     })
                 } else { gpu_prof::record_pass(key, session, sid, pass.name, pick, v[2] as u32, v[3] as u32, &rec.attach, rec.bytes, &rec.records, timed, |pipeline| {
-                    pipes.get(&(sid, pipeline.index)).map(|p| ShaderFacts { name: gpu_prof::shader_name(session, &p.state.src.desc), stats: None, source: None })
+                    pipes.get(sid, pipeline.index).map(|p| ShaderFacts { name: gpu_prof::shader_name(session, &p.state.src.desc), stats: None, source: None })
                 }) };
                 if let (Some(pi), Some(q), Some((_, passes))) = (pi.filter(|_| timed), stamps, timer.as_mut().and_then(|t| t.prof.as_mut())) {
                     passes.push((pi, q));
@@ -574,9 +611,6 @@ impl D3d11 {
                     } else {
                         self.pick_pending.remove(&(sid, id));
                     }
-                }
-                if !pass.color[0].is_none() {
-                    self.pick_ids.insert((sid, target), pass.color[0]);
                 }
             }
         }
@@ -610,7 +644,7 @@ impl D3d11 {
                         pass.load[0] = pass_load::LOAD;
                         pass.load[4] = pass_load::CLEAR;
                         let draws = &view.draws[slice(range, view.draws.len()).unwrap_or(0..0)];
-                        let encoded = self.encode_pass(s, target, true, false, &pass, draws, view, now, &mut deps);
+                        let encoded = self.encode_pass(s, target, true, false, &pass, draws, view, stream, now, &mut deps);
                         self.give_back_shared();
                         if let Err(e) = encoded { eprintln!("[hal-d3d11] retained segment: {e}"); }
                     }
@@ -638,15 +672,25 @@ impl D3d11 {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_pass(&mut self, s: &mut Session, target: Id, is_window: bool, pick: bool, pass: &Pass, draws: &[Draw], view: &CmdView,
+    fn encode_pass(&mut self, s: &mut Session, target: Id, is_window: bool, pick: bool, pass: &Pass, draws: &[Draw], view: &CmdView, stream: &[u8],
         now: u64, deps: &mut Vec<LentRef>) -> Result<Option<Arc<Texture>>, String> {
         let v = pass.viewport;
         if v.iter().any(|v| !v.is_finite() || *v < 0.0) || v[2] <= 0.0 || v[3] <= 0.0 {
             return Err("invalid pass viewport".into());
         }
+        // the views side by side (`Pass::view_rects`): each draw runs once per view in this pass
+        let align = self.info.effective_uniform_align();
+        let mut pviews = exec::pass_views(pass, view.arena, stream, align).map_err(|e| format!("pass not drawn: {e}"))?;
+        let viewed = pass.view_rects.len != 0;
         let mut size = [(v[0] + v[2]).ceil() as u32, (v[1] + v[3]).ceil() as u32];
         // an upper segment renders the window's draws into its own image at its rect
         let segment = self.segment.clone().filter(|_| is_window && !pick);
+        if let Some(seg) = &segment {
+            for pv in &mut pviews {
+                pv.rect[0] -= seg.origin[0];
+                pv.rect[1] -= seg.origin[1];
+            }
+        }
         let v = match &segment {
             Some(seg) => {
                 size = [seg.tex.desc.w, seg.tex.desc.h];
@@ -654,15 +698,16 @@ impl D3d11 {
             }
             None => v,
         };
-        // a badge layer is drawn over what the window has (a resize may be landing)
+        // a badge layer is drawn into its composed image (the frame's size)
         if let Some(c) = self.compose.as_ref().filter(|_| is_window) {
             size = [size[0].min(c.desc.w), size[1].min(c.desc.h)];
         }
         let mut colors: Vec<(usize, Arc<Texture>)> = Vec::new();
         let mut window = None;
-        for (i, id) in pass.color.iter().enumerate().filter(|(_, id)| !id.is_none()) {
-            let tex = self.resolve(s, *id).ok_or("missing pass color texture")?;
-            if s.textures.get(s.id, *id).is_ok_and(|t| t.val.lent.is_some()) {
+        let slots = crate::buffers::pass_colors(view.arena, pass);
+        for (i, id) in slots.iter().map(|c| c.id).enumerate().filter(|(_, id)| !id.is_none()) {
+            let tex = self.resolve(s, id).ok_or("missing pass color texture")?;
+            if s.textures.get(s.id, id).is_ok_and(|t| t.val.lent.is_some()) {
                 return Err("cannot render into a lent texture".into());
             }
             s.ledger.touch(Kind::Texture, id.index, id.gen, s.frame, now);
@@ -697,14 +742,16 @@ impl D3d11 {
             return Err("pass has no attachments".into());
         }
         for (i, color) in &colors {
-            let [w, h] = plane_size(color, pass.layer[*i]);
-            if color.desc.usage & usage::RENDER_TARGET == 0 || format::is_depth(color.desc.format) || pass.layer[*i] >= color.desc.depth.max(1).max(format::planes(color.desc.format))
-                || size[0] > w || size[1] > h {
+            let [w, h] = plane_size(color, slots[*i].layer, slots[*i].mip);
+            if color.desc.usage & usage::RENDER_TARGET == 0 || format::is_depth(color.desc.format) || slots[*i].layer >= color.desc.depth.max(1).max(format::planes(color.desc.format))
+                || u32::from(slots[*i].mip) >= color.desc.mips.max(1) || size[0] > w || size[1] > h {
                 return Err(format!("invalid color attachment {i}: pass {size:?} target {}x{}", color.desc.w, color.desc.h));
             }
         }
         if let Some(d) = &depth {
-            if !format::is_depth(d.desc.format) || d.desc.usage & usage::RENDER_TARGET == 0 || size[0] > d.desc.w || size[1] > d.desc.h {
+            let [w, h] = plane_size(d, 0, pass.depth_mip);
+            if !format::is_depth(d.desc.format) || d.desc.usage & usage::RENDER_TARGET == 0 || pass.depth_layer >= d.desc.depth.max(1)
+                || u32::from(pass.depth_mip) >= d.desc.mips.max(1) || size[0] > w || size[1] > h {
                 return Err("invalid depth attachment".into());
             }
             s.ledger.touch(Kind::Texture, pass.depth.index, pass.depth.gen, s.frame, now);
@@ -716,15 +763,16 @@ impl D3d11 {
                 return Err("a shared image is in use by the other process; the frame is retried".into());
             }
         }
-        let target_size = [colors.iter().map(|(i, c)| plane_size(c, pass.layer[*i])[0]).chain(depth.iter().map(|d| d.desc.w)).min().unwrap(),
-            colors.iter().map(|(i, c)| plane_size(c, pass.layer[*i])[1]).chain(depth.iter().map(|d| d.desc.h)).min().unwrap()];
+        let sizes: Vec<[u32; 2]> = colors.iter().map(|(i, c)| plane_size(c, slots[*i].layer, slots[*i].mip))
+            .chain(depth.iter().map(|d| plane_size(d, 0, pass.depth_mip))).collect();
+        let target_size = [sizes.iter().map(|a| a[0]).min().unwrap(), sizes.iter().map(|a| a[1]).min().unwrap()];
 
         if let Some(rec) = self.prof.as_mut() {
             let pixels = v[2] as u64 * v[3] as u64;
             let load = |l: u8| match l { pass_load::LOAD => "load", pass_load::CLEAR => "clear", _ => "dontcare" };
             let mut parts = Vec::new();
             for (i, c) in &colors {
-                let l = pass.load[*i];
+                let l = slots[*i].load;
                 rec.bytes += pixels * format::texel_bytes(c.desc.format) * ((l == pass_load::LOAD) as u64 + 1);
                 parts.push(format!("{} {}/store", format::name(c.desc.format).to_lowercase(), load(l)));
             }
@@ -736,17 +784,26 @@ impl D3d11 {
             rec.attach = parts.join(", ");
         }
         // ---- lay out the draws' transient bytes
+        if pass.uniforms.len > 4096 * 16 {
+            return Err(format!("a {}-byte uniform block exceeds D3D11's 64 KiB constant buffer", pass.uniforms.len));
+        }
         let mut sc = std::mem::take(&mut self.scratch);
         sc.clear();
-        for d in draws {
+        for (draw_idx, d) in draws.iter().enumerate() {
+            let ext = crate::buffers::draw_ext_for(view.arena, pass.draw_exts, draw_idx as u32);
             s.stats.draws += 1;
+            let Some(cull) = Draw::cull_mode(d.flags) else {
+                s.bad();
+                s.stats.skipped_draws += 1;
+                continue;
+            };
             if d.index[1] == 0 || d.inst.count == 0 {
                 continue;
             }
-            match self.prepare(s, pass, d, view.arena, pick, &colors, &depth, target_size, &mut sc, now, deps) {
+            match self.prepare(s, pass, d, ext, cull, view.arena, stream, align, pick, &colors, &depth, target_size, &mut sc, now, deps) {
                 Ok(Some(p)) => {
                     if let Some(rec) = self.prof.as_mut() {
-                        let size = |id: Id| self.buf.get(&(s.id, id.index)).filter(|b| b.gen == id.gen).map_or(0, |b| b.buf.size);
+                        let size = |id: Id| self.buf.get(s.id, id.index).filter(|b| b.gen == id.gen).map_or(0, |b| b.buf.size);
                         let geo = size(d.vb) + size(d.ib);
                         rec.records.push(gpu_prof::DrawRecord::new(s, d, view.arena, v[2], v[3], depth.is_some(), p.program.desc.instance_stride as u64 * 4, geo, p.program.textures.len()));
                     }
@@ -760,8 +817,12 @@ impl D3d11 {
                 }
             }
         }
-        self.cb_arena.fill(&self.dev, &sc.bytes.cb)?;
-        self.word_arena.fill(&self.dev, &sc.bytes.words)?;
+        if !sc.bytes.cb.is_empty() {
+            if let Err(e) = self.tail_cb.fill(&self.dev, &sc.bytes.cb) {
+                self.scratch = sc;
+                return Err(e);
+            }
+        }
 
         // ---- the pass
         let ctx = self.dev.ctx.clone();
@@ -770,82 +831,170 @@ impl D3d11 {
             let n = colors.iter().map(|(i, _)| *i + 1).max().unwrap_or(0);
             let mut v = vec![None; n];
             for (i, c) in &colors {
-                v[*i] = c.rtv.get(pass.layer[*i] as usize).cloned();
+                v[*i] = c.rtv.get(c.target_view(u32::from(slots[*i].mip), slots[*i].layer)).cloned();
             }
             v
         };
-        let dsv = depth.as_ref().and_then(|d| d.dsv.first().cloned());
+        let dsv = depth.as_ref().and_then(|d| d.dsv.get(d.target_view(u32::from(pass.depth_mip), pass.depth_layer)).cloned());
         unsafe {
             // nothing still bound for sampling may be a target of this pass
             ctx.PSSetShaderResources(0, Some(&NO_SRVS));
             ctx.VSSetShaderResources(0, Some(&NO_SRVS));
             ctx.OMSetRenderTargets(Some(&rtvs), dsv.as_ref());
             for (i, c) in &colors {
-                if pass.load[*i] == pass_load::CLEAR {
-                    if let Some(rtv) = c.rtv.get(pass.layer[*i] as usize) {
-                        ctx.ClearRenderTargetView(rtv, &pass.clear[*i]);
+                if slots[*i].load == pass_load::CLEAR {
+                    if let Some(rtv) = &rtvs[*i] {
+                        // integer formats carry their values' bits; D3D11 converts the floats
+                        let (f, v) = (c.desc.format, slots[*i].clear);
+                        let v = if format::is_sint(f) { v.map(|v| v.to_bits() as i32 as f32) }
+                            else if format::is_integer(f) { v.map(|v| v.to_bits() as f32) }
+                            else { v };
+                        ctx.ClearRenderTargetView(rtv, &v);
                     }
                 }
             }
             if let Some(dsv) = &dsv {
-                if pass.load[4] == pass_load::CLEAR {
-                    ctx.ClearDepthStencilView(dsv, (D3D11_CLEAR_DEPTH.0 | D3D11_CLEAR_STENCIL.0) as u32, pass.clear_depth, 0);
+                let mut clear_flags = 0u32;
+                if pass.load[4] == pass_load::CLEAR { clear_flags |= D3D11_CLEAR_DEPTH.0 as u32; }
+                if pass.effective_stencil_load() == pass_load::CLEAR { clear_flags |= D3D11_CLEAR_STENCIL.0 as u32; }
+                if clear_flags != 0 {
+                    ctx.ClearDepthStencilView(dsv, clear_flags, pass.clear_depth, pass.clear_stencil as u8);
                 }
             }
-            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: v[0], TopLeftY: v[1], Width: v[2], Height: v[3], MinDepth: 0.0, MaxDepth: 1.0 }]));
+            let base_vp = D3D11_VIEWPORT { TopLeftX: v[0], TopLeftY: v[1], Width: v[2], Height: v[3], MinDepth: 0.0, MaxDepth: 1.0 };
+            ctx.RSSetViewports(Some(&[base_vp]));
             ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         }
         let mut shaders_bound: Option<*const Program> = None;
+        let mut instance_slot = None;
+        let mut cur_topo = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        let mut vp_overridden = false;
+        let stream_cb = Some(self.cb_arena.buf.clone());
+        let tail_cb = Some(self.tail_cb.buf.clone());
         for p in &sc.prepared {
             unsafe {
                 if shaders_bound != Some(Arc::as_ptr(&p.program)) {
                     shaders_bound = Some(Arc::as_ptr(&p.program));
+                    let next = p.program.instance_slot();
+                    if let Some(old) = instance_slot.filter(|slot| Some(*slot) != next) {
+                        ctx.VSSetShaderResources(old, Some(&[NO_SRV]));
+                        s.stats.binds += 1;
+                    }
+                    instance_slot = next;
                     ctx.VSSetShader(Some(&p.program.vs), None);
                     ctx.PSSetShader(Some(&p.program.ps), None);
                     ctx.IASetInputLayout(p.program.layout.as_ref());
+                    s.stats.binds += 3;
                     if !p.program.samplers.is_empty() {
                         ctx.VSSetSamplers(0, Some(&p.program.samplers));
                         ctx.PSSetSamplers(0, Some(&p.program.samplers));
+                        s.stats.binds += 2;
                     }
                 }
-                ctx.OMSetBlendState(p.blend.as_ref(), Some(&[0.0; 4]), 0xffff_ffff);
-                ctx.OMSetDepthStencilState(Some(&self.dev.states.depth[p.depth_state]), 0);
-                ctx.RSSetState(Some(&self.dev.states.raster[p.cull]));
-                ctx.RSSetScissorRects(Some(&[p.scissor]));
+                if cur_topo != p.topology {
+                    ctx.IASetPrimitiveTopology(p.topology);
+                    cur_topo = p.topology;
+                }
+                ctx.OMSetBlendState(p.blend.as_ref(), Some(&p.blend_color), p.program.render_state.map_or(u32::MAX, |r| r.sample_mask));
+                let ds = p.depth_ext.as_ref().unwrap_or(&self.dev.states.depth[p.depth_state]);
+                ctx.OMSetDepthStencilState(Some(ds), p.stencil_ref);
+                let rs = p.raster_ext.as_ref().unwrap_or(&self.dev.states.raster[p.cull]);
+                ctx.RSSetState(Some(rs));
+                if !viewed {
+                    let has_vp = p.ext.is_some_and(|e| e.flags & (draw_ext_flags::HAS_VIEWPORT | draw_ext_flags::HAS_DEPTH_RANGE) != 0);
+                    if has_vp {
+                        let e = p.ext.unwrap();
+                        let r = if e.flags & draw_ext_flags::HAS_VIEWPORT != 0 { e.viewport_override } else { v };
+                        let dr = if e.flags & draw_ext_flags::HAS_DEPTH_RANGE != 0 { e.depth_range } else { [0.0, 1.0] };
+                        ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: r[0], TopLeftY: r[1], Width: r[2], Height: r[3], MinDepth: dr[0], MaxDepth: dr[1] }]));
+                        vp_overridden = true;
+                    } else if vp_overridden {
+                        ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: v[0], TopLeftY: v[1], Width: v[2], Height: v[3], MinDepth: 0.0, MaxDepth: 1.0 }]));
+                        vp_overridden = false;
+                    }
+                    ctx.RSSetScissorRects(Some(&[p.scissor]));
+                }
                 let stride = p.program.stride;
                 let offset = 0u32;
                 ctx.IASetVertexBuffers(0, 1, Some(&p.vb as *const _), Some(&stride), Some(&offset));
-                ctx.IASetIndexBuffer(Some(&p.ib), p.index_format, 0);
-                let arena = Some(self.cb_arena.buf.clone());
+                if let Some(ib) = &p.ib {
+                    ctx.IASetIndexBuffer(Some(ib), p.index_format, 0);
+                }
+                s.stats.binds += 2;
                 for (slot, first, count) in &sc.cbs[p.cbs.clone()] {
-                    ctx1.VSSetConstantBuffers1(*slot, 1, Some(&arena as *const _), Some(first as *const u32), Some(count as *const u32));
-                    ctx1.PSSetConstantBuffers1(*slot, 1, Some(&arena as *const _), Some(first as *const u32), Some(count as *const u32));
+                    if *count == 0 {
+                        ctx.VSSetConstantBuffers(*slot, Some(&[None]));
+                        ctx.PSSetConstantBuffers(*slot, Some(&[None]));
+                    } else {
+                        ctx1.VSSetConstantBuffers1(*slot, 1, Some(&stream_cb), Some(first), Some(count));
+                        ctx1.PSSetConstantBuffers1(*slot, 1, Some(&stream_cb), Some(first), Some(count));
+                    }
+                    s.stats.binds += 2;
+                }
+                if let Some(first) = p.pick_cb {
+                    ctx1.VSSetConstantBuffers1(PICK_SLOT, 1, Some(&tail_cb), Some(&first), Some(&WINDOW_CONSTANTS));
+                    ctx1.PSSetConstantBuffers1(PICK_SLOT, 1, Some(&tail_cb), Some(&first), Some(&WINDOW_CONSTANTS));
+                    s.stats.binds += 2;
                 }
                 for (slot, buf) in &sc.ubufs[p.ubufs.clone()] {
                     ctx.VSSetConstantBuffers(*slot, Some(std::slice::from_ref(buf)));
                     ctx.PSSetConstantBuffers(*slot, Some(std::slice::from_ref(buf)));
+                    s.stats.binds += 2;
                 }
                 let srvs = &sc.srvs[p.srvs.clone()];
                 if !srvs.is_empty() {
                     ctx.VSSetShaderResources(0, Some(srvs));
                     ctx.PSSetShaderResources(0, Some(srvs));
+                    s.stats.binds += 2;
                 }
-                if let (Some(slot), Some(words)) = (p.program.instance_slot(), &p.inst_words) {
-                    let view = match words {
-                        Some(v) => Some(v.clone()),
-                        None => self.word_arena.words.clone(),
-                    };
-                    ctx.VSSetShaderResources(slot, Some(&[view]));
+                if let Some(slot) = instance_slot {
+                    ctx.VSSetShaderResources(slot, Some(std::slice::from_ref(&p.inst_words)));
+                    s.stats.binds += 1;
                 }
                 for (slot, srv) in &p.storage {
                     ctx.VSSetShaderResources(*slot, Some(std::slice::from_ref(srv)));
                     ctx.PSSetShaderResources(*slot, Some(std::slice::from_ref(srv)));
+                    s.stats.binds += 2;
                 }
-                for (_, count, base_cb) in &sc.ranges[p.ranges.clone()] {
-                    if p.program.instance_slot().is_some() {
-                        ctx1.VSSetConstantBuffers1(INST_BASE_SLOT, 1, Some(&arena as *const _), Some(base_cb as *const u32), Some(&WINDOW_CONSTANTS as *const u32));
+                for pv in &pviews {
+                    if viewed {
+                        // the view's rect is its viewport and bounds its scissor; the draw's
+                        // scissor is relative to the rect
+                        let r = pv.rect;
+                        let (x, y, w, h) = match p.draw_scissor { Some([x, y, w, h]) => (r[0] + x, r[1] + y, w, h), None => (r[0], r[1], r[2], r[3]) };
+                        let x0 = x.max(r[0]).max(0.0).min(target_size[0] as f32) as i32;
+                        let y0 = y.max(r[1]).max(0.0).min(target_size[1] as f32) as i32;
+                        let x1 = (x + w).min(r[0] + r[2]).max(x0 as f32).min(target_size[0] as f32) as i32;
+                        let y1 = (y + h).min(r[1] + r[3]).max(y0 as f32).min(target_size[1] as f32) as i32;
+                        if x1 <= x0 || y1 <= y0 {
+                            continue;
+                        }
+                        ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: r[0], TopLeftY: r[1], Width: r[2], Height: r[3], MinDepth: 0.0, MaxDepth: 1.0 }]));
+                        ctx.RSSetScissorRects(Some(&[RECT { left: x0, top: y0, right: x1, bottom: y1 }]));
                     }
-                    ctx.DrawIndexedInstanced(p.index_count, *count, p.index_first, 0, 0);
+                    if let Some(slot) = p.pass_slot {
+                        if pv.uniforms.is_empty() {
+                            ctx.VSSetConstantBuffers(slot, Some(&[None]));
+                            ctx.PSSetConstantBuffers(slot, Some(&[None]));
+                        } else {
+                            let (first, count) = cb_window(pv.uniforms);
+                            ctx1.VSSetConstantBuffers1(slot, 1, Some(&stream_cb), Some(&first), Some(&count));
+                            ctx1.PSSetConstantBuffers1(slot, 1, Some(&stream_cb), Some(&first), Some(&count));
+                        }
+                        s.stats.binds += 2;
+                    }
+                    let base_vertex = p.ext.map_or(0, |e| e.base_vertex);
+                    for (_, count, base_cb) in &sc.ranges[p.ranges.clone()] {
+                        if p.program.instance_slot().is_some() {
+                            ctx1.VSSetConstantBuffers1(INST_BASE_SLOT, 1, Some(&tail_cb as *const _), Some(base_cb as *const u32), Some(&WINDOW_CONSTANTS as *const u32));
+                            s.stats.binds += 1;
+                        }
+                        if p.non_indexed {
+                            ctx.DrawInstanced(p.index_count, *count, p.index_first, 0);
+                        } else {
+                            ctx.DrawIndexedInstanced(p.index_count, *count, p.index_first, base_vertex, 0);
+                        }
+                    }
                 }
             }
         }
@@ -855,21 +1004,21 @@ impl D3d11 {
         self.scratch = sc;
         self.give_back_shared();
         // render targets with a mip chain: the levels again from what this pass drew
-        for (_, color) in &colors {
-            if !pick && color.desc.mips > 1 {
+        for (i, color) in &colors {
+            if !pick && slots[*i].mip == 0 && color.desc.auto_mips() {
                 if let Ok(view) = color.view(if color.desc.depth > 1 { shape::ARRAY } else { shape::TEX2D }) {
                     unsafe { ctx.GenerateMips(&view) };
                 }
             }
         }
         if hosted {
-            self.win.insert((s.id, target.index), Tex { gen: target.gen, tex: window.as_ref().unwrap().clone() });
+            self.win.insert(s.id, target.index, Tex { gen: target.gen, tex: window.as_ref().unwrap().clone() });
         }
         Ok(window)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn prepare(&mut self, s: &mut Session, pass: &Pass, d: &Draw, arena: &[u8], pick: bool, colors: &[(usize, Arc<Texture>)], depth: &Option<Arc<Texture>>,
+    fn prepare(&mut self, s: &mut Session, pass: &Pass, d: &Draw, ext: Option<DrawExt>, cull: CullMode, arena: &[u8], stream: &[u8], align: u32, pick: bool, colors: &[(usize, Arc<Texture>)], depth: &Option<Arc<Texture>>,
         target_size: [u32; 2], sc: &mut PassScratch, now: u64, deps: &mut Vec<LentRef>) -> Result<Option<Prepared>, String> {
         for id in read_ids(arena, d.tex).chain(read_ids(arena, d.pick_tex)) {
             match exec::lent_state(s, s.id, id) {
@@ -886,59 +1035,57 @@ impl D3d11 {
                 }
             }
         }
-        let Some(state) = self.pipe.get(&(s.id, d.pipeline.index)).filter(|p| p.gen == d.pipeline.gen).map(|p| p.state.clone()) else {
+        let Some(state) = self.pipe.get(s.id, d.pipeline.index).filter(|p| p.gen == d.pipeline.gen).map(|p| p.state.clone()) else {
             s.stale();
             return Ok(None);
         };
         // still compiling, or failed: the app paints again when it hears PipelineReady
         let Some(program) = state.ready().cloned() else { return Ok(None) };
         let sid = s.id;
-        let buffer = |me: &Self, id: Id| me.buf.get(&(sid, id.index)).filter(|b| b.gen == id.gen).map(|b| b.buf.clone());
-        let vb = if d.vb.is_none() { None } else { Some(buffer(self, d.vb).ok_or("missing vertex buffer")?) };
-        let ib = buffer(self, d.ib).ok_or("missing index buffer")?;
+        let buf_map = self.buf.session(sid);
+        let buffer = |id: Id| buf_map.and_then(|m| m.get(id.index)).filter(|b| b.gen == id.gen).map(|b| b.buf.clone());
+        let vb = if d.vb.is_none() { None } else { Some(buffer(d.vb).ok_or("missing vertex buffer")?) };
+        let non_indexed = d.flags & Draw::NON_INDEXED != 0;
         let width = if d.flags & Draw::INDEX_U32 != 0 { 4 } else { 2 };
-        if (d.index[0] as u64 + d.index[1] as u64) * width > ib.size {
-            return Err("index range exceeds buffer".into());
-        }
+        let ib = if non_indexed {
+            None
+        } else {
+            let idx = buffer(d.ib).ok_or("missing index buffer")?;
+            if (d.index[0] as u64 + d.index[1] as u64) * width > idx.size {
+                return Err("index range exceeds buffer".into());
+            }
+            Some(idx)
+        };
 
         // instances: the word view and the first instance in it
-        let stride_words = program.desc.instance_stride as usize;
-        let mut inst_words = None;
-        let mut first = 0u32;
-        if program.instance_slot().is_some() {
-            if d.inst.kind == Inst::BUFFER {
-                let b = buffer(self, d.inst.id).ok_or("missing instance buffer")?;
-                let end = (d.inst.off as u64 + d.inst.count as u64) * stride_words as u64 * 4;
-                if end > b.size {
-                    return Err("instance range exceeds storage".into());
-                }
-                inst_words = Some(b.words.clone());
-                first = d.inst.off;
-            } else {
-                // SAFETY: the Slice is the caller's memory, borrowed for this hal_submit call
-                let data = unsafe { d.inst.data.as_bytes() };
-                if (d.inst.count as usize) * stride_words * 4 > data.len() {
-                    return Err("inline instance range exceeds data".into());
-                }
-                first = sc.bytes.put_words(data, stride_words * 4);
-                inst_words = Some(None);
+        if d.inst.id.is_none() && program.instance_slot().is_some() { return Err("a draw without instance data for a pipeline that reads instances".into()); }
+        let inst_words = if !d.inst.id.is_none() && program.instance_slot().is_some() {
+            let b = buffer(d.inst.id).ok_or("missing instance buffer")?;
+            let end = (d.inst.off as u64 + d.inst.count as u64) * program.desc.instance_stride as u64 * 4;
+            if end > b.size {
+                return Err("instance range exceeds storage".into());
             }
-        }
+            b.words.clone()
+        } else {
+            None
+        };
 
         // uniform blocks into the frame constant buffer
         let cbs_at = sc.cbs.len();
-        for (which, source) in [(pipeline_binding::DRAW_CALL, d.uniforms[0]), (pipeline_binding::PASS, pass.uniforms),
+        // (the pass's block is laid out once for the pass, a block per view: bound at draw time)
+        let pass_slot = program.slot(pipeline_binding::PASS);
+        for (which, source) in [(pipeline_binding::DRAW_CALL, d.uniforms[0]),
             (pipeline_binding::DRAW_LIST, d.uniforms[1]), (pipeline_binding::DYN, d.uniforms[2]), (pipeline_binding::SCOPE, d.uniforms[3])] {
+            exec::uniform_slice(stream, source, align).ok_or("invalid uniform range")?;
             let Some(slot) = program.slot(which) else { continue };
-            // SAFETY: the Slice is the caller's memory, borrowed for this hal_submit call
-            let data = unsafe { source.as_bytes() };
-            if data.is_empty() {
+            if source.is_empty() {
+                sc.cbs.push((slot, 0, 0));
                 continue;
             }
-            if data.len() > 4096 * 16 {
-                return Err(format!("a {}-byte uniform block exceeds D3D11's 64 KiB constant buffer", data.len()));
+            if source.len > 4096 * 16 {
+                return Err(format!("a {}-byte uniform block exceeds D3D11's 64 KiB constant buffer", source.len));
             }
-            let (at, count) = sc.bytes.put_cb(data);
+            let (at, count) = cb_window(source);
             sc.cbs.push((slot, at, count));
         }
         let ubufs_at = sc.ubufs.len();
@@ -946,8 +1093,8 @@ impl D3d11 {
             if *slot == pipeline_binding::NONE {
                 continue;
             }
-            let id = d.ubufs.get(i).copied().unwrap_or(Id::NONE);
-            let b = if id.is_none() { None } else { buffer(self, id) };
+            let id = if i < 4 { d.ubufs[i] } else { ext.map_or(Id::NONE, |e| id_at(arena, e.ubufs_extra, i - 4)) };
+            let b = if id.is_none() { None } else { buffer(id) };
             sc.ubufs.push((*slot, b.map(|b| b.buf.clone())));
         }
 
@@ -964,10 +1111,10 @@ impl D3d11 {
             if count == 0 {
                 continue;
             }
-            let base = first + start;
-            let mut window = [0u8; 16];
-            window[..4].copy_from_slice(&base.to_le_bytes());
-            let (at, _) = sc.bytes.put_cb(&window);
+            let base = d.inst.off + start;
+            let at = if program.instance_slot().is_some() {
+                sc.bytes.put_window([base, 0, 0, 0])
+            } else { 0 };
             sc.ranges.push((base, count, at));
         }
 
@@ -991,7 +1138,7 @@ impl D3d11 {
             }
         }
         // a pick draw: its id and twin mask at b12, the id twin of texture i at t(textures + 1 + i)
-        if pick {
+        let pick_cb = if pick {
             let mut mask = 0u32;
             sc.srvs.resize(srvs_at + program.textures.len() + 1, None);
             for (i, shp) in program.textures.iter().enumerate() {
@@ -1013,31 +1160,50 @@ impl D3d11 {
                 };
                 sc.srvs.push(Some(twin.view(shape::TEX2D)?));
             }
-            let mut words = [0u8; 16];
-            words[..4].copy_from_slice(&d.pick.to_le_bytes());
-            words[4..8].copy_from_slice(&mask.to_le_bytes());
-            let (at, count) = sc.bytes.put_cb(&words);
-            sc.cbs.push((PICK_SLOT, at, count));
-        }
+            Some(sc.bytes.put_window([d.pick, mask, 0, 0]))
+        } else { None };
 
         // fixed function: per-attachment blend/write, depth, cull, scissor
-        let raw = program.desc.blend & pipeline_blend::RAW != 0;
-        let mut modes = 0u32;
-        for (i, c) in colors {
-            let written = program.desc.outputs & (1 << i) != 0 || (program.desc.outputs == 0 && *i == 0);
-            if !written {
-                continue;
+        let (blend, depth_ext, raster_ext, topology) = if let Some(rs) = program.render_state {
+            let topo = D3D_PRIMITIVE_TOPOLOGY(match rs.topology { 0 => 1, 1 => 2, 2 => 3, 4 => 5, _ => 4 });
+            (
+                self.dev.blend_state_ext(&rs),
+                self.dev.depth_state_ext(&rs, depth.is_some()),
+                self.dev.raster_state_ext(&rs, d.flags & Draw::WIREFRAME != 0),
+                topo,
+            )
+        } else {
+            let raw = program.desc.blend & pipeline_blend::RAW != 0;
+            let add = program.desc.blend & pipeline_blend::ADD != 0;
+            let mut modes = 0u32;
+            for (i, c) in colors {
+                let written = program.desc.outputs & (1 << i) != 0 || (program.desc.outputs == 0 && *i == 0);
+                if !written {
+                    continue;
+                }
+                if d.flags & Draw::BLEND != 0 && !raw && add && self.dev.blendable & (1 << c.desc.format) == 0 {
+                    state.fail(format!("blend_op: @Add requires D3D11_FORMAT_SUPPORT_BLENDABLE for target format {}", c.desc.format));
+                    return Ok(None);
+                }
+                modes |= 1 << (2 * i + 1);
+                if d.flags & Draw::BLEND != 0 && !raw && self.dev.blendable & (1 << c.desc.format) != 0
+                    && (add || matches!(c.desc.format, format::BGRA8 | format::RGBA8 | format::RGBA16F)) {
+                    modes |= 1 << (2 * i);
+                }
             }
-            modes |= 1 << (2 * i + 1);
-            if d.flags & Draw::BLEND != 0 && !raw && self.dev.blendable & (1 << c.desc.format) != 0
-                && matches!(c.desc.format, format::BGRA8 | format::RGBA8 | format::RGBA16F) {
-                modes |= 1 << (2 * i);
+            let blend = self.dev.blend_state(modes, program.desc.blend & pipeline_blend::MAX != 0, add);
+            if add && !raw && d.flags & Draw::BLEND != 0 && blend.is_none() {
+                state.fail("blend_op: @Add could not create a D3D11 blend state".into());
+                return Ok(None);
             }
-        }
-        let blend = self.dev.blend_state(modes, program.desc.blend & pipeline_blend::MAX != 0);
+            (blend, None, None, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
+        };
+        let blend_color = ext.filter(|e| e.flags & draw_ext_flags::HAS_BLEND_COLOR != 0).map_or([0.0; 4], |e| e.blend_color);
+        let stencil_ref = ext.filter(|e| e.flags & draw_ext_flags::HAS_STENCIL_REF != 0).map_or(0, |e| e.stencil_ref);
         let depth_state = if depth.is_none() { 0 } else { (if d.flags & Draw::DEPTH_WRITE != 0 { 1 } else { 2 }) + if d.flags & Draw::DEPTH_GREATER != 0 { 2 } else { 0 } };
-        let cull = if d.flags & Draw::CULL != 0 { 1 } else { 0 };
-        let scissor = if d.scissor.iter().any(|n| n.is_nan()) {
+        let draw_scissor = (!d.scissor.iter().any(|n| n.is_nan())).then_some(d.scissor);
+        let scissor = if d.scissor.iter().any(|n| n.is_nan()) || pass.view_rects.len != 0 {
+            // (a pass's views clip the draw's scissor to each view at draw time)
             RECT { left: 0, top: 0, right: target_size[0] as i32, bottom: target_size[1] as i32 }
         } else {
             let [mut x, mut y, w, h] = d.scissor;
@@ -1063,16 +1229,20 @@ impl D3d11 {
         crate::compute::validate_draw(s, d, arena, &program.storage)?;
         if d.storage_buffers.len as usize != program.storage.len() { return Err("draw storage count mismatch".into()); }
         let mut storage = Vec::new();
-        for (i, binding) in program.storage.iter().enumerate() {
-            let id = id_at(arena, d.storage_buffers, i);
-            let b = self.buf.get(&(s.id, id.index)).filter(|b| b.gen == id.gen).ok_or("stale draw storage buffer")?;
-            storage.push((binding.index, b.buf.words.clone()));
-            s.ledger.touch(Kind::Buffer, id.index, id.gen, s.frame, now);
+        if !program.storage.is_empty() {
+            let buf_map = self.buf.session(sid).ok_or("stale draw storage buffer")?;
+            for (i, binding) in program.storage.iter().enumerate() {
+                let id = id_at(arena, d.storage_buffers, i);
+                let b = buf_map.get(id.index).filter(|b| b.gen == id.gen).ok_or("stale draw storage buffer")?;
+                storage.push((binding.index, b.buf.words.clone()));
+                s.ledger.touch(Kind::Buffer, id.index, id.gen, s.frame, now);
+            }
         }
         Ok(Some(Prepared {
             storage, program,
             vb: vb.map(|b| b.buf.clone()),
-            ib: ib.buf.clone(),
+            ib: ib.map(|b| b.buf.clone()),
+            non_indexed,
             index_format,
             cbs: cbs_at..sc.cbs.len(),
             ubufs: ubufs_at..sc.ubufs.len(),
@@ -1080,9 +1250,17 @@ impl D3d11 {
             inst_words,
             ranges: ranges_at..sc.ranges.len(),
             blend,
+            blend_color,
             depth_state,
-            cull,
+            depth_ext,
+            stencil_ref,
+            cull: cull as usize,
+            raster_ext,
+            topology,
+            ext,
             scissor,
+            draw_scissor,
+            pass_slot, pick_cb,
             index_first: d.index[0],
             index_count: d.index[1],
         }))
@@ -1091,10 +1269,10 @@ impl D3d11 {
 
 /// The size of the plane a pass renders into: an NV12 texture's chroma (layer 1) is half its
 /// size both ways; any other layer is the texture's size.
-fn plane_size(t: &Texture, layer: u32) -> [u32; 2] {
+fn plane_size(t: &Texture, layer: u32, mip: u16) -> [u32; 2] {
     if t.desc.format == format::NV12 && layer == 1 {
         [t.desc.w / 2, t.desc.h / 2]
     } else {
-        [t.desc.w, t.desc.h]
+        t.desc.mip_size(u32::from(mip))
     }
 }

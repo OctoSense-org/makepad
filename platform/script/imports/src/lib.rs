@@ -539,12 +539,13 @@ mod tests {
         let loaded = resolve(&[ModuleRef::Named("broken".into())], &mem, None).unwrap();
         let errors = load(&mut vm, module, &core, &loaded, Some(libs), 1_000_000);
         assert!(errors.iter().any(|e| e.text().contains("lib/broken.splash:2:")), "{:?}", errors.iter().map(|e| e.text()).collect::<Vec<_>>());
-        // A syntax error names the library's file, its line and column, exactly.
+        // A syntax error names the library's file, its line and column, exactly: the `5` that
+        // `let` cannot take as a name, at line 2, column 5.
         mem.named.push(ModuleSource::new("bad", "1", "let a = 1\nlet 5 = 2\n").with_file("lib/bad.splash").exporting_scope());
         let loaded = resolve(&[ModuleRef::Named("bad".into())], &mem, None).unwrap();
         let errors = load(&mut vm, module, &core, &loaded, Some(libs), 1_000_000);
         let texts: Vec<&str> = errors.iter().map(|e| e.text()).collect();
-        assert!(texts.iter().any(|t| t.starts_with("lib/bad.splash:2:6:")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.starts_with("lib/bad.splash:2:5:")), "{texts:?}");
         // A cycle is named.
         mem.named.push(ModuleSource::new("c1", "1", "use mod.doc.libs.c2.*\n").exporting_scope());
         mem.named.push(ModuleSource::new("c2", "1", "use mod.doc.libs.c1.*\n").exporting_scope());

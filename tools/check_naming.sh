@@ -41,9 +41,9 @@ if grep -rniI --exclude-dir=local --exclude-dir='target*' --exclude-dir=.git --e
 fi
 
 scope="libs/raytrace examples/raytrace Cargo.toml makepad.splash"
-# Fab (the commercial modeler) when the commercial checkout is present.
-if [ -d apps/commercial/fab ]; then
-    scope="apps/commercial/fab $scope"
+# Fab (makepad/apps) when its checkout is present.
+if [ -d apps/apps/fab ]; then
+    scope="apps/apps/fab $scope"
 fi
 if grep -rniIE --exclude-dir='target*' "$vendor_one|$vendor_two|$old_renderer|$old_shell|$comparison" $scope > "$matches"; then
     echo "forbidden vendor, comparison, or retired naming found:" >&2
@@ -57,8 +57,8 @@ if grep -rniIEw --exclude-dir='target*' "$retired_product" $scope > "$matches"; 
 fi
 
 widget_scope="widgets/src widgets/core/src widgets/families"
-if [ -d apps/storybook ]; then
-    widget_scope="$widget_scope apps/storybook"
+if [ -d apps/apps/storybook ]; then
+    widget_scope="$widget_scope apps/apps/storybook"
 fi
 if grep -rniIE --exclude-dir='target*' \
     "$ds_mobile_one|$ds_mobile_two|$ds_mobile_three|$ds_web_one|$ds_web_three" $widget_scope > "$matches"; then

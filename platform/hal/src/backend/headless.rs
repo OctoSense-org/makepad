@@ -12,8 +12,26 @@ use crate::buffers::{CmdView, PipelineBlob};
 use crate::ledger::Kind;
 use crate::session::*;
 use crate::types::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
-pub use super::exec::texture_bytes;
+static ON_HEADLESS_FIRST_FRAME: Mutex<Option<fn(u64)>> = Mutex::new(None);
+static ON_HEADLESS_FIRST_FRAME_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Register a one-shot callback invoked with the frame timestamp (`ns`) when the headless
+/// backend completes its first window frame.
+#[relax_api::relax_api(loader = "the MakepadOS host registers the headless first-frame handoff callback: JIT code has no use for it")]
+pub fn on_headless_first_frame_callback(cb: fn(u64)) {
+    *ON_HEADLESS_FIRST_FRAME.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+    ON_HEADLESS_FIRST_FRAME_ARMED.store(true, Ordering::Release);
+}
+
+/// Clear any armed headless first-frame callback.
+#[relax_api::relax_api(loader = "the MakepadOS host clears the headless first-frame handoff callback: JIT code has no use for it")]
+pub fn clear_headless_first_frame_callback() {
+    ON_HEADLESS_FIRST_FRAME_ARMED.store(false, Ordering::Release);
+    *ON_HEADLESS_FIRST_FRAME.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
 
 #[derive(Default)]
 pub struct Headless { buffers: crate::FastMap<(u32, Id), Vec<u8>> }
@@ -36,12 +54,14 @@ impl Backend for Headless {
             backend: backend_id::HEADLESS,
             dialect: dialect::NONE,
             // a badge layer is kept and drawn like any frame here: nothing
-            flags: info_flags::WINDOW_BADGES,
-            formats: (1u64 << format::COUNT) - 1,
+            flags: info_flags::WINDOW_BADGES | info_flags::SHADER_CONST_TABLE,
+            formats: format::all().fold(0, |bits, f| bits | 1 << f),
             msaa: 1,
             dpi: 1.0,
             max_texture: MAX_TEXTURE,
             max_window: [MAX_TEXTURE, MAX_TEXTURE],
+            uniform_align: 256,
+            max_uniform_block: 65_536,
             max_buffer: 0,
             working_set: 0,
             ..Default::default()
@@ -76,7 +96,7 @@ impl Gpu for Headless {
     fn texture_update(&mut self, _s: &mut Session, _id: Id, _t: &TextureObj, _mip: u16, _rect: [u32; 4], _layer: u32, _data: &[u8]) {}
     fn texture_destroy(&mut self, _sid: u32, _id: Id) {}
     fn texture_readback(&mut self, s: &mut Session, _id: Id, req: u32, rect: [u32; 4]) {
-        s.events.readback(req, readback::NO_RASTER, rect, &[]);
+        s.events.readback(req, readback::NO_RASTER, rect, None);
     }
     fn texture_share(&mut self, s: &mut Session, id: Id) {
         // no shareable surface: handle 0
@@ -93,8 +113,11 @@ impl Gpu for Headless {
         self.buffers.insert((s.id, id), bytes);
         Ok(())
     }
-    fn buffer_update(&mut self, s: &mut Session, id: Id, _b: &mut BufferObj, off: u64, data: &[u8]) {
-        if let Some(bytes) = self.buffers.get_mut(&(s.id, id)) { bytes[off as usize..off as usize + data.len()].copy_from_slice(data); }
+    fn buffer_update_parts(&mut self, s: &mut Session, id: Id, _b: &mut BufferObj, parts: BufferParts<'_>) {
+        // SAFETY: called inside the hal_submit call that lent the parts
+        for (off, data) in unsafe { parts.iter() } {
+            if let Some(bytes) = self.buffers.get_mut(&(s.id, id)) { bytes[off as usize..off as usize + data.len()].copy_from_slice(data); }
+        }
     }
     fn buffer_destroy(&mut self, sid: u32, id: Id) { self.buffers.remove(&(sid, id)); }
     fn buffer_readbacks(&mut self, s: &mut Session, req: u32, ranges: &[BufferReadRange]) {
@@ -110,6 +133,23 @@ impl Gpu for Headless {
         s.events.buffer_leases(req, status, result.unwrap_or_default());
     }
     fn buffer_evictable(&mut self, _sid: u32, _id: Id) {}
+    fn buffer_copy(&mut self, s: &mut Session, src: Id, dst: Id, src_off: u64, dst_off: u64, len: u64) {
+        let Some(data) = self.buffers.get(&(s.id, src))
+            .and_then(|b| b.get(src_off as usize..src_off as usize + len as usize))
+            .map(|sl| sl.to_vec()) else { return };
+        if let Some(target) = self.buffers.get_mut(&(s.id, dst)) {
+            if let Some(slice) = target.get_mut(dst_off as usize..dst_off as usize + len as usize) {
+                slice.copy_from_slice(&data);
+            }
+        }
+    }
+    fn buffer_clear(&mut self, s: &mut Session, id: Id, off: u64, len: u64) {
+        if let Some(target) = self.buffers.get_mut(&(s.id, id)) {
+            if let Some(slice) = target.get_mut(off as usize..off as usize + len as usize) {
+                slice.fill(0);
+            }
+        }
+    }
     fn pipeline_create(&mut self, _s: &mut Session, _id: Id, _dialect: u32, _blob: &PipelineBlob, _attr: Attr) -> PipeStatus {
         PipeStatus::Ready
     }
@@ -123,17 +163,21 @@ impl Gpu for Headless {
                 start.checked_add(p.passes.len as usize).and_then(|end| view.passes.get(start..end))
                     .is_some_and(|passes| passes.iter().any(|pass| pass.color.iter().all(|id| id.is_none())))
             });
-        frame(s, sid, target, kind, packet, view, now).map(|deps| exec::SubmittedFrame {
+        let submitted = frame(s, sid, target, kind, packet, view, now).map(|deps| exec::SubmittedFrame {
             deps, window,
-        })
+        });
+        if window && submitted.is_some() && ON_HEADLESS_FIRST_FRAME_ARMED.swap(false, Ordering::AcqRel) {
+            let cb = ON_HEADLESS_FIRST_FRAME.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(cb) = cb {
+                cb(now);
+            }
+        }
+        submitted
     }
     fn badges(&self) -> bool { true }
-    fn pick(&mut self, s: &mut Session, _window: Id, req: u32, _pos: [f32; 2]) {
-        s.events.pick_result(req, &[]);
-    }
     fn snapshot(&mut self, s: &mut Session, window: Id, req: u32) {
         let g = s.windows.get(s.id, window).map_or([0.0; 4], |e| e.val.geom);
-        s.events.readback(req, readback::NO_RASTER, [0, 0, g[2] as u32, g[3] as u32], &[]);
+        s.events.readback(req, readback::NO_RASTER, [0, 0, g[2] as u32, g[3] as u32], None);
     }
     fn window_closed(&mut self, _sid: u32, _id: Id) {}
     fn completes_inline(&self) -> bool {
@@ -156,6 +200,8 @@ fn frame(s: &mut Session, sid: u32, _target: Id, _kind: u32, packet: u32, view: 
         s.stats.bad_args += 1;
         return None;
     };
+    let Some(stream) = exec::packet_uniforms(view, p) else { s.bad(); return None };
+    let mut views = Vec::new();
     s.last_frame_layers.clear();
     s.last_frame_occluders.clear();
     for layer in &view.layers[lr] {
@@ -173,15 +219,24 @@ fn frame(s: &mut Session, sid: u32, _target: Id, _kind: u32, packet: u32, view: 
     s.stats.max_frame_ns = s.stats.max_frame_ns.max(p.meta.build_end_ns.saturating_sub(p.meta.build_start_ns));
     for pass in &view.passes[pr] {
         if pass.kind == pass_kind::COMPUTE { crate::compute::unsupported(); continue; }
+        if exec::pass_views_into(pass, view.arena, stream, 256, &mut views).is_err() { s.bad(); continue; }
         s.stats.passes += 1;
-        for id in pass.color.iter().chain(std::iter::once(&pass.depth)).filter(|i| !i.is_none()) {
-            touch(s, sid, Kind::Texture, *id, frame, now);
+        let colors = crate::buffers::pass_colors(view.arena, pass);
+        for id in colors.iter().map(|c| c.id).chain(std::iter::once(pass.depth)).filter(|i| !i.is_none()) {
+            touch(s, sid, Kind::Texture, id, frame, now);
         }
         let Some(dr) = slice(pass.draws, view.draws.len()) else {
             s.stats.bad_args += 1;
             continue;
         };
         for d in &view.draws[dr] {
+            if Draw::cull_mode(d.flags).is_none()
+                || d.uniforms.iter().any(|r| exec::uniform_slice(stream, *r, 256).is_none())
+            {
+                s.bad();
+                s.stats.skipped_draws += 1;
+                continue;
+            }
             if d.storage_buffers.len != 0 { crate::compute::unsupported(); continue; }
             s.stats.draws += 1;
             // a surface lent by a session that is gone (or relaunched) is never sampled

@@ -4,18 +4,26 @@ use super::*;
 use crate::mir::{AggregateKind, AssertKind, BinOp, CastKind, PointerCoercion, UnOp};
 
 impl Interp<'_> {
-    pub(super) fn step(&mut self) -> R<()> {
-        self.steps += 1;
-        if self.steps > STEP_LIMIT { return unsupported("step limit"); }
-        let (body, block, stmt) = { let f = self.frames.last().unwrap(); (f.body.clone(), f.block, f.stmt) };
-        let bb = &body.basic_blocks[block.0 as usize];
-        if stmt < bb.statements.len() {
-            self.statement(&bb.statements[stmt].kind)?;
-            self.frames.last_mut().unwrap().stmt += 1;
-            return Ok(());
+    /// Runs the frames above `depth` to their returns. The top frame's body is held once while
+    /// its blocks run: a statement never switches frames, and the blocks go on while the top
+    /// frame after a terminator runs that body.
+    pub(super) fn run_to(&mut self, depth: usize) -> R<()> {
+        while self.frames.len() > depth {
+            let body = Rc::clone(&self.frames.last().unwrap().body);
+            loop {
+                let (block, mut stmt) = { let f = self.frames.last().unwrap(); (f.block, f.stmt) };
+                let bb = &body.basic_blocks[block.0 as usize];
+                while stmt < bb.statements.len() {
+                    self.statement(&bb.statements[stmt].kind)?;
+                    stmt += 1;
+                    self.frames.last_mut().unwrap().stmt = stmt;
+                }
+                let Some(t) = &bb.terminator else { return unsupported("unterminated block") };
+                self.terminator(&t.kind)?;
+                if self.frames.len() <= depth || !Rc::ptr_eq(&self.frames.last().unwrap().body, &body) { break; }
+            }
         }
-        let Some(t) = &bb.terminator else { return unsupported("unterminated block") };
-        self.terminator(&t.kind)
+        Ok(())
     }
 
     fn in_std_fn(&self) -> bool {
@@ -33,20 +41,22 @@ impl Interp<'_> {
                 let dest = self.eval_place(place)?;
                 self.rvalue(dest, rv)?;
                 // const_eval machine.rs enforce_validity: an assignment of an uninhabited type is validated (and fails)
-                if self.layout(dest.ty)?.uninhabited { self.validate_assigned(dest)?; }
+                // (a scalar or a pointer is inhabited: no layout to ask for)
+                let scalar = matches!(self.tcx.tys.kind(dest.ty), TyKind::Bool | TyKind::Int(_) | TyKind::Float(_) | TyKind::Char | TyKind::Ref(..) | TyKind::Ptr(..) | TyKind::FnPtr(..));
+                if !scalar && self.layout(dest.ty)?.uninhabited { self.validate_assigned(dest)?; }
                 Ok(())
             }
             StatementKind::SetDiscriminant { place, variant_index } => { let p = self.eval_place(place)?; self.write_discriminant(p, variant_index.0) }
             StatementKind::StorageLive(l) => {
-                let ty = self.frames.last().unwrap().body.local_decls[l.0 as usize].ty;
+                let ty = self.frames.last().unwrap().body.local_decls.ty(*l);
                 let (size, align) = self.size_align(ty)?;
-                if let Some(old) = self.frames.last().unwrap().locals[l.0 as usize] { self.allocs[old as usize].live = false; }
-                let a = self.alloc(Alloc::new(size, align, Kind::Stack));
+                if let Some(old) = self.frames.last().unwrap().locals[l.0 as usize] { self.end_local(old); }
+                let a = self.stack_alloc(size, align);
                 self.frames.last_mut().unwrap().locals[l.0 as usize] = Some(a);
                 Ok(())
             }
             StatementKind::StorageDead(l) => {
-                if let Some(a) = self.frames.last_mut().unwrap().locals[l.0 as usize].take() { self.allocs[a as usize].live = false; }
+                if let Some(a) = self.frames.last_mut().unwrap().locals[l.0 as usize].take() { self.end_local(a); }
                 Ok(())
             }
             StatementKind::Intrinsic(i) => match i {
@@ -57,7 +67,8 @@ impl Interp<'_> {
                     self.copy(self.ptr_of(&s, 0)?, self.ptr_of(&d, 0)?, elem, self.int_of(&n)? as u64, true)
                 }
             },
-            StatementKind::FakeRead(..) | StatementKind::PlaceMention(_) | StatementKind::AscribeUserType(..) | StatementKind::ConstEvalCounter
+            StatementKind::ConstEvalCounter => self.count_step(),
+            StatementKind::FakeRead(..) | StatementKind::PlaceMention(_) | StatementKind::AscribeUserType(..)
             | StatementKind::Nop | StatementKind::BackwardIncompatibleDropHint { .. } => Ok(()),
         }
     }
@@ -200,14 +211,23 @@ impl Interp<'_> {
         Ok(adt.discriminants(self.tcx, self.prog).into_iter().map(|(_, d)| d.val).collect())
     }
 
+    /// The values the variants' Direct tags hold: the discriminants, or the tags a live edit kept
+    /// (AdtT::tag_pin).
+    fn adt_tags(&self, ty: TyId) -> R<Vec<u128>> {
+        let TyKind::Adt(d, ..) = self.tcx.tys.kind(ty) else { return unsupported("discriminant of a non-enum") };
+        let Some(adt) = self.tcx.adts.get(d) else { return unsupported("adt") };
+        if let Some(pin) = adt.tag_pin() { return Ok(pin.tags.clone()); }
+        self.adt_discrs(ty)
+    }
+
     fn write_discriminant(&mut self, p: MPlace, variant: u32) -> R<()> {
         let l = self.layout(p.ty)?;
-        let discrs = self.adt_discrs(p.ty)?;
+        let tags = self.adt_tags(p.ty)?;
         let Some((off, mem)) = l.tag else { return Ok(()) };
         let size = mem_size(mem);
         let tag = match l.enc {
             crate::layout::TagEnc::Single(_) => return Ok(()),
-            crate::layout::TagEnc::Direct => discrs[variant as usize],
+            crate::layout::TagEnc::Direct => tags[variant as usize],
             crate::layout::TagEnc::Niche { untagged, lo, hi, start } => {
                 if variant == untagged || variant < lo || variant > hi { return Ok(()); }
                 start.wrapping_add((variant - lo) as u128)
@@ -226,9 +246,9 @@ impl Interp<'_> {
         // (discriminant.rs: a pointer in the tag of a niche whose only invalid value is 0 is the untagged variant)
         if !tv.ptrs.is_empty() { if let crate::layout::TagEnc::Niche { untagged, .. } = l.enc { return Ok(untagged); } }
         let tag = self.int_of(&tv)?;
-        let discrs = self.adt_discrs(p.ty)?;
+        let tags = self.adt_tags(p.ty)?;
         match l.enc {
-            crate::layout::TagEnc::Direct => discrs.iter().position(|d| d & mask(size) == tag).map(|v| v as u32).map_or_else(|| ub(format!("enum value has invalid tag: {tag:#x}")), Ok),
+            crate::layout::TagEnc::Direct => tags.iter().position(|d| d & mask(size) == tag).map(|v| v as u32).map_or_else(|| ub(format!("enum value has invalid tag: {tag:#x}")), Ok),
             crate::layout::TagEnc::Niche { untagged, lo, hi, start } => {
                 let rel = tag.wrapping_sub(start) & mask(size);
                 if rel <= (hi - lo) as u128 && lo + rel as u32 != untagged { Ok(lo + rel as u32) } else { Ok(untagged) }
@@ -536,7 +556,7 @@ impl Interp<'_> {
         let tmp = self.alloc(Alloc::new(size, align, Kind::Stack));
         let ps = self.ps; self.allocs[tmp as usize].put(0, args, ps);
         let this = self.ptr_val(Ptr { prov: Some(Prov { alloc: tmp, shared: true }), off: 0 }, None);
-        let ret_ty = body.local_decls[0].ty;
+        let ret_ty = body.local_decls.ty_at(0);
         let ret = self.call_to_completion(body, vec![this])?;
         // Option<&'static str>
         let place = MPlace { ptr: Ptr { prov: Some(Prov { alloc: ret, shared: false }), off: 0 }, meta: None, ty: ret_ty, variant: None, packed: None };
@@ -566,14 +586,14 @@ impl Interp<'_> {
     fn caller_location(&mut self, ref_ty: TyId) -> R<u32> {
         let TyKind::Ref(_, loc_ty, _) = self.tcx.tys.kind(ref_ty).clone() else { return unsupported("caller_location type") };
         let span = self.frames.iter().rev().find_map(|f| {
-            let tracked = matches!(f.body.source.kind, mir::BodyKind::Fn) && self.tcx.fn_sig(self.prog, f.body.source.owner).is_some_and(|s| s.track_caller);
+            let tracked = matches!(f.body.source.kind, mir::BodyKind::Fn) && self.tcx.fn_sig(self.prog, f.body.source.owner).is_some_and(|s| s.track_caller());
             if tracked { return None; }
             let bb = &f.body.basic_blocks[f.block.0 as usize];
             Some(if f.stmt < bb.statements.len() { bb.statements[f.stmt].source_info.span } else { bb.terminator.as_ref()?.source_info.span })
         });
         let Some(span) = span else { return unsupported("caller_location span") };
         let (Some(file), Some(path)) = (self.prog.files.get(span.file as usize), self.prog.file_paths.get(span.file as usize)) else { return unsupported("caller_location file") };
-        let (line, col) = file.line_col(span.lo);
+        let (line, col) = file.location(span.lo);
         let mut name = path.as_bytes().to_vec();
         name.push(0);
         let n = name.len() as u64;
@@ -612,13 +632,13 @@ impl Interp<'_> {
     /// Calls `body` with `args` on a stack of its own and runs it to its return; the allocation of
     /// the return value.
     fn call_to_completion(&mut self, body: Rc<Body>, args: Vec<Val>) -> R<u32> {
-        let ty = body.local_decls[0].ty;
+        let ty = body.local_decls.ty_at(0);
         let (size, align) = self.size_align(ty)?;
         let ret = self.alloc(Alloc::new(size, align, Kind::Stack));
         let place = MPlace { ptr: Ptr { prov: Some(Prov { alloc: ret, shared: false }), off: 0 }, meta: None, ty, variant: None, packed: None };
         let depth = self.frames.len();
         self.push_frame(body, args, Some((place, None)))?;
-        while self.frames.len() > depth { self.step()?; }
+        self.run_to(depth)?;
         Ok(ret)
     }
 

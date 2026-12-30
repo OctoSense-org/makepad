@@ -19,7 +19,7 @@
 use crate::air_shader::{Io, Tr};
 use crate::boundary::KernelRef;
 use crate::ir::{self as air, Op, Region, Ty};
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 use makepad_script::shader_compile::ShaderIrFn;
 use makepad_script::shader_ir::*;
 use makepad_script::*;
@@ -89,7 +89,7 @@ pub struct RouteInfo<'a> {
 /// name and parameters) whose body is the dispatch over `routes` (by slot;
 /// `None`: that slot has no GPU route): slot k calls kernel k's function.
 /// `key` is the body's identity. None: `stub` is no script fn.
-#[relax_api]
+#[relax_api(run)]
 pub fn dispatch_fn(vm: &mut ScriptVm, stub: ScriptObject, key: u64, routes: &[Option<&ShaderRoute>]) -> Option<ScriptObject> {
     let ptr = vm.heap().as_fn(stub)?;
     let proto = vm.heap().proto(stub);
@@ -102,7 +102,7 @@ pub fn dispatch_fn(vm: &mut ScriptVm, stub: ScriptObject, key: u64, routes: &[Op
 }
 
 /// Takes the dispatch body [`dispatch_fn`] gave `f` away again (the variant is released).
-#[relax_api]
+#[relax_api(run)]
 pub fn release_dispatch(vm: &mut ScriptVm, f: ScriptObject) {
     vm.set_shader_ir_fn(f, None);
 }
@@ -220,7 +220,7 @@ impl KernelAir {
             None => None,
         };
         let v4u = ir.vec_ty(4, IrScalar::U32);
-        let mut t = Tr::new(&self.program, self.control, f);
+        let mut t = Tr::new(&self.program, self.control, f)?;
         let mut body = Vec::new();
         let mut grid = None;
         if let (Some(g), Some((_, at))) = (program, self.grid) {

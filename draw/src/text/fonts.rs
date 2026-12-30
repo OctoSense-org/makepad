@@ -1,13 +1,19 @@
 #[cfg(target_arch = "wasm32")]
 use super::{
+    font_atlas::{ColorAtlas, GlyphImageKind},
+    geom::Size,
     image::{Bgra, Image},
     msdfer::Msdfer,
-    rasterizer::{CompletedMsdfJob, QueuedMsdfJob},
+    rasterizer::{CompletedMsdfJob, CompletedOutlineJob, CompletedSdfJob, QueuedOutlineJob},
+    sdfer::Sdfer,
     slug_atlas::SlugAtlas,
 };
+#[cfg(target_arch = "wasm32")]
+use makepad_font_core::raster::render_sdf;
 use {
     super::{
         font::{Font, FontId, GlyphId},
+        font_face::FontFace,
         font_family::{FontFamily, FontFamilyId},
         layouter::{self, LaidoutText, LayoutParams, Layouter},
         loader::{FontDefinition, FontFamilyDefinition},
@@ -21,6 +27,46 @@ use {
 };
 #[cfg(target_arch = "wasm32")]
 use std::mem::ManuallyDrop;
+
+/// How we draw glyphs that have outlines. Color glyphs like emoji always come from the atlas.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GlyphRendering {
+    /// Native coverage for small, low-density text. Otherwise Slug or the backend's atlas.
+    #[default]
+    PlatformDefault,
+    /// The GPU draws every glyph from its outline's curves.
+    Slug,
+    /// Glyphs below 128 dpx/em come from the SDF atlas, and a frame waits for the ones it's missing.
+    Atlas,
+    /// Like `Atlas`, but a glyph draws with Slug until its SDF is ready instead of waiting for it.
+    ///
+    /// The web has no worker to build SDFs without threads, so there this is the same as `Atlas`.
+    Hybrid,
+}
+
+pub fn get_glyph_rendering(cx: &Cx) -> GlyphRendering {
+    cx.get_global_ref::<GlyphRendering>().copied().unwrap_or_default()
+}
+
+/// Sets how we draw glyphs from now on, redrawing everything if text already exists.
+///
+/// It's fine to call this before any text exists, like in `app_main!`'s `configure`.
+pub fn set_glyph_rendering(cx: &mut Cx, glyph_rendering: GlyphRendering) {
+    if *cx.global::<GlyphRendering>() == glyph_rendering {
+        return;
+    }
+    *cx.global::<GlyphRendering>() = glyph_rendering;
+    if !cx.has_global::<Rc<RefCell<Fonts>>>() {
+        return;
+    }
+    let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
+    fonts.borrow_mut().apply_glyph_rendering(glyph_rendering);
+    cx.redraw_all();
+}
+
+/// How long a grown atlas waits for new glyphs before it goes back to its base size.
+#[cfg(target_arch = "wasm32")]
+const ATLAS_IDLE_SECS: f64 = 300.0;
 
 #[derive(Default)]
 struct LazyFontRequests {
@@ -52,7 +98,7 @@ pub struct FontsMemoryBytes {
 pub struct Fonts {
     layouter: Layouter,
     lazy_font_requests: LazyFontRequests,
-    system_fallback: SystemFallback,
+    pub(crate) system_fallback: SystemFallback,
     missing_font_paths: FxHashSet<String>,
     #[cfg(target_arch = "wasm32")]
     needs_prepare_atlases: bool,
@@ -60,17 +106,20 @@ pub struct Fonts {
     atlas_texture: Texture,
     #[cfg(not(target_arch = "wasm32"))]
     slug_curve_texture: Texture,
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Text glyphs keep their bands in the curve texture: a texel stands in for the shader's
+    /// band texture.
     slug_band_texture: Texture,
     #[cfg(target_arch = "wasm32")]
     slug_atlas: SlugAtlas,
-    /// Outline glyphs at or above this size draw as slug curves, smaller ones from the
-    /// SDF/MSDF atlas. 0 (the default, every platform): all text is slug.
+    /// Outside native coverage, outline glyphs at or above this size draw as Slug curves.
     slug_min_dpxs_per_em: f32,
+    prefer_sdf_text: bool,
+    glyph_rendering: GlyphRendering,
+    default_outline_rasterization_mode: OutlineRasterizationMode,
     #[cfg(target_arch = "wasm32")]
-    msdf_job_sender: Option<FromUISender<QueuedMsdfJob>>,
+    msdf_job_sender: Option<FromUISender<QueuedOutlineJob>>,
     #[cfg(target_arch = "wasm32")]
-    msdf_result_receiver: ToUIReceiver<CompletedMsdfJob>,
+    msdf_result_receiver: ToUIReceiver<CompletedOutlineJob>,
     /// Upgrades the MSDF worker has sent (it raises the UI signal after each) and those
     /// applied at a draw: the signal hook redraws while sent > applied.
     #[cfg(target_arch = "wasm32")]
@@ -80,6 +129,16 @@ pub struct Fonts {
     /// Glyph rasters sent to the MSDF worker and not applied yet.
     #[cfg(target_arch = "wasm32")]
     msdf_jobs_in_flight: usize,
+    #[cfg(target_arch = "wasm32")]
+    atlas_base_size: Size<usize>,
+    #[cfg(target_arch = "wasm32")]
+    atlas_shrink_timer: Timer,
+    /// The `drawing_id` of the frame that fills an atlas we just emptied.
+    #[cfg(target_arch = "wasm32")]
+    atlas_refill_drawing: u64,
+    /// Cleared once a refill fits.
+    #[cfg(target_arch = "wasm32")]
+    seen_atlas_overflow_hashes: FxHashSet<u64>,
     /// Fonts whose resource this process could not read (see
     /// [`Self::note_font_unavailable`]); their families render without them
     /// until the resource registry moves on (`unavailable_generation`).
@@ -94,10 +153,11 @@ impl Fonts {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new(cx: &mut Cx, settings: layouter::Settings) -> Self {
         let layouter = Layouter::new(settings);
-        Self {
+        let default_outline_rasterization_mode = layouter.rasterizer().borrow().outline_rasterization_mode();
+        let mut fonts = Self {
             layouter,
             lazy_font_requests: Default::default(),
-            system_fallback: Default::default(),
+            system_fallback: SystemFallback::new(cx.task_pool(), cx.font_set().prefers_system_fonts()),
             missing_font_paths: FxHashSet::default(),
             // Before AtlasInfo arrives, the unresolved slot is this transparent texel. The
             // lent host atlas reserves the same texel for the lifetime of its texture.
@@ -111,36 +171,45 @@ impl Fonts {
                 },
             ),
             slug_curve_texture: Texture::new_with_format(cx, TextureFormat::Unknown),
-            // the curve scan needs no band data: a texel stands in
             slug_band_texture: Texture::new_with_format(
                 cx,
                 TextureFormat::VecRGBAf32 { width: 1, height: 1, data: None, updated: TextureUpdated::Empty },
             ),
-            slug_min_dpxs_per_em: 0.0,
+            // Backends advertising `info_flags::PREFER_SDF_TEXT` keep SDF atlas glyphs by default
+            // while Slug-capable backends render Bezier curves directly.
+            slug_min_dpxs_per_em: if cx.prefers_sdf_text() { f32::INFINITY } else { 0.0 },
+            prefer_sdf_text: cx.prefers_sdf_text(),
+            glyph_rendering: GlyphRendering::PlatformDefault,
+            default_outline_rasterization_mode,
             unavailable_fonts: FxHashSet::default(),
             unavailable_generation: 0,
-        }
+        };
+        fonts.apply_configured_glyph_rendering(cx);
+        fonts
     }
 
     #[cfg(target_arch = "wasm32")]
     pub fn new(cx: &mut Cx, settings: layouter::Settings) -> Self {
         let layouter = Layouter::new(settings);
         let atlas_size = layouter.rasterizer().borrow().color_atlas().size();
-        let msdf_result_receiver: ToUIReceiver<CompletedMsdfJob> = Default::default();
+        let default_outline_rasterization_mode = layouter.rasterizer().borrow().outline_rasterization_mode();
+        let msdf_result_receiver: ToUIReceiver<CompletedOutlineJob> = Default::default();
         let msdf_sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         #[cfg(not(target_feature = "atomics"))]
         let msdf_job_sender = None;
         #[cfg(target_feature = "atomics")]
         let msdf_job_sender = {
-            let mut sender: FromUISender<QueuedMsdfJob> = Default::default();
+            let mut sender: FromUISender<QueuedOutlineJob> = Default::default();
             let worker_rx = sender.receiver().expect("MSDF worker receiver is taken exactly once");
             let worker_tx = msdf_result_receiver.sender();
             let worker_sent = msdf_sent.clone();
             let msdfer_settings = layouter.rasterizer().borrow().msdfer().settings();
+            let sdfer_settings = layouter.rasterizer().borrow().sdfer().settings();
             match cx.spawn_worker(move || {
                 let mut msdfer = Msdfer::new(msdfer_settings);
+                let mut sdfer = Sdfer::new(sdfer_settings);
                 while let Ok(job) = worker_rx.recv() {
-                    let completed = render_msdf_job(&mut msdfer, job);
+                    let completed = render_outline_job(&mut msdfer, &mut sdfer, job);
                     // Count before the send so the UI signal sees the completed job.
                     worker_sent.fetch_add(1, std::sync::atomic::Ordering::Release);
                     if worker_tx.send(completed).is_err() { break; }
@@ -151,10 +220,10 @@ impl Fonts {
             }
         };
 
-        Self {
+        let mut fonts = Self {
             layouter,
             lazy_font_requests: Default::default(),
-            system_fallback: Default::default(),
+            system_fallback: SystemFallback::new(cx.task_pool(), cx.font_set().prefers_system_fonts()),
             missing_font_paths: FxHashSet::default(),
             needs_prepare_atlases: false,
             atlas_texture: Texture::new_with_format(
@@ -166,16 +235,55 @@ impl Fonts {
                     updated: TextureUpdated::Empty,
                 },
             ),
+            slug_band_texture: Texture::new_with_format(
+                cx,
+                TextureFormat::VecRGBAf32 { width: 1, height: 1, data: None, updated: TextureUpdated::Empty },
+            ),
             slug_atlas: SlugAtlas::new(cx),
             slug_min_dpxs_per_em: 0.0,
+            prefer_sdf_text: false,
+            glyph_rendering: GlyphRendering::PlatformDefault,
+            default_outline_rasterization_mode,
             msdf_job_sender,
             msdf_result_receiver,
             msdf_sent,
             msdf_applied: 0,
             msdf_jobs_in_flight: 0,
+            atlas_base_size: atlas_size,
+            atlas_shrink_timer: Timer::empty(),
+            atlas_refill_drawing: 0,
+            seen_atlas_overflow_hashes: FxHashSet::default(),
             unavailable_fonts: FxHashSet::default(),
             unavailable_generation: 0,
+        };
+        fonts.apply_configured_glyph_rendering(cx);
+        fonts
+    }
+
+    /// `set_glyph_rendering` can run before any text exists, so a new `Fonts` applies its choice here.
+    fn apply_configured_glyph_rendering(&mut self, cx: &mut Cx) {
+        let glyph_rendering = *cx.global::<GlyphRendering>();
+        if glyph_rendering != GlyphRendering::PlatformDefault {
+            self.apply_glyph_rendering(glyph_rendering);
         }
+    }
+
+    fn apply_glyph_rendering(&mut self, glyph_rendering: GlyphRendering) {
+        let mut rasterizer = self.layouter.rasterizer().borrow_mut();
+        let (slug_min_dpxs_per_em, outline_rasterization_mode) = match glyph_rendering {
+            GlyphRendering::PlatformDefault => (
+                if self.prefer_sdf_text { f32::INFINITY } else { 0.0 },
+                self.default_outline_rasterization_mode,
+            ),
+            GlyphRendering::Slug => (0.0, OutlineRasterizationMode::Sdf),
+            GlyphRendering::Atlas | GlyphRendering::Hybrid => (
+                rasterizer.msdf_resolution().max_dpxs_per_em,
+                OutlineRasterizationMode::Sdf,
+            ),
+        };
+        rasterizer.set_outline_rasterization_mode(outline_rasterization_mode);
+        self.slug_min_dpxs_per_em = slug_min_dpxs_per_em;
+        self.glyph_rendering = glyph_rendering;
     }
 
     pub fn rasterizer(&self) -> &Rc<RefCell<Rasterizer>> {
@@ -216,19 +324,40 @@ impl Fonts {
     }
 
     pub fn slug_band_texture(&self) -> &Texture {
-        #[cfg(not(target_arch = "wasm32"))]
-        return &self.slug_band_texture;
-        #[cfg(target_arch = "wasm32")]
-        self.slug_atlas.band_texture()
+        &self.slug_band_texture
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn coverage_size(&self, dpi: f64, dpxs_per_em: f32) -> Option<f32> {
+        if self.glyph_rendering != GlyphRendering::PlatformDefault || (dpi >= 2.0 && !self.prefer_sdf_text) {
+            return None;
+        }
+        // Equivalent point sizes and font scales can differ by a few ulps.
+        // Round only the strike key, well below a texel, before choosing a
+        // renderer or fitting edges. Layout keeps the original advances.
+        let size = (dpxs_per_em * 32768.0).round() / 32768.0;
+        // Dense displays keep their continuous outlines, except for tiny atlas text.
+        (makepad_font_core::raster::supports_native_coverage(size) && (dpi < 2.0 || size <= 20.0))
+            .then_some(size)
     }
 
     pub fn should_use_slug_glyph(&self, dpxs_per_em: f32) -> bool {
         dpxs_per_em >= self.slug_min_dpxs_per_em
     }
 
+    /// Returns whether a glyph should come from an SDF the worker builds, drawing with Slug until then.
+    pub fn should_use_hybrid_glyph(&self, dpxs_per_em: f32) -> bool {
+        // On the web without threads there's no worker to wait for, so this draws like `Atlas`.
+        #[cfg(target_arch = "wasm32")]
+        if self.msdf_job_sender.is_none() {
+            return false;
+        }
+        self.glyph_rendering == GlyphRendering::Hybrid && !self.should_use_slug_glyph(dpxs_per_em)
+    }
+
     /// Selects the SDF/MSDF atlas for outline glyphs below `dpxs_per_em` (`f32::INFINITY`: the
-    /// atlas at every size; `outline_rasterization_mode` picks SDF or MSDF). Slug is the default
-    /// at every size (0).
+    /// atlas at every size; `outline_rasterization_mode` picks SDF or MSDF). This threshold
+    /// applies outside native coverage.
     pub fn set_slug_min_dpxs_per_em(&mut self, dpxs_per_em: f32) {
         self.slug_min_dpxs_per_em = dpxs_per_em.max(0.0);
     }
@@ -258,20 +387,22 @@ impl Fonts {
         self.slug_atlas.get_or_cache_glyph(font, glyph_id)
     }
 
-    /// Glyph rasters queued for or running on the MSDF worker: text that
-    /// draws with a fallback until they land (`Cx::pending_async_loads`).
+    /// Glyph requests this draw asked for and holds for its end (`prepare_textures`), when the
+    /// host hears of them (`Cx::hal_count_queued_glyph_requests`).
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn pending_glyph_rasters(&self) -> usize {
-        self.layouter.rasterizer().try_borrow().map_or(0, |rasterizer| rasterizer.client().pending())
+    pub fn queued_glyph_requests(&self) -> usize {
+        self.layouter.rasterizer().try_borrow().map_or(0, |rasterizer| rasterizer.client().queued())
     }
 
+    /// Glyph rasters queued for or running on the MSDF worker: text that
+    /// draws with a fallback until they land (`Cx::pending_async_loads`).
     #[cfg(target_arch = "wasm32")]
     pub fn pending_glyph_rasters(&self) -> usize {
         let queued = self
             .layouter
             .rasterizer()
             .try_borrow()
-            .map_or(0, |rasterizer| rasterizer.queued_msdf_job_count());
+            .map_or(0, |rasterizer| rasterizer.queued_outline_job_count());
         self.msdf_jobs_in_flight + queued
     }
 
@@ -340,7 +471,8 @@ impl Fonts {
         family: LazyFontFamily,
         text: &str,
     ) -> bool {
-        let is_new_request = self.lazy_font_requests.take_for_glyph_miss(id, family, text);
+        let text = self.system_fallback.bundled_may_take(&mut self.layouter, id, text);
+        let is_new_request = self.lazy_font_requests.take_for_glyph_miss(id, family, &text);
         if is_new_request {
             // The family expects this font from now on, so its fonts aren't all loaded anymore.
             self.layouter.font_family_generation += 1;
@@ -351,14 +483,23 @@ impl Fonts {
     /// The OS fonts for the characters of `text` no face of the family
     /// covers ([`super::system_fallback`]); true when a face joined the
     /// families, so the text lays out again.
-    /// The OS fallback comes before the bundled CJK and emoji faces (a
-    /// `System` font set).
-    pub(crate) fn set_system_fonts_first(&mut self, first: bool) {
-        self.system_fallback.bundled_after = first;
-    }
-
     pub fn request_system_fallback(&mut self, id: FontFamilyId, text: &str) -> bool {
         self.system_fallback.request(&mut self.layouter, id, text)
+    }
+
+    /// See [`SystemFallback::land`].
+    pub(crate) fn land_system_fallbacks(&mut self) -> bool {
+        self.system_fallback.land(&mut self.layouter)
+    }
+
+    /// See [`SystemFallback::request_emoji`].
+    pub(crate) fn request_system_emoji<'a>(&mut self, id: FontFamilyId, text: &'a str) -> (Option<&'a str>, bool) {
+        self.system_fallback.request_emoji(&mut self.layouter, id, text)
+    }
+
+    /// See [`SystemFallback::bundled_drew_unasked`].
+    pub(crate) fn bundled_drew_unasked(&mut self, id: FontFamilyId, laidout: &LaidoutText) -> bool {
+        self.system_fallback.bundled_drew_unasked(&mut self.layouter, id, laidout)
     }
 
     pub fn is_font_family_complete(
@@ -441,6 +582,27 @@ impl Fonts {
         self.layouter.define_font(id, definition);
     }
 
+    pub fn try_define_font(&mut self, id: FontId, definition: FontDefinition) -> bool {
+        if self.is_font_known(id) {
+            return false;
+        }
+        let Some(face) = FontFace::from_data_and_index(definition.data.clone(), definition.index) else {
+            return false;
+        };
+        if !face.with_ttf_parser_face(|f| (16..=16384).contains(&f.units_per_em()) && f.number_of_glyphs() > 0) {
+            return false;
+        }
+        self.layouter.define_font(id, definition);
+        self.layouter.font_family_generation += 1;
+        true
+    }
+
+    pub fn undefine_font(&mut self, id: FontId) -> bool {
+        self.unavailable_fonts.remove(&id);
+        self.layouter.undefine_font(id)
+    }
+
+    #[cfg(test)] pub(crate) fn layouter_mut(&mut self) -> &mut Layouter { &mut self.layouter }
     pub fn get_or_load_font_family(&mut self, id: FontFamilyId) -> Rc<FontFamily> {
         self.layouter.get_or_load_font_family(id)
     }
@@ -474,7 +636,10 @@ impl Fonts {
             let client = rasterizer.client_mut();
             if client.sweep_due() {
                 // what the live draw lists show is in use, redrawn or not
-                for list in cx.draw_lists.iter_live() {
+                let ids: Vec<_> = cx.draw_lists.id_iter().collect();
+                for id in ids {
+                    let list = &mut cx.draw_lists[id];
+                    list.dedup_glyph_uses();
                     for glyph in &list.glyph_uses {
                         client.retained(*glyph);
                     }
@@ -490,7 +655,13 @@ impl Fonts {
         for (local, kind, glyphs) in &outbox.requests {
             cx.hal_glyph_request(*local, *kind, glyphs);
         }
+        for (local, kind, glyphs) in &outbox.background_requests {
+            cx.hal_glyph_request_background(*local, *kind, glyphs);
+        }
         cx.hal_glyphs_pending(&outbox.pending);
+        if outbox.awaited_without_list {
+            cx.hal_redraw_all_on_glyph_answer();
+        }
         if !outbox.releases.is_empty() {
             cx.hal_glyph_release(&outbox.releases);
         }
@@ -506,12 +677,18 @@ impl Fonts {
         assert!(!self.needs_prepare_atlases);
         // Frame boundary for the layout cache's working-set protection.
         self.layouter.advance_cache_generation();
-        let mut rasterizer = self.layouter.rasterizer().borrow_mut();
-        if rasterizer.color_atlas_mut().reset_if_needed() {
-            rasterizer.on_atlas_reset();
+        let overflow = std::mem::take(&mut self.layouter.rasterizer().borrow_mut().atlas_overflow_hash);
+        let is_refill = cx.drawing_id() == self.atlas_refill_drawing;
+        if is_refill && overflow == 0 {
+            self.seen_atlas_overflow_hashes.clear();
+        }
+        // A refill already holds all it can of this frame's glyphs, so a reset wouldn't help it,
+        // and it wouldn't help any later frame that misses the same glyphs either.
+        if overflow != 0 && self.seen_atlas_overflow_hashes.insert(overflow) && !is_refill {
+            self.layouter.rasterizer().borrow_mut().on_atlas_reset();
+            self.atlas_refill_drawing = cx.drawing_id() + 1;
             return false;
         }
-        drop(rasterizer);
         // Same idea for the append-only slug glyph atlas: if it grew past its cap, clear it
         // here (before any upload below) and force a full redraw so every slug glyph rebuilds
         // into the fresh atlas. Returning false leaves the existing slug textures intact for
@@ -519,7 +696,7 @@ impl Fonts {
         if self.slug_atlas.reset_if_needed() {
             return false;
         }
-        let completed = self.apply_completed_msdf_jobs() + self.dispatch_msdf_jobs();
+        let completed = self.apply_completed_outline_jobs() + self.dispatch_outline_jobs();
         if completed > 0 {
             cx.redraw_all();
         }
@@ -536,21 +713,78 @@ impl Fonts {
     fn prepare_atlas_texture(&mut self, cx: &mut Cx) {
         let mut rasterizer = self.layouter.rasterizer().borrow_mut();
         let dirty_rect = rasterizer.color_atlas_mut().take_dirty_image().bounds();
+        let size = rasterizer.color_atlas().size();
         let pixels = bgra_vec_into_u32(rasterizer.color_atlas_mut().take_pixels());
+        // an atlas that grew goes up whole, into a texture of its new size
+        let grew = match self.atlas_texture.get_format(cx) {
+            TextureFormat::VecBGRAu8_32 { height, .. } if *height != size.height => {
+                *height = size.height;
+                true
+            }
+            _ => false,
+        };
         self.atlas_texture.put_back_vec_u32(
             cx,
             pixels,
-            Some(RectUsize::new(
+            (!grew).then(|| RectUsize::new(
                 PointUsize::new(dirty_rect.origin.x, dirty_rect.origin.y),
                 SizeUsize::new(dirty_rect.size.width, dirty_rect.size.height),
             )),
-        )
+        );
+        // A refill doesn't start the countdown, or a screen that needs the extra rows would
+        // shrink and grow back forever. The next frame starts it instead.
+        if size != self.atlas_base_size
+            && cx.drawing_id() != self.atlas_refill_drawing
+            && (!dirty_rect.is_empty() || self.atlas_shrink_timer.is_empty())
+        {
+            cx.stop_timer(self.atlas_shrink_timer);
+            self.atlas_shrink_timer = cx.start_timeout(ATLAS_IDLE_SECS);
+        }
+    }
+
+    /// Goes back to the base size, dropping the CPU pixels here and giving up the GPU texture.
+    #[cfg(target_arch = "wasm32")]
+    fn shrink_atlas(&mut self, cx: &mut Cx) {
+        let size = self.atlas_base_size;
+        let mut rasterizer = self.layouter.rasterizer().borrow_mut();
+        if rasterizer.color_atlas().size() == size {
+            return;
+        }
+        *rasterizer.color_atlas_mut() = ColorAtlas::new_zeroed(size);
+        rasterizer.on_atlas_reset();
+        let pixels = bgra_vec_into_u32(rasterizer.color_atlas_mut().take_pixels());
+        self.atlas_texture.release(cx);
+        self.atlas_texture.set_data_u32(cx, size.width, size.height, pixels);
+        // the pixels are the texture's now, so the next draw takes them back
+        self.needs_prepare_atlases = true;
+        cx.stop_timer(self.atlas_shrink_timer);
+        self.atlas_shrink_timer = Timer::empty();
+        self.atlas_refill_drawing = cx.drawing_id() + 1;
+    }
+
+    /// A grown atlas goes back to its base size once it's been idle, or when the app goes to
+    /// the background.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn handle_event(cx: &mut Cx, event: &Event) {
+        if !matches!(event, Event::Background | Event::Timer(_)) {
+            return;
+        }
+        let Some(fonts) = cx.get_global_ref::<Rc<RefCell<Fonts>>>().cloned() else { return };
+        let Ok(mut fonts) = fonts.try_borrow_mut() else { return };
+        match event {
+            Event::Background => fonts.shrink_atlas(cx),
+            Event::Timer(timer) if fonts.atlas_shrink_timer.is_timer(timer).is_some() => {
+                fonts.shrink_atlas(cx);
+                cx.redraw_all();
+            }
+            _ => {}
+        }
     }
 
     /// The start of a draw. Under the HAL: takes what the font service answered since the last one
     /// (the atlas textures lent to this session, the glyphs that arrived or were taken back).
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn prepare_atlases_if_needed(&mut self, cx: &mut Cx) {
+    pub fn prepare_atlases_if_needed(&mut self, cx: &mut Cx, _draw_event: &DrawEvent) {
         use crate::makepad_platform::{hal_font_wire as wire, HalFontEvent};
         for event in cx.hal_take_font_events() {
             let mut rasterizer = self.layouter.rasterizer().borrow_mut();
@@ -562,8 +796,8 @@ impl Fonts {
                     }
                     client.on_opened(font, status);
                 }
-                HalFontEvent::Atlas { kind, texture, width, height, generation } => {
-                    client.on_atlas(kind, width, height, generation);
+                HalFontEvent::Atlas { kind, texture, height, generation, .. } => {
+                    client.on_atlas(kind, generation, height);
                     if kind == wire::atlas::RASTER {
                         self.atlas_texture.set_hal_lent(cx, texture);
                     } else {
@@ -574,15 +808,23 @@ impl Fonts {
                 HalFontEvent::Evicted { generation: _, slots, .. } => client.on_evicted(&slots),
             }
         }
+        // A glyph keeps its texels until its entry is taken away, which bumps the epoch.
+        let epoch = self.layouter.rasterizer().borrow().epoch();
+        self.atlas_texture.set_content_epoch(cx, epoch);
+        self.slug_curve_texture.set_content_epoch(cx, epoch);
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub fn prepare_atlases_if_needed(&mut self, cx: &mut Cx) {
-        if !self.needs_prepare_atlases {
-            return;
+    pub fn prepare_atlases_if_needed(&mut self, cx: &mut Cx, draw_event: &DrawEvent) {
+        if self.needs_prepare_atlases {
+            self.prepare_atlas(cx);
+            self.needs_prepare_atlases = false;
         }
-        self.prepare_atlas(cx);
-        self.needs_prepare_atlases = false;
+        self.layouter.rasterizer().borrow_mut().refilling = cx.drawing_id() == self.atlas_refill_drawing;
+        // a full redraw can use finished SDFs right away, any other draw leaves them for `prepare_textures`
+        if draw_event.redraw_all {
+            self.apply_completed_outline_jobs();
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -591,12 +833,24 @@ impl Fonts {
         let pixels = self.atlas_texture.take_vec_u32(cx);
         let pixels = u32_vec_into_bgra(pixels);
         rasterizer.color_atlas_mut().replace_pixels(pixels);
+        // At most twice the base size, since each change uploads the whole atlas, and the wasm
+        // heap, the upload's scratch and the texture each hold a copy of it.
+        let max_bytes = cx.memory_budget() / 48;
+        rasterizer.max_atlas_height = (max_bytes / (self.atlas_base_size.width * 4))
+            .min(cx.gpu_info().max_texture_size)
+            .min(2 * self.atlas_base_size.height)
+            .max(self.atlas_base_size.height);
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn dispatch_msdf_jobs(&mut self) -> usize {
-        let jobs = self.layouter.rasterizer().borrow_mut().take_queued_msdf_jobs();
-        let mut fallback: Option<Msdfer> = None;
+    fn dispatch_outline_jobs(&mut self) -> usize {
+        let jobs = {
+            let mut rasterizer = self.layouter.rasterizer().borrow_mut();
+            let mut jobs = rasterizer.take_queued_msdf_jobs();
+            jobs.extend(rasterizer.take_queued_sdf_jobs());
+            jobs
+        };
+        let mut fallback: Option<(Msdfer, Sdfer)> = None;
         let mut completed = 0;
         for job in jobs {
             let job = if let Some(sender) = &self.msdf_job_sender {
@@ -607,22 +861,25 @@ impl Fonts {
             } else { job };
             // Without threads, finish the same raster work here. A failed worker
             // send returns ownership of the job, so it can use this path too.
-            let msdfer = fallback.get_or_insert_with(|| Msdfer::new(self.layouter.rasterizer().borrow().msdfer().settings()));
-            let result = render_msdf_job(msdfer, job);
-            self.layouter.rasterizer().borrow_mut().apply_completed_msdf_job(result);
+            let (msdfer, sdfer) = fallback.get_or_insert_with(|| {
+                let rasterizer = self.layouter.rasterizer().borrow();
+                (Msdfer::new(rasterizer.msdfer().settings()), Sdfer::new(rasterizer.sdfer().settings()))
+            });
+            let result = render_outline_job(msdfer, sdfer, job);
+            self.layouter.rasterizer().borrow_mut().apply_completed_outline_job(result);
             completed += 1;
         }
         completed
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn apply_completed_msdf_jobs(&mut self) -> usize {
+    fn apply_completed_outline_jobs(&mut self) -> usize {
         let mut completed = 0usize;
         while let Ok(job) = self.msdf_result_receiver.try_recv() {
             self.layouter
                 .rasterizer()
                 .borrow_mut()
-                .apply_completed_msdf_job(job);
+                .apply_completed_outline_job(job);
             completed += 1;
             self.msdf_jobs_in_flight = self.msdf_jobs_in_flight.saturating_sub(1);
         }
@@ -641,10 +898,14 @@ impl Fonts {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn render_msdf_job(msdfer: &mut Msdfer, job: QueuedMsdfJob) -> CompletedMsdfJob {
+fn render_outline_job(msdfer: &mut Msdfer, sdfer: &mut Sdfer, job: QueuedOutlineJob) -> CompletedOutlineJob {
+    if job.key.kind == GlyphImageKind::OutlineSdf {
+        let sdf_image = render_sdf(sdfer, &job.outline, job.dpxs_per_em, job.key.size);
+        return CompletedOutlineJob::Sdf(CompletedSdfJob { key: job.key, sdf_image, epoch: job.epoch });
+    }
     let mut msdf = Image::<Bgra>::new(job.key.size);
     msdfer.outline_to_msdf(&job.outline, job.dpxs_per_em, &mut msdf.subimage_mut(super::geom::Rect::from(job.key.size)));
-    CompletedMsdfJob { key: job.key, pixels: msdf.into_pixels(), epoch: job.epoch }
+    CompletedOutlineJob::Msdf(CompletedMsdfJob { key: job.key, pixels: msdf.into_pixels(), epoch: job.epoch })
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -706,5 +967,48 @@ mod tests {
             LazyFontFamily::Emoji,
             "\u{1f680}",
         ));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn platform_default_glyph_threshold_follows_backend_sdf_preference() {
+        use crate::makepad_platform::makepad_hal::{backend_id, info_flags, HalInfo};
+
+        let mut slug_cx = crate::makepad_platform::Cx::new(Box::new(|_, _| {}));
+        slug_cx.hal_attach_session(HalInfo {
+            backend: backend_id::HEADLESS,
+            flags: info_flags::SHADER_CONST_TABLE,
+            ..Default::default()
+        });
+        assert!(!slug_cx.prefers_sdf_text());
+        let slug_fonts = super::Fonts::new(&mut slug_cx, super::layouter::Settings::default());
+        assert_eq!(slug_fonts.slug_min_dpxs_per_em, 0.0);
+        assert_eq!(slug_fonts.coverage_size(1.0, 32.0_f32.next_up()), Some(32.0));
+        assert_eq!(slug_fonts.coverage_size(1.0, 32.001), None);
+        assert_eq!(slug_fonts.coverage_size(2.0, 24.0), None);
+
+        let mut sdf_cx = crate::makepad_platform::Cx::new(Box::new(|_, _| {}));
+        sdf_cx.hal_attach_session(HalInfo {
+            backend: backend_id::HEADLESS,
+            flags: info_flags::PREFER_SDF_TEXT,
+            ..Default::default()
+        });
+        assert!(sdf_cx.prefers_sdf_text());
+        let mut sdf_fonts = super::Fonts::new(&mut sdf_cx, super::layouter::Settings::default());
+        assert!(sdf_fonts.slug_min_dpxs_per_em.is_infinite());
+        assert_eq!(sdf_fonts.coverage_size(1.25, 24.0), Some(24.0));
+        assert_eq!(sdf_fonts.coverage_size(2.0, 20.0), Some(20.0));
+        assert_eq!(sdf_fonts.coverage_size(2.0, 24.0), None);
+
+        for mode in [super::GlyphRendering::Atlas, super::GlyphRendering::Hybrid] {
+            sdf_fonts.apply_glyph_rendering(mode);
+            assert_eq!(sdf_fonts.coverage_size(1.0, 16.0), None);
+        }
+        sdf_fonts.apply_glyph_rendering(super::GlyphRendering::Slug);
+        assert_eq!(sdf_fonts.slug_min_dpxs_per_em, 0.0);
+        assert_eq!(sdf_fonts.coverage_size(1.0, 16.0), None);
+        sdf_fonts.apply_glyph_rendering(super::GlyphRendering::PlatformDefault);
+        assert!(sdf_fonts.slug_min_dpxs_per_em.is_infinite());
+        assert_eq!(sdf_fonts.coverage_size(1.0, 16.0), Some(16.0));
     }
 }

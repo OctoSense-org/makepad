@@ -1,22 +1,29 @@
 use {
     super::{
-        font::{Font, GlyphId},
+        font::{is_colour_emoji, Font, FontId, GlyphId},
         font_family::FontDiagnostics,
         slice::SliceExt,
         substr::Substr,
     },
+    crate::makepad_platform::font_policy::needs_emoji_presentation,
     fxhash::FxHashMap,
-    rustybuzz,
-    rustybuzz::UnicodeBuffer,
+    harfrust::UnicodeBuffer,
     std::{
         collections::{BTreeMap, HashSet},
         hash::{Hash, Hasher},
         mem,
+        ops::Range,
         rc::Rc,
         sync::Mutex,
     },
     unicode_script::{Script, UnicodeScript},
     unicode_segmentation::UnicodeSegmentation,
+};
+
+#[cfg(any(target_arch = "wasm32", test))]
+use {
+    super::web_fallback::{WebFallbackGlyphId, WebFallbackTable, WebGlyphStyle},
+    std::cell::{OnceCell, RefCell},
 };
 
 pub(crate) static WARNED_MISSING_GLYPHS: Mutex<Option<HashSet<char>>> = Mutex::new(None);
@@ -95,16 +102,18 @@ pub enum Direction {
 
 #[derive(Debug)]
 pub struct Shaper {
+    #[cfg(any(target_arch = "wasm32", test))]
+    web_fallback: Rc<RefCell<WebFallbackTable>>,
     reusable_glyphs: Vec<Vec<ShapedGlyph>>,
     reusable_unicode_buffer: UnicodeBuffer,
-    // One-slot cache for the converted rustybuzz feature list. `shape_step`
+    // One-slot cache for the converted harfrust feature list. `shape_step`
     // is called on every shaping path and would otherwise rebuild a
-    // `Vec<rustybuzz::Feature>` on each call. We key the cache on the
+    // `Vec<harfrust::Feature>` on each call. We key the cache on the
     // feature-pair slice contents (not on pointer identity — see note in
     // `shape_step`), which is cheap because `features` is almost always
     // empty in practice and rarely changes across calls when it isn't.
     cached_features_source: Vec<(u32, u32)>,
-    cached_rb_features: Vec<rustybuzz::Feature>,
+    cached_features: Vec<harfrust::Feature>,
     cache_size: usize,
     cache_tick: u64,
     cached_results: FxHashMap<ShapeParams, CachedShape>,
@@ -122,11 +131,29 @@ struct CachedShape {
 
 impl Shaper {
     pub fn new(settings: Settings) -> Self {
+        Self::from_settings(
+            settings,
+            #[cfg(any(target_arch = "wasm32", test))]
+            Rc::new(RefCell::new(WebFallbackTable::new_platform())),
+        )
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn new_with_web_fallback(settings: Settings, web_fallback: Rc<RefCell<WebFallbackTable>>) -> Self {
+        Self::from_settings(settings, web_fallback)
+    }
+
+    fn from_settings(
+        settings: Settings,
+        #[cfg(any(target_arch = "wasm32", test))] web_fallback: Rc<RefCell<WebFallbackTable>>,
+    ) -> Self {
         Self {
+            #[cfg(any(target_arch = "wasm32", test))]
+            web_fallback,
             reusable_glyphs: Vec::new(),
             reusable_unicode_buffer: UnicodeBuffer::new(),
             cached_features_source: Vec::new(),
-            cached_rb_features: Vec::new(),
+            cached_features: Vec::new(),
             cache_size: settings.cache_size,
             cache_tick: 0,
             cached_results: FxHashMap::with_capacity_and_hasher(
@@ -135,6 +162,12 @@ impl Shaper {
             ),
             cache_lru_order: BTreeMap::new(),
         }
+    }
+
+    pub fn evict_font(&mut self, id: FontId) {
+        let keep = |params: &ShapeParams| !params.fonts.iter().any(|f| f.id() == id);
+        self.cached_results.retain(|params, _| keep(params));
+        self.cache_lru_order.retain(|_, params| keep(params));
     }
 
     pub fn get_or_shape(&mut self, params: ShapeParams) -> Rc<ShapedText> {
@@ -211,7 +244,7 @@ impl Shaper {
         shaped_text
             .glyphs
             .iter()
-            .all(|glyph| glyph.id != 0 && Rc::ptr_eq(&glyph.font, &font))
+            .all(|glyph| !glyph.is_web_fallback() && glyph.id != 0 && Rc::ptr_eq(&glyph.font, &font))
             .then_some(shaped_text)
     }
 
@@ -244,17 +277,7 @@ impl Shaper {
             // pass and vec allocations for the common case of ASCII / Latin /
             // Greek / Cyrillic / CJK / emoji text.
             if is_definitely_ltr(text) {
-                self.shape_recursive(
-                    text,
-                    &params.fonts[0],
-                    &params.fonts,
-                    features,
-                    &params.diagnostics,
-                    Direction::Ltr,
-                    0,
-                    text.len(),
-                    &mut glyphs,
-                );
+                self.shape_run(&params, features, Direction::Ltr, 0..text.len(), &mut glyphs);
             } else {
                 // The text contains at least one possibly-RTL character, so
                 // run the Unicode Bidirectional Algorithm to resolve embedding
@@ -271,17 +294,7 @@ impl Shaper {
                     // (e.g. isolated presentation-form characters), so a
                     // single LTR shape call is still correct and avoids the
                     // visual_runs allocation.
-                    self.shape_recursive(
-                        text,
-                        &params.fonts[0],
-                        &params.fonts,
-                        features,
-                        &params.diagnostics,
-                        Direction::Ltr,
-                        0,
-                        text.len(),
-                        &mut glyphs,
-                    );
+                    self.shape_run(&params, features, Direction::Ltr, 0..text.len(), &mut glyphs);
                 } else {
                     // `visual_runs` returns level runs in visual (left-to-right)
                     // order, so appending each run's shaped glyphs in iteration
@@ -293,17 +306,7 @@ impl Shaper {
                         } else {
                             Direction::Ltr
                         };
-                        self.shape_recursive(
-                            text,
-                            &params.fonts[0],
-                            &params.fonts,
-                            features,
-                            &params.diagnostics,
-                            direction,
-                            run.start,
-                            run.end,
-                            &mut glyphs,
-                        );
+                        self.shape_run(&params, features, direction, run.clone(), &mut glyphs);
                     }
                 }
             }
@@ -358,6 +361,84 @@ impl Shaper {
         }
     }
 
+    fn shape_run(
+        &mut self,
+        params: &ShapeParams,
+        features: &[(u32, u32)],
+        direction: Direction,
+        range: Range<usize>,
+        out: &mut Vec<ShapedGlyph>,
+    ) {
+        let text = params.text.as_str();
+        let shape_text = |shaper: &mut Self, span: Range<usize>, out: &mut Vec<ShapedGlyph>| {
+            if !span.is_empty() {
+                shaper.shape_recursive(text, &params.fonts[0], &params.fonts, features,
+                    &params.diagnostics, direction, span.start, span.end, out);
+            }
+        };
+        let mut remaining = range.clone();
+        let run = &text[range.clone()];
+        let intercept = || {
+            #[cfg(any(target_arch = "wasm32", test))]
+            if self.web_fallback.borrow().is_available() { return true; }
+            params.fonts.len() > 1 && params.fonts.iter().any(|f| f.has_color_bitmaps())
+        };
+        if !run.is_ascii() && intercept() {
+            #[cfg(any(target_arch = "wasm32", test))]
+            let style = OnceCell::new();
+            let mut trial = self.reusable_glyphs.pop().unwrap_or_default();
+            let mut try_emoji = |(index, cluster): (usize, &str)| {
+                if !needs_emoji_presentation(cluster) {
+                    return;
+                }
+                let start = range.start + index;
+                let end = start + cluster.len();
+                for font in params.fonts.iter().filter(|font| font.has_color_bitmaps()) {
+                    // Check the shaped glyphs: a flag or keycap may only have a colour
+                    // bitmap after substitution. This reads the strike, without decoding it.
+                    self.shape_step(text, font, features, direction, start, end, &mut trial);
+                    if font.with_ttf_parser_face(|face| is_colour_emoji(face, cluster, trial.iter().map(|g| g.id))) {
+                        break;
+                    }
+                    trial.clear();
+                }
+                #[cfg(any(target_arch = "wasm32", test))]
+                if trial.is_empty() && self.web_fallback.borrow().is_available() {
+                    let style = *style.get_or_init(|| params.fonts[0].web_glyph_style(true));
+                    if let Some(glyph) = self.web_glyph(&params.fonts[0], style, direction, cluster, start) {
+                        trial.push(glyph);
+                    }
+                }
+                if !trial.is_empty() {
+                    let preceding = match direction {
+                        Direction::Ltr => mem::replace(&mut remaining.start, end)..start,
+                        Direction::Rtl => end..mem::replace(&mut remaining.end, start),
+                    };
+                    shape_text(self, preceding, out);
+                    out.append(&mut trial);
+                }
+            };
+            let clusters = run.grapheme_indices(true);
+            match direction {
+                Direction::Ltr => clusters.for_each(&mut try_emoji),
+                Direction::Rtl => clusters.rev().for_each(&mut try_emoji),
+            }
+            self.reusable_glyphs.push(trial);
+        }
+        shape_text(self, remaining, out);
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn web_glyph(
+        &self, primary: &Rc<Font>, style: WebGlyphStyle, direction: Direction, text: &str, cluster: usize,
+    ) -> Option<ShapedGlyph> {
+        let (id, advance_in_ems) = self.web_fallback.borrow_mut().intern_or_measure(text, style)?;
+        Some(ShapedGlyph {
+            font: primary.clone(), id: 0, web_fallback: Some(id), cluster, direction,
+            advance_in_ems, offset_in_ems: 0.0, y_offset_in_ems: 0.0, is_unsafe_to_break: false,
+        })
+    }
+
     fn shape_recursive(
         &mut self,
         text: &str,
@@ -389,9 +470,12 @@ impl Shaper {
             .group_by(|glyph_0, glyph_1| glyph_0.cluster == glyph_1.cluster)
             .collect();
 
+        let try_fallback = !remaining_fonts.is_empty();
+        #[cfg(any(target_arch = "wasm32", test))]
+        let try_fallback = try_fallback || self.web_fallback.borrow().is_available();
         let mut i = 0;
         while i < glyph_groups.len() {
-            if glyph_groups[i].iter().any(|glyph| glyph.id == 0) && !remaining_fonts.is_empty() {
+            if glyph_groups[i].iter().any(|glyph| glyph.id == 0) && try_fallback {
                 // Extend the run to cover every adjacent glyph group that
                 // still has an unmapped glyph, so we can reshape the whole
                 // span with the next fallback font in one call.
@@ -433,6 +517,41 @@ impl Shaper {
                 // .notdef glyph rather than panicking inside a recursive
                 // shape_step call on an inverted byte range.
                 if missing_start >= start && missing_end <= end && missing_start < missing_end {
+                    #[cfg(any(target_arch = "wasm32", test))]
+                    if remaining_fonts.is_empty() {
+                        let style = primary_font.web_glyph_style(false);
+                        // HarfBuzz groups start at grapheme boundaries (shape_step).
+                        // If measurement fails or the table fills, preserve the
+                        // original group without discarding adjacent covered groups.
+                        for j in run_start..run_end {
+                            let lo = glyph_groups[j][0].cluster;
+                            let hi = match direction {
+                                Direction::Ltr => glyph_groups.get(j + 1).map_or(end, |g| g[0].cluster),
+                                Direction::Rtl if j > 0 => glyph_groups[j - 1][0].cluster,
+                                Direction::Rtl => end,
+                            };
+                            let old_len = out_glyphs.len();
+                            let ready = lo < hi && text.get(lo..hi).is_some_and(|span| {
+                                let mut emit = |(offset, cluster): (usize, &str)| {
+                                    let Some(glyph) = self.web_glyph(primary_font, style, direction, cluster, lo + offset) else {
+                                        return false;
+                                    };
+                                    out_glyphs.push(glyph);
+                                    true
+                                };
+                                let mut clusters = span.grapheme_indices(true);
+                                match direction {
+                                    Direction::Ltr => clusters.all(&mut emit),
+                                    Direction::Rtl => clusters.rev().all(&mut emit),
+                                }
+                            });
+                            if !ready {
+                                out_glyphs.truncate(old_len);
+                                Self::append_last_group(text, primary_font, diagnostics, glyph_groups[j], out_glyphs);
+                            }
+                        }
+                        continue;
+                    }
                     self.shape_recursive(
                         text,
                         primary_font,
@@ -457,22 +576,7 @@ impl Shaper {
             } else {
                 let glyph_group = glyph_groups[i];
                 if remaining_fonts.is_empty() {
-                    for glyph in glyph_group.iter().filter(|glyph| glyph.id == 0) {
-                        Self::warn_missing_glyph_once(text, glyph.cluster, diagnostics);
-                    }
-                }
-                // If we've exhausted all fallback fonts and still have
-                // unmapped glyphs (id == 0), use the primary font's .notdef
-                // so a visible placeholder is rendered instead of nothing.
-                if glyph_group.iter().any(|glyph| glyph.id == 0) && !Rc::ptr_eq(font, primary_font)
-                {
-                    out_glyphs.extend(glyph_group.iter().map(|glyph| {
-                        let mut g = glyph.clone();
-                        if g.id == 0 {
-                            g.font = primary_font.clone();
-                        }
-                        g
-                    }));
+                    Self::append_last_group(text, primary_font, diagnostics, glyph_group, out_glyphs);
                 } else {
                     out_glyphs.extend(glyph_group.iter().cloned());
                 }
@@ -482,6 +586,19 @@ impl Shaper {
         drop(glyph_groups);
         glyphs.clear();
         self.reusable_glyphs.push(glyphs);
+    }
+
+    fn append_last_group(
+        text: &str, primary: &Rc<Font>, diagnostics: &FontDiagnostics,
+        group: &[ShapedGlyph], out: &mut Vec<ShapedGlyph>,
+    ) {
+        out.extend(group.iter().cloned().map(|mut glyph| {
+            if glyph.id == 0 {
+                Self::warn_missing_glyph_once(text, glyph.cluster, diagnostics);
+                glyph.font = primary.clone();
+            }
+            glyph
+        }));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -497,8 +614,8 @@ impl Shaper {
     ) {
         let mut unicode_buffer = mem::take(&mut self.reusable_unicode_buffer);
         match direction {
-            Direction::Ltr => unicode_buffer.set_direction(rustybuzz::Direction::LeftToRight),
-            Direction::Rtl => unicode_buffer.set_direction(rustybuzz::Direction::RightToLeft),
+            Direction::Ltr => unicode_buffer.set_direction(harfrust::Direction::LeftToRight),
+            Direction::Rtl => unicode_buffer.set_direction(harfrust::Direction::RightToLeft),
         }
         for (index, grapheme) in text[start..end].grapheme_indices(true) {
             let cluster = start + index;
@@ -506,7 +623,7 @@ impl Shaper {
                 unicode_buffer.add(char, cluster as u32);
             }
         }
-        // Convert the caller's `(tag, value)` feature pairs into rustybuzz's
+        // Convert the caller's `(tag, value)` feature pairs into harfrust's
         // `Feature` type, reusing the previous conversion when the feature
         // set hasn't changed. We compare contents rather than pointers: a
         // pointer-based cache would be unsound if the caller's `Rc<Vec<_>>`
@@ -517,17 +634,12 @@ impl Shaper {
         if features != self.cached_features_source.as_slice() {
             self.cached_features_source.clear();
             self.cached_features_source.extend_from_slice(features);
-            self.cached_rb_features.clear();
-            self.cached_rb_features
-                .extend(features.iter().map(|&(tag, value)| {
-                    rustybuzz::Feature::new(
-                        rustybuzz::ttf_parser::Tag::from_bytes(&tag.to_be_bytes()),
-                        value,
-                        ..,
-                    )
-                }));
+            self.cached_features.clear();
+            self.cached_features.extend(
+                features.iter().map(|&(tag, value)| harfrust::Feature::new(harfrust::Tag::from_u32(tag), value, ..)),
+            );
         }
-        let glyph_buffer = font.shape(&self.cached_rb_features, unicode_buffer);
+        let glyph_buffer = font.shape(&self.cached_features, unicode_buffer);
         let units_per_em = font.units_per_em();
         // HarfBuzz keeps a script in its own direction, even under an override like LRO before
         // Hebrew, so the order of the clusters it returns tells us which way the glyphs go.
@@ -544,6 +656,8 @@ impl Shaper {
                 .map(|(glyph_info, glyph_position)| ShapedGlyph {
                     font: font.clone(),
                     id: glyph_info.glyph_id as u16,
+                    #[cfg(any(target_arch = "wasm32", test))]
+                    web_fallback: None,
                     cluster: glyph_info.cluster as usize,
                     direction,
                     advance_in_ems: glyph_position.x_advance as f32 / units_per_em,
@@ -644,6 +758,8 @@ fn guess_script(text: &str) -> Option<Script> {
 
 #[derive(Clone, Debug)]
 pub struct ShapedGlyph {
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub web_fallback: Option<WebFallbackGlyphId>,
     pub font: Rc<Font>,
     pub id: GlyphId,
     pub cluster: usize,
@@ -653,6 +769,15 @@ pub struct ShapedGlyph {
     pub y_offset_in_ems: f32,
     /// Whether the text before and after this glyph's cluster could shape differently on their own.
     pub is_unsafe_to_break: bool,
+}
+
+impl ShapedGlyph {
+    pub fn is_web_fallback(&self) -> bool {
+        #[cfg(any(target_arch = "wasm32", test))]
+        { self.web_fallback.is_some() }
+        #[cfg(not(any(target_arch = "wasm32", test)))]
+        { false }
+    }
 }
 
 #[cfg(test)]
@@ -692,6 +817,39 @@ mod tests {
         assert!(plain.glyphs.len() < 7, "the font ligates fl without spacing (the test's premise)");
         let clusters: Vec<usize> = spaced.glyphs.iter().map(|g| g.cluster).collect();
         assert_eq!(clusters, [0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn web_fallback_unavailable_host_falls_back_cleanly_to_notdef() {
+        use crate::text::{
+            font::FontId, font_face::FontFace, layouter, rasterizer::Rasterizer, web_fallback::TestHost,
+        };
+        let host = Rc::new(TestHost::default());
+        let table = WebFallbackTable::new_with_host(host.clone());
+        let mut shaper = Shaper::new_with_web_fallback(Settings { cache_size: 0 }, Rc::new(RefCell::new(table)));
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../widgets/resources/IBMPlexSans-Text.ttf");
+        let bytes = makepad_platform::HostBuf::from_file_mmap_or_read(path).unwrap();
+        let primary = Rc::new(Font::new(
+            FontId::from(1u64), Rc::new(RefCell::new(Rasterizer::new(layouter::Settings::default().loader.rasterizer))),
+            FontFace::from_data_and_index(bytes, 0).unwrap(), 0.0, 0.0,
+        ));
+        let params = ShapeParams {
+            text: "A🎈✦".into(), fonts: Rc::from([primary.clone()]), direction: Direction::Ltr,
+            letter_spacing: Ems(0.0), word_spacing: Ems(0.0), features: Rc::default(), diagnostics: Rc::default(),
+        };
+        let mut disabled = Shaper::new_with_web_fallback(
+            Settings { cache_size: 0 }, Rc::new(RefCell::new(WebFallbackTable::default())),
+        );
+        let expected = disabled.shape(params.clone());
+        let actual = shaper.shape(params);
+        assert!(actual.glyphs.iter().any(|g| g.id == 0));
+        assert_eq!(actual.width_in_ems, expected.width_in_ems);
+        assert_eq!(actual.glyphs.len(), expected.glyphs.len());
+        for (glyph, original) in actual.glyphs.iter().zip(&expected.glyphs) {
+            assert_eq!((glyph.id, glyph.cluster, glyph.advance_in_ems), (original.id, original.cluster, original.advance_in_ems));
+            assert!(Rc::ptr_eq(&glyph.font, &primary) && !glyph.is_web_fallback());
+        }
+        assert!(!host.measures.borrow().is_empty());
     }
 
     #[test]

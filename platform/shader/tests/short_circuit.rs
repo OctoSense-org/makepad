@@ -4,35 +4,9 @@ use makepad_shader::shader_ir_spirv::ir_to_spirv;
 use makepad_shader::shader_ir_text::{Dialect, TextCx};
 use makepad_shader::spirv::*;
 
-fn module(op: BinOp, read: bool, nested: bool) -> IrModule {
-    let mut m = IrModule::new();
-    let array = m.ty(IrTy::Array(TY_F32, 0));
-    m.globals.push(IrGlobal { kind: IrGlobalKind::Io(IrIo::Storage(false)), name: id!(buf), ty: array, binding: None });
-    let mut f = IrFunction::new("guard".into(), TY_BOOL);
-    for name in [id!(i), id!(n)] {
-        f.params.push(IrParam { name, shadow: 0, ty: TY_U32, inout: false });
-    }
-    let i = f.expr(ExprKind::Param(0), TY_U32);
-    let n = f.expr(ExprKind::Param(1), TY_U32);
-    let a = f.expr(ExprKind::Binary(BinOp::Ge, i, n), TY_BOOL);
-    let b = if read {
-        let buf = f.expr(ExprKind::Global(0), array);
-        let load = f.expr(ExprKind::Index(buf, i), TY_F32);
-        let zero = f.expr(ExprKind::Lit(IrLit::F32(0.0)), TY_F32);
-        f.expr(ExprKind::Binary(BinOp::Gt, load, zero), TY_BOOL)
-    } else { f.expr(ExprKind::Binary(BinOp::Lt, i, n), TY_BOOL) };
-    let b = if nested { f.expr(ExprKind::Binary(op, a, b), TY_BOOL) } else { b };
-    let result = f.expr(ExprKind::Binary(op, a, b), TY_BOOL);
-    f.body.push(Stmt::Return(result));
-    m.functions.push(f);
-    let mut entry = IrFunction::new("main".into(), TY_VOID);
-    entry.entry = Some(IrEntry { stage: IrStage::Compute, inputs: vec![], outputs: vec![] });
-    let i = entry.expr(ExprKind::Lit(IrLit::U32(0)), TY_U32);
-    let call = entry.expr(ExprKind::Call(0, vec![i, i]), TY_BOOL);
-    entry.body.push(Stmt::Expr(call));
-    m.functions.push(entry);
-    m
-}
+#[path = "common/short_circuit.rs"]
+mod fixtures;
+use fixtures::{module, with_rhs};
 
 fn instructions(words: &[u32]) -> Vec<&[u32]> {
     let mut result = Vec::new();
@@ -88,6 +62,56 @@ fn guarded_reads_and_pure_operands() {
             }
         }
     }
+
+    let mut m = IrModule::new();
+    let mut fragment = IrFunction::new("fragment_main".into(), TY_VOID);
+    fragment.entry = Some(IrEntry {
+        stage: IrStage::Fragment,
+        inputs: vec![IrEntryIo { name: "x".into(), ty: TY_F32, binding: IrIoBinding::Location(0) }],
+        outputs: vec![IrEntryIo { name: "color".into(), ty: TY_F32, binding: IrIoBinding::Location(0) }],
+    });
+    let mut coverage = IrFunction::new("coverage".into(), TY_F32);
+    coverage.params.push(IrParam { name: id!(x), shadow: 0, ty: TY_F32, inout: false });
+    let x = fragment.expr(ExprKind::EntryIn(0), TY_F32);
+    let arg = coverage.expr(ExprKind::Param(0), TY_F32);
+    for (f, value) in [(&mut fragment, x), (&mut coverage, arg)] {
+        let zero = f.expr(ExprKind::Lit(IrLit::F32(0.0)), TY_F32);
+        let reject = f.expr(ExprKind::Binary(BinOp::Lt, value, zero), TY_BOOL);
+        f.body.push(Stmt::If(reject, vec![Stmt::Discard], vec![]));
+    }
+    coverage.body.push(Stmt::Return(arg));
+    let result = fragment.expr(ExprKind::Call(1, vec![x]), TY_F32);
+    let color = fragment.expr(ExprKind::EntryOut(0), TY_F32);
+    fragment.body.extend([Stmt::Assign(color, result), Stmt::Return(NO_EXPR)]);
+    m.functions.push(fragment);
+    m.functions.push(coverage);
+    let discard_branch = |m: &IrModule, dialect, function: usize| {
+        let f = &m.functions[function];
+        let mut source = String::new();
+        TextCx::new(m, dialect, false).stmts(f, &f.body, 0, &mut source);
+        source.lines().skip(1).take_while(|line| line.trim() != "}").map(str::trim).collect::<Vec<_>>().join(" ")
+    };
+    for (dialect, entry, helper) in [
+        (Dialect::Metal, "discard_fragment(); return out_data;", "discard_fragment(); return float(0);"),
+        (Dialect::Glsl, "discard; return;", "discard; return 0.0;"),
+        (Dialect::Hlsl, "discard; return out_data;", "discard; return ((float)0);"),
+        (Dialect::Wgsl, "discard;", "discard;"),
+    ] {
+        assert_eq!(discard_branch(&m, dialect, 0), entry, "{dialect:?} fragment entry discard");
+        assert_eq!(discard_branch(&m, dialect, 1), helper, "{dialect:?} non-void helper discard");
+    }
+
+    // Return a derivative from a callee after the fragment's varying discard.
+    for op in [Builtin::Dpdx, Builtin::Dpdy] {
+        let mut m = m.clone();
+        let f = &mut m.functions[1];
+        let gradient = f.expr(ExprKind::Builtin(op, vec![arg]), TY_F32);
+        f.body[1] = Stmt::Return(gradient);
+        for (dialect, bare) in [(Dialect::Metal, "discard_fragment();"), (Dialect::Hlsl, "discard;"), (Dialect::Glsl, "discard;")] {
+            assert_eq!(discard_branch(&m, dialect, 0), bare, "{dialect:?} entry must preserve quad derivatives");
+            assert_eq!(discard_branch(&m, dialect, 1), bare, "{dialect:?} helper must preserve quad derivatives");
+        }
+    }
 }
 
 #[test]
@@ -137,45 +161,6 @@ fn calls_and_vectors() {
         assert!(!text.contains("[branch]"), "{text}");
         assert!(text.contains(op.text()), "{text}");
     }
-}
-
-/// `guard(i, n)` as `i >= n <op> rhs`, with the right operand `case`.
-fn with_rhs(op: BinOp, case: &str) -> IrModule {
-    let mut m = module(op, false, false);
-    let vec2 = m.vec_ty(2, IrScalar::F32);
-    let f = &mut m.functions[0];
-    let i = f.expr(ExprKind::Param(0), TY_U32);
-    let n = f.expr(ExprKind::Param(1), TY_U32);
-    let x = f.expr(ExprKind::Convert(i), TY_F32);
-    let y = f.expr(ExprKind::Convert(n), TY_F32);
-    let one = f.expr(ExprKind::Lit(IrLit::F32(1.0)), TY_F32);
-    let zero = f.expr(ExprKind::Lit(IrLit::U32(0)), TY_U32);
-    let rhs = match case {
-        "a > b" => f.expr(ExprKind::Binary(BinOp::Gt, n, i), TY_BOOL),
-        "dot" => {
-            let v = f.expr(ExprKind::Construct(vec![x, y]), vec2);
-            let d = f.expr(ExprKind::Builtin(Builtin::Dot, vec![v, v]), TY_F32);
-            f.expr(ExprKind::Binary(BinOp::Lt, d, one), TY_BOOL)
-        }
-        "float division" => {
-            let q = f.expr(ExprKind::Binary(BinOp::Div, x, y), TY_F32);
-            f.expr(ExprKind::Binary(BinOp::Gt, q, one), TY_BOOL)
-        }
-        "odd" => {
-            let two = f.expr(ExprKind::Lit(IrLit::U32(2)), TY_U32);
-            let r = f.expr(ExprKind::Binary(BinOp::Rem, i, two), TY_U32);
-            f.expr(ExprKind::Binary(BinOp::Ne, r, zero), TY_BOOL)
-        }
-        "integer division" => {
-            let q = f.expr(ExprKind::Binary(BinOp::Div, i, n), TY_U32);
-            f.expr(ExprKind::Binary(BinOp::Gt, q, zero), TY_BOOL)
-        }
-        _ => unreachable!(),
-    };
-    let a = f.expr(ExprKind::Binary(BinOp::Ge, i, n), TY_BOOL);
-    let result = f.expr(ExprKind::Binary(op, a, rhs), TY_BOOL);
-    f.body[0] = Stmt::Return(result);
-    m
 }
 
 /// `guard`'s branches: (SPIR-V selection merges, HLSL `[branch]` ifs).

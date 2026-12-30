@@ -37,6 +37,36 @@ pub struct SystemFont {
     pub index: u32,
 }
 
+/// One selectable cut (style/weight/italic) of an installed font family.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SystemCut {
+    /// Human-readable style name (e.g. `"Regular"`, `"Bold"`, `"Condensed Bold"`, `"Italic"`).
+    pub style: String,
+    /// CSS weight (`100..=900`, 400 regular, 700 bold).
+    pub weight: u16,
+    pub italic: bool,
+}
+
+/// Standard label for a `(weight, italic)` pair when the font reports no style string.
+pub fn standard_cut_label(weight: u16, italic: bool) -> String {
+    let w = match weight {
+        0..=150 => "Thin",
+        151..=250 => "ExtraLight",
+        251..=350 => "Light",
+        351..=450 => if italic { "Italic" } else { "Regular" },
+        451..=550 => "Medium",
+        551..=650 => "SemiBold",
+        651..=750 => "Bold",
+        751..=850 => "ExtraBold",
+        _ => "Black",
+    };
+    if italic && !(351..=450).contains(&weight) {
+        format!("{w} Italic")
+    } else {
+        w.to_string()
+    }
+}
+
 /// The script a character is grouped under for fallback: one OS query per
 /// group. Characters of no script of their own (`Common`, `Inherited`) and
 /// the Japanese kana are folded so they travel with what they usually
@@ -74,6 +104,33 @@ pub fn find_family(name: &str, weight: u16, italic: bool) -> Option<SystemFont> 
     imp::find_family(name, weight.clamp(1, 1000), italic)
 }
 
+/// Like [`find_family`], preferring an exact case-insensitive match on cut `style` name
+/// (e.g. `"Condensed Bold"`, `"Medium Italic"`) when provided, falling back to `(weight, italic)`.
+pub fn find_family_style(name: &str, style: Option<&str>, weight: u16, italic: bool) -> Option<SystemFont> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let style = style.map(str::trim).filter(|s| !s.is_empty());
+    imp::find_family_style(name, style, weight.clamp(1, 1000), italic)
+}
+
+/// Sorted list of available installed font family names (excluding hidden internal system names
+/// and bitmap-only emoji/fallback fonts).
+pub fn list_families() -> Vec<String> {
+    imp::list_families()
+}
+
+/// Available cuts (styles/weights/italics) of installed family `name`, sorted upright-then-italic
+/// by weight.
+pub fn family_cuts(name: &str) -> Vec<SystemCut> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Vec::new();
+    }
+    imp::family_cuts(name)
+}
+
 /// Whether this platform discovers fonts through an index of its font
 /// folders that [`prewarm`] builds (Linux, Windows, Android); CoreText and
 /// the web need none.
@@ -83,8 +140,7 @@ pub fn needs_prewarm() -> bool {
 
 /// Builds the installed-font index (names, styles and every face's
 /// character coverage) on the calling thread. Called from a background
-/// thread after the first frame, so the first by-name lookup or OS fallback
-/// does not wait for the scan.
+/// thread once an OS fallback needs it, so the UI thread never waits for the scan.
 pub fn prewarm() {
     #[cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32")))]
     font_scan::prewarm();
@@ -102,28 +158,62 @@ pub fn index_ready() -> bool {
     return true;
 }
 
-/// The face of `data` (a font or a collection) named `postscript_name`.
+/// Whether [`fallback_candidates`] answers from every installed face: false until [`prewarm`]
+/// has run where the platform [`needs_prewarm`], also on Windows and Android, whose own tables
+/// answer before that ([`index_ready`]) without the faces the scan adds.
+pub fn full_index_ready() -> bool {
+    #[cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32")))]
+    return font_scan::prewarmed();
+    #[cfg(not(all(not(target_vendor = "apple"), not(target_arch = "wasm32"))))]
+    return true;
+}
+
+/// The face of `data` (a font or a collection) named `postscript_name`: by its own
+/// PostScript name or, for a variable face, one of its named instances' (CoreText names a
+/// variable system face by the instance it draws).
 #[allow(dead_code)]
 fn collection_index_of(data: &[u8], postscript_name: &str) -> Option<u32> {
-    let count = rustybuzz::ttf_parser::fonts_in_collection(data).unwrap_or(1);
+    let count = ttf_parser::fonts_in_collection(data).unwrap_or(1);
     (0..count).find(|&index| {
-        rustybuzz::ttf_parser::Face::parse(data, index).ok().is_some_and(|face| {
-            face.names().into_iter().any(|name| {
+        ttf_parser::Face::parse(data, index).ok().is_some_and(|face| {
+            let named = |id: u16| face.names().into_iter().any(|name| {
                 // Apple's own collections name their faces in Mac Roman
                 // records only, which ttf-parser does not decode: ASCII bytes.
-                name.name_id == rustybuzz::ttf_parser::name_id::POST_SCRIPT_NAME
+                name.name_id == id
                     && (name.to_string().is_some_and(|n| n == postscript_name)
-                        || (name.platform_id == rustybuzz::ttf_parser::PlatformId::Macintosh
+                        || (name.platform_id == ttf_parser::PlatformId::Macintosh
                             && name.name == postscript_name.as_bytes()))
-            })
+            });
+            named(ttf_parser::name_id::POST_SCRIPT_NAME) || instance_postscript_name_ids(&face).into_iter().any(named)
         })
     })
+}
+
+/// The `postScriptNameID`s of a variable face's named instances (its `fvar` instance records
+/// end in one when they have room for it).
+fn instance_postscript_name_ids(face: &ttf_parser::Face<'_>) -> Vec<u16> {
+    let Some(fvar) = face.raw_face().table(ttf_parser::Tag::from_bytes(b"fvar")) else {
+        return Vec::new();
+    };
+    let field = |at: usize| fvar.get(at..at + 2).map_or(0, |b| usize::from(u16::from_be_bytes([b[0], b[1]])));
+    // Header: axesArrayOffset at 4, axisCount at 8, axisSize at 10, instanceCount at 12,
+    // instanceSize at 14; the instance records follow the axis records.
+    let (axis_count, instance_size) = (field(8), field(14));
+    if instance_size != axis_count * 4 + 6 {
+        return Vec::new();
+    }
+    let records = fvar.get(field(4) + axis_count * field(10)..).unwrap_or_default();
+    records
+        .chunks_exact(instance_size)
+        .take(field(12))
+        .map(|record| u16::from_be_bytes([record[instance_size - 2], record[instance_size - 1]]))
+        .collect()
 }
 
 #[cfg(target_vendor = "apple")]
 mod imp {
     //! CoreText: installed families and the OS's own fallback fonts.
-    use super::{SystemFont, SYSTEM_UI_FAMILY};
+    use super::{standard_cut_label, SystemCut, SystemFont, SYSTEM_UI_FAMILY};
     use std::ffi::c_void;
 
     type CFIndex = isize;
@@ -233,6 +323,13 @@ mod imp {
         ) -> *const c_void;
         fn CTFontCopyAttribute(font: *const c_void, attribute: *const c_void) -> *const c_void;
         fn CTFontCopyPostScriptName(font: *const c_void) -> *const c_void;
+        fn CTFontCreateCopyWithSymbolicTraits(
+            font: *const c_void,
+            size: f64,
+            matrix: *const c_void,
+            sym_trait_value: u32,
+            sym_trait_mask: u32,
+        ) -> *const c_void;
         fn CTFontDescriptorCreateWithAttributes(attributes: *const c_void) -> *const c_void;
         fn CTFontDescriptorCreateMatchingFontDescriptors(
             descriptor: *const c_void,
@@ -242,9 +339,11 @@ mod imp {
             descriptor: *const c_void,
             attribute: CFStringRef,
         ) -> *const c_void;
+        fn CTFontManagerCopyAvailableFontFamilyNames() -> *const c_void;
         static kCTFontURLAttribute: *const c_void;
         static kCTFontFamilyNameAttribute: CFStringRef;
         static kCTFontNameAttribute: CFStringRef;
+        static kCTFontStyleNameAttribute: CFStringRef;
         static kCTFontTraitsAttribute: CFStringRef;
         static kCTFontWeightTrait: CFStringRef;
         static kCTFontSymbolicTrait: CFStringRef;
@@ -381,26 +480,122 @@ mod imp {
         Some(cf_to_string(path.0)?.into())
     }
 
-    /// Single fonts need no file read; collections identify their face by name.
+    /// The face of the font file at `path` (mapped, not read): a collection, told by its
+    /// header whatever the file is called, only by its face named `postscript_name`.
     fn font_from_path(path: std::path::PathBuf, postscript_name: Option<&str>) -> Option<SystemFont> {
-        let is_collection = path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
-            ext.eq_ignore_ascii_case("ttc") || ext.eq_ignore_ascii_case("otc")
-        });
-        let index = if is_collection {
-            let name = postscript_name?;
-            let data = makepad_shared_bytes::HostBuf::from_file_mmap_or_read(&path).ok()?;
-            super::collection_index_of(data.as_slice(), name)?
-        } else {
-            0
+        let data = makepad_shared_bytes::HostBuf::from_file_mmap_or_read(&path).ok()?;
+        let index = match ttf_parser::fonts_in_collection(data.as_slice()) {
+            Some(_) => super::collection_index_of(data.as_slice(), postscript_name?)?,
+            None => 0,
         };
         Some(SystemFont { path, index })
     }
 
+    pub(super) fn list_families() -> Vec<String> {
+        // A new run can see newly installed families. The picker caches its own list.
+        // SAFETY: the owned CoreText array keeps its borrowed family names alive.
+        unsafe {
+            let Some(array) = OwnedCf::new(CTFontManagerCopyAvailableFontFamilyNames()) else {
+                return Vec::new();
+            };
+            let count = CFArrayGetCount(array.0);
+            let mut out = Vec::with_capacity(count.max(0) as usize);
+            for i in 0..count {
+                let item = CFArrayGetValueAtIndex(array.0, i);
+                let Some(name) = cf_to_string(item) else { continue };
+                let trimmed = name.trim();
+                if trimmed.is_empty()
+                    || trimmed.starts_with('.')
+                    || trimmed.eq_ignore_ascii_case("Apple Color Emoji")
+                    || trimmed.eq_ignore_ascii_case("LastResort")
+                {
+                    continue;
+                }
+                out.push(trimmed.to_string());
+            }
+            out.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()).then_with(|| a.cmp(b)));
+            out.dedup();
+            out
+        }
+    }
+
+    pub(super) fn family_cuts(name: &str) -> Vec<SystemCut> {
+        unsafe {
+            let Some(cf_name) = OwnedCf::new(cf_string(name)) else { return Vec::new() };
+            let Some(attributes) = OwnedCf::new(cf_dict([(kCTFontFamilyNameAttribute, cf_name.0)])) else {
+                return Vec::new();
+            };
+            let Some(descriptor) = OwnedCf::new(CTFontDescriptorCreateWithAttributes(attributes.0)) else {
+                return Vec::new();
+            };
+            let Some(mandatory) = OwnedCf::new(cf_set(&[kCTFontFamilyNameAttribute])) else {
+                return Vec::new();
+            };
+            let Some(matches) = OwnedCf::new(CTFontDescriptorCreateMatchingFontDescriptors(descriptor.0, mandatory.0)) else {
+                return Vec::new();
+            };
+            let count = CFArrayGetCount(matches.0);
+            let mut cuts = Vec::new();
+            let mut seen = std::collections::HashSet::<String>::new();
+            for i in 0..count {
+                let candidate = CFArrayGetValueAtIndex(matches.0, i);
+                let Some(url) = OwnedCf::new(CTFontDescriptorCopyAttribute(candidate, kCTFontURLAttribute)) else {
+                    continue;
+                };
+                let Some(path) = cf_url_to_path(url.0) else { continue };
+                let ext_ok = path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("ttf")
+                        || ext.eq_ignore_ascii_case("otf")
+                        || ext.eq_ignore_ascii_case("ttc")
+                        || ext.eq_ignore_ascii_case("otc")
+                });
+                if !ext_ok {
+                    continue;
+                }
+                let (w_f64, italic) = descriptor_traits(candidate).unwrap_or((400.0, false));
+                let weight = ((w_f64 / 50.0).round() as u16 * 50).clamp(100, 900);
+                let style = OwnedCf::new(CTFontDescriptorCopyAttribute(candidate, kCTFontStyleNameAttribute))
+                    .and_then(|s| cf_to_string(s.0))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| standard_cut_label(weight, italic));
+                let key = style.to_ascii_lowercase();
+                if seen.insert(key) {
+                    cuts.push(SystemCut { style, weight, italic });
+                }
+            }
+            cuts.sort_by(|a, b| {
+                a.italic
+                    .cmp(&b.italic)
+                    .then_with(|| a.weight.cmp(&b.weight))
+                    .then_with(|| a.style.to_ascii_lowercase().cmp(&b.style.to_ascii_lowercase()))
+            });
+            cuts
+        }
+    }
+
     pub(super) fn find_family(name: &str, weight: u16, italic: bool) -> Option<SystemFont> {
+        find_family_style(name, None, weight, italic)
+    }
+
+    pub(super) fn find_family_style(name: &str, want_style: Option<&str>, weight: u16, italic: bool) -> Option<SystemFont> {
         unsafe {
             if name.eq_ignore_ascii_case(SYSTEM_UI_FAMILY) {
                 let ui_type = if weight >= 600 { KCT_FONT_UI_FONT_EMPHASIZED_SYSTEM } else { KCT_FONT_UI_FONT_SYSTEM };
-                let font = OwnedCf::new(CTFontCreateUIFontForLanguage(ui_type, 16.0, std::ptr::null()))?;
+                let base = OwnedCf::new(CTFontCreateUIFontForLanguage(ui_type, 16.0, std::ptr::null()))?;
+                // The UI font has no italic of its own: CoreText derives it (SF's italic face).
+                let italic_font = if italic {
+                    OwnedCf::new(CTFontCreateCopyWithSymbolicTraits(
+                        base.0,
+                        16.0,
+                        std::ptr::null(),
+                        KCT_FONT_ITALIC_TRAIT as u32,
+                        KCT_FONT_ITALIC_TRAIT as u32,
+                    ))
+                } else {
+                    None
+                };
+                let font = italic_font.as_ref().unwrap_or(&base);
                 let url = OwnedCf::new(CTFontCopyAttribute(font.0, kCTFontURLAttribute))?;
                 let name = OwnedCf::new(CTFontCopyPostScriptName(font.0));
                 let postscript_name = name.as_ref().and_then(|name| cf_to_string(name.0));
@@ -435,9 +630,18 @@ mod imp {
                     let Some((candidate_weight, candidate_italic)) = descriptor_traits(candidate) else {
                         continue;
                     };
-                    // An italic mismatch outweighs the entire CSS weight range.
-                    let score = (candidate_weight - f64::from(weight)).abs()
-                        + if candidate_italic == italic { 0.0 } else { 1000.0 };
+                    let style_match = want_style.is_some_and(|want| {
+                        OwnedCf::new(CTFontDescriptorCopyAttribute(candidate, kCTFontStyleNameAttribute))
+                            .and_then(|s| cf_to_string(s.0))
+                            .is_some_and(|s| s.trim().eq_ignore_ascii_case(want))
+                    });
+                    // An exact style cut match wins outright; else italic mismatch outweighs weight.
+                    let score = if style_match {
+                        -10_000.0
+                    } else {
+                        (candidate_weight - f64::from(weight)).abs()
+                            + if candidate_italic == italic { 0.0 } else { 1000.0 }
+                    };
                     if best.as_ref().is_some_and(|(best_score, _, _)| score >= *best_score) {
                         continue;
                     }
@@ -512,15 +716,9 @@ mod imp {
             if postscript_name.as_deref() == Some("LastResort") {
                 return Vec::new();
             }
-            let path = std::path::PathBuf::from(path);
-            let index = match &postscript_name {
-                Some(name) => std::fs::read(&path)
-                    .ok()
-                    .and_then(|data| super::collection_index_of(&data, name))
-                    .unwrap_or(0),
-                None => 0,
-            };
-            vec![SystemFont { path, index }]
+            // A collection without the face CoreText named offers none of its faces: glyph
+            // coverage cannot tell its regional forms or weights apart.
+            font_from_path(std::path::PathBuf::from(path), postscript_name.as_deref()).into_iter().collect()
         }
     }
 }
@@ -618,6 +816,18 @@ mod imp {
             font_sort: sym!("FcFontSort"),
             font_set_destroy: sym!("FcFontSetDestroy"),
         })
+    }
+
+    pub(super) fn list_families() -> Vec<String> {
+        super::font_scan::list_families()
+    }
+
+    pub(super) fn family_cuts(name: &str) -> Vec<super::SystemCut> {
+        super::font_scan::family_cuts(name)
+    }
+
+    pub(super) fn find_family_style(name: &str, _style: Option<&str>, weight: u16, italic: bool) -> Option<SystemFont> {
+        find_family(name, weight, italic)
     }
 
     pub(super) fn find_family(name: &str, weight: u16, italic: bool) -> Option<SystemFont> {
@@ -761,6 +971,18 @@ mod imp {
         }
     }
 
+    pub(super) fn list_families() -> Vec<String> {
+        super::font_scan::list_families()
+    }
+
+    pub(super) fn family_cuts(name: &str) -> Vec<super::SystemCut> {
+        super::font_scan::family_cuts(name)
+    }
+
+    pub(super) fn find_family_style(name: &str, _style: Option<&str>, weight: u16, italic: bool) -> Option<SystemFont> {
+        find_family(name, weight, italic)
+    }
+
     pub(super) fn find_family(name: &str, weight: u16, italic: bool) -> Option<SystemFont> {
         let name = if name.eq_ignore_ascii_case(super::SYSTEM_UI_FAMILY) { "segoe ui" } else { name };
         super::font_scan::find(name, weight, italic)
@@ -795,6 +1017,18 @@ mod imp {
 mod imp {
     //! The Noto faces in the system font folder named after the script.
     use super::{fallback_script, Script, SystemFont};
+
+    pub(super) fn list_families() -> Vec<String> {
+        super::font_scan::list_families()
+    }
+
+    pub(super) fn family_cuts(name: &str) -> Vec<super::SystemCut> {
+        super::font_scan::family_cuts(name)
+    }
+
+    pub(super) fn find_family_style(name: &str, _style: Option<&str>, weight: u16, italic: bool) -> Option<SystemFont> {
+        find_family(name, weight, italic)
+    }
 
     pub(super) fn find_family(name: &str, weight: u16, italic: bool) -> Option<SystemFont> {
         if name.eq_ignore_ascii_case(super::SYSTEM_UI_FAMILY) {
@@ -863,6 +1097,18 @@ mod imp {
 mod imp {
     use super::SystemFont;
 
+    pub(super) fn list_families() -> Vec<String> {
+        Vec::new()
+    }
+
+    pub(super) fn family_cuts(_name: &str) -> Vec<super::SystemCut> {
+        Vec::new()
+    }
+
+    pub(super) fn find_family_style(_name: &str, _style: Option<&str>, _weight: u16, _italic: bool) -> Option<SystemFont> {
+        None
+    }
+
     pub(super) fn find_family(_name: &str, _weight: u16, _italic: bool) -> Option<SystemFont> {
         None
     }
@@ -881,5 +1127,37 @@ mod tests {
         assert_eq!(fallback_script('あ'), fallback_script('カ'));
         assert_eq!(fallback_script('क'), Script::Devanagari);
         assert_eq!(fallback_script('ি'), Script::Bengali);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_collections_resolve_the_face_coretext_names() {
+        // PingFang is a variable collection named by its instances; Apple SD Gothic Neo
+        // holds its UI faces after the regular ones.
+        for (text, bold) in [("中文", false), ("中文", true), ("한국어", false), ("한국어", true)] {
+            let fonts = fallback_candidates(text, bold);
+            assert_eq!(fonts.len(), 1, "{text} {bold}: {fonts:?}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_system_ui_italic_resolves_distinct_face() {
+        let upright = find_family(SYSTEM_UI_FAMILY, 400, false).expect("system-ui upright");
+        let italic = find_family(SYSTEM_UI_FAMILY, 400, true).expect("system-ui italic");
+        assert_ne!((&upright.path, upright.index), (&italic.path, italic.index), "system-ui italic is the upright face");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_lists_system_families_and_cuts() {
+        let families = list_families();
+        assert!(families.len() > 20, "expected installed system font families, got {}", families.len());
+        assert!(!families.iter().any(|f| f.starts_with('.')), "internal '.' families must be filtered");
+        let cuts = family_cuts("Helvetica Neue");
+        assert!(cuts.len() >= 4, "expected multiple Helvetica Neue cuts, got {cuts:?}");
+        let reg = find_family_style("Helvetica Neue", Some("Regular"), 400, false).expect("Helvetica Neue Regular");
+        let bold = find_family_style("Helvetica Neue", Some("Bold"), 700, false).expect("Helvetica Neue Bold");
+        assert_ne!((&reg.path, reg.index), (&bold.path, bold.index), "Regular and Bold cuts resolve distinct faces");
     }
 }

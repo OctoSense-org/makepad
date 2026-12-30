@@ -1,4 +1,4 @@
-//! Relax-only: run-time modules (local/plans/hotreload.md §11). A program running under Relax
+//! Relax-only: run-time modules. A program running under Relax
 //! (`cfg(relax)`) loads a Rust source file as a module, takes typed fn pointers to its
 //! exports, edits it live and unloads it. A failed load or edit changes nothing and returns
 //! the compiler's one-line errors.
@@ -38,6 +38,7 @@ extern "C" {
     fn __relax_realtime_compiled(ticket: u64) -> bool;
     fn __relax_realtime_lazy(ticket: u64) -> u32;
     fn __relax_realtime_misses() -> u64;
+    fn __relax_realtime_holes() -> u64;
     fn __relax_realtime_thread();
     fn __relax_realtime_arm(on: bool);
 }
@@ -97,9 +98,17 @@ pub fn realtime_misses() -> u64 {
     unsafe { __relax_realtime_misses() }
 }
 
+/// Holes found so far in what `realtime` reached: real-time code replaced by code whose callees
+/// were not compiled ahead, or code of the set that references fns outside it. Each is reported
+/// when found and walked then; 0 is the invariant (a hole is how a lazy compile can reach a
+/// real-time thread before `realtime_misses` counts one).
+pub fn realtime_holes() -> u64 {
+    unsafe { __relax_realtime_holes() }
+}
+
 /// The calling thread is a real-time thread from now on: its lazy compiles count in
 /// `realtime_misses` (and are reported), as a thread with a real-time policy or one named in
-/// MAKEPAD_RUN_RT_THREADS. For a thread that runs real-time code without that policy (a box that
+/// RELAX_RT_THREADS. For a thread that runs real-time code without that policy (a box that
 /// refuses SCHED_FIFO, a test standing in for the device's thread).
 pub fn realtime_thread() {
     unsafe { __relax_realtime_thread() }
@@ -141,6 +150,8 @@ extern "C" {
     fn __relax_module_load_src(name: *const u8, nlen: usize, path: *const u8, plen: usize, src: *const u8, slen: usize, deps: *const u8, dlen: usize) -> u64;
     fn __relax_module_load_stream(name: *const u8, nlen: usize, path: *const u8, plen: usize, src: *const u8, slen: usize, deps: *const u8, dlen: usize) -> u64;
     fn __relax_module_stream(h: u64, src: *const u8, slen: usize, kept: *mut usize) -> u32;
+    fn __relax_module_stream_settled(h: u64) -> u32;
+    fn __relax_module_stream_hold(h: u64, on: u32) -> u32;
     fn __relax_module_get(h: u64, name: *const u8, nlen: usize, ty: *const u8, tlen: usize) -> u64;
     fn __relax_module_replace(h: u64, src: *const u8, slen: usize) -> u32;
     fn __relax_module_unload(h: u64);
@@ -178,55 +189,6 @@ pub fn store_file(url: &str, commit: &str, path: &str) -> Option<crate::vec::Vec
     let v = unsafe { core::slice::from_raw_parts(p, n) }.to_vec();
     unsafe { relax_vfs_release(id) };
     Some(v)
-}
-
-/// One file of a git repository in Relax's stores (`url` as a run spec names it, the 40-hex
-/// `commit`, `path` inside the repository): None when the store does not keep that commit
-/// (e.g. a release downloaded but not run yet) or has no such file.
-pub fn store_file(url: &str, commit: &str, path: &str) -> Option<crate::vec::Vec<u8>> {
-    let (mut p, mut n) = (core::ptr::null(), 0usize);
-    let id = unsafe { relax_store_file(url.as_ptr(), url.len(), commit.as_ptr(), commit.len(), path.as_ptr(), path.len(), &mut p, &mut n) };
-    if id == 0 {
-        return None;
-    }
-    let v = unsafe { core::slice::from_raw_parts(p, n) }.to_vec();
-    unsafe { relax_vfs_release(id) };
-    Some(v)
-}
-
-/// Reports progress of a long wait (a download): `done` of `total` (None: unknown) for `label`,
-/// e.g. "CEF 132 MB". The launcher (the runner) shows it as its progress bar; in a terminal it
-/// is a short line. A build script's reports reach the launcher through the Relax running it.
-/// Throttled inside: call it as often as convenient.
-pub fn progress(label: &str, done: u64, total: Option<u64>) {
-    unsafe { __relax_progress(label.as_ptr(), label.len(), done, total.unwrap_or(u64::MAX)) }
-}
-
-/// HTTPS GET of `url` into the file `to` through Relax's own HTTP client (the system's TLS
-/// stack; no process is started): written to `<to>.part` and renamed when complete, redirects
-/// followed, progress reported as `label`. Returns the byte count.
-pub fn download(url: &str, to: &crate::path::Path, label: &str) -> Result<u64, String> {
-    let to = to.to_string_lossy();
-    let mut err = crate::vec::Vec::with_capacity(1024);
-    let mut n = 0usize;
-    let r = unsafe { __relax_download(url.as_ptr(), url.len(), to.as_ptr(), to.len(), label.as_ptr(), label.len(), err.as_mut_ptr(), err.capacity(), &mut n) };
-    if r >= 0 {
-        return Ok(r as u64);
-    }
-    unsafe { err.set_len(n) };
-    Err(String::from_utf8_lossy(&err).into_owned())
-}
-
-/// The folder for downloads any later run may reuse (a CEF distribution): `downloads/` in
-/// Relax's cache folder. None without a home folder.
-pub fn download_dir() -> Option<crate::path::PathBuf> {
-    let mut buf = crate::vec::Vec::with_capacity(4096);
-    let n = unsafe { __relax_download_dir(buf.as_mut_ptr(), buf.capacity()) };
-    if n == 0 || n > buf.capacity() {
-        return None;
-    }
-    unsafe { buf.set_len(n) };
-    Some(crate::path::PathBuf::from(String::from_utf8_lossy(&buf).into_owned()))
 }
 
 /// Streams source into a loaded file. Returns 0 for applied/partial, 1 for incomplete
@@ -334,6 +296,13 @@ pub fn restart_requested() -> bool {
     unsafe { __relax_restart_requested() != 0 }
 }
 
+/// The due restart was asked for without asking the app (`session relaunch anyway=1`). The app
+/// restarts at its next safe point without a postponement, as when the person takes the window
+/// caption's restart, and its state is still carried over.
+pub fn restart_anyway() -> bool {
+    unsafe { __relax_restart_requested() == 2 }
+}
+
 /// Why the restart is due (the edit and the reason it could not apply in place).
 pub fn restart_reason() -> String {
     unsafe {
@@ -349,11 +318,30 @@ pub fn restart_reason() -> String {
 pub struct Patched {
     /// The source files they changed. The patched fns run the new code at their next call.
     pub files: crate::vec::Vec<String>,
-    /// The items whose bodies they changed, by name (`script_mod`, `handle_event`); None when a
-    /// patch changed more than bodies (an item added or removed, a const, a layout): take every
-    /// item as changed. What the program built from code at run time (makepad's `script_mod!`
+    /// The items whose bodies they changed, by name (`script_mod`, `handle_event`), whatever else
+    /// they changed. What the program built from code at run time (makepad's `script_mod!`
     /// designs, evaluated once) it builds again when that code is among them.
-    pub items: Option<crate::vec::Vec<String>>,
+    pub bodies: crate::vec::Vec<String>,
+    /// What they changed besides bodies: all false when bodies alone.
+    pub changed: Changed,
+    /// The files the program read that a save changed and that are no compiled input (a level, a
+    /// kit, a shader file it loads at run time), absolute and normalized as the program's file
+    /// calls reach Relax: told with the save's patch, or alone when it changed no code. A hint:
+    /// the program compares what it holds and takes in what differs.
+    pub resources: crate::vec::Vec<String>,
+}
+
+/// What live patches changed besides fn bodies ([`Patched::changed`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Changed {
+    /// A const's or a static's value: what code evaluated from it holds the old one.
+    pub values: bool,
+    /// A type's layout: a field added, removed or retyped.
+    pub layouts: bool,
+    /// An item added or removed.
+    pub items: bool,
+    /// How items are declared: an attribute, a `macro_rules!`, a visibility.
+    pub declarations: bool,
 }
 
 /// What live patches changed since `*seen` (start it at 0; the call advances it).
@@ -370,22 +358,28 @@ pub fn patched(seen: &mut u64) -> Patched {
         }
         String::from_utf8_lossy(&v).into_owned()
     };
-    // "<count> <1 when every item>", a path per line, a tab and an item name per line
+    // "<count> <kinds>" (`v` values, `l` layouts, `i` items, `d` declarations, `-` none), a path
+    // per line, a tab and an item name per line, a record separator (0x1e) and a resource's path
+    // per line
     let mut lines = text.lines();
-    let mut every = false;
-    if let Some((n, all)) = lines.next().and_then(|l| l.split_once(' ')) {
+    let mut changed = Changed::default();
+    if let Some((n, kinds)) = lines.next().and_then(|l| l.split_once(' ')) {
         if let Ok(n) = n.parse() { *seen = n; }
-        every = all == "1";
+        changed = Changed { values: kinds.contains('v'), layouts: kinds.contains('l'), items: kinds.contains('i'), declarations: kinds.contains('d') };
     }
     let mut files = crate::vec::Vec::new();
     let mut items = crate::vec::Vec::new();
+    let mut resources = crate::vec::Vec::new();
     for line in lines {
-        match line.strip_prefix('\t') {
-            Some(item) => items.push(String::from(item)),
-            None => files.push(String::from(line)),
+        if let Some(item) = line.strip_prefix('\t') {
+            items.push(String::from(item));
+        } else if let Some(path) = line.strip_prefix('\u{1e}') {
+            resources.push(String::from(path));
+        } else {
+            files.push(String::from(line));
         }
     }
-    Patched { files, items: (!every).then_some(items) }
+    Patched { files, bodies: items, changed, resources }
 }
 
 /// Restarts the program with `state`, which its fresh run reads with `restored_state`: the
@@ -469,7 +463,7 @@ pub fn __sb_enter(module: u32) -> __SbFrame {
     match unsafe { __relax_sb_enter(module) } {
         0 => __SbFrame(()),
         1 => panic!("the module was unloaded"),
-        _ => panic!("too many threads inside the module at once"),
+        _ => panic!("this thread cannot enter the module (it is past its thread-local destructors, or out of memory)"),
     }
 }
 
@@ -572,6 +566,9 @@ pub fn guard<R>(deadline_ms: u64, f: impl FnOnce() -> R) -> Result<R, String> {
 /// 16 MiB, so reserved/committed pages and RSS are not the reported growth. The existing
 /// module lifetime memory limit also applies. Shadow-stack and compiler memory are not
 /// heap growth. Reset starts a new accounting interval without clearing the module heap.
+///
+/// A run granted unmetered modules (`--allow-unmetered-modules`) meters no module code: fuel is
+/// never charged there, so it never ends a call; the allocation cap still applies.
 pub struct Budget {
     fuel: u64,
     token: u64,
@@ -669,6 +666,16 @@ pub enum Edit {
     Patched,
     /// the edit changes layouts or the item set: unload the module and load the new text
     NeedsReload,
+}
+
+/// A module stream's hold ([`Module::hold_stream`]); dropping it releases the stream.
+pub struct StreamHold(u64);
+
+impl Drop for StreamHold {
+    fn drop(&mut self) {
+        // (a module unloaded meanwhile has no stream left to release)
+        unsafe { __relax_module_stream_hold(self.0, 0) };
+    }
 }
 
 /// The result of feeding a module's whole source so far.
@@ -794,7 +801,8 @@ impl Module {
     /// applies independently; cut tokens, incomplete bodies and invalid items keep their
     /// last applied version. Missing items in a prefix are never deleted.
     /// Calls within 16 ms coalesce; feed again or run with the live watcher to drain them.
-    /// Source errors are quiet until a roughly one-second stall (reported by the watcher)
+    /// Source errors are quiet until a roughly one-second stall (no new text and no feed for a
+    /// second; reported by the watcher)
     /// or `finish_stream`; `Err` here indicates an invalid handle, not unfinished source.
     /// `&str` cannot split a UTF-8 character: buffer incomplete bytes before calling.
     pub fn stream(&self, text: &str) -> Result<Stream, String> {
@@ -804,6 +812,31 @@ impl Module {
             1 => Ok(Stream::Incomplete),
             2 => Ok(Stream::NeedsReload),
             3 => Ok(Stream::Pending),
+            _ => Err(last_error()),
+        }
+    }
+
+    /// Blocks until the live watcher has nothing left of this module's stream: the newest
+    /// coalesced prefix (a `Stream::Pending` feed) applied and, once the text stopped changing,
+    /// its stall reported (about a second after the last change and feed). Returns at once when no
+    /// stream is open (none fed, or `finish_stream` ended it). `Err` when nothing would settle
+    /// it: the run has no live watcher (feed the text again instead), or the module was unloaded.
+    pub fn stream_settled(&self) -> Result<(), String> {
+        match unsafe { __relax_module_stream_settled(self.0) } {
+            0 => Ok(()),
+            _ => Err(last_error()),
+        }
+    }
+
+    /// Holds this module's stream until the returned guard drops: each `stream` call only keeps
+    /// its text as the newest pending one and returns `Stream::Pending`, and the live watcher
+    /// neither feeds nor reports it (a burst of text that should land as one edit, or not while
+    /// the app is in the middle of something). On release the watcher, or the next feed, applies
+    /// the newest text. `finish_stream` and `unload` end the stream and its hold;
+    /// `stream_settled` on a held stream with a pending text is `Err`.
+    pub fn hold_stream(&self) -> Result<StreamHold, String> {
+        match unsafe { __relax_module_stream_hold(self.0, 1) } {
+            0 => Ok(StreamHold(self.0)),
             _ => Err(last_error()),
         }
     }

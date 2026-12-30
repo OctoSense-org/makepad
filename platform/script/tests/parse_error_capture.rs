@@ -108,8 +108,8 @@ fn unconsumable_loop_body_is_rejected_before_execution() {
             if !streaming {
                 assert!(errors.iter().any(|error| {
                     error.message.contains("Expected expression")
-                        // The tokenizer's diagnostic cursor is just after ':'.
-                        && error.loc.as_ref().is_some_and(|loc| loc.line == 0 && loc.col == 8)
+                        // On the `:` itself, where it is written.
+                        && error.loc.as_ref().is_some_and(|loc| loc.line == 0 && loc.col == 7)
                 }), "parse error must retain its source position: {errors:?}");
             }
             assert!(errors.iter().all(|error| !error.message.contains("instruction limit")),

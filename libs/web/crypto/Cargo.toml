@@ -1,0 +1,10 @@
+[package]
+name = "makepad-web-crypto"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+makepad-os-core = { path = "../../../os/core" }
+makepad-os-net = { path = "../../../os/net" }
+makepad-base64 = { path = "../../base64" }

@@ -223,43 +223,30 @@ pub fn resolve_commondir(git_dir: &Path) -> Result<PathBuf, GitError> {
     Ok(resolved)
 }
 
-/// Lexically remove `.` components and cancel `..` against a preceding
-/// normal component only; leading or unmatched `..` are kept. Used for paths
-/// that may not exist yet; existing paths go through `canonicalize`.
-fn normalize_path(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                let cancels = matches!(
-                    out.components().next_back(),
-                    Some(Component::Normal(_))
-                );
-                if cancels {
-                    out.pop();
-                } else {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-/// Resolve one line of `objects/info/alternates`; relative entries are taken
-/// from the common `objects` directory. An existing destination resolves with
-/// filesystem semantics; a missing one keeps its unresolved shape.
-fn resolve_alternate(common_dir: &Path, line: &str) -> PathBuf {
+/// Resolve one alternate relative to the common objects directory. A missing
+/// alternate is skipped. An alternate that cannot be inspected is an error.
+fn resolve_alternate(common_dir: &Path, line: &str) -> Result<Option<PathBuf>, GitError> {
     let path = Path::new(line);
     let joined = if path.is_absolute() {
         path.to_path_buf()
     } else {
         common_dir.join("objects").join(path)
     };
-    joined.canonicalize().unwrap_or_else(|_| normalize_path(&joined))
+    let meta = match fs::metadata(&joined) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(GitError::io_at("inspect alternate", &joined, e)),
+    };
+    if !meta.is_dir() {
+        return Err(GitError::io_at(
+            "inspect alternate",
+            &joined,
+            std::io::Error::new(std::io::ErrorKind::NotADirectory, "not a directory"),
+        ));
+    }
+    let dir = joined.canonicalize()
+        .map_err(|e| GitError::io_at("resolve alternate", &joined, e))?;
+    Ok(Some(dir))
 }
 
 /// Every place objects can come from: the common `objects` directory, the
@@ -305,17 +292,16 @@ pub(crate) fn object_sources(common_dir: &Path) -> Result<ObjectSources, GitErro
                 if line.is_empty() || line.starts_with('#') {
                     continue;
                 }
-                let dir = resolve_alternate(common_dir, line);
-                if !dir.is_dir() {
+                let Some(dir) = resolve_alternate(common_dir, line)? else {
                     continue;
-                }
+                };
                 packs.extend(find_packs_in_objects_dir(&dir)?);
                 loose_dirs.push(dir.clone());
                 alternate_dirs.push(dir);
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(GitError::Io(e)),
+        Err(e) => return Err(GitError::io_at("read alternates", &alt_file, e)),
     }
     Ok(ObjectSources {
         loose_dirs,
@@ -421,19 +407,20 @@ impl Repository {
         // millions in a history scan. An id names one content, so where
         // it is found does not change what is read.
         let packed = self.ensure_packs();
-        if let Some(packs) = &self.packs {
-            for pack in packs {
-                if let Some(offset) = pack.find_offset(oid) {
-                    return pack.read_object(offset);
-                }
-            }
+        let packed_read = self.packs.iter().flatten().find_map(|pack| pack.find_offset(oid).map(|offset| pack.read_object(offset)));
+        match packed_read {
+            Some(Ok(obj)) => return Ok(obj),
+            // its pack removed by a repack meanwhile: in the packs that replaced it
+            Some(Err(_)) if self.packs_moved() => return self.read_object_uncached(oid),
+            Some(Err(e)) => return Err(e),
+            None => {}
         }
         match read_loose_object(&self.common_dir, oid) {
             Ok(obj) => return Ok(obj),
             Err(GitError::ObjectNotFound(_)) => {}
             Err(e) => return Err(e),
         }
-        packed?;
+        neither(packed, oid)?;
 
         // Try alternates (loose + packs)
         self.ensure_alternates()?;
@@ -454,7 +441,9 @@ impl Repository {
                 }
             }
         }
-
+        if self.packs_moved() {
+            return self.read_object_uncached(oid);
+        }
         Err(GitError::ObjectNotFound(oid.to_hex()))
     }
 
@@ -502,17 +491,19 @@ impl Repository {
     pub fn object_size(&mut self, oid: &ObjectId) -> Result<u64, GitError> {
         // Packs first (see `read_object_uncached`).
         let packed = self.ensure_packs();
-        for pack in self.packs.iter().chain(self.alternate_packs.iter()).flatten() {
-            if let Some(offset) = pack.find_offset(oid) {
-                return pack.object_size(offset);
-            }
+        let packed_size = self.packs.iter().chain(self.alternate_packs.iter()).flatten().find_map(|pack| pack.find_offset(oid).map(|offset| pack.object_size(offset)));
+        match packed_size {
+            Some(Ok(size)) => return Ok(size),
+            Some(Err(_)) if self.packs_moved() => return self.object_size(oid),
+            Some(Err(e)) => return Err(e),
+            None => {}
         }
         match read_loose_object(&self.common_dir, oid) {
             Ok(obj) => return Ok(obj.data.len() as u64),
             Err(GitError::ObjectNotFound(_)) => {}
             Err(e) => return Err(e),
         }
-        packed?;
+        neither(packed, oid)?;
         if let Some(alt_dirs) = &self.alternates {
             for alt_dir in alt_dirs {
                 match read_loose_object_from_objects_dir(alt_dir, oid) {
@@ -521,6 +512,9 @@ impl Repository {
                     Err(e) => return Err(e),
                 }
             }
+        }
+        if self.packs_moved() {
+            return self.object_size(oid);
         }
         Err(GitError::ObjectNotFound(oid.to_hex()))
     }
@@ -630,6 +624,20 @@ impl Repository {
             }),
             other => other,
         }
+    }
+
+    /// The index as status compares it with the worktree: its file's stat taken before it is
+    /// read, its racily clean entries smudged ([`worktree::smudge_racily_clean`]). Status never
+    /// writes it.
+    fn index_for_status(&self) -> Result<Index, GitError> {
+        let path = self.git_dir.join("index");
+        let before = fs::metadata(&path);
+        let mut index = self.read_index()?;
+        // (no index then: one made since is no older than its entries' read)
+        if let Ok(stat) = before.or_else(|_| fs::metadata(&path)) {
+            worktree::smudge_racily_clean(&mut index, &stat);
+        }
+        Ok(index)
     }
 
     /// Write the index.
@@ -868,6 +876,18 @@ impl Repository {
         }
     }
 
+    /// Add `commits` to `<common>/shallow`, keeping the boundaries already there: other refs may
+    /// still point at them.
+    pub(crate) fn add_shallow(&self, commits: &[ObjectId]) -> Result<(), GitError> {
+        let mut set = self.shallow_boundary()?;
+        let known = set.len();
+        set.extend(commits);
+        if set.len() == known { return Ok(()); }
+        let mut lines: Vec<String> = set.iter().map(|oid| format!("{oid}\n")).collect();
+        lines.sort();
+        refs::write_durable(&self.common_dir, &self.common_dir.join("shallow"), lines.concat().as_bytes())
+    }
+
     // --- Diff Operations ---
 
     /// Blob-free, admitted tree comparison. `None` is the empty tree. All
@@ -907,7 +927,7 @@ impl Repository {
             let line = bytes.data.split(|b| *b == b'\n').next().unwrap_or_default();
             let tree = line.strip_prefix(b"tree ").and_then(|s| std::str::from_utf8(s).ok())
                 .ok_or_else(|| GitError::InvalidObject("commit: missing tree header".into()))?;
-            ObjectId::from_hex(tree).map(Some)
+            ObjectId::from_hex(tree).map(Some).map_err(GitError::from)
         };
         let trees = tree(old).and_then(|old| tree(new).map(|new| (old, new)));
         self.blob_reads = self.blob_reads.saturating_add(scratch.blob_reads.get());
@@ -932,17 +952,12 @@ impl Repository {
         old_tree_oid: &ObjectId,
         new_tree_oid: &ObjectId,
     ) -> Result<Vec<TreeChange>, GitError> {
-        self.ensure_object_sources()?;
-        let old_tree = self.read_tree(old_tree_oid)?;
-        let new_tree = self.read_tree(new_tree_oid)?;
-        // We need a closure that can call self.read_tree, but self is already borrowed.
-        // Workaround: use the lower-level read_object to avoid borrowing self in closure.
-        let git_dir = self.common_dir.clone();
-        let packs_ref = &self.packs;
-        let alts = &self.alternates;
-        diff::diff_trees(&old_tree, &new_tree, "", &mut |oid| {
-            let obj = read_tree_standalone(&git_dir, oid, packs_ref, alts)?;
-            Ok(obj)
+        self.again(|repo| {
+            repo.ensure_object_sources()?;
+            let old_tree = repo.read_tree(old_tree_oid)?;
+            let new_tree = repo.read_tree(new_tree_oid)?;
+            let (git_dir, packs, alts) = (&repo.common_dir, &repo.packs, &repo.alternates);
+            diff::diff_trees(&old_tree, &new_tree, "", &mut |oid| read_tree_standalone(git_dir, oid, packs, alts))
         })
     }
 
@@ -977,26 +992,20 @@ impl Repository {
         cancel: &dyn Fn() -> bool,
     ) -> Result<worktree::Status, GitError> {
         self.ensure_object_sources()?;
-        let index = self.read_index()?;
+        let index = self.index_for_status()?;
 
         // Try to build HEAD tree file map. If HEAD objects are missing locally
         // (e.g. partial clones), fall back to index/worktree-only status.
-        let head_files = match (|| -> Result<HashMap<String, ObjectId>, GitError> {
-            match self.head_oid() {
-                Ok(head_oid) => {
-                    let commit = self.read_commit(&head_oid)?;
-                    let tree = self.read_tree(&commit.tree)?;
-                    let git_dir = self.common_dir.clone();
-                    let packs = &self.packs;
-                    let alts = &self.alternates;
-                    worktree::flatten_tree(&tree, "", &mut |oid| {
-                        read_tree_standalone(&git_dir, oid, packs, alts)
-                    })
-                }
-                Err(GitError::RefNotFound(_)) => Ok(HashMap::new()),
-                Err(e) => Err(e),
+        let head_files = match self.again(|repo| match repo.head_oid() {
+            Ok(head_oid) => {
+                let commit = repo.read_commit(&head_oid)?;
+                let tree = repo.read_tree(&commit.tree)?;
+                let (git_dir, packs, alts) = (&repo.common_dir, &repo.packs, &repo.alternates);
+                merge::flatten_tree_with_mode(&tree, "", &mut |oid| read_tree_standalone(git_dir, oid, packs, alts))
             }
-        })() {
+            Err(GitError::RefNotFound(_)) => Ok(HashMap::new()),
+            Err(e) => Err(e),
+        }) {
             Ok(head_files) => head_files,
             Err(GitError::ObjectNotFound(_)) => {
                 return worktree::compute_status_worktree_only_cancellable(
@@ -1012,7 +1021,7 @@ impl Repository {
         if cancel() {
             return Err(GitError::Cancelled);
         }
-        match worktree::compute_status_cancellable(&head_files, &index, &self.workdir, options, cancel) {
+        match worktree::status_with_head(&head_files, &index, &self.workdir, options, cancel) {
             Ok(status) => Ok(status),
             // Some repos (e.g. partial clones) may miss HEAD objects locally.
             // Fall back to index/worktree comparison so modified/untracked files
@@ -1051,7 +1060,7 @@ impl Repository {
         if path.is_empty() {
             return Ok(None);
         }
-        let index = self.read_index()?;
+        let index = self.index_for_status()?;
         let options = worktree::StatusOptions {
             skip_hidden: true,
             skip_target_dirs: true,
@@ -1059,8 +1068,8 @@ impl Repository {
             skip_untracked: false,
         };
 
-        let head_oid = match self.head_blob_oid_for_path(&path) {
-            Ok(oid) => oid,
+        let head = match self.head_file_for_path(&path) {
+            Ok(file) => file,
             Err(GitError::ObjectNotFound(_)) => {
                 return worktree::compute_status_for_path_worktree_only_with_options(
                     &index,
@@ -1072,8 +1081,8 @@ impl Repository {
             Err(err) => return Err(err),
         };
 
-        match worktree::compute_status_for_path_with_options(
-            head_oid,
+        match worktree::status_for_path_with_head(
+            head.as_ref(),
             &index,
             &self.workdir,
             &path,
@@ -1098,7 +1107,7 @@ impl Repository {
     /// under `GIT_OPTIONAL_LOCKS=0`.
     pub fn status_of_paths(&mut self, paths: &[String]) -> Result<Vec<worktree::PathStatus>, GitError> {
         self.ensure_object_sources()?;
-        let index = self.read_index()?;
+        let index = self.index_for_status()?;
         let staged: HashMap<&str, &IndexEntry> = index.entries.iter().filter(|e| e.stage() == 0).map(|e| (e.path.as_str(), e)).collect();
         let unmerged: std::collections::HashSet<&str> = index.entries.iter().filter(|e| e.stage() != 0).map(|e| e.path.as_str()).collect();
         let root = match self.head_oid() {
@@ -1110,11 +1119,12 @@ impl Repository {
         let mut trees: HashMap<String, Option<Tree>> = HashMap::new();
         let mut ignore = None;
         let options = worktree::StatusOptions::default();
+        let filemode = std::cell::OnceCell::new();
         let mut out = Vec::with_capacity(paths.len());
         for path in paths {
             let path = normalize_rel_path(path);
             let (dir, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
-            let head_oid = match root {
+            let head = match root {
                 None => None,
                 Some(root) => {
                     if !trees.contains_key(dir) {
@@ -1128,20 +1138,16 @@ impl Repository {
                         }
                         trees.insert(dir.to_string(), tree);
                     }
-                    trees[dir].as_ref().and_then(|t| t.entries.iter().find(|e| e.name == name && !e.is_tree()).map(|e| e.oid))
+                    trees[dir].as_ref().and_then(|t| t.entries.iter().find(|e| e.name == name && !e.is_tree()).map(|e| (e.oid, e.mode)))
                 }
             };
             let status = if let Some(entry) = staged.get(path.as_str()) {
-                let staged = match head_oid {
-                    Some(oid) if oid == entry.oid => None,
-                    Some(_) => Some(worktree::FileStatus::Staged),
-                    None => Some(worktree::FileStatus::StagedNew),
-                };
-                let unstaged = worktree::worktree_vs_index_status_for_path(entry, &self.workdir, &path, options)?;
+                let staged = worktree::staged_status(entry, head.as_ref());
+                let unstaged = worktree::worktree_vs_index_status_for_path(entry, &self.workdir, &path, options, &filemode)?;
                 staged.or(unstaged)
             } else if unmerged.contains(path.as_str()) {
                 Some(worktree::FileStatus::Modified)
-            } else if head_oid.is_some() {
+            } else if head.is_some() {
                 Some(worktree::FileStatus::StagedDeleted)
             } else {
                 match fs::symlink_metadata(self.workdir.join(&path)) {
@@ -1155,29 +1161,17 @@ impl Repository {
                     _ => None,
                 }
             };
-            out.push(worktree::PathStatus { path, status, in_head: head_oid.is_some() });
+            out.push(worktree::PathStatus { path, status, in_head: head.is_some() });
         }
         Ok(out)
     }
 
-    /// The object at `path` (`a/b/c`, a tree or a blob) under the tree `tree`; the empty path is
-    /// `tree` itself. Equal ids at a path in two trees: nothing under it differs.
+    /// The object at `path` under the tree `tree` ([`crate::tree::entry_at`]).
     pub fn entry_at(&mut self, tree: &ObjectId, path: &str) -> Result<Option<ObjectId>, GitError> {
-        let parts: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
-        let mut at = *tree;
-        for (i, component) in parts.iter().enumerate() {
-            let tree = self.read_tree(&at)?;
-            let Some(entry) = tree.entries.iter().find(|e| e.name == *component) else { return Ok(None) };
-            if !entry.is_tree() && i + 1 < parts.len() {
-                // a file where the path goes on: nothing is there
-                return Ok(None);
-            }
-            at = entry.oid;
-        }
-        Ok(Some(at))
+        crate::tree::entry_at(*tree, path, &mut |oid| self.read_tree(oid))
     }
 
-    fn head_blob_oid_for_path(&mut self, path: &str) -> Result<Option<ObjectId>, GitError> {
+    fn head_file_for_path(&mut self, path: &str) -> Result<Option<(ObjectId, u32)>, GitError> {
         let head_oid = match self.head_oid() {
             Ok(head_oid) => head_oid,
             Err(GitError::RefNotFound(_)) => return Ok(None),
@@ -1197,7 +1191,7 @@ impl Repository {
                 if entry.is_tree() {
                     return Ok(None);
                 }
-                return Ok(Some(entry.oid));
+                return Ok(Some((entry.oid, entry.mode)));
             }
             if !entry.is_tree() {
                 return Ok(None);
@@ -1294,65 +1288,15 @@ impl Repository {
     /// `git read-tree -u -m` does: only paths whose blob or mode differ are
     /// rewritten or removed, so unchanged files keep their timestamps, and a
     /// file that no longer matches `old_tree` is never overwritten. The index
-    /// is updated for exactly those paths. Nothing is refused for untracked
-    /// files; callers assert cleanliness first.
+    /// is updated under the same lock as the files. An untracked file in
+    /// the way of an addition is left alone.
     pub fn update_worktree(
         &mut self,
         old_tree: &ObjectId,
         new_tree: &ObjectId,
     ) -> Result<(), GitError> {
-        self.ensure_object_sources()?;
-        let old_files = self.flatten_tree_with_mode(old_tree)?;
-        let new_files = self.flatten_tree_with_mode(new_tree)?;
-        let mut removed: Vec<&String> = Vec::new();
-        let mut written: Vec<(&String, ObjectId, u32)> = Vec::new();
-        for (path, (oid, mode)) in &old_files {
-            if !new_files.contains_key(path) {
-                removed.push(path);
-                let _ = (oid, mode);
-            }
-        }
-        for (path, (oid, mode)) in &new_files {
-            if old_files.get(path) != Some(&(*oid, *mode)) {
-                written.push((path, *oid, *mode));
-            }
-        }
-        // Refuse before touching anything: every path we would replace or
-        // delete must be a safe worktree path (no "..", ".git", separators
-        // in a name, or symlinked parent folder) and must still hold its
-        // old content.
-        for path in removed.iter().copied().chain(written.iter().map(|(p, _, _)| *p)) {
-            let file = worktree::checked_worktree_path(&self.workdir, path)?;
-            if let Some((old_oid, _)) = old_files.get(path) {
-                if file.is_file() && worktree::hash_file_blob(&file)? != *old_oid {
-                    return Err(GitError::InvalidObject(format!(
-                        "{path} was modified locally; the update would overwrite it"
-                    )));
-                }
-            }
-        }
-        removed.sort();
-        written.sort_by(|a, b| a.0.cmp(b.0));
-        let mut index = self.read_index()?;
-        for path in &removed {
-            let file = worktree::checked_worktree_path(&self.workdir, path)?;
-            if file.is_file() {
-                fs::remove_file(&file)?;
-            }
-            worktree::unstage_file(&mut index, path);
-            if let Some(parent) = file.parent() {
-                worktree::remove_empty_dirs(parent, &self.workdir);
-            }
-        }
-        for (path, oid, mode) in &written {
-            let data = self.read_blob(oid)?;
-            let entry = worktree::write_worktree_file(&self.workdir, path, *oid, *mode, &data)?;
-            match index.entries.binary_search_by(|e| e.path.cmp(&entry.path)) {
-                Ok(at) => index.entries[at] = entry,
-                Err(at) => index.entries.insert(at, entry),
-            }
-        }
-        self.write_index(&index)
+        let lock = crate::index::IndexLock::acquire(&self.git_dir)?;
+        crate::follow::Checkout::prepare(self, lock, old_tree, new_tree)?.apply()
     }
 
     /// Flatten a tree into `path -> (oid, mode)` using the shared object store.
@@ -1360,13 +1304,11 @@ impl Repository {
         &mut self,
         tree: &ObjectId,
     ) -> Result<HashMap<String, (ObjectId, u32)>, GitError> {
-        self.ensure_object_sources()?;
-        let root = self.read_tree(tree)?;
-        let git_dir = self.common_dir.clone();
-        let packs = &self.packs;
-        let alts = &self.alternates;
-        merge::flatten_tree_with_mode(&root, "", &mut |oid| {
-            read_tree_standalone(&git_dir, oid, packs, alts)
+        self.again(|repo| {
+            repo.ensure_object_sources()?;
+            let root = repo.read_tree(tree)?;
+            let (git_dir, packs, alts) = (&repo.common_dir, &repo.packs, &repo.alternates);
+            merge::flatten_tree_with_mode(&root, "", &mut |oid| read_tree_standalone(git_dir, oid, packs, alts))
         })
     }
 
@@ -1378,16 +1320,16 @@ impl Repository {
         oid_a: &ObjectId,
         oid_b: &ObjectId,
     ) -> Result<Option<ObjectId>, GitError> {
-        self.ensure_object_sources()?;
-        let git_dir = self.common_dir.clone();
-        let packs = &self.packs;
-        let alts = &self.alternates;
-        merge::find_merge_base(oid_a, oid_b, &mut |oid| {
-            let obj = read_object_standalone(&git_dir, oid, packs, alts)?;
-            if obj.kind != ObjectKind::Commit {
-                return Err(GitError::InvalidObject("expected commit".into()));
-            }
-            parse_commit(&obj.data)
+        self.again(|repo| {
+            repo.ensure_object_sources()?;
+            let (git_dir, packs, alts) = (&repo.common_dir, &repo.packs, &repo.alternates);
+            merge::find_merge_base(oid_a, oid_b, &mut |oid| {
+                let obj = read_object_standalone(git_dir, oid, packs, alts)?;
+                if obj.kind != ObjectKind::Commit {
+                    return Err(GitError::InvalidObject("expected commit".into()));
+                }
+                parse_commit(&obj.data)
+            })
         })
     }
 
@@ -1683,6 +1625,38 @@ impl Repository {
         self.ensure_object_sources()
     }
 
+    /// After a miss (or a pack that no longer reads): true, and the packs dropped to be read
+    /// again, when the packs on disk are no longer those read. A repack (`git gc`, `git repack
+    /// -d`, by any process) packs loose objects and removes their files, and may remove the packs
+    /// it replaced, so an object loose when the packs were read can be in a pack this reader never
+    /// listed by now. git's reader lists its packs again on a miss too (`reprepare_packed_git`).
+    /// A real miss costs a listing of the pack directories.
+    fn packs_moved(&mut self) -> bool {
+        let Some(packs) = &self.packs else { return false };
+        let read: std::collections::BTreeSet<std::ffi::OsString> = packs.iter().filter_map(|p| p.pack_path.with_extension("idx").file_name().map(|n| n.to_os_string())).collect();
+        if pack_index_names(&self.common_dir).as_ref() == Some(&read) {
+            return false;
+        }
+        self.packs = None;
+        self.alternates = None;
+        self.alternate_packs = None;
+        true
+    }
+
+    /// `op` once more, over the packs on disk, when it failed and the packs it read are gone: for
+    /// an operation that reads through a snapshot of the packs ([`read_object_standalone`]), which
+    /// cannot list them again itself as [`Self::read_object`] does ([`Self::packs_moved`]). A
+    /// repack meanwhile packed an object that was loose when `op` read the packs and removed its
+    /// file: `devhub push`'s diff of two commits missed a subtree of its tip, written loose by the
+    /// landing's merge a moment before, while the auto maintenance that merge started repacked
+    /// (11-10); a retry a minute later read it. git's operations retry the same way.
+    fn again<T>(&mut self, mut op: impl FnMut(&mut Self) -> Result<T, GitError>) -> Result<T, GitError> {
+        match op(self) {
+            Err(_) if self.packs_moved() => op(self),
+            done => done,
+        }
+    }
+
     /// Read the pack indexes now (otherwise at the first object read). A
     /// repository kept open shares them with every other reader of the
     /// same packs opened meanwhile, so a job that opens the repository in
@@ -1694,6 +1668,48 @@ impl Repository {
     fn ensure_alternates(&mut self) -> Result<(), GitError> {
         self.ensure_object_sources()
     }
+}
+
+/// The pack indexes on disk by file name (a pack is named by its content's hash): the store's and
+/// each alternate's, as [`object_sources`] reads them.
+fn pack_index_names(common_dir: &Path) -> Option<std::collections::BTreeSet<std::ffi::OsString>> {
+    let primary = common_dir.join("objects");
+    let mut dirs = vec![primary.clone()];
+    match fs::read_to_string(primary.join("info").join("alternates")) {
+        Ok(content) => {
+            for line in content.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+                if let Some(dir) = resolve_alternate(common_dir, line).ok()? {
+                    dirs.push(dir);
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for dir in dirs {
+        let entries = match fs::read_dir(dir.join("pack")) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        for entry in entries {
+            let name = entry.ok()?.file_name();
+            if Path::new(&name).extension().is_some_and(|ext| ext == "idx") {
+                names.insert(name);
+            }
+        }
+    }
+    Some(names)
+}
+
+/// The packs' error when they did not open and the object is no loose one either: both said
+/// (the packs' error alone named neither the loose file's absence nor what it read, 11-07).
+fn neither(packed: Result<(), GitError>, oid: &ObjectId) -> Result<(), GitError> {
+    packed.map_err(|e| match e {
+        GitError::Io(io) => GitError::Io(std::io::Error::new(io.kind(), format!("{io}; and {} is no loose object", oid.to_hex()))),
+        e => e,
+    })
 }
 
 fn normalize_rel_path(path: &str) -> String {
@@ -1718,7 +1734,7 @@ pub(crate) fn read_loose_object_from_objects_dir(
         if e.kind() == std::io::ErrorKind::NotFound {
             GitError::ObjectNotFound(oid.to_hex())
         } else {
-            GitError::Io(e)
+            GitError::io_at("read loose object", &path, e)
         }
     })?;
 

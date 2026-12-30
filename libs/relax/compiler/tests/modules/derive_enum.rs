@@ -1,77 +1,39 @@
-// A sandboxed module derives the comparison and hash traits on its enums. The front's builtin
-// derives read an enum's discriminant in an `unsafe` block of their own writing; the module's
-// source check passes that text and nothing else: an `unsafe` the module wrote beside it, in the
-// same macro expansion as a derived enum, is refused as before.
+// The built-in derives on an enum in a sandboxed module load and run: PartialEq, PartialOrd, Ord
+// and Hash read the discriminant, which (as in rustc) is a safe read through a reference, so the
+// code they make is safe code the module checker accepts. Nothing of the module's own is let
+// through: an `unsafe` block it writes is refused, beside the same derives.
 use std::relax::Module;
 
-const SOURCE: &str = r#"
-use std::collections::BTreeSet;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Suit { Clubs, Diamonds, Hearts, Spades }
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Token { Word(String), Number { value: u64, digits: u8 }, End }
-
-macro_rules! flags {
-    ($name:ident { $($v:ident),* }) => {
-        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-        pub enum $name { $($v),* }
-    };
+const DERIVED: &str = r#"
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub enum Mode { #[default] Off, Low(u8), High { level: u32 } }
+struct Sum(u64);
+impl core::hash::Hasher for Sum {
+    fn finish(&self) -> u64 { self.0 }
+    fn write(&mut self, b: &[u8]) { for x in b { self.0 = self.0.wrapping_mul(31).wrapping_add(*x as u64); } }
 }
-flags!(Mode { Read, Write, Both });
-
-fn hash_of<T: Hash>(x: &T) -> u64 {
-    let mut h = DefaultHasher::new();
-    x.hash(&mut h);
-    h.finish()
+fn hash(m: Mode) -> u64 { let mut h = Sum(0); core::hash::Hash::hash(&m, &mut h); core::hash::Hasher::finish(&h) }
+pub fn check() -> u32 {
+    let (off, low, high) = (Mode::Off, Mode::Low(3), Mode::High { level: 9 });
+    let eq = low == Mode::Low(3) && low != Mode::Low(4) && low != off && off == Mode::default();
+    let ord = off < low && low < high && high.cmp(&low) == core::cmp::Ordering::Greater && Mode::Low(2) < low;
+    let hashed = hash(low) == hash(Mode::Low(3)) && hash(low) != hash(Mode::Low(4)) && hash(off) != hash(low);
+    let debug = format!("{:?}", high) == "High { level: 9 }";
+    eq as u32 | (ord as u32) << 1 | (hashed as u32) << 2 | (debug as u32) << 3
 }
-
-pub fn run() -> u64 {
-    let mut n = 0u64;
-    n += (Suit::Hearts == Suit::Hearts) as u64;
-    n += (Suit::Clubs != Suit::Spades) as u64 * 2;
-    n += (Suit::Diamonds < Suit::Hearts) as u64 * 4;
-    n += (Token::Word("a".to_string()) < Token::Number { value: 1, digits: 1 }) as u64 * 8;
-    n += (Token::Number { value: 7, digits: 1 } == Token::Number { value: 7, digits: 1 }) as u64 * 16;
-    n += (Token::End != Token::Word(String::new())) as u64 * 32;
-    n += (hash_of(&Suit::Clubs) != hash_of(&Suit::Spades)) as u64 * 64;
-    n += (hash_of(&Token::End) == hash_of(&Token::End)) as u64 * 128;
-    n += (Mode::Read != Mode::Both && Mode::Write == Mode::Write) as u64 * 256;
-    let set: BTreeSet<Suit> = [Suit::Spades, Suit::Clubs, Suit::Spades, Suit::Hearts].into_iter().collect();
-    n += set.len() as u64 * 1000 + (set.iter().next() == Some(&Suit::Clubs)) as u64 * 512;
-    n
-}
-"#;
-
-// the same call site makes a derived enum and an `unsafe` block of the module's own
-const HIDDEN: &str = r#"
-macro_rules! Both {
-    () => {
-        #[derive(PartialEq)]
-        pub enum Both { A, B }
-        pub fn peek(x: &u64) -> u64 { unsafe { *(x as *const u64) } }
-    };
-}
-Both!();
-pub fn run() -> u64 { peek(&1) }
 "#;
 
 #[test]
-fn derive_enum() {
-    match Module::load_source("cards", "cards.rs", SOURCE, &[]) {
-        Ok(m) => {
-            let run: fn() -> u64 = m.get("run").unwrap();
-            println!("out derived traits on enums: {}", run());
-            m.unload();
-        }
-        Err(e) => println!("out derived traits on enums: refused: {}", e.lines().next().unwrap_or("")),
+fn derives_on_an_enum() {
+    let m = Module::load_source("derived_enum", "derived_enum.rs", DERIVED, &[]);
+    if let Err(e) = &m {
+        println!("out load error: {e}");
     }
-    let hidden = Module::load_source("hidden", "hidden.rs", HIDDEN, &[]);
-    println!("out the module's own unsafe beside a derive: {}", match hidden {
-        Ok(_) => "LOADED".to_string(),
-        Err(e) => e.lines().filter(|l| l.contains("`unsafe`")).count().to_string() + " refusal(s)",
-    });
+    let bits = m.as_ref().ok().and_then(|m| m.get::<fn() -> u32>("check").ok()).map_or(0, |f| f());
+    println!("out derived PartialEq: {}", bits & 1 != 0);
+    println!("out derived PartialOrd, Ord: {}", bits & 2 != 0);
+    println!("out derived Hash: {}", bits & 4 != 0);
+    println!("out derived Debug: {}", bits & 8 != 0);
+    let own = Module::load_source("own_unsafe", "own_unsafe.rs", "#[derive(PartialEq, PartialOrd, Hash)]\npub enum E { A, B(u8) }\npub fn f(e: &E) -> bool { unsafe { *e == E::A } }\n", &[]);
+    println!("out its own unsafe refused: {}", own.is_err_and(|e| e.contains("`unsafe` is not allowed in a sandboxed module")));
 }

@@ -20,8 +20,12 @@ use std::sync::{mpsc, Arc};
 pub struct GpuInfo {
     /// What its kernels compile to.
     pub target: ComputeTarget,
-    /// Bytes its programs may hold at once (the device's budget less what the app keeps).
+    /// Bytes its programs may hold at once: the device's working set (Metal's recommended
+    /// working set, Vulkan's device-local heaps, D3D's budget), not one document's share of it.
     pub budget_bytes: u64,
+    /// The largest one buffer it allocates and binds (Metal's `maxBufferLength`, Vulkan's
+    /// `maxStorageBufferRange`); `u64::MAX` where the device does not say.
+    pub max_buffer_bytes: u64,
 }
 
 /// One op of a session on its GPU buffers (by the session's slot) and kernels (by the
@@ -55,8 +59,11 @@ pub enum GpuOp {
 pub enum GpuError {
     /// The session was interrupted or cancelled: the work not yet run was dropped.
     Stopped,
-    /// The GPU was lost (a reset, a device removed) or its device ended.
+    /// The GPU was lost (a reset, a device removed).
     DeviceLost,
+    /// The device ended: its owner closed it (an app quitting) with the session still open.
+    /// Nothing was lost; the session's work is dropped as a cancel drops it.
+    Ended,
     /// The device refused an op (a buffer it did not admit, a kernel it does not take): why.
     Failed(String),
 }
@@ -66,6 +73,7 @@ impl std::fmt::Display for GpuError {
         match self {
             GpuError::Stopped => write!(f, "stopped"),
             GpuError::DeviceLost => write!(f, "the GPU was lost"),
+            GpuError::Ended => write!(f, "the GPU device ended"),
             GpuError::Failed(why) => write!(f, "{why}"),
         }
     }

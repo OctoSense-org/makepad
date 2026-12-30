@@ -30,6 +30,7 @@ pub struct Program {
     /// geometry vertex stride in bytes
     pub stride: u32,
     pub desc: PipelineDesc,
+    pub render_state: Option<RenderStateDesc>,
 }
 
 impl Program {
@@ -45,7 +46,9 @@ impl Program {
 /// What a program is compiled from, kept so a device reset can build it again on the new device.
 pub struct PipeSrc {
     pub code: HlslPipeline,
+    pub stages: [Vec<u8>; 2],
     pub desc: PipelineDesc,
+    pub render_state: Option<RenderStateDesc>,
     pub bindings: Vec<u32>,
     pub storage: Vec<StorageBinding>,
     pub layout: Vec<u32>,
@@ -56,9 +59,12 @@ impl PipeSrc {
     /// Pipelines that compile to the same program share it (the desc fields the program reads).
     pub fn same_program(&self, o: &PipeSrc) -> bool {
         self.code == o.code
+            && self.stages == o.stages
             && self.bindings == o.bindings
             && self.layout == o.layout
             && self.storage == o.storage
+            && self.render_state == o.render_state
+            && self.desc.color_formats == o.desc.color_formats
             && (self.desc.blend, self.desc.flags, self.desc.instance_stride, self.desc.outputs) == (o.desc.blend, o.desc.flags, o.desc.instance_stride, o.desc.outputs)
     }
     /// The program map's key (collisions are told apart by `same_program`).
@@ -66,8 +72,11 @@ impl PipeSrc {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.code.hash(&mut h);
+        self.stages.hash(&mut h);
         self.bindings.hash(&mut h);
         self.layout.hash(&mut h);
+        self.render_state.hash(&mut h);
+        self.desc.color_formats.hash(&mut h);
         (self.desc.blend, self.desc.flags, self.desc.instance_stride, self.desc.outputs).hash(&mut h);
         h.finish()
     }
@@ -77,19 +86,30 @@ impl PipeSrc {
 pub struct PipeState {
     pub src: Arc<PipeSrc>,
     pub program: OnceLock<Result<Arc<Program>, String>>,
+    failure: OnceLock<String>,
     /// bumped when `program` is set (the backend announces Ready / Failed once per change)
     pub epoch: AtomicU64,
 }
 
 impl PipeState {
     pub fn new(src: Arc<PipeSrc>) -> Arc<Self> {
-        Arc::new(Self { src, program: OnceLock::new(), epoch: AtomicU64::new(0) })
+        Arc::new(Self { src, program: OnceLock::new(), failure: OnceLock::new(), epoch: AtomicU64::new(0) })
     }
     pub fn ready(&self) -> Option<&Arc<Program>> {
+        if self.failure.get().is_some() { return None; }
         self.program.get().and_then(|r| r.as_ref().ok())
     }
     pub fn failure(&self) -> Option<&str> {
-        self.program.get().and_then(|r| r.as_ref().err()).map(|s| s.as_str())
+        self.failure.get().or_else(|| self.program.get().and_then(|r| r.as_ref().err())).map(|s| s.as_str())
+    }
+    pub fn fail(&self, reason: String) {
+        if self.failure.set(format!("shader `{}`: {reason}", self.src.name)).is_ok() {
+            self.epoch.fetch_add(1, Ordering::Release);
+        }
+    }
+    /// It failed for want of memory (an `E_OUTOFMEMORY` in its error), so it may build once there's room.
+    pub fn out_of_memory(&self) -> bool {
+        self.failure().is_some_and(|e| e.contains(&E_OUTOFMEMORY.to_string()))
     }
 }
 
@@ -227,7 +247,7 @@ fn publish(path: &std::path::Path, bytes: &[u8]) {
 /// seconds; the gain at run time is small (the old backend's measured choice).
 /// `precise`: a precise-math pipeline (`pipeline_flags::PRECISE`) also compiles with IEEE
 /// strictness (its source marks its float locals `precise`, so no op fuses into a mad).
-pub(super) fn compile_stage(target: &str, entry: &str, hlsl: &str, precise: bool) -> Result<Vec<u8>, String> {
+fn compile_stage(target: &str, entry: &str, hlsl: &str, precise: bool) -> Result<Vec<u8>, String> {
     let target = format!("{target}\0");
     let entry = format!("{entry}\0");
     unsafe {
@@ -286,38 +306,63 @@ fn numbered(src: &str) -> String {
 /// E_OUTOFMEMORY
 const E_OUTOFMEMORY: makepad_windows_sys::core::HRESULT = makepad_windows_sys::core::HRESULT(0x8007000Eu32 as i32);
 
-/// Compiles and creates a pipeline (any thread: no immediate-context work).
-pub fn build(dev: &Device, code: &HlslPipeline, desc: PipelineDesc, bindings: Vec<u32>, vertex_layout: Vec<u32>, storage: Vec<StorageBinding>, name: &str) -> Result<Arc<Program>, String> {
-    let hlsl = &code.source;
-    let precise = desc.flags & pipeline_flags::PRECISE != 0;
-    // `MAKEPAD_HLSL_DUMP=<dir>`: every pipeline's source, by a hash of it (compile diagnosis)
+/// `MAKEPAD_HLSL_DUMP=<dir>`: every pipeline's source, by a hash of it (compile diagnosis).
+fn dump(hlsl: &str) {
     if let Some(dir) = std::env::var_os("MAKEPAD_HLSL_DUMP") {
         let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{:016x}.hlsl", fnv(FNV_OFFSET, hlsl.as_bytes()))), hlsl);
     }
-    let mut vs_bytes = stage_bytes("vs_5_0", "vertex_main", hlsl, precise).map_err(|e| format!("vertex shader `{name}`:\n{e}\n{}", numbered(hlsl)))?;
-    let mut ps_bytes = stage_bytes("ps_5_0", "pixel_main", hlsl, precise).map_err(|e| format!("pixel shader `{name}`:\n{e}\n{}", numbered(hlsl)))?;
-    let create = |vs_bytes: &[u8], ps_bytes: &[u8]| unsafe {
-        let (mut vs, mut ps) = (None, None);
-        dev.device.CreateVertexShader(vs_bytes, None, Some(&mut vs)).and_then(|_| dev.device.CreatePixelShader(ps_bytes, None, Some(&mut ps))).map(|_| (vs, ps))
+}
+
+/// Compiles and creates a compute kernel's shader (any thread: no immediate-context work), its
+/// bytecode cached as a draw pipeline's stages are.
+pub fn build_compute(dev: &Device, hlsl: &str, dxbc: &[u8], precise: bool, name: &str) -> Result<ID3D11ComputeShader, String> {
+    dump(hlsl);
+    let create = |bytes: &[u8]| unsafe {
+        let mut cs = None;
+        dev.device.CreateComputeShader(bytes, None, Some(&mut cs)).map(|_| cs)
     };
-    let (vs, ps) = match create(&vs_bytes, &ps_bytes) {
-        Ok(made) => made,
+    if !dxbc.is_empty() {
+        match create(dxbc) {
+            Ok(Some(cs)) => return Ok(cs),
+            Err(e) if dev.check_lost() || e == E_OUTOFMEMORY => return Err(hr("CreateComputeShader", e)),
+            _ => {}
+        }
+    }
+    let bytes = stage_bytes("cs_5_0", "kernel_main", hlsl, precise).map_err(|e| format!("compute kernel `{name}`:\n{e}"))?;
+    let cs = match create(&bytes) {
+        Ok(cs) => cs,
         // a removed device or exhausted memory is not the bytecode's fault
-        Err(e) if dev.check_lost() || e == E_OUTOFMEMORY => return Err(hr("CreateVertexShader/CreatePixelShader", e)),
+        Err(e) if dev.check_lost() || e == E_OUTOFMEMORY => return Err(hr("CreateComputeShader", e)),
         Err(e) => {
-            // a live device rejected the bytecode itself (a stale or foreign cache entry):
-            // drop the entries and compile once more without the cache
+            // a live device rejected the bytecode itself (a stale or foreign cache entry)
             eprintln!("[hal-d3d11] the device rejected cached bytecode of `{name}` ({e}); recompiling");
-            for (target, entry) in [("vs_5_0", "vertex_main"), ("ps_5_0", "pixel_main")] {
-                if let Some(path) = cache_path(target, entry, hlsl, precise) {
-                    let _ = std::fs::remove_file(path);
-                }
+            if let Some(path) = cache_path("cs_5_0", "kernel_main", hlsl, precise) {
+                let _ = std::fs::remove_file(path);
             }
-            vs_bytes = compile_stage("vs_5_0", "vertex_main", hlsl, precise).map_err(|e| format!("vertex shader `{name}`:\n{e}\n{}", numbered(hlsl)))?;
-            ps_bytes = compile_stage("ps_5_0", "pixel_main", hlsl, precise).map_err(|e| format!("pixel shader `{name}`:\n{e}\n{}", numbered(hlsl)))?;
-            create(&vs_bytes, &ps_bytes).map_err(|e| hr("CreateVertexShader/CreatePixelShader of freshly compiled bytecode", e))?
+            let bytes = compile_stage("cs_5_0", "kernel_main", hlsl, precise).map_err(|e| format!("compute kernel `{name}`:\n{e}"))?;
+            let cs = create(&bytes).map_err(|e| hr("CreateComputeShader of freshly compiled bytecode", e))?;
+            if let Some(path) = cache_path("cs_5_0", "kernel_main", hlsl, precise) { publish(&path, &bytes); }
+            cs
         }
     };
+    cs.ok_or_else(|| format!("compute kernel `{name}`: CreateComputeShader returned nothing"))
+}
+
+/// Compiles and creates a pipeline (any thread: no immediate-context work).
+pub fn build(dev: &Device, src: &PipeSrc) -> Result<Arc<Program>, String> {
+    let (desc, render_state, name) = (src.desc, src.render_state, &src.name);
+    let vertex_layout = &src.layout;
+    if desc.blend & (pipeline_blend::ADD | pipeline_blend::RAW) == pipeline_blend::ADD {
+        for (i, f) in desc.all_color_formats(render_state.as_ref()).into_iter().enumerate() {
+            if desc.outputs & (1 << i) != 0 && dev.blendable & (1u64.checked_shl(f).unwrap_or(0)) == 0 {
+                return Err(format!("shader `{name}`: blend_op: @Add requires D3D11_FORMAT_SUPPORT_BLENDABLE for target format {f}"));
+            }
+        }
+    }
+    let code = &src.code;
+    let hlsl = &code.source;
+    let precise = desc.flags & pipeline_flags::PRECISE != 0;
+    dump(hlsl);
     // geometry inputs: stride in bytes, then (byte offset, format, lane count) each
     let stride = vertex_layout.first().copied().unwrap_or(0);
     let mut names: Vec<Vec<u8>> = Vec::new();
@@ -344,43 +389,47 @@ pub fn build(dev: &Device, code: &HlslPipeline, desc: PipelineDesc, bindings: Ve
             InstanceDataStepRate: 0,
         })
         .collect();
-    let layout = if layout_desc.is_empty() {
-        None
-    } else {
-        let mut out = None;
-        unsafe { dev.device.CreateInputLayout(&layout_desc, &vs_bytes, Some(&mut out)) }
-            .map_err(|e| format!("CreateInputLayout `{name}` ({} elements, stride {stride}): {e}", layout_desc.len()))?;
-        out
+    let create = |vs_bytes: &[u8], ps_bytes: &[u8]| unsafe {
+        // SAFETY: names live through CreateInputLayout and all slices span their bytecode.
+        let (mut vs, mut ps, mut layout) = (None, None, None);
+        dev.device.CreateVertexShader(vs_bytes, None, Some(&mut vs))?;
+        dev.device.CreatePixelShader(ps_bytes, None, Some(&mut ps))?;
+        if !layout_desc.is_empty() {
+            dev.device.CreateInputLayout(&layout_desc, vs_bytes, Some(&mut layout))?;
+        }
+        Ok::<_, makepad_windows_sys::core::HRESULT>((vs, ps, layout))
+    };
+    let try_bytes = |vs: &[u8], ps: &[u8]| match create(vs, ps) {
+        Ok(program) => Ok(Some(program)),
+        Err(e) if dev.check_lost() || e == E_OUTOFMEMORY => Err(hr("create D3D11 program", e)),
+        Err(_) => Ok(None),
+    };
+    let direct = if src.stages.iter().all(|s| !s.is_empty()) {
+        try_bytes(&src.stages[0], &src.stages[1])?
+    } else { None };
+    let (vs, ps, layout) = if let Some(program) = direct { program } else {
+        let stages = [("vs_5_0", "vertex_main"), ("ps_5_0", "pixel_main")];
+        let cached = |(target, entry)| stage_bytes(target, entry, hlsl, precise)
+            .map_err(|e| format!("shader `{name}` ({target}):\n{e}\n{}", numbered(hlsl)));
+        let vs = cached(stages[0])?;
+        let ps = cached(stages[1])?;
+        if let Some(program) = try_bytes(&vs, &ps)? { program } else {
+            // Recover from a complete but stale cache entry on a live device.
+            for (target, entry) in stages {
+                if let Some(path) = cache_path(target, entry, hlsl, precise) { let _ = std::fs::remove_file(path); }
+            }
+            let vs = compile_stage("vs_5_0", "vertex_main", hlsl, precise)?;
+            let ps = compile_stage("ps_5_0", "pixel_main", hlsl, precise)?;
+            let program = create(&vs, &ps).map_err(|e| hr("create FXC program and input layout", e))?;
+            for ((target, entry), bytes) in stages.into_iter().zip([vs, ps]) {
+                if let Some(path) = cache_path(target, entry, hlsl, precise) { publish(&path, &bytes); }
+            }
+            program
+        }
     };
     let mut samplers = Vec::new();
     for s in &code.samplers {
-        let address = match s.address {
-            0 => D3D11_TEXTURE_ADDRESS_WRAP,
-            1 => D3D11_TEXTURE_ADDRESS_CLAMP,
-            2 => D3D11_TEXTURE_ADDRESS_BORDER,
-            _ => D3D11_TEXTURE_ADDRESS_MIRROR,
-        };
-        let filter = match (s.filter, s.compare) {
-            (0, false) => D3D11_FILTER_MIN_MAG_MIP_POINT,
-            (_, false) => D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-            (0, true) => D3D11_FILTER_COMPARISON_MIN_MAG_MIP_POINT,
-            (_, true) => D3D11_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR,
-        };
-        let d = D3D11_SAMPLER_DESC {
-            Filter: filter,
-            AddressU: address,
-            AddressV: address,
-            AddressW: address,
-            MipLODBias: 0.0,
-            MaxAnisotropy: 1,
-            ComparisonFunc: if s.compare { D3D11_COMPARISON_LESS_EQUAL } else { D3D11_COMPARISON_NEVER },
-            BorderColor: [0.0; 4],
-            MinLOD: 0.0,
-            MaxLOD: f32::MAX,
-        };
-        let mut out = None;
-        unsafe { dev.device.CreateSamplerState(&d, Some(&mut out)) }.map_err(|e| hr("CreateSamplerState", e))?;
-        samplers.push(out);
+        samplers.push(sampler_state(dev, s)?);
     }
     if code.textures.len() + desc.instance_stride.min(1) as usize > D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT as usize {
         return Err(format!("`{name}` binds {} textures; D3D11 has {} shader-resource slots", code.textures.len(), D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT));
@@ -394,11 +443,46 @@ pub fn build(dev: &Device, code: &HlslPipeline, desc: PipelineDesc, bindings: Ve
         layout,
         samplers,
         textures: code.textures.clone(),
-        storage,
-        bindings,
+        storage: src.storage.clone(),
+        bindings: src.bindings.clone(),
         stride,
         desc,
+        render_state,
     }))
+}
+
+/// The sampler state a draw's or a kernel's sampler `s` describes.
+pub(super) fn sampler_state(dev: &Device, s: &crate::spirv::SpirvSampler) -> Result<Option<ID3D11SamplerState>, String> {
+    let address = match s.address {
+        0 => D3D11_TEXTURE_ADDRESS_WRAP,
+        1 => D3D11_TEXTURE_ADDRESS_CLAMP,
+        2 => D3D11_TEXTURE_ADDRESS_BORDER,
+        _ => D3D11_TEXTURE_ADDRESS_MIRROR,
+    };
+    // `s.anisotropy` is not applied here yet: D3D11_FILTER_ANISOTROPIC is not among the generated
+    // bindings (libs/windows/sys, tools/winbind/apis.txt), so an anisotropic request filters
+    // trilinearly on D3D11, as on a device without anisotropy.
+    let filter = match (s.filter, s.compare) {
+        (0, false) => D3D11_FILTER_MIN_MAG_MIP_POINT,
+        (_, false) => D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+        (0, true) => D3D11_FILTER_COMPARISON_MIN_MAG_MIP_POINT,
+        (_, true) => D3D11_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR,
+    };
+    let d = D3D11_SAMPLER_DESC {
+        Filter: filter,
+        AddressU: address,
+        AddressV: address,
+        AddressW: address,
+        MipLODBias: 0.0,
+        MaxAnisotropy: 1,
+        ComparisonFunc: if s.compare { D3D11_COMPARISON_LESS_EQUAL } else { D3D11_COMPARISON_NEVER },
+        BorderColor: [0.0; 4],
+        MinLOD: 0.0,
+        MaxLOD: f32::MAX,
+    };
+    let mut out = None;
+    unsafe { dev.device.CreateSamplerState(&d, Some(&mut out)) }.map_err(|e| hr("CreateSamplerState", e))?;
+    Ok(out)
 }
 
 #[cfg(test)]

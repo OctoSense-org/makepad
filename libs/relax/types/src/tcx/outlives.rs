@@ -20,37 +20,78 @@ pub struct RegionContract {
     pub assumed_wf: Vec<TyId>,
     pub type_names: Vec<String>,
     pub own_types: Vec<Option<u32>>,
-    pub self_ty: Option<TyId>,
     pub trait_types: Vec<TyId>,
     pub trait_regions: Vec<RegionId>,
 }
 
+impl RegionContract {
+    /// The contract of a declaration with no region parameters or predicates.
+    pub const EMPTY: Self = Self {
+        callable_signatures: Vec::new(), regions: Vec::new(), predicates: Vec::new(),
+        caller_predicates: Vec::new(), assumed_wf: Vec::new(), type_names: Vec::new(),
+        own_types: Vec::new(), trait_types: Vec::new(), trait_regions: Vec::new(),
+    };
+
+    pub fn is_empty(&self) -> bool {
+        self.callable_signatures.is_empty() && self.regions.is_empty() && self.predicates.is_empty()
+            && self.caller_predicates.is_empty() && self.assumed_wf.is_empty() && self.type_names.is_empty()
+            && self.own_types.is_empty() && self.trait_types.is_empty() && self.trait_regions.is_empty()
+    }
+}
+
 impl Tcx {
-    /// Region contracts of the traits, associated types and type aliases among `defs`.
-    pub(super) fn collect_nominal_region_contracts(&mut self, cx: &EvalCx<'_>, prog: &Program, defs: impl Iterator<Item = DefId>) {
-        for d in defs {
-            let def = prog.def(d);
-            if !matches!(def.kind, DefKind::Trait | DefKind::AssocTy | DefKind::TypeAlias) { continue; }
-            let mark = crate::program::missing_mark();
-            let mut env = self.item_env(prog,d);
-            // (item_env of a trait already holds `Self` first, then its parameters)
-            env.regions.enabled = true;
-            let mut contract = self.region_contract(cx,prog,d,&env);
-            if let Some(crate::ast::TraitItem { supers, .. }) = { let a = &prog.files[def.file as usize].ast; a.as_trait(&a.item(def.item).kind) } {
-                self.contract_type_bounds(cx,prog,def.file,def.scope,&env,self.tys.intern(TyKind::Param(0)),
-                    prog.files[def.file as usize].ast.list(*supers),true,&mut contract);
+    /// Region contracts of the traits, associated types and type aliases among `defs`, recorded
+    /// in their order (`pooled`: computed on the pool).
+    pub(super) fn collect_nominal_region_contracts(&mut self, cx: &EvalCx<'_>, prog: &Program, defs: impl Iterator<Item = DefId>, pooled: bool) {
+        let defs: Vec<DefId> = defs.filter(|d| matches!(prog.def(*d).kind, DefKind::Trait | DefKind::AssocTy | DefKind::TypeAlias)).collect();
+        if pooled {
+            let parts = par_map(&defs, |&d| {
+                let state = EvalState::new();
+                let cx = &EvalCx::new(prog, self, TypingEnv::fully_monomorphized(&prog), &state);
+                self.with_errors(cx, || self.nominal_region_contract(cx, prog, d))
+            });
+            for (d, ((contract, misses), errors)) in defs.into_iter().zip(parts) {
+                self.err_sink.get_mut().unwrap_or_else(|e| e.into_inner()).extend(errors);
+                // this thread's miss notes, as its own lookups leave them
+                crate::program::missing_mark();
+                crate::program::note_misses(&misses);
+                self.record_nominal_region_contract(d, contract, misses.is_empty());
             }
-            if def.kind == DefKind::Trait {
-                let mut object_bounds = vec![];
-                self.derived_object_regions(prog,d,env.regions.identity_args(&self.tys),&mut vec![],&mut object_bounds);
-                for r in object_bounds {
-                    let p = OutlivesPredicate::Type(self.tys.intern(TyKind::Param(0)),r);
-                    if !contract.predicates.contains(&p) { contract.predicates.push(p); }
-                }
+        } else {
+            for d in defs {
+                let (contract, misses) = self.nominal_region_contract(cx, prog, d);
+                self.record_nominal_region_contract(d, contract, misses.is_empty());
             }
-            self.nominal_region_contracts.insert(d,contract);
-            if crate::program::missing_since(mark).is_empty() { self.contracts_waiting.remove(&d); } else { self.contracts_waiting.insert(d); }
         }
+    }
+
+    /// `d`'s region contract and the misses of its lookups (names in modules not loaded yet).
+    fn nominal_region_contract(&self, cx: &EvalCx<'_>, prog: &Program, d: DefId) -> (RegionContract, Vec<(u32, String)>) {
+        let def = prog.def(d);
+        let mark = crate::program::missing_mark();
+        let mut env = self.item_env(prog,d);
+        // (item_env of a trait already holds `Self` first, then its parameters)
+        env.regions.enabled = true;
+        let mut contract = self.region_contract(cx,prog,d,&env);
+        if let Some(crate::ast::TraitItem { supers, .. }) = { let a = &prog.files[def.file as usize].ast; a.as_trait(&a.item(def.item).kind) } {
+            self.contract_type_bounds(cx,prog,def.file,def.scope,&env,self.tys.intern(TyKind::Param(0)),
+                prog.files[def.file as usize].ast.list(*supers),true,&mut contract);
+        }
+        if def.kind == DefKind::Trait {
+            let mut object_bounds = vec![];
+            self.derived_object_regions(prog,d,env.regions.identity_args(&self.tys),&mut vec![],&mut object_bounds);
+            for r in object_bounds {
+                let p = OutlivesPredicate::Type(self.tys.intern(TyKind::Param(0)),r);
+                if !contract.predicates.contains(&p) { contract.predicates.push(p); }
+            }
+        }
+        (contract, crate::program::missing_since(mark))
+    }
+
+    /// Records `d`'s contract; `settled`: none of its lookups waits for a module.
+    fn record_nominal_region_contract(&mut self, d: DefId, contract: RegionContract, settled: bool) {
+        self.nominal_region_contracts.insert(d,contract);
+        if settled { self.contracts_waiting.remove(&d); } else { self.contracts_waiting.insert(d); }
     }
 
     pub(super) fn region_contract(
@@ -86,12 +127,11 @@ impl Tcx {
                 }
             })
             .collect();
-        c.self_ty = env.self_ty;
         let parent = pd.parent;
         if parent != NO_DEF {
             let pp = prog.def(parent);
             if matches!(pp.kind, DefKind::Impl | DefKind::Trait) {
-                let caller = !self.impl_trait.contains_key(&parent);
+                let caller = self.impl_trait(prog, parent).is_none();
                 // collect/predicates_of.rs:96-101 + gather_explicit_predicates_of: the
                 // parent's predicates are lowered in the parent's own item (its
                 // resolve_bound_vars table, resolve_bound_vars.rs:253-285); the child's
@@ -104,16 +144,12 @@ impl Tcx {
                 parent_env.regions.enabled = enabled;
                 self.contract_generics(cx, prog, parent, &parent_env, caller, &mut c);
                 if pp.kind == DefKind::Impl {
-                    if let Some(t) = self.impl_self.get(&parent) {
-                        c.assumed_wf.push(*t);
+                    if let Some(t) = self.impl_self(prog, parent) {
+                        c.assumed_wf.push(t);
                     }
-                    c.trait_types = self
-                        .impl_trait_args
-                        .get(&parent)
-                        .cloned()
-                        .unwrap_or_default();
-                    if let Some(rs) = self.impl_trait_regions.get(&parent) {
-                        c.trait_regions = self.tys.region_args(*rs).to_vec();
+                    c.trait_types = self.impl_trait_args(prog, parent).to_vec();
+                    if let Some(rs) = self.impl_trait_regions(prog, parent) {
+                        c.trait_regions = self.tys.region_args(rs).to_vec();
                     }
                 } else {
                     let n = self.trait_generic_count(prog, parent);
@@ -186,7 +222,7 @@ impl Tcx {
                     .iter()
                     .find_map(|b| {
                         if let ast::Bound::Trait { path, .. } = b {
-                            f.ast.segs(path.segs).last().map(|s| f.text(s.name))
+                            f.ast.segs(path.segs).last().map(|s| f.seg_text(*s))
                         } else {
                             None
                         }
@@ -335,7 +371,7 @@ impl Tcx {
         let mut bounds = f.ast.list(bs).to_vec();
         for w in f.ast.list(g.where_) {
             if let ast::WherePred::Bound { ty, bounds: bs, .. } = w {
-                if matches!(f.ast.ty(*ty), ast::Ty::Path(p) if p.segs.len() == 1 && f.ast.segs(p.segs)[0].kind() == SegKind::SelfType)
+                if matches!(f.ast.ty(*ty), ast::Ty::Path(p) if p.segs.len() == 1 && f.ast.seg_kind(f.ast.segs(p.segs)[0]) == SegKind::SelfType)
                 {
                     bounds.extend_from_slice(f.ast.list(*bs));
                 }

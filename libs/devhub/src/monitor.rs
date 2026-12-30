@@ -2,7 +2,7 @@
 //! inotify on Linux, ReadDirectoryChangesW on Windows), so a job submit or `devhub lanes` knows
 //! what a worktree holds on top of its HEAD without scanning it.
 //!
-//! A tree (a worktree root; a nested `apps/commercial` is a tree of its own) is baselined once
+//! A tree (a worktree root; a nested repository's `apps/<name>` is a tree of its own) is baselined once
 //! with a status (makepad-git, in process) when it is first asked about and again when its HEAD
 //! moves (HEAD is read from the files under `.git`); from then on every file event under it joins
 //! its touched set. Its dirty set is the baseline plus what was touched, minus ignored paths and
@@ -198,6 +198,25 @@ impl Monitor {
         self.inner.lock().unwrap().trees.get(&t).map_or(0, |t| t.last_ms)
     }
 
+    /// The tree's file events since its last event at `before` were this process's own write (the
+    /// merge bot moving a lane onto its tip), not its owner's activity: once they are heard
+    /// ([`Self::settle`]) its last event time goes back to `before`. 11-17: the bot's fast-forward
+    /// of every landed lane at each landing read as the lanes' activity, and their node dirs never
+    /// reached the cleanup's 30 quiet minutes on a night of landings.
+    pub fn own_write(&self, tree: &Path, before: u64) {
+        let _ = self.settle(tree);
+        let t = tree.canonicalize().unwrap_or_else(|_| tree.to_path_buf());
+        if let Some(t) = self.inner.lock().unwrap().trees.get_mut(&t) {
+            t.last_ms = t.last_ms.min(before);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_last_event_ms(&self, tree: &Path, at: u64) {
+        let root = tree.canonicalize().unwrap();
+        self.inner.lock().unwrap().trees.entry(root).or_default().last_ms = at;
+    }
+
     /// Stops following a tree (it was removed).
     pub fn forget(&self, tree: &Path) {
         let t = tree.canonicalize().unwrap_or_else(|_| tree.to_path_buf());
@@ -269,7 +288,7 @@ impl Monitor {
     }
 
     /// The tree's dirty set now (`tree`: a worktree root; for the makepad tree, paths under a
-    /// nested `apps/commercial` belong to that tree and are left out).
+    /// nested repository's `apps/<name>` belong to that tree and are left out).
     pub fn dirty(&self, tree: &Path) -> Result<Dirty, String> {
         let root = tree.canonicalize().map_err(|e| format!("{}: {e}", tree.display()))?;
         let (head, branch) = read_head(&root).ok_or_else(|| format!("{}: not a git worktree", root.display()))?;
@@ -294,11 +313,11 @@ impl Monitor {
                 t.based = true;
             }
         }
-        let nested = root.join("apps/commercial/.git").exists();
+        let nested = crate::nested::names(&root);
         let (cands, asked_at): (Vec<String>, u64) = {
             let g = self.inner.lock().unwrap();
             let t = g.trees.get(&root).ok_or("the tree was forgotten")?;
-            let all: Vec<String> = t.base.iter().chain(t.touched.keys()).collect::<BTreeSet<_>>().into_iter().filter(|p| !(nested && p.starts_with("apps/commercial/"))).cloned().collect();
+            let all: Vec<String> = t.base.iter().chain(t.touched.keys()).collect::<BTreeSet<_>>().into_iter().filter(|p| crate::nested::split(p, nested.iter().map(String::as_str)).is_none()).cloned().collect();
             (all, t.seq)
         };
         let mut d = Dirty { head, branch, ..Default::default() };
@@ -440,6 +459,19 @@ mod tests {
         m.settle(&tree).unwrap();
         let after = m.dirty(&tree).unwrap().changed;
         assert_eq!(after.len(), before.len() + 1, "{after:?}");
+        // this process's own write (the merge bot moving a landed lane) is no activity of the
+        // tree's owner; the owner's next write is (11-17)
+        let quiet = m.last_event_ms(&tree);
+        assert!(quiet > 0, "the writes above were heard");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::fs::write(tree.join("bot.rs"), "u").unwrap();
+        m.own_write(&tree, quiet);
+        assert_eq!(m.last_event_ms(&tree), quiet, "the bot's write left the last activity as it was");
+        assert!(m.dirty(&tree).unwrap().changed.contains(&"bot.rs".to_string()), "its file is heard all the same");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::fs::write(tree.join("agent.rs"), "u").unwrap();
+        m.settle(&tree).unwrap();
+        assert!(m.last_event_ms(&tree) > quiet, "the owner's write is activity");
         assert!(!std::fs::read_dir(&base).unwrap().flatten().chain(std::fs::read_dir(&tree).unwrap().flatten()).any(|e| e.file_name().to_string_lossy().starts_with(COOKIE_PREFIX)), "no cookie stays");
         let _ = std::fs::remove_dir_all(&base);
     }

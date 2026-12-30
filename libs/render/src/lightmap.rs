@@ -89,6 +89,59 @@ const LM_PAD: usize = 1;
 /// gradient would otherwise show).
 pub const LM_LAMP_CEIL: f32 = 0.9;
 
+/// Settled encoding ceiling: atlas RGB is `sqrt(E / LM_SETTLED_CEIL)` in
+/// linear irradiance units, so the 8-bit steps crowd into the dark interiors
+/// the settled mode serves. Mirrored by `lm_settled.y` in the receivers and
+/// the settled passes' `misc_a.z`.
+pub const LM_SETTLED_CEIL: f32 = 4.0;
+/// Floor added to the irradiance a settled gradient is normalised by.
+pub const LM_SETTLED_GRAD_FLOOR: f32 = 0.05;
+/// Strength of the receivers' directional tilt, and its clamp.
+pub const LM_SETTLED_DIR_STRENGTH: f32 = 0.65;
+pub const LM_SETTLED_DIR_RANGE: (f32, f32) = (0.35, 1.65);
+
+/// A chart rect's two settled halves: sky + lamps above, bounce below. Both
+/// keep the chart's width and parameterisation, so a texel of one is the
+/// texel of the other at the same offset. `h` is even in a settled pack.
+pub fn settled_halves(rect: LmRect) -> (LmRect, LmRect) {
+    let h = rect.h / 2;
+    (LmRect { h, ..rect }, LmRect { y: rect.y + h, h, ..rect })
+}
+
+/// Irradiance (linear) to the settled byte-range value in 0..1.
+pub fn settled_encode(e: f32) -> f32 {
+    (e / LM_SETTLED_CEIL).clamp(0.0, 1.0).sqrt()
+}
+
+/// The inverse of [`settled_encode`], times the receivers' gain.
+pub fn settled_decode(s: f32, gain: f32) -> f32 {
+    s * s * LM_SETTLED_CEIL * gain
+}
+
+/// Signed gradient `d` of an irradiance of luma `luma` into the A channel.
+pub fn settled_grad_encode(d: f32, luma: f32) -> f32 {
+    0.5 + 0.5 * (d / (luma + LM_SETTLED_GRAD_FLOOR)).clamp(-1.0, 1.0)
+}
+
+pub fn settled_grad_decode(a: f32) -> f32 {
+    a * 2.0 - 1.0
+}
+
+/// The receivers' tilt: the shading normal's deviation `(dn_u, dn_v)` in the
+/// chart's tangent basis against the baked gradients `(g_u, g_v)`.
+pub fn settled_dir_gain(g_u: f32, g_v: f32, dn_u: f32, dn_v: f32) -> f32 {
+    (1.0 + LM_SETTLED_DIR_STRENGTH * (g_u * dn_u + g_v * dn_v)).clamp(LM_SETTLED_DIR_RANGE.0, LM_SETTLED_DIR_RANGE.1)
+}
+
+/// Where a settled receiver reads a chart's half: `chart_v` in 0..1 inside
+/// the rect, `half` 0 (top) or 1 (bottom), as a V in rect-relative 0..1
+/// pulled in by half a texel so the bilinear tap never reaches the other
+/// half. `rect_h` is the rect's height in texels.
+pub fn settled_sample_v(chart_v: f32, half: usize, rect_h: f32) -> f32 {
+    let guard = 0.5 / rect_h;
+    (chart_v * 0.5 + half as f32 * 0.5).clamp(half as f32 * 0.5 + guard, half as f32 * 0.5 + 0.5 - guard)
+}
+
 /// What a street lamp lays on the ground straight below it, in the shader's
 /// light units (the noon sun's DIRECT term is 0.72, its ambient 0.28, so a
 /// fully sunlit ground reads 1.0). At REAL night the lamp is the street's
@@ -459,10 +512,22 @@ pub struct LmLight {
     /// Request a budgeted realtime shadow. Unallocated requests are omitted
     /// rather than silently lighting through walls.
     pub shadows: bool,
-    /// A rectangular area light (clustered lighting only): `pos` is the
-    /// rectangle's centre and `dir` the side it emits from. The atlas bake
-    /// and the per-vertex lamp slots treat it as a point at its centre.
-    pub area: Option<AreaRect>,
+    /// Participates in the optional volume-fog march.
+    pub volumetric: bool,
+    /// An area emitter (clustered lighting only): `pos` is its centre, and a
+    /// rectangle emits from the side `dir` faces. The atlas bake and the
+    /// per-vertex lamp slots treat it as a point at its centre.
+    pub area: Option<AreaEmitter>,
+}
+
+/// The resolved shape of an area light.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AreaEmitter {
+    /// A world rectangle, with its original diffuse response.
+    LegacyRect(AreaRect),
+    Rect(AreaRect),
+    /// A capsule along the unit `axis`.
+    Tube { axis: Vec3f, half_length: f32, radius: f32 },
 }
 
 /// A rectangle's extent: it spans +-`half_width` along `tangent` (at right
@@ -496,9 +561,82 @@ impl Default for LmLight {
 }
 
 impl LmLight {
+    /// Contribution near the view: inverse-square intensity, with a soft
+    /// penalty beyond the light's reach. No eye (XR world grid) ranks by intensity.
+    pub(crate) fn view_contribution(&self, eye: Option<Vec3f>) -> f32 {
+        let intensity = self.color.x.max(self.color.y).max(self.color.z).max(0.0);
+        let Some(eye) = eye else { return intensity };
+        let d2 = (self.pos - eye).length_squared();
+        let r2 = self.radius * self.radius;
+        let reach = r2 / d2.max(r2).max(f32::MIN_POSITIVE);
+        intensity * reach / d2.max(0.0001)
+    }
+
+    /// The emitting surface this light was resolved from.
+    pub fn shape(&self) -> makepad_scene::LightShape {
+        use makepad_scene::LightShape;
+        match self.area {
+            Some(AreaEmitter::LegacyRect(a) | AreaEmitter::Rect(a)) => LightShape::Rect { width: a.half_width * 2.0, height: a.half_height * 2.0 },
+            Some(AreaEmitter::Tube { half_length, radius, .. }) => LightShape::Tube { length: half_length * 2.0, radius },
+            None if self.cone.is_some() => LightShape::Spot,
+            None => LightShape::Point,
+        }
+    }
+
+    /// The emitting surface of an area light as world-space triangles, wound
+    /// counter-clockwise seen from the side that emits. A rectangle emits
+    /// from the side `dir` faces only; a tube is a capsule emitting outward.
+    /// Visits nothing for point and spot lights or a degenerate rectangle.
+    pub fn visit_area_triangles(&self, mut visit: impl FnMut([Vec3f; 3])) {
+        /// Radial sides of a capsule, and latitude bands per end cap.
+        const SIDES: usize = 16;
+        const BANDS: usize = 4;
+        match self.area {
+            Some(AreaEmitter::LegacyRect(a) | AreaEmitter::Rect(a)) => {
+                if !(a.half_width > 0.0 && a.half_height > 0.0 && self.dir.length_squared() > 0.0) { return; }
+                let n = self.dir.normalize();
+                let across = a.tangent - n * a.tangent.dot(n);
+                let t = if across.length_squared() > 1e-12 { across.normalize() } else { area_basis(n).0 };
+                let u = t * a.half_width;
+                let v = Vec3f::cross(n, t) * a.half_height;
+                let p = self.pos;
+                let q = [p - u - v, p + u - v, p + u + v, p - u + v];
+                visit([q[0], q[1], q[2]]);
+                visit([q[0], q[2], q[3]]);
+            }
+            Some(AreaEmitter::Tube { axis, half_length, radius }) => {
+                if !(radius > 0.0 && half_length >= 0.0 && axis.length_squared() > 0.0) { return; }
+                let axis = axis.normalize();
+                let (b0, b1) = area_basis(axis);
+                // Rings from one pole to the other: a cap, the side, a cap.
+                let ring = |k: usize| {
+                    let (band, side_offset) = if k <= BANDS { (k, -half_length) } else { (k - 1, half_length) };
+                    let latitude = (band as f32 / BANDS as f32 - 1.0) * std::f32::consts::FRAC_PI_2;
+                    (self.pos + axis * (side_offset + radius * latitude.sin()), radius * latitude.cos())
+                };
+                let point = |(centre, r): (Vec3f, f32), side: usize| {
+                    let turn = (side % SIDES) as f32 / SIDES as f32 * std::f32::consts::TAU;
+                    centre + (b0 * turn.cos() + b1 * turn.sin()) * r
+                };
+                let last = 2 * BANDS + 1;
+                for k in 0..last {
+                    let (low, high) = (ring(k), ring(k + 1));
+                    for side in 0..SIDES {
+                        let (a, b) = (point(low, side), point(low, side + 1));
+                        let (c, d) = (point(high, side + 1), point(high, side));
+                        // The pole rings are single points: one triangle there.
+                        if k > 0 { visit([a, b, c]); }
+                        if k + 1 < last { visit([a, c, d]); }
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
     /// An omnidirectional light.
     pub fn omni(pos: Vec3f, color: Vec3f, radius: f32) -> Self {
-        LmLight { pos, color, radius, dir: Vec3f { x: 0.0, y: -1.0, z: 0.0 }, spot: 0.0, cone: None, shadows: false, area: None }
+        LmLight { pos, color, radius, dir: Vec3f { x: 0.0, y: -1.0, z: 0.0 }, spot: 0.0, cone: None, shadows: false, volumetric: false, area: None }
     }
 }
 
@@ -507,6 +645,7 @@ impl LmLight {
 /// and the chart shape — its "rays" are depth-map compares against the
 /// model's rasterized GPU geometry.
 pub struct LmMeshSource {
+    pub(crate) chart_key: u64,
     /// Triangles + bounds. Positions/indices live inside.
     pub caster: MeshRaycaster,
     /// Per-vertex chart uv into the model's own AO layout, 0..1.
@@ -517,6 +656,33 @@ pub struct LmMeshSource {
     /// scaled by [`LM_MESH_SCALE`].
     pub ao_w: usize,
     pub ao_h: usize,
+}
+
+impl LmMeshSource {
+    pub(crate) fn new(
+        caster: MeshRaycaster,
+        ao_uv: Vec<[f32; 2]>,
+        albedo: Vec<Vec3f>,
+        ao_w: usize,
+        ao_h: usize,
+    ) -> Self {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let mut chart = DefaultHasher::new();
+        (ao_w, ao_h, caster.positions().len()).hash(&mut chart);
+        for p in caster.positions() {
+            chart.write_u32(p.x.to_bits());
+            chart.write_u32(p.y.to_bits());
+            chart.write_u32(p.z.to_bits());
+        }
+        caster.indices().hash(&mut chart);
+        ao_uv.len().hash(&mut chart);
+        for &[u, v] in &ao_uv {
+            chart.write_u32(u.to_bits());
+            chart.write_u32(v.to_bits());
+        }
+        Self { chart_key: chart.finish(), caster, ao_uv, albedo, ao_w, ao_h }
+    }
 }
 
 /// One placed copy of a model.
@@ -575,8 +741,11 @@ pub struct LmScene {
     /// has already spent before a lamp adds anything
     /// ([`daylight_on_ground`]).
     pub sun_sky: Vec3f,
-    /// Reserved: the deleted CPU bake's bounce tier. The GPU pipeline does
-    /// not implement bounce (yet); the flag stays on the snapshot contract.
+    /// Bake the SETTLED encoding into the same atlas (see
+    /// [`LM_SETTLED_CEIL`]): every chart rect splits in V, the top half
+    /// holding sky + lamps and the bottom half one bounce, each with a
+    /// signed gradient in A, and the sun leaves the atlas for the cascades.
+    /// False keeps the sun-SDF + lamps encoding.
     pub bounce: bool,
 }
 
@@ -738,21 +907,28 @@ pub fn plan_atlas(scene: &LmScene) -> (usize, Vec<LmRect>) {
         let h = ((sz * d).ceil() as usize).clamp(4, 1024);
         want.push((w, h));
     }
-    pack_regions(&want)
+    pack_regions_with(&want, scene.bounce)
+}
+
+#[cfg(test)]
+fn pack_regions(want: &[(usize, usize)]) -> (usize, Vec<LmRect>) {
+    pack_regions_with(want, false)
 }
 
 /// Shelf-pack all regions (padded), growing the atlas ×2 from 256 and then
 /// shrinking every region 15% at a time until everything fits. Tallest
-/// first, remapped back to input order.
-fn pack_regions(want: &[(usize, usize)]) -> (usize, Vec<LmRect>) {
+/// first, remapped back to input order. `even_h` rounds every chart height
+/// up to even, so a settled chart splits into two whole-texel halves.
+fn pack_regions_with(want: &[(usize, usize)], even_h: bool) -> (usize, Vec<LmRect>) {
     let mut scale = 1.0f32;
     loop {
         let sized: Vec<(usize, usize)> = want
             .iter()
             .map(|(w, h)| {
+                let h = ((*h as f32 * scale) as usize).max(4);
                 (
                     (((*w as f32 * scale) as usize).max(4)) + LM_PAD * 2,
-                    (((*h as f32 * scale) as usize).max(4)) + LM_PAD * 2,
+                    h + (h & usize::from(even_h)) + LM_PAD * 2,
                 )
             })
             .collect();
@@ -1138,13 +1314,15 @@ mod tests {
         }
     }
 
-    /// The four shader composites solve the same fill against the same
-    /// constant. The number lives twice — once as [`LM_LAMP_SHADOW_FILL_AT`],
-    /// once as a literal in each `sun_filled`, because a shader function
-    /// cannot read a Rust const — so pin them together: a lamp that fills to a
-    /// different depth on terrain than on a wall is the bug this catches.
+    /// All four implementations of `sun_filled` use [`LM_LAMP_SHADOW_FILL_AT`]
+    /// so the same lamp fills a sun shadow equally on a wall and on terrain.
     #[test]
     fn every_composite_fills_the_sun_shadow_from_the_same_constant() {
+        use crate::renderer::variants::{variant_object, Features};
+        use crate::shaders::{compile_scene_webgl2, lowered_fn_body};
+        use makepad_draw::makepad_platform::makepad_script::script_eval;
+        use makepad_draw::*;
+
         let src = crate::shaders::SHADER_SOURCE;
         let at = format!("/ {LM_LAMP_SHADOW_FILL_AT:.3}, 0.0, 1.0)");
         assert_eq!(
@@ -1157,13 +1335,39 @@ mod tests {
             4,
             "a sun_filled declaration appeared or vanished"
         );
-        // DrawSceneCube, DrawSceneSkinned, DrawScenePbr (inherited),
-        // DrawSceneSkinnedGpu and DrawSceneTerrain each call it once.
+        // DrawSceneCube, DrawSceneSkinned, DrawSceneSkinnedGpu, DrawSceneTerrain
+        // and the shared PBR composition each call sun_filled once. Stock PBR
+        // and its reflections variant both go through shade_mr_surface_at.
         assert_eq!(
             src.matches("self.sun_filled(").count(),
             5,
             "a composite stopped filling the sun shadow, or gained a call"
         );
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(|vm| {
+            makepad_draw::script_mod(vm);
+            vm.heap_mut().new_module(id!(prelude));
+            script_eval!(vm, { mod.prelude.widgets_internal = {
+                ..mod.std, ..mod.pod, ..mod.math, ..mod.sdf, ..mod.shader, draw:mod.draw
+            } });
+            vm.heap_mut().new_module(id!(widgets));
+            crate::script_mod(vm);
+            let stock = script_eval!(vm, { mod.draw.DrawScenePbr }).as_object().expect("stock PBR");
+            let features = Features { reflections: true, ..Default::default() };
+            let reflections = variant_object(vm, stock, features, true).expect("opaque PBR reflections variant");
+            for (name, program) in [("stock PBR", stock), ("PBR reflections", reflections)] {
+                let shader = compile_scene_webgl2(vm, program, name);
+                let fragment = shader.view().glsl_fragment;
+                for (caller, callee) in [
+                    ("shade_mr_surface", "io_shade_mr_surface_at("),
+                    ("shade_mr_surface_at", "io_sun_filled("),
+                ] {
+                    let body = lowered_fn_body(fragment, caller).unwrap_or_else(|| panic!("{name} lost {caller}"));
+                    assert!(body.contains(callee), "{name}: {caller} lost its call to {callee}");
+                }
+            }
+        });
     }
 
     /// The other half of "a lamp lights its street at any scale": the near
@@ -1308,18 +1512,18 @@ mod tests {
             Vec3f { x: 0.0, y: 0.0, z: 8.0 },
         ];
         let indices = vec![0, 1, 2, 0, 2, 3];
-        let source = std::sync::Arc::new(LmMeshSource {
-            caster: crate::ao::MeshRaycaster::new(
+        let source = std::sync::Arc::new(LmMeshSource::new(
+            crate::ao::MeshRaycaster::new(
                 positions,
                 indices,
                 Vec3f { x: 0.0, y: 0.0, z: 0.0 },
                 Vec3f { x: 8.0, y: 0.0, z: 8.0 },
             ),
-            ao_uv: vec![[0.0, 0.0], [0.5, 0.0], [0.5, 0.5], [0.0, 0.5]],
-            albedo: Vec::new(),
-            ao_w: 128,
-            ao_h: 128,
-        });
+            vec![[0.0, 0.0], [0.5, 0.0], [0.5, 0.5], [0.0, 0.5]],
+            Vec::new(),
+            128,
+            128,
+        ));
         let inst = LmMeshInstance { source, transform: Mat4f::identity() };
         let d = chart_density(&inst, 64, 64);
         assert!((d - 4.0).abs() < 0.05, "density {d}, expected 4.0");
@@ -1420,5 +1624,67 @@ mod tests {
         let b = pack_regions(&want);
         assert_eq!(a.0, b.0);
         assert_eq!(a.1, b.1);
+    }
+
+    /// The settled split: a chart rect becomes two whole-texel halves one
+    /// above the other, `bounce == false` keeps every rect exactly as the
+    /// sun-SDF pack makes it, and a settled receiver's two taps stay inside
+    /// their own half.
+    #[test]
+    fn a_settled_chart_splits_into_two_half_rects() {
+        let want = vec![(64, 33), (128, 128), (4, 5), (500, 21), (77, 33)];
+        let (size, plain) = pack_regions_with(&want, false);
+        assert_eq!((size, plain.clone()), pack_regions(&want), "bounce off changed the pack");
+        assert!(plain.iter().any(|r| r.h % 2 == 1), "the odd-height charts must stay odd when bounce is off");
+        let (_, settled) = pack_regions_with(&want, true);
+        for r in &settled {
+            assert_eq!(r.h % 2, 0, "{r:?} cannot split into whole texels");
+            let (top, bottom) = settled_halves(*r);
+            assert_eq!((top.x, top.y, top.w), (r.x, r.y, r.w));
+            assert_eq!((bottom.x, bottom.w), (r.x, r.w));
+            assert_eq!(top.h, bottom.h);
+            assert_eq!(top.y + top.h, bottom.y, "the halves must touch");
+            assert_eq!(bottom.y + bottom.h, r.y + r.h, "the halves must cover the rect");
+            assert!(!top.intersects(&bottom));
+        }
+        for h in [4.0f32, 16.0, 250.0] {
+            for k in 0..=20 {
+                let v = k as f32 / 20.0;
+                let (t, b) = (settled_sample_v(v, 0, h), settled_sample_v(v, 1, h));
+                assert!(t > 0.0 && t < 0.5 && b > 0.5 && b < 1.0, "taps left their half: {t} {b} (h {h})");
+                assert!(t * h + 0.5 <= h * 0.5 + 1.0e-3 && b * h - 0.5 >= h * 0.5 - 1.0e-3, "bilinear footprint crosses the split");
+            }
+        }
+    }
+
+    /// CPU mirror of the settled encode / decode the shaders implement:
+    /// sqrt irradiance through a byte, a signed gradient through a byte,
+    /// and the receiver's tilt.
+    #[test]
+    fn the_settled_encode_decodes_within_a_byte() {
+        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() / 255.0;
+        for e in [0.0f32, 0.004, 0.02, 0.1, 0.5, 1.0, 2.5, LM_SETTLED_CEIL] {
+            let back = settled_decode(byte(settled_encode(e)), 1.0);
+            // A byte step of sqrt space is 2 sqrt(e C)/255 wide in irradiance.
+            let step = 2.0 * (e * LM_SETTLED_CEIL).sqrt() / 255.0 + 1.0 / 255.0 / 255.0 * LM_SETTLED_CEIL;
+            assert!((back - e).abs() <= step * 0.5 + 1.0e-6, "e {e} came back {back}");
+        }
+        assert_eq!(settled_decode(byte(settled_encode(9.0)), 1.0), LM_SETTLED_CEIL, "above the ceiling clamps");
+        assert_eq!(settled_decode(byte(settled_encode(1.0)), 0.5), settled_decode(byte(settled_encode(1.0)), 1.0) * 0.5, "the gain scales the decode");
+        // The dark end keeps finer steps than a linear byte would.
+        assert!(settled_decode(1.0 / 255.0, 1.0) < 1.0 / 255.0 * LM_SETTLED_CEIL * 0.01);
+        for (d, luma) in [(0.0f32, 1.0f32), (0.1, 1.0), (-0.1, 1.0), (0.02, 0.0), (5.0, 0.5), (-5.0, 0.5)] {
+            let a = settled_grad_encode(d, luma);
+            assert!((0.0..=1.0).contains(&a));
+            let g = settled_grad_decode(byte(a));
+            let want = (d / (luma + LM_SETTLED_GRAD_FLOOR)).clamp(-1.0, 1.0);
+            assert!((g - want).abs() <= 1.5 / 255.0, "gradient {d}/{luma}: {g} vs {want}");
+        }
+        assert_eq!(settled_grad_encode(0.0, 1.0), 0.5, "a flat field is the byte midpoint");
+        // No deviation, no tilt; toward the brighter side brightens; clamped.
+        assert_eq!(settled_dir_gain(0.9, -0.7, 0.0, 0.0), 1.0);
+        assert!(settled_dir_gain(0.5, 0.0, 0.3, 0.0) > 1.0 && settled_dir_gain(0.5, 0.0, -0.3, 0.0) < 1.0);
+        assert_eq!(settled_dir_gain(1.0, 1.0, 5.0, 5.0), LM_SETTLED_DIR_RANGE.1);
+        assert_eq!(settled_dir_gain(1.0, 1.0, -5.0, -5.0), LM_SETTLED_DIR_RANGE.0);
     }
 }

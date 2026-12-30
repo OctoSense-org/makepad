@@ -29,11 +29,46 @@ use std::time::Duration;
 static CRASH_AT: AtomicU64 = AtomicU64::new(0);
 static WRITE_STEPS: AtomicU64 = AtomicU64::new(0);
 
-/// Abort the process after `n` further write steps (0 = never).
+/// Abort the process after `n` further write steps (0 = never). A process armed to abort
+/// aborts on purpose, so it dumps no core: its core limit drops to 0 here. Under the JIT the
+/// crash child is the whole JIT process, and each crash point handed the box's core dumper a
+/// process of gigabytes to compress, some 30 s a point (11-07).
 pub fn set_crash_after(n: u64) {
+    if n != 0 {
+        no_core_dump();
+    }
     CRASH_AT.store(n, Ordering::SeqCst);
     WRITE_STEPS.store(0, Ordering::SeqCst);
 }
+
+/// RLIMIT_CORE to 0, soft and hard: this process leaves no core (a piped dumper, such as
+/// systemd-coredump, reads the limit and skips it).
+#[cfg(unix)]
+fn no_core_dump() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    type RlimT = std::os::raw::c_ulong;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    type RlimT = u64;
+    #[repr(C)]
+    struct Rlimit {
+        cur: RlimT,
+        max: RlimT,
+    }
+    extern "C" {
+        fn setrlimit(resource: std::os::raw::c_int, rlim: *const Rlimit) -> std::os::raw::c_int;
+    }
+    // RLIMIT_CORE: 4 on Linux, Android and the BSDs (macOS, iOS)
+    const RLIMIT_CORE: std::os::raw::c_int = 4;
+    let none = Rlimit { cur: 0, max: 0 };
+    // SAFETY: a plain syscall wrapper given a valid, live struct
+    unsafe {
+        setrlimit(RLIMIT_CORE, &none);
+    }
+}
+
+/// Windows writes no core files.
+#[cfg(not(unix))]
+fn no_core_dump() {}
 
 /// Journal record writes count as steps too (crate-internal hook).
 pub(crate) fn journal_write_step() {
@@ -247,6 +282,18 @@ pub struct Pager {
     autocheckpoint: u32,
     /// Write support; `None` for a read-only pager.
     write: Option<WriteSupport>,
+    /// Shared with every other connection to this file in this process: the
+    /// writer's slot and the count of snapshots held.
+    shared: Arc<ProcessLock>,
+    /// This connection is counted among the file's readers in `shared`: from
+    /// `begin_read` to `unlock`, while it holds a snapshot.
+    reading: bool,
+    /// A read transaction holds the snapshot `begin_read` took: later reads
+    /// keep it instead of moving to the newest commit, until `end_read_tx`.
+    read_tx: bool,
+    /// While checkpoints wait for readers: the log size at which the wait is
+    /// reported again (0 = none waiting).
+    deferred_report_at: u32,
 }
 
 /// Identity of one committed snapshot, for page-cache validity: the change
@@ -272,7 +319,16 @@ struct WriteSupport {
     tx: Option<WriteTx>,
 }
 
+/// Only pages touched by the current statement need undo entries. A missing
+/// prior image means the transaction had not yet modified that page.
+struct StatementUndo {
+    before: HashMap<u32, Option<Arc<[u8]>>>,
+    pages: u32,
+    header: DbHeader,
+}
+
 struct WriteTx {
+    undo: Option<StatementUndo>,
     /// The rollback journal; `None` in WAL mode, where frames are the record.
     journal: Option<Journal>,
     /// Page images staged for this transaction. Held as `Arc` so reads inside
@@ -331,6 +387,7 @@ impl Pager {
         let header = DbHeader::parse(&hdr)?;
         let page_size = header.page_size as usize;
         let usable = header.usable_size();
+        let shared = stores.process_lock();
         let mut pager = Pager {
             path: stores
                 .path(StoreKind::Main)
@@ -349,6 +406,10 @@ impl Pager {
             busy_timeout: Duration::from_secs(5),
             autocheckpoint: DEFAULT_AUTOCHECKPOINT,
             write: None,
+            shared,
+            reading: false,
+            read_tx: false,
+            deferred_report_at: 0,
         };
         pager.begin_read()?;
         if pager.journal_is_hot()? {
@@ -661,10 +722,14 @@ impl Pager {
             busy_timeout,
             autocheckpoint: DEFAULT_AUTOCHECKPOINT,
             write: Some(WriteSupport {
-                process_lock,
+                process_lock: process_lock.clone(),
                 holds_process_write: false,
                 tx: None,
             }),
+            shared: process_lock,
+            reading: false,
+            read_tx: false,
+            deferred_report_at: 0,
         };
         pager.recover_hot_journal()?;
         pager.reload_header()?;
@@ -927,6 +992,51 @@ impl Pager {
             // transaction has already allocated.
             return Ok(());
         }
+        if self.read_tx && self.reading {
+            // A read transaction reads the snapshot it began with.
+            return Ok(());
+        }
+        // Counted before the snapshot is read (see `ProcessLock::enter_read`).
+        let counted_here = !self.reading;
+        if counted_here {
+            self.shared.enter_read();
+            self.reading = true;
+        }
+        let begun = self.begin_read_counted();
+        if begun.is_err() && counted_here {
+            self.leave_read();
+        }
+        begun
+    }
+
+    /// Begin a read transaction: take the newest committed snapshot and keep
+    /// it for every read until [`Pager::end_read_tx`] (a read-only
+    /// connection's `BEGIN`). Its count among the readers holds checkpoints
+    /// back meanwhile, so the log under it is never started over.
+    pub fn begin_read_tx(&mut self) -> Result<()> {
+        self.begin_read()?;
+        self.read_tx = true;
+        Ok(())
+    }
+
+    /// End a read transaction; the next `unlock` gives the snapshot up.
+    pub fn end_read_tx(&mut self) {
+        self.read_tx = false;
+    }
+
+    fn leave_read(&mut self) {
+        if self.reading {
+            self.reading = false;
+            self.shared.leave_read();
+        }
+    }
+
+    /// Other connections in this process that hold a snapshot of this file now.
+    pub fn other_readers(&self) -> usize {
+        self.shared.readers().saturating_sub(self.reading as usize)
+    }
+
+    fn begin_read_counted(&mut self) -> Result<()> {
         if self.in_wal_mode() && self.shm.is_none() {
             self.acquire_wal_ownership()?;
         }
@@ -994,6 +1104,7 @@ impl Pager {
             let pages = self.page_count;
             let w = self.write_support()?;
             w.tx = Some(WriteTx {
+                undo: None,
                 journal: None,
                 dirty: HashMap::new(),
                 initial_pages: pages,
@@ -1024,6 +1135,7 @@ impl Pager {
         let journal = Journal::create_with(self.stores.clone(), self.page_size, pages, nonce)?;
         let w = self.write_support()?;
         w.tx = Some(WriteTx {
+            undo: None,
             journal: Some(journal),
             dirty: HashMap::new(),
             initial_pages: pages,
@@ -1031,6 +1143,39 @@ impl Pager {
             spilled: false,
         });
         Ok(())
+    }
+
+    /// A direct b-tree operation and its recursive edits share the enclosing
+    /// SQL statement's undo set. Only the outermost caller finishes it.
+    pub(crate) fn begin_statement(&mut self) -> Result<bool> {
+        let tx = self.write.as_mut().ok_or_else(|| Error::unsupported(READ_ONLY_CONNECTION))?
+            .tx.as_mut().ok_or_else(|| Error::sql("no write transaction is open"))?;
+        if tx.undo.is_some() {
+            return Ok(false);
+        }
+        tx.undo = Some(StatementUndo {
+            before: HashMap::new(),
+            pages: tx.pages,
+            header: self.header.clone(),
+        });
+        Ok(true)
+    }
+
+    pub(crate) fn finish_statement(&mut self, success: bool) {
+        let tx = self.write.as_mut().and_then(|w| w.tx.as_mut()).expect("write transaction");
+        let undo = tx.undo.take().expect("statement");
+        if !success {
+            for (pgno, previous) in undo.before {
+                if let Some(page) = previous {
+                    tx.dirty.insert(pgno, page);
+                } else {
+                    tx.dirty.remove(&pgno);
+                }
+            }
+            tx.pages = undo.pages;
+            self.page_count = undo.pages;
+            self.header = undo.header;
+        }
     }
 
     /// Stage a modified page image. The original is copied into the journal the
@@ -1089,12 +1234,26 @@ impl Pager {
         let page: Arc<[u8]> = Arc::from(data.to_vec().into_boxed_slice());
         let w = self.write_support()?;
         let tx = w.tx.as_mut().expect("transaction");
-        tx.dirty.insert(pgno, page);
+        let previous = tx.dirty.insert(pgno, page);
+        if let Some(undo) = &mut tx.undo {
+            undo.before.entry(pgno).or_insert(previous);
+        }
         if pgno > tx.pages {
             tx.pages = pgno;
         }
         if pgno > self.page_count {
             self.page_count = pgno;
+        }
+        // Page 1 carries the header: the transaction reads back what it wrote there (a
+        // `PRAGMA user_version` after setting it, the schema cookie after DDL), as SQLite does; a
+        // rollback reloads the committed one. A fresh database stages its page 1 empty before
+        // its header is written, which parses as no header and keeps the one it has.
+        if pgno == 1 {
+            if let Ok(header) = DbHeader::parse(data) {
+                if header.page_size == self.header.page_size {
+                    self.header = header;
+                }
+            }
         }
         Ok(())
     }
@@ -1124,7 +1283,6 @@ impl Pager {
         }
         let pgno = next_page_number(self.page_count, self.page_size);
         let empty = vec![0u8; self.page_size];
-        self.page_count = pgno;
         self.write_page(pgno, &empty)?;
         Ok(pgno)
     }
@@ -1297,8 +1455,37 @@ impl Pager {
         self.release_process_write();
         // Keep the log from growing without bound, like SQLite's autocheckpoint.
         if self.wal.as_ref().map(|w| w.frames()).unwrap_or(0) >= self.autocheckpoint {
-            self.checkpoint()?;
+            self.checkpoint_unless_read()?;
         }
+        Ok(())
+    }
+
+    /// The autocheckpoint, SQLite's PASSIVE rule without read marks: while any
+    /// other connection in this process holds a snapshot, nothing is folded
+    /// (it would overwrite database pages that snapshot still reads) and the
+    /// next commit tries again. Readers never wait for it. The log grows while
+    /// they overlap without a gap, which is reported as it doubles.
+    fn checkpoint_unless_read(&mut self) -> Result<()> {
+        let frames = self.wal_frames();
+        let readers = self.other_readers();
+        if readers > 0 {
+            if frames >= self.deferred_report_at {
+                eprintln!(
+                    "sqlite: {}: checkpoint waits for {readers} reader(s) holding a snapshot; the log holds {frames} frames",
+                    self.path.display()
+                );
+                self.deferred_report_at = frames.saturating_mul(2);
+            }
+            return Ok(());
+        }
+        if self.deferred_report_at > 0 {
+            eprintln!(
+                "sqlite: {}: checkpoint ran once its readers were done ({frames} frames)",
+                self.path.display()
+            );
+            self.deferred_report_at = 0;
+        }
+        self.checkpoint()?;
         Ok(())
     }
 
@@ -1322,6 +1509,7 @@ impl Drop for Pager {
     fn drop(&mut self) {
         let _ = self.rollback();
         self.release_process_write();
+        self.leave_read();
     }
 }
 
@@ -1375,9 +1563,11 @@ impl Pager {
     /// read-only handle still hands its shared slot back between statements,
     /// so it can watch a database some other program is writing.
     pub fn unlock(&mut self) -> Result<()> {
-        if self.in_transaction() {
+        if self.in_transaction() || self.read_tx {
             return Ok(());
         }
+        // The snapshot is given up here, whatever the release below answers.
+        self.leave_read();
         {
             let Pager { file, lock, .. } = self;
             lock.release(file.as_ref())?;

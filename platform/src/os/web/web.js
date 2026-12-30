@@ -1,13 +1,19 @@
 import { WasmBridge } from "../makepad_wasm_bridge/wasm_bridge.js"
 import { MakepadA11y } from "./a11y.js"
 
-// The drawable has no pixel budget and no DPR ceiling of its own: the
-// canvas is the CSS size at the device's pixel ratio, bounded only by the
-// device's reported limits (MAX_TEXTURE_SIZE, MAX_RENDERBUFFER_SIZE,
-// MAX_VIEWPORT_DIMS). A page author can still choose a budget
-// (`renderpixelbudget`) or a ceiling (`maxdpr`) on the canvas. Nothing in
-// the runtime lowers it: an app scales its own targets on measured GPU time.
+// The drawable has no pixel budget of its own: the canvas is the CSS size at
+// the device's pixel ratio, bounded only by the device's reported limits
+// (MAX_TEXTURE_SIZE, MAX_RENDERBUFFER_SIZE, MAX_VIEWPORT_DIMS) and, on a phone,
+// by MAKEPAD_PHONE_MAX_DPR. A page author can still choose a budget
+// (`renderpixelbudget`) or a ceiling (`maxdpr`, which a phone honours too) on
+// the canvas. Nothing else in the runtime lowers it: an app scales its own
+// targets on measured GPU time.
 export const MAKEPAD_WEBGL_PIXEL_BUDGET = Infinity;
+
+// A phone's DPR ceiling where its canvas sets no `maxdpr`: a 3x screen draws at 2x, which
+// takes 4/9 of the pixels (and of each full-screen target's memory) for a picture the eye
+// barely tells apart at arm's length, and keeps the tab further from the OS memory limit.
+export const MAKEPAD_PHONE_MAX_DPR = 2.0;
 
 function makepad_positive_number(value, fallback) {
     const number = Number(value);
@@ -18,72 +24,233 @@ export function makepad_device_pixel_ratio(value) {
     return makepad_positive_number(value, 1.0);
 }
 
-// Computes one uniform scale for both axes. CSS dimensions stay untouched;
-// only the drawable is reduced to fit the shared pixel and hardware limits.
+// An iPad or a folding Apple device, which Safari presents as a Mac: a Mac has no touch
+// screen. `navigator.platform` is deprecated and may be empty, so the user agent counts too.
+export function makepad_is_touch_mac(nav) {
+    return (nav.maxTouchPoints || 0) > 1
+        && (nav.platform === "MacIntel" || /Macintosh/i.test(nav.userAgent || ""));
+}
+
+// Whether the in-app (renderstack) soft keyboard is the only text input path: a touch-first
+// device (a phone, a tablet, an iPad that reports itself as a Mac), unless the page says
+// otherwise with `?vkbd=1|0` or `window.makepadVirtualKeyboard = true|false`. A touch laptop
+// with a mouse or trackpad keeps its hardware keyboard path.
+export function makepad_use_renderstack_keyboard(win, nav, search) {
+    const media = query => typeof win.matchMedia === "function" && win.matchMedia(query).matches;
+    const touch_points = nav.maxTouchPoints || 0;
+    const coarse = media("(pointer: coarse)");
+    const any_fine = media("(any-pointer: fine)");
+    const mobile_platform = /Android|iPhone|iPad|iPod|Mobile/i.test(nav.userAgent || "")
+        || makepad_is_touch_mac(nav);
+    const query_vkbd = new URLSearchParams(search || "").get("vkbd");
+    if (query_vkbd === "1" || win.makepadVirtualKeyboard === true) return true;
+    if (query_vkbd === "0" || win.makepadVirtualKeyboard === false) return false;
+    return (coarse && !any_fine) || (mobile_platform && touch_points > 0);
+}
+
+// The media queries that change with a foldable's posture and segments, for its listeners.
+export const MAKEPAD_FOLD_MEDIA_QUERIES = [
+    "(device-posture: folded)",
+    "(horizontal-viewport-segments: 2)",
+    "(vertical-viewport-segments: 2)",
+];
+
+// A foldable's posture and the parts its fold splits the canvas into (the Device Posture and
+// Viewport Segments APIs): `{posture_folded, posture_api_available, viewport_segments}`.
+// `canvas` is the canvas's client rect; each segment is `{x, y, width, height}` in CSS px from
+// its top-left, clipped to it, and there are none unless the fold crosses it.
+// `read_env_segment(column, row)` reads CSS `env(viewport-segment-*)` for a page without
+// `window.viewport.segments`. `external` (makepad_fold_state), the fold a host page measured
+// for this frame, takes the place of the browser's own: the host sees what a frame cannot (the
+// device's posture where the browser reports none, a frame it turned, the person's own split).
+export function makepad_measure_fold(win, nav, canvas, read_env_segment, external) {
+    const {posture_folded, posture_api_available, viewport_segments: segments} = external || makepad_own_fold(win, nav, read_env_segment);
+    const number = value => Number.isFinite(Number(value)) ? Number(value) : NaN;
+    const viewport_segments = [];
+    for (const segment of segments) {
+        const x = number(segment?.x ?? segment?.left), y = number(segment?.y ?? segment?.top);
+        const left = Math.max(0, x - canvas.left), top = Math.max(0, y - canvas.top);
+        const right = Math.min(canvas.width, x + number(segment?.width) - canvas.left);
+        const bottom = Math.min(canvas.height, y + number(segment?.height) - canvas.top);
+        if (right > left && bottom > top) viewport_segments.push({x: left, y: top, width: right - left, height: bottom - top});
+    }
+    return {posture_folded, posture_api_available,
+        viewport_segments: viewport_segments.length > 1 ? viewport_segments : []};
+}
+
+function makepad_own_fold(win, nav, read_env_segment) {
+    const media = query => typeof win.matchMedia === "function" && Boolean(win.matchMedia(query)?.matches);
+    const posture_type = nav?.devicePosture?.type;
+    const has_posture_type = typeof posture_type === "string";
+    const folded_media = media("(device-posture: folded)");
+    // Exactly one posture matches where the media feature exists.
+    const posture_api_available = has_posture_type || folded_media || media("(device-posture: continuous)");
+    const posture_folded = has_posture_type ? posture_type === "folded" : folded_media;
+    let segments = win.viewport?.segments;
+    if (!Array.isArray(segments)) {
+        const columns = media("(horizontal-viewport-segments: 2)");
+        const rows = !columns && media("(vertical-viewport-segments: 2)");
+        segments = (columns || rows) && typeof read_env_segment === "function"
+            ? [[0, 0], columns ? [1, 0] : [0, 1]].map(([column, row]) => read_env_segment(column, row))
+            : [];
+    }
+    return {posture_folded, posture_api_available, viewport_segments: segments};
+}
+
+// A host's fold for a frame (set_external_fold): `{posture_folded, posture_api_available,
+// viewport_segments: [{x, y, width, height}]}` in CSS px over the frame's viewport, or null.
+export function makepad_fold_state(fold) {
+    if (!fold || typeof fold !== "object") return null;
+    const segments = Array.isArray(fold.viewport_segments) ? fold.viewport_segments : [];
+    return {
+        posture_folded: fold.posture_folded === true,
+        posture_api_available: fold.posture_api_available === true,
+        viewport_segments: segments.map(s => ({x: Number(s?.x), y: Number(s?.y), width: Number(s?.width), height: Number(s?.height)})),
+    };
+}
+
+// The display rotation (WasmWebBrowser.set_display_rotation): the app's picture turned `deg`
+// clockwise on its canvas, a quarter turn at a time. The canvas keeps its size and place; the
+// app lays out the turned picture (its width is the canvas's height at 90 and 270), draws it
+// turned (its window pass's projection and scissors, DisplayRotation in Rust) and hears every
+// pointer turned back by the helpers below. Points are CSS px from the canvas's top-left;
+// `phys_w` x `phys_h` is the canvas's own (unturned) size.
+
+// The quarter turn nearest `deg`, in degrees clockwise: 0, 90, 180 or 270 (-90 is 270, a half
+// rounds up). Anything that is not a finite number is upright.
+export function makepad_normalize_display_rotation(deg) {
+    const turns = Math.round(Number(deg) / 90);
+    return Number.isFinite(turns) ? ((turns % 4 + 4) % 4) * 90 : 0;
+}
+
+// The canvas's safe area `{top, right, bottom, left}` as the turned picture's: at 90 the
+// picture's top lies along the canvas's right edge, at 270 along its left.
+export function makepad_rotate_safe_area_insets(insets, deg) {
+    const {top, right, bottom, left} = insets;
+    switch (makepad_normalize_display_rotation(deg)) {
+        case 90: return {top: right, right: bottom, bottom: left, left: top};
+        case 180: return {top: bottom, right: left, bottom: top, left: right};
+        case 270: return {top: left, right: top, bottom: right, left: bottom};
+        default: return {top, right, bottom, left};
+    }
+}
+
+// A point on the canvas as the turned picture's (makepad_logical_to_physical_point undoes it).
+export function makepad_physical_to_logical_point(x, y, phys_w, phys_h, deg) {
+    switch (makepad_normalize_display_rotation(deg)) {
+        case 90: return {x: y, y: phys_w - x};
+        case 180: return {x: phys_w - x, y: phys_h - y};
+        case 270: return {x: phys_h - y, y: x};
+        default: return {x, y};
+    }
+}
+
+// A point of the turned picture on the canvas: at 90 the picture's top-left is the canvas's
+// top-right, at 270 its bottom-left.
+export function makepad_logical_to_physical_point(x, y, phys_w, phys_h, deg) {
+    switch (makepad_normalize_display_rotation(deg)) {
+        case 90: return {x: phys_w - y, y: x};
+        case 180: return {x: phys_w - x, y: phys_h - y};
+        case 270: return {x: y, y: phys_h - x};
+        default: return {x, y};
+    }
+}
+
+// A movement on the canvas (a wheel's scroll, a locked pointer's movement) as the picture's.
+export function makepad_physical_to_logical_delta(dx, dy, deg) {
+    switch (makepad_normalize_display_rotation(deg)) {
+        case 90: return {x: dy, y: -dx};
+        case 180: return {x: -dx, y: -dy};
+        case 270: return {x: -dy, y: dx};
+        default: return {x: dx, y: dy};
+    }
+}
+
+// A rect `{x, y, width, height}` mapped by `map(x, y)`, one of the point maps above: a quarter
+// turn keeps a rect a rect, so its two corners make the other.
+export function makepad_turn_rect(rect, map) {
+    const a = map(rect.x, rect.y), b = map(rect.x + rect.width, rect.y + rect.height);
+    return {x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), width: Math.abs(b.x - a.x), height: Math.abs(b.y - a.y)};
+}
+
+// One uniform scale for both axes, lowered only to fit a page's pixel budget and
+// the device's limits. At the full scale the drawable is the canvas's own
+// device-pixel box: the browser snaps both CSS edges of the canvas to device
+// pixels, and a drawable a pixel smaller than that box is stretched over it and
+// resampled every frame, which blurs all text at fractional ratios. A lowered
+// drawable is floored so it stays within its bounds. The logical size handed to
+// the app is the drawable at the scale, so the app's pass is exactly the drawable.
 export function makepad_compute_webgl_size(
     width,
     height,
     scale_ceiling,
     limits = {},
     pixel_budget = MAKEPAD_WEBGL_PIXEL_BUDGET,
+    left = 0,
+    top = 0,
 ) {
-    const logical_width = Number.isFinite(Number(width)) && Number(width) > 0
+    const css_width = Number.isFinite(Number(width)) && Number(width) > 0
         ? Number(width)
         : 0;
-    const logical_height = Number.isFinite(Number(height)) && Number(height) > 0
+    const css_height = Number.isFinite(Number(height)) && Number(height) > 0
         ? Number(height)
         : 0;
     const max_width = makepad_positive_number(limits.max_width, Number.MAX_SAFE_INTEGER);
     const max_height = makepad_positive_number(limits.max_height, Number.MAX_SAFE_INTEGER);
     const budget = Number(pixel_budget) > 0 ? Number(pixel_budget) : MAKEPAD_WEBGL_PIXEL_BUDGET;
-    let scale = Number(scale_ceiling) > 0 ? Number(scale_ceiling) : 1.0;
+    const requested_scale = Number(scale_ceiling) > 0 ? Number(scale_ceiling) : 1.0;
 
-    if (logical_width === 0 || logical_height === 0) {
+    if (css_width === 0 || css_height === 0) {
         return {
-            logical_width,
-            logical_height,
+            logical_width: css_width,
+            logical_height: css_height,
             width: 0,
             height: 0,
-            scale,
+            scale: requested_scale,
         };
     }
 
     // Dividing the square roots avoids overflowing width * height for hostile
     // or accidentally enormous inputs.
     const budget_scale = Math.sqrt(budget)
-        / Math.sqrt(logical_width)
-        / Math.sqrt(logical_height);
-    scale = Math.min(
-        scale,
+        / Math.sqrt(css_width)
+        / Math.sqrt(css_height);
+    const scale = Math.min(
+        requested_scale,
         budget_scale,
-        max_width / logical_width,
-        max_height / logical_height,
+        max_width / css_width,
+        max_height / css_height,
     );
     if (!Number.isFinite(scale) || scale <= 0) {
         return {
-            logical_width,
-            logical_height,
+            logical_width: css_width,
+            logical_height: css_height,
             width: 0,
             height: 0,
             scale: 0,
         };
     }
 
-    // Flooring keeps rounding from crossing either the pixel or dimension
-    // ceiling. A visible dimension is kept drawable even for extreme aspect
-    // ratios, where exact aspect preservation is impossible at integer size.
-    const physical_width = Math.max(1, Math.min(max_width, Math.floor(logical_width * scale)));
-    const physical_height = Math.max(1, Math.min(max_height, Math.floor(logical_height * scale)));
+    let physical_width = Math.max(1, Math.min(max_width, Math.floor(css_width * scale)));
+    let physical_height = Math.max(1, Math.min(max_height, Math.floor(css_height * scale)));
+    if (scale === requested_scale) {
+        const rounded_width = Math.max(1, Math.round((left + css_width) * scale) - Math.round(left * scale));
+        const rounded_height = Math.max(1, Math.round((top + css_height) * scale) - Math.round(top * scale));
+        if (rounded_width <= max_width && rounded_height <= max_height && rounded_width * rounded_height <= budget) {
+            physical_width = rounded_width;
+            physical_height = rounded_height;
+        }
+    }
     return {
-        logical_width,
-        logical_height,
+        logical_width: physical_width / scale,
+        logical_height: physical_height / scale,
         width: physical_width,
         height: physical_height,
         scale,
     };
 }
 
-// GPU safety (local/agent_state/edits/reports/GPU-SAFETY.md). A page may at
+// GPU safety. A page may at
 // worst lose its own context; it must never queue unbounded GPU work, hold a
 // GPU busy for longer than an operating system tolerates, or leak GPU memory
 // unnoticed. Nothing here refuses work or stops drawing, and nothing is a
@@ -103,6 +270,101 @@ export function makepad_compute_webgl_size(
 //   own targets on measured GPU time).
 export const MAKEPAD_GPU_MAX_FRAMES_IN_FLIGHT = 3;
 export const MAKEPAD_GPU_HUNG_FRAME_MS = 1000;
+
+// Pages draw with WebGPU where it starts, else with WebGL2 (init_gpu).
+export const MAKEPAD_WEBGPU_BY_DEFAULT = true;
+
+// The GPU APIs a build draws with, as the bits `wasm_gpu_backends` returns (to_wasm.rs
+// WebGpuBackend::bit).
+export const MAKEPAD_GPU_BACKEND_WEBGL2 = 1;
+export const MAKEPAD_GPU_BACKEND_WEBGPU = 2;
+
+const makepad_gpu_backend_names = ["webgl2", "webgpu"];
+
+// Which GPU API a page draws with: `{ backend: "webgl2" | "webgpu", reason }`. The build decides
+// first (`drawable`, its `wasm_gpu_backends`: one without a shader compiler whose shader pack is
+// not WGSL throughout draws WebGL2 only), then the URL (`?backend=webgl2`, `?backend=webgpu`;
+// `?gpu=` too), then the page (`window.makepadWebBackend`, which `MAKEPAD_WEB_BACKEND` writes at
+// build time, or a `webgl2` attribute on its canvas), then WebXR, whose layers are WebGL: a page
+// that can present or is presenting draws with WebGL2, then this tab session (`fell_back`: the
+// browser rejected the page's WGSL earlier in it, makepad_webgpu_record_fallback). Otherwise
+// WebGPU, and WebGL2 where WebGPU does not start.
+export function makepad_gpu_choice({
+    search = "",
+    drawable = MAKEPAD_GPU_BACKEND_WEBGL2 | MAKEPAD_GPU_BACKEND_WEBGPU,
+    page_backend = null,
+    canvas_webgl2 = false,
+    xr = false,
+    fell_back = false,
+} = {}) {
+    if (!(drawable & MAKEPAD_GPU_BACKEND_WEBGPU)) return { backend: "webgl2", reason: "build" };
+    const query = new URLSearchParams(search);
+    const asked = [query.get("backend"), query.get("gpu")].find((name) => makepad_gpu_backend_names.includes(name));
+    if (asked) return { backend: asked, reason: "url" };
+    if (makepad_gpu_backend_names.includes(page_backend)) return { backend: page_backend, reason: "page" };
+    if (canvas_webgl2) return { backend: "webgl2", reason: "page" };
+    if (xr) return { backend: "webgl2", reason: "xr" };
+    if (fell_back) return { backend: "webgl2", reason: "session" };
+    return { backend: MAKEPAD_WEBGPU_BY_DEFAULT ? "webgpu" : "webgl2", reason: "default" };
+}
+
+// The sessionStorage key of a tab session's one fallback from WebGPU to WebGL2 (its value: why).
+export const MAKEPAD_WEBGPU_FALLBACK_KEY = "makepad_webgpu_fallback";
+
+// The realm's own record of that fallback (`window.makepad_webgpu_fallback`, its value: why),
+// for a frame whose sessionStorage cannot keep it (an opaque-origin frame throws on reading
+// it): an app started again in the same frame (a host restarting it on `onWebGpuFallback`)
+// draws with WebGL2. A reload forgets it.
+function makepad_webgpu_fallback_in_realm() {
+    return typeof window.makepad_webgpu_fallback === "string";
+}
+
+// The page's sessionStorage, or null where it has none or may not read it (a sandboxed frame
+// throws on the property itself).
+export function makepad_session_storage() {
+    try {
+        return window.sessionStorage || null;
+    } catch (_error) {
+        return null;
+    }
+}
+
+// Whether this tab session (or this frame's realm) fell back to WebGL2 before
+// (makepad_webgpu_record_fallback).
+export function makepad_webgpu_fell_back(storage) {
+    if (makepad_webgpu_fallback_in_realm()) return true;
+    try {
+        return !!storage && storage.getItem(MAKEPAD_WEBGPU_FALLBACK_KEY) !== null;
+    } catch (_error) {
+        return false;
+    }
+}
+
+// Records this tab session's one fallback to WebGL2. True when a reload will find it; false
+// when it fell back before, or when sessionStorage cannot keep it (none, a sandboxed frame, a
+// full quota): a page that reloaded without it would start WebGPU again, so the record stays
+// in the realm alone (makepad_webgpu_fallback_in_realm).
+export function makepad_webgpu_record_fallback(storage, reason) {
+    if (makepad_webgpu_fell_back(storage)) return false;
+    const why = String(reason).slice(0, 500);
+    try {
+        if (storage) {
+            storage.setItem(MAKEPAD_WEBGPU_FALLBACK_KEY, why);
+            if (storage.getItem(MAKEPAD_WEBGPU_FALLBACK_KEY) !== null) return true;
+        }
+    } catch (_error) {
+    }
+    window.makepad_webgpu_fallback = why;
+    return false;
+}
+
+// Insets a host measured for a frame that cannot read its own (`{top, right, bottom, left}`
+// in CSS px): each side finite and non-negative (0 otherwise); null for none.
+export function makepad_safe_area_insets(insets) {
+    if (!insets || typeof insets !== "object") return null;
+    const side = value => makepad_positive_number(value, 0);
+    return {top: side(insets.top), right: side(insets.right), bottom: side(insets.bottom), left: side(insets.left)};
+}
 
 export function makepad_create_gpu_watchdog() {
     return {
@@ -149,6 +411,12 @@ export function makepad_gpu_texel_bytes(gl, internal_format, type) {
         case gl.DEPTH_COMPONENT24: case gl.DEPTH32F_STENCIL8: return 4;
         case gl.R16F: case gl.RG8: case gl.DEPTH_COMPONENT16: case gl.R16UI: return 2;
         case gl.R8: case gl.R8UI: case gl.ALPHA: case gl.LUMINANCE: return 1;
+        // Block-compressed formats, named by their extensions and not by the
+        // context: 16-byte 4x4 blocks (BC7 and BC6H, BC5, EAC RG11, ETC2 RGBA8,
+        // ASTC 4x4), then ETC2's 8-byte blocks.
+        case 0x8E8C: case 0x8E8D: case 0x8E8E: case 0x8E8F: case 0x8DBD: case 0x8DBE:
+        case 0x9272: case 0x9273: case 0x9278: case 0x9279: case 0x93B0: case 0x93D0: return 1;
+        case 0x9270: case 0x9271: case 0x9274: case 0x9275: case 0x9276: case 0x9277: return 0.5;
         default:
             // RGBA8, SRGB8_ALPHA8 and the unsized formats, whose size the
             // component type gives.
@@ -169,10 +437,21 @@ export function makepad_create_gpu_ledger() {
         window_start: -1,
         window_frames: 0,
         window_textures: 0,
+        first_texture_batch: 0,
+        image_frame: -1,
+        batched_images: 0,
         window_sizes: new Map(),
         warned_churn: false,
         warned_oom: false,
+        buffers: makepad_gpu_buffer_bindings(),
     };
+}
+
+// The buffer bound to each target, kept from the context's own bind calls
+// (makepad_install_gpu_ledger). ELEMENT_ARRAY_BUFFER belongs to the bound
+// vertex array, so it is kept per vertex array (null: the default one).
+function makepad_gpu_buffer_bindings() {
+    return { targets: new Map(), vertex_array: null, elements: new Map() };
 }
 
 export function makepad_gpu_ledger_total(ledger) {
@@ -181,13 +460,13 @@ export function makepad_gpu_ledger_total(ledger) {
 
 // Sets the bytes `object` (of `kind`) holds under `part` (a cube face or
 // mip level of a texture; 0 for buffers and renderbuffers).
-export function makepad_gpu_ledger_set(ledger, kind, object, part, bytes) {
+export function makepad_gpu_ledger_set(ledger, kind, object, part, bytes, has_pixels = false) {
     if (!object || !Number.isFinite(bytes) || bytes < 0) {
         return;
     }
     let entry = ledger.objects.get(object);
     if (!entry) {
-        entry = { kind, parts: new Map(), bytes: 0 };
+        entry = { kind, instance_role: object._instance_ledger_role, parts: new Map(), bytes: 0 };
         ledger.objects.set(object, entry);
     }
     const old = entry.parts.get(part) || 0;
@@ -201,6 +480,12 @@ export function makepad_gpu_ledger_set(ledger, kind, object, part, bytes) {
     }
     if (kind === "texture") {
         ledger.window_textures += 1;
+        // A set of new images arriving together is one upload batch for
+        // churn. Count every storage allocation and redefinition separately.
+        if (has_pixels && !old) {
+            if (ledger.image_frame === ledger.window_frames) ledger.batched_images += 1;
+            ledger.image_frame = ledger.window_frames;
+        }
         const size_key = `${Math.round(bytes / 1024)} KB`;
         ledger.window_sizes.set(size_key, (ledger.window_sizes.get(size_key) || 0) + 1);
     }
@@ -213,10 +498,13 @@ export function makepad_gpu_ledger_frame(ledger, now, gl_error, out_of_memory, r
         ledger.window_start = now;
     }
     ledger.window_frames += 1;
-    if (now - ledger.window_start >= 1000) {
-        // Two whole seconds in a row: a plate loading its targets in one
-        // burst (a few slow frames) is not a frame that allocates.
-        const churning = ledger.window_textures >= ledger.window_frames;
+    // A single load can span two windows when the first paint compiles
+    // shaders. Require repeated allocations within each window, even
+    // when one frame alone took a second.
+    if (!ledger.first_texture_batch) ledger.first_texture_batch = ledger.window_textures;
+    if (now - ledger.window_start >= 1000 && ledger.window_frames > 1) {
+        const churning = ledger.window_textures - ledger.batched_images >= ledger.window_frames &&
+            ledger.window_textures > ledger.first_texture_batch;
         ledger.churn_seconds = churning ? (ledger.churn_seconds || 0) + 1 : 0;
         if (!ledger.warned_churn && ledger.churn_seconds >= 2) {
             ledger.warned_churn = true;
@@ -227,6 +515,9 @@ export function makepad_gpu_ledger_frame(ledger, now, gl_error, out_of_memory, r
         ledger.window_start = now;
         ledger.window_frames = 0;
         ledger.window_textures = 0;
+        ledger.first_texture_batch = 0;
+        ledger.image_frame = -1;
+        ledger.batched_images = 0;
         ledger.window_sizes.clear();
     }
     if (gl_error === out_of_memory && out_of_memory !== undefined && !ledger.warned_oom) {
@@ -252,17 +543,23 @@ export function makepad_gpu_ledger_forget_all(ledger) {
     ledger.bytes.texture = 0;
     ledger.bytes.buffer = 0;
     ledger.bytes.renderbuffer = 0;
+    ledger.buffers = makepad_gpu_buffer_bindings();
 }
 
 export function makepad_gpu_ledger_stats(ledger) {
     let textures = 0;
+    let instance_slab_bytes = 0, instance_mirror_bytes = 0;
     for (const entry of ledger.objects.values()) {
         if (entry.kind === "texture") textures += 1;
+        if (entry.instance_role === "slab") instance_slab_bytes += entry.bytes;
+        if (entry.instance_role === "mirror") instance_mirror_bytes += entry.bytes;
     }
     return {
         live_bytes: makepad_gpu_ledger_total(ledger),
         texture_bytes: ledger.bytes.texture,
         buffer_bytes: ledger.bytes.buffer,
+        instance_slab_bytes,
+        instance_mirror_bytes,
         renderbuffer_bytes: ledger.bytes.renderbuffer,
         live_textures: textures,
         peak_bytes: ledger.peak_bytes,
@@ -295,16 +592,31 @@ export function makepad_install_gpu_ledger(gl, ledger) {
         }
         return null;
     };
-    const buffer_binding = (target) => {
-        if (target === gl.ARRAY_BUFFER) return gl.getParameter(gl.ARRAY_BUFFER_BINDING);
-        if (target === gl.ELEMENT_ARRAY_BUFFER) return gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING);
-        if (target === gl.UNIFORM_BUFFER) return gl.getParameter(gl.UNIFORM_BUFFER_BINDING);
-        if (target === gl.PIXEL_PACK_BUFFER) return gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING);
-        if (target === gl.PIXEL_UNPACK_BUFFER) return gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING);
-        if (target === gl.COPY_READ_BUFFER) return gl.getParameter(gl.COPY_READ_BUFFER_BINDING);
-        if (target === gl.COPY_WRITE_BUFFER) return gl.getParameter(gl.COPY_WRITE_BUFFER_BINDING);
-        return null;
+    // Buffer allocations come every frame (the orphaned uniform stream), so
+    // their target's binding is followed from the bind calls instead of
+    // asked of the context with gl.getParameter on each one.
+    const buffer_binding = (target) => target === gl.ELEMENT_ARRAY_BUFFER
+        ? ledger.buffers.elements.get(ledger.buffers.vertex_array) ?? null
+        : ledger.buffers.targets.get(target) ?? null;
+    const bind_buffer = (target, buffer) => {
+        if (target === gl.ELEMENT_ARRAY_BUFFER) {
+            ledger.buffers.elements.set(ledger.buffers.vertex_array, buffer ?? null);
+        } else {
+            ledger.buffers.targets.set(target, buffer ?? null);
+        }
     };
+    wrap("bindBuffer", ([target, buffer]) => bind_buffer(target, buffer));
+    // An indexed binding also binds the target's generic binding point.
+    wrap("bindBufferBase", ([target, _index, buffer]) => bind_buffer(target, buffer));
+    wrap("bindBufferRange", ([target, _index, buffer]) => bind_buffer(target, buffer));
+    wrap("bindVertexArray", ([vertex_array]) => {
+        ledger.buffers.vertex_array = vertex_array ?? null;
+    });
+    wrap("deleteVertexArray", ([vertex_array]) => {
+        if (!vertex_array) return;
+        ledger.buffers.elements.delete(vertex_array);
+        if (ledger.buffers.vertex_array === vertex_array) ledger.buffers.vertex_array = null;
+    });
     // Mip levels below the base add a third (texStorage) or their own size.
     wrap("texStorage2D", ([target, levels, format, width, height]) => {
         const bytes = width * height * makepad_gpu_texel_bytes(gl, format, 0) * (levels > 1 ? 4 / 3 : 1);
@@ -330,14 +642,25 @@ export function makepad_install_gpu_ledger(gl, ledger) {
             return;
         }
         const bytes = width * height * makepad_gpu_texel_bytes(gl, format, type);
-        makepad_gpu_ledger_set(ledger, "texture", texture_binding(target), `${target}:${level}`, bytes);
+        const pixels = args.length === 6 ? args[5] : args[8];
+        makepad_gpu_ledger_set(ledger, "texture", texture_binding(target), `${target}:${level}`, bytes, pixels != null);
     });
     wrap("deleteTexture", ([texture]) => makepad_gpu_ledger_free(ledger, texture));
     wrap("bufferData", ([target, data_or_size]) => {
         const bytes = typeof data_or_size === "number" ? data_or_size : (data_or_size ? data_or_size.byteLength : 0);
         makepad_gpu_ledger_set(ledger, "buffer", buffer_binding(target), 0, bytes);
     });
-    wrap("deleteBuffer", ([buffer]) => makepad_gpu_ledger_free(ledger, buffer));
+    // Deleting a bound buffer unbinds it from the context's targets and the
+    // bound vertex array (another vertex array keeps it, as GL does).
+    wrap("deleteBuffer", ([buffer]) => {
+        makepad_gpu_ledger_free(ledger, buffer);
+        if (!buffer) return;
+        for (const [target, bound] of ledger.buffers.targets) {
+            if (bound === buffer) ledger.buffers.targets.set(target, null);
+        }
+        const elements = ledger.buffers.elements;
+        if (elements.get(ledger.buffers.vertex_array) === buffer) elements.set(ledger.buffers.vertex_array, null);
+    });
     wrap("renderbufferStorage", ([_target, format, width, height]) => {
         const bytes = width * height * makepad_gpu_texel_bytes(gl, format, 0);
         makepad_gpu_ledger_set(ledger, "renderbuffer", gl.getParameter(gl.RENDERBUFFER_BINDING), 0, bytes);
@@ -352,7 +675,7 @@ export function makepad_install_gpu_ledger(gl, ledger) {
 const MAKEPAD_CRASH_MAX_REPORTS = 20;
 const MAKEPAD_CRASH_POST_BYTES = 64 * 1024;
 const MAKEPAD_CRASH_GET_BYTES = 8 * 1024;
-const makepad_page_console = {};
+export const makepad_page_console = {};
 for (const level of ["log", "warn", "error"]) {
     const method = typeof console !== "undefined" ? console[level] : undefined;
     makepad_page_console[level] = typeof method === "function" ? method.bind(console) : () => {};
@@ -823,6 +1146,8 @@ export function makepad_audio_fifo_worklet() {
             this.starved = false;
             this.underruns = 0;
             this.underrun_frames = 0;
+            // postMessage snapshots this object before returning.
+            this.report = { consumed: 0, frame: 0, underruns: 0, underrun_frames: 0 };
             this.quanta = 0;
             this.stopped = false;
             this.port.onmessage = e => {
@@ -846,7 +1171,9 @@ export function makepad_audio_fifo_worklet() {
                 for (let c = 0; c < out.length; c++) {
                     if (c < 2) {
                         const from = c === 0 ? chunk.left : chunk.right;
-                        out[c].set(from.subarray(this.read, this.read + take), at);
+                        // A subarray would allocate a view per channel per quantum.
+                        const to = out[c];
+                        for (let i = 0; i < take; i++) to[at + i] = from[this.read + i];
                     } else {
                         out[c].fill(0, at, at + take);
                     }
@@ -874,12 +1201,11 @@ export function makepad_audio_fifo_worklet() {
             this.starved = short > 0 && this.fed;
             this.quanta += 1;
             if (this.fed && (starts_starving || this.quanta % REPORT_QUANTA === 0)) {
-                this.port.postMessage({
-                    consumed: this.consumed,
-                    frame: currentFrame + frames,
-                    underruns: this.underruns,
-                    underrun_frames: this.underrun_frames,
-                });
+                this.report.consumed = this.consumed;
+                this.report.frame = currentFrame + frames;
+                this.report.underruns = this.underruns;
+                this.report.underrun_frames = this.underrun_frames;
+                this.port.postMessage(this.report);
             }
             return !this.stopped;
         }
@@ -1005,21 +1331,67 @@ export class MakepadAudioFifoOutput {
 }
 
 export class WasmWebBrowser extends WasmBridge {
-    constructor(wasm, dispatch, canvas) {
+    // `options` (all optional): `msg_class`, `msg_code` and `wasm_app`, a message bridge
+    // `WasmBridge.load_js_message_bridge` resolved for an app already made (a runtime
+    // without the Function constructor); `host_bridge`, the MessagePort to the page that
+    // hosts a peer-shipped app (`Event::WebHostBytes` / `Cx::send_web_host_bytes`).
+    // A peer-shipped app's page also passes `resources` (a Map or plain object of
+    // dependency path -> Uint8Array: its fonts and icons, provided before `ToWasmInit`),
+    // `offlineResourcesOnly` (nothing is ever fetched; a resource left out fails at once),
+    // `onPhase(name)` (startup steps) and `onFirstFrame()` (the loader came off). Any page may
+    // pass `safeAreaInsets` (set_external_safe_area_insets), `fold` (set_external_fold),
+    // `displayRotation` (set_display_rotation) and `onWebGpuFallback({reason})`
+    // (webgpu_rejected_wgsl).
+    constructor(wasm, dispatch, canvas, options) {
         super(wasm, dispatch);
         if (wasm === undefined) {
             return
         }
         makepad_crash_reporter.set_wasm(wasm);
-        this.wasm_app = this.wasm_create_app();
-
-        this.create_js_message_bridge(this.wasm_app);
+        if (options && options.msg_class) {
+            this.wasm_app = options.wasm_app;
+            this.use_js_message_bridge(options.msg_class, options.msg_code || "");
+        } else {
+            this.wasm_app = this.wasm_create_app();
+            this.create_js_message_bridge(this.wasm_app);
+        }
+        this.host_bridge = (options && (options.host_bridge || options.hostBridge)) || null;
+        this.host_bridge_warned = false;
+        this.peer_resources = (options && options.resources) || null;
+        this.preloaded_resources = new Map();
+        this.offline_resources_only = !!(options && options.offlineResourcesOnly);
+        this.on_phase = (options && typeof options.onPhase === "function") ? options.onPhase : null;
+        this.on_first_frame = (options && typeof options.onFirstFrame === "function") ? options.onFirstFrame : null;
+        this.on_webgpu_fallback = (options && typeof options.onWebGpuFallback === "function") ? options.onWebGpuFallback : null;
+        this.external_safe_area_insets = makepad_safe_area_insets(options && options.safeAreaInsets);
+        this.external_fold = makepad_fold_state(options && options.fold);
+        this.display_rotation = makepad_normalize_display_rotation(options && options.displayRotation);
+        // The canvas the picture turns on (update_window_info): its top-left on the page and
+        // its CSS size, which input is turned about.
+        this.display_frame = {left: 0, top: 0, width: 0, height: 0};
+        this.sent_window_info = "";
 
         this.dispatch = dispatch;
         this.canvas = canvas;
+        this.key_focus_takes_text = false;
+        this.ime_input = null;
+        this.ime_composing = false;
+        this.mouse_down_on_canvas = false;
+        this.mouse_buttons_down = new Map();
+        this.last_mouse_state = null;
+        this.pointer_lock_point = null;
+        this._pending_mouse_dx = 0;
+        this._pending_mouse_dy = 0;
+        this.mouse_press_gen = 0;
+        this.active_mouse_pointer_id = null;
+        this.defer_focus_sync = false;
+        this.touch_active = false;
+        this.touch_moved = false;
+        this.touch_starts = new Map();
         // The app owns all gestures over its drawable, including pinch and
         // two-finger pan; never hand them to page zoom/scroll.
         this.canvas.style.touchAction = 'none';
+        this.canvas.style.outline = 'none';
         const browser = this;
         this.handlers = new Proxy({}, {
             set(target, property, value) {
@@ -1035,7 +1407,11 @@ export class WasmWebBrowser extends WasmBridge {
         });
         this.timers = [];
         // @section clipboard
+        this.programmatic_copy = null;
+        this.has_copy_response = false;
         this.text_copy_response = "";
+        this.text_copy_html = "";
+        this.text_copy_markdown = "";
         // @end clipboard
         // @section websocket
         this.web_sockets = [];
@@ -1052,7 +1428,13 @@ export class WasmWebBrowser extends WasmBridge {
         this.window_info = {}
         this.physical_device_dpi = makepad_device_pixel_ratio(window.devicePixelRatio);
         this.render_quality = null;
-        this.webgl_context_lost = false;
+        // The GPU driver (init_gpu): what the browser asks of whichever API draws, why that one
+        // (makepad_gpu_choice), whether WebGPU was chosen and did not start, and whether the page
+        // reloads to draw with WebGL2 (webgpu_rejected_wgsl).
+        this.gpu = null;
+        this.gpu_choice = null;
+        this.gpu_fallback = false;
+        this.gpu_reloading = false;
         this.xr_capabilities = {
             vr_supported: false,
             ar_supported: false
@@ -1062,10 +1444,14 @@ export class WasmWebBrowser extends WasmBridge {
         // @end xr
         this.signal_timeout = null;
         this.workers = new Map();
+        this.thread_isolation_reported = false;
         this.worker_console_recent = new Map();
         this.thread_stack_arena = [];
         this.thread_stack_size = 2 * 1024 * 1024;
         this.ui_wake_queued = false;
+        this.frame_at = NaN;
+        this.frame_timer = 0;
+        this.frame_timer_at = NaN;
         this.buffer_upload_serial = 0;
         this.loader_removed = false;
         this.loader_seen_animation_frame = false;
@@ -1090,6 +1476,112 @@ export class WasmWebBrowser extends WasmBridge {
         this.audio_startup_cancel = null;
 
         this.dispatch_first_msg();
+    }
+
+    web_glyph_context() {
+        if (this.glyph_context !== undefined) return this.glyph_context;
+        const options = { willReadFrequently: true };
+        let ctx;
+        if (typeof OffscreenCanvas !== "undefined") {
+            try { ctx = new OffscreenCanvas(1, 1).getContext("2d", options); } catch {}
+        }
+        if (!ctx && typeof document !== "undefined") {
+            ctx = document.createElement("canvas").getContext("2d", options);
+        }
+        this.glyph_context = ctx || null;
+        return this.glyph_context;
+    }
+
+    web_glyph_text(ptr, len) {
+        const buffer = this.memory.buffer;
+        const bytes = new Uint8Array(buffer, ptr >>> 0, len >>> 0);
+        const shared = typeof SharedArrayBuffer !== "undefined" && buffer instanceof SharedArrayBuffer;
+        this.glyph_decoder ??= new TextDecoder("utf-8", { fatal: true });
+        return this.glyph_decoder.decode(shared ? bytes.slice() : bytes);
+    }
+
+    web_glyph_font(em, flags) {
+        const weight = Math.max(100, Math.min(900, (flags & 0xffff) || 400));
+        const italic = flags & (1 << 16) ? "italic " : "";
+        const stack = flags & (1 << 17)
+            ? '"Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", system-ui, sans-serif'
+            : 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Segoe UI Symbol", "Apple Symbols", "Noto Sans Symbols 2", sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji"';
+        return italic + weight + " " + em + "px " + stack;
+    }
+
+    js_web_glyph_measure(ptr, len, flags, out) {
+        try {
+            const ctx = this.web_glyph_context();
+            if (!ctx || !len) return 0;
+            const text = this.web_glyph_text(ptr, len);
+            ctx.font = this.web_glyph_font(64, flags);
+            new DataView(this.memory.buffer).setFloat32(out >>> 0, ctx.measureText(text).width / 64, true);
+            return 1;
+        } catch { return 0; }
+    }
+
+    web_glyph_bitmap(ctx, text, em, flags) {
+        const font = this.web_glyph_font(em, flags);
+        ctx.font = font;
+        const metrics = ctx.measureText(text);
+        const pen = Math.ceil(em * 0.5), baseline = Math.ceil(em * 1.35);
+        const width = Math.min(512, pen * 2 + Math.ceil(Math.max(metrics.width, metrics.actualBoundingBoxRight || 0)));
+        const height = Math.min(384, baseline + Math.ceil(Math.max(em, metrics.actualBoundingBoxDescent || 0)));
+        // Growing a canvas resets its context state. Keep the high-water size and read only this glyph.
+        if (ctx.canvas.width < width) ctx.canvas.width = width;
+        if (ctx.canvas.height < height) ctx.canvas.height = height;
+        ctx.font = font;
+        ctx.textBaseline = "alphabetic";
+        ctx.textAlign = "left";
+        ctx.fillStyle = "#ffffff";
+        ctx.clearRect(0, 0, width, height);
+        ctx.fillText(text, pen, baseline);
+        const pixels = ctx.getImageData(0, 0, width, height).data;
+        let left = width, top = height, right = -1, bottom = -1;
+        for (let y = 0; y < height; y++) {
+            for (let x = 0; x < width; x++) {
+                if (pixels[(y * width + x) * 4 + 3] === 0) continue;
+                left = Math.min(left, x);
+                right = Math.max(right, x);
+                top = Math.min(top, y);
+                bottom = y;
+            }
+        }
+        if (right < left) return null;
+        const w = right - left + 1, h = bottom - top + 1;
+        const rgba = new Uint8Array(w * h * 4);
+        for (let y = 0; y < h; y++) {
+            const start = ((top + y) * width + left) * 4;
+            rgba.set(pixels.subarray(start, start + w * 4), y * w * 4);
+        }
+        return { text, em, flags, w, h, x: left - pen, y: baseline - bottom - 1, rgba };
+    }
+
+    js_web_glyph_rasterize(ptr, len, dpxs_per_em, flags, meta_ptr, rgba_ptr, cap) {
+        try {
+            const ctx = this.web_glyph_context();
+            if (!ctx || !len || !Number.isFinite(dpxs_per_em) || dpxs_per_em <= 0) return 0;
+            const text = this.web_glyph_text(ptr, len);
+            const em = Math.min(128, dpxs_per_em);
+            const meta = new DataView(this.memory.buffer, meta_ptr >>> 0, 20);
+            let bitmap = this.glyph_retry;
+            this.glyph_retry = null;
+            if (!bitmap || bitmap.text !== text || bitmap.em !== em || bitmap.flags !== flags) {
+                bitmap = this.web_glyph_bitmap(ctx, text, em, flags);
+            }
+            meta.setUint32(0, bitmap?.w ?? 0, true);
+            meta.setUint32(4, bitmap?.h ?? 0, true);
+            meta.setFloat32(8, bitmap?.x ?? 0, true);
+            meta.setFloat32(12, bitmap?.y ?? 0, true);
+            meta.setUint32(16, 0, true);
+            if (!bitmap) return 2;
+            if ((cap >>> 0) < bitmap.rgba.length) {
+                this.glyph_retry = bitmap;
+                return 3;
+            }
+            new Uint8Array(this.memory.buffer, rgba_ptr >>> 0, bitmap.rgba.length).set(bitmap.rgba);
+            return 1;
+        } catch { return 0; }
     }
 
     js_monotonic_now() {
@@ -1137,6 +1629,12 @@ export class WasmWebBrowser extends WasmBridge {
 
     js_spawn_thread(request_id, context_ptr, stack_size, name_ptr, name_len) {
         if (!this.wasm._has_thread_support) {
+            // Only a threaded build spawns: its memory is shared, and a page that is not
+            // cross-origin isolated has no SharedArrayBuffer to hand it to a worker.
+            if (!this.thread_isolation_reported) {
+                this.thread_isolation_reported = true;
+                console.error("makepad: this app is built with WebAssembly threads, but the page is not cross-origin isolated, so its work runs without worker threads. Serve the page with Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp (a frame also needs allow=\"cross-origin-isolated\").");
+            }
             return 0;
         }
         const name = this.u8_to_string(name_ptr, name_len);
@@ -1178,6 +1676,7 @@ export class WasmWebBrowser extends WasmBridge {
             return;
         }
         this.lifecycle_is_visible = false;
+        this.gpu_timer_reset();
         this.emit_app_lifecycle(2);
         this.emit_app_lifecycle(1);
     }
@@ -1209,6 +1708,7 @@ export class WasmWebBrowser extends WasmBridge {
                 this.emit_app_inactive();
             } else {
                 this.emit_app_active();
+                this.recover_after_hidden();
             }
             this.do_wasm_pump();
         });
@@ -1227,10 +1727,29 @@ export class WasmWebBrowser extends WasmBridge {
         window.addEventListener("pageshow", (event) => {
             if (event.persisted) {
                 this.emit_app_active();
+                this.recover_after_hidden();
                 this.do_wasm_pump();
             }
         });
 
+    }
+
+    // Back in front (a phone's app switcher, a locked screen, the back-forward cache): the
+    // screen may have turned or folded meanwhile, the OS may have taken the GPU without the
+    // page hearing of it yet, and may have suspended the audio (or a call interrupted it). A
+    // resume WebKit holds for a gesture stays pending until resume_audio_from_gesture asks.
+    recover_after_hidden() {
+        this.handlers?.on_screen_settle?.();
+        const gpu = this.gpu;
+        if (gpu && !gpu.context_lost && gpu.is_context_lost()) {
+            gpu.on_context_lost();
+        }
+        gpu?.on_page_visible?.();
+        const audio_context = this.audio_context;
+        if (audio_context && this.had_user_gesture
+            && (audio_context.state === "suspended" || audio_context.state === "interrupted")) {
+            audio_context.resume().catch(() => {});
+        }
     }
 
     // @section history
@@ -1260,13 +1779,14 @@ export class WasmWebBrowser extends WasmBridge {
 
     async load_deps() {
         this.to_wasm = this.new_to_wasm();
-        // @section live-reload
-        this.install_live_reload_bridge();
-        // @end live-reload
-
         // @section xr
         await this.query_xr_capabilities();
         // @end xr
+        // Without a GPU the page says why (the driver did) and the app never starts.
+        if (!await this.init_gpu()) return;
+        // @section live-reload
+        this.install_live_reload_bridge();
+        // @end live-reload
         this.update_window_info();
 
         // Pages may opt out before startup with makepadA11yEnabled = false, or ?a11y=0.
@@ -1276,9 +1796,12 @@ export class WasmWebBrowser extends WasmBridge {
         const hardware_concurrency = Number.isFinite(navigator.hardwareConcurrency)
             ? Math.max(1, Math.floor(navigator.hardwareConcurrency))
             : 1;
+        // A peer-shipped app's resources go in before the app starts, so its first
+        // loads find them in the dependency table and never fetch.
+        this.provide_peer_resources();
         this.to_wasm.ToWasmInit({
             a11y_enabled: this.a11y.enabled,
-            gpu_info: this.gpu_info,
+            gpu_info: this.gpu.gpu_info,
             cpu_cores: hardware_concurrency,
             wasm_memory_max_pages: this.wasm._memory_max_pages || 16384,
             xr_capabilities: this.xr_capabilities,
@@ -1290,7 +1813,8 @@ export class WasmWebBrowser extends WasmBridge {
                 search: location.search + "",
                 hash: location.hash + "",
                 has_thread_support: this.wasm._has_thread_support,
-                is_phone: WasmBridge.is_phone()
+                is_phone: WasmBridge.is_phone(),
+                use_renderstack_keyboard: !!this.use_renderstack_keyboard,
             },
             window_info: this.window_info,
         });
@@ -1303,8 +1827,15 @@ export class WasmWebBrowser extends WasmBridge {
         this.bind_file_drop();
         // @end file-dialog
         this.bind_keyboard();
+        // @section text-input
+        if (this.a11y?.enabled) this.ensure_ime_input();
+        // @end text-input
+        // @section clipboard
+        this.bind_clipboard();
+        // @end clipboard
         this.bind_screen_resize();
         this.bind_app_lifecycle();
+        this.bind_host_bridge();
         // @section history
         window.addEventListener("popstate", () => {
             this.emit_location_change();
@@ -1317,9 +1848,239 @@ export class WasmWebBrowser extends WasmBridge {
         // @end history
         this.focus_keyboard_input();
         this.to_wasm.ToWasmRedrawAll();
-        this.start_signal_poll();
         this.do_wasm_pump();
         this.schedule_loader_fallback();
+    }
+
+    // The GPU driver contract (`this.gpu`), what the browser asks of the API that draws:
+    //   backend                          "webgl2" | "webgpu"
+    //   gpu_info                         ToWasmInit's WGpuInfo (to_wasm.rs), every field named
+    //   context_lost / is_context_lost() the device is gone (is_context_lost also asks the API)
+    //   on_context_lost()                a batch failed because the device went away
+    //   on_canvas_resized(w, h)          the canvas backing changed size
+    //   on_pump_begin() / on_pump_end()  around each Wasm message batch
+    //   timer_begin() / timer_end(entry) / timer_poll(in_a_row) / timer_reset()   frame GPU time
+    //   watchdog_hold() / watchdog_submit()   frames in flight (makepad_create_gpu_watchdog)
+    //   ledger_stats()                   live GPU bytes (makepad_gpu_ledger_stats), or null
+    //   forget_lost_gpu_state()          a restored device starts without the lost one's queries
+    //   compile_webgpu_shader(args)      FromWasmCompileWebGpuShader (WebGPU drivers)
+    //   on_page_visible()                optional: the page is in front again (recover_after_hidden)
+    // A WebGPU driver registers `WasmWebBrowser.webgpu_driver_factory = (browser, choice) =>
+    // driver | null` (async allowed); null, or a throw, falls back to WebGL2. A driver that took
+    // the canvas's WebGPU context and then failed replaces the canvas (replace_canvas).
+    static webgpu_driver_factory = null;
+
+    // Picks and creates the driver (makepad_gpu_choice) before ToWasmInit; null without a GPU.
+    async init_gpu() {
+        let xr = this.xr_capabilities.vr_supported || this.xr_capabilities.ar_supported;
+        // @section xr
+        try {
+            xr = xr || window.localStorage.getItem("xr_presenting") === "true";
+        } catch (_storage_error) {
+        }
+        // @end xr
+        const canvas = this.canvas;
+        const choice = makepad_gpu_choice({
+            search: location.search,
+            drawable: this.gpu_backends_drawn(),
+            page_backend: window.makepadWebBackend,
+            canvas_webgl2: !!(canvas && typeof canvas.hasAttribute === "function" && canvas.hasAttribute("webgl2")),
+            xr,
+            fell_back: makepad_webgpu_fell_back(makepad_session_storage()),
+        });
+        this.gpu_choice = choice;
+        if (choice.reason === "session") {
+            makepad_page_console.log("makepad: this browser rejected the page's WGSL earlier in this tab: drawing with WebGL2");
+        }
+        let gpu = null;
+        if (choice.backend === "webgpu") {
+            gpu = await this.try_create_webgpu_driver(choice);
+            if (!gpu) {
+                // Asked for by name it is worth a warning; by default it is the usual fallback.
+                const say = choice.reason === "default" ? makepad_page_console.log : makepad_page_console.warn;
+                say("makepad: WebGPU is unavailable here: drawing with WebGL2");
+                this.gpu_fallback = true;
+            }
+        }
+        this.gpu = gpu || this.create_webgl2_driver();
+        return this.gpu;
+    }
+
+    // The GPU APIs the app's build draws with (`wasm_gpu_backends`, MAKEPAD_GPU_BACKEND_*): its
+    // app made, so a build without the compiler says whether its shader pack is WGSL throughout.
+    // A module that does not say (a peer's, built before WebGPU) draws WebGL2.
+    gpu_backends_drawn() {
+        return typeof this.exports.wasm_gpu_backends === "function"
+            ? this.exports.wasm_gpu_backends(this.wasm_app)
+            : MAKEPAD_GPU_BACKEND_WEBGL2;
+    }
+
+    // The WebGPU driver's word that the browser rejected a WGSL module (`message`) before any
+    // frame drew. A page on WebGPU by default (neither the URL nor the page asked for it) records
+    // that for the tab session and reloads, drawing with WebGL2 from then on (makepad_gpu_choice
+    // `fell_back`): once a session at most, and never where the record cannot be kept. A page
+    // whose host passed `onWebGpuFallback` hands it `{reason, kept}` instead (kept: a reload
+    // would find the record): an opaque-origin frame keeps it only in its realm, so its host
+    // starts the app again on a fresh canvas, or reloads the frame with `?backend=webgl2`. True
+    // when it reloads or the host took it.
+    webgpu_rejected_wgsl(message) {
+        if (!this.gpu_choice || this.gpu_choice.reason !== "default" || this.gpu_reloading) return false;
+        const kept = makepad_webgpu_record_fallback(makepad_session_storage(), message);
+        const host = this.on_webgpu_fallback;
+        if (!kept && !host) return false;
+        this.gpu_reloading = true;
+        if (host) {
+            makepad_page_console.warn(`makepad: this browser rejected the page's WGSL (${message}): its host starts it again with WebGL2`);
+            try {
+                host({ reason: String(message), kept });
+            } catch (error) {
+                makepad_page_console.warn("makepad: onWebGpuFallback failed:", error);
+            }
+            return true;
+        }
+        makepad_page_console.warn(`makepad: this browser rejected the page's WGSL (${message}): reloading to draw with WebGL2 for this tab`);
+        this.reload_page();
+        return true;
+    }
+
+    reload_page() {
+        location.reload();
+    }
+
+    // A fresh canvas in this one's place (its attributes, style and position in the page): a
+    // canvas that ever had a WebGPU context never gives a WebGL2 one. Before ToWasmInit only:
+    // nothing is bound to the canvas yet.
+    replace_canvas() {
+        const old = this.canvas;
+        const fresh = old.cloneNode(false);
+        if (old.parentNode) old.parentNode.replaceChild(fresh, old);
+        this.canvas = fresh;
+        return fresh;
+    }
+
+    async try_create_webgpu_driver(choice) {
+        const factory = WasmWebBrowser.webgpu_driver_factory;
+        if (typeof factory !== "function") return null;
+        try {
+            return (await factory(this, choice)) || null;
+        } catch (error) {
+            makepad_page_console.warn("makepad: the WebGPU driver failed to start:", error);
+            return null;
+        }
+    }
+
+    // The WebGL2 driver (web_gl.js WasmWebGL), or null when the page has no WebGL2.
+    create_webgl2_driver() {
+        return null;
+    }
+
+    get gpu_context_lost() {
+        return !!(this.gpu && this.gpu.context_lost);
+    }
+
+    FromWasmCompileWebGpuShader(args) {
+        this.gpu.compile_webgpu_shader(args);
+    }
+
+    // The page's resources in hand (`resources`, `offlineResourcesOnly`), ahead of
+    // `ToWasmInit`: the mode first, then each file as `ToWasmProvideDependency`, pumped
+    // in batches of at most 512 KiB so the bridge never holds the whole bundle at once
+    // (one file over that goes alone). The last batch travels with `ToWasmInit`.
+    // The page's map is let go, and a file that is a view into a larger buffer (one unpacked
+    // bundle of the wasm and all its files, tens of MB) is kept as its own copy, so the
+    // bundle is freed once the page drops it.
+    provide_peer_resources() {
+        if (this.offline_resources_only) {
+            this.to_wasm.ToWasmPeerResourceMode({ offline_only: true });
+        }
+        const resources = this.peer_resources;
+        this.peer_resources = null;
+        if (!resources) {
+            return;
+        }
+        this.on_phase?.("resources");
+        const entries = resources instanceof Map ? resources.entries() : Object.entries(resources);
+        const batch_limit = 512 * 1024;
+        let batch_bytes = 0;
+        for (const [path, value] of entries) {
+            let bytes = ArrayBuffer.isView(value)
+                ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+                : new Uint8Array(value);
+            if (bytes.byteLength !== bytes.buffer.byteLength) {
+                bytes = bytes.slice();
+            }
+            this.preloaded_resources.set(String(path), bytes);
+            if (batch_bytes > 0 && batch_bytes + bytes.byteLength > batch_limit) {
+                this.do_wasm_pump();
+                batch_bytes = 0;
+            }
+            this.to_wasm.ToWasmProvideDependency({ path: String(path), bytes });
+            batch_bytes += bytes.byteLength;
+        }
+    }
+
+    // A request's file among the page's resources, by the dependency path its URL
+    // ends in (`/makepad_widgets/resources/x.ttf`, maybe under a base path).
+    preloaded_resource_for(url) {
+        let path = String(url).split(/[?#]/)[0];
+        try {
+            path = decodeURIComponent(path);
+        } catch (_) {
+        }
+        path = path.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, "").replace(/^\/+/, "");
+        const direct = this.preloaded_resources.get(path);
+        if (direct) {
+            return direct;
+        }
+        for (const [key, bytes] of this.preloaded_resources) {
+            if (path.endsWith("/" + key)) {
+                return bytes;
+            }
+        }
+        return null;
+    }
+
+    // Offline peer sandbox (`offlineResourcesOnly`): a request never reaches fetch.
+    // A GET or HEAD of a provided file answers from memory; anything else fails, on a
+    // microtask as a fetch would.
+    network_http_dispatch_offline(entry) {
+        entry.state = "active";
+        const bytes = (entry.method === "GET" || entry.method === "HEAD")
+            ? this.preloaded_resource_for(entry.fetch_url)
+            : null;
+        queueMicrotask(() => {
+            if (this.network_http_requests.get(entry.request_key) !== entry) {
+                return;
+            }
+            if (bytes) {
+                const body = entry.method === "HEAD" ? new Uint8Array(0) : bytes;
+                const headers_u8 = this.string_to_u8(`content-length: ${bytes.byteLength}\r\n`);
+                const body_u8 = this.array_to_u8(body);
+                entry.response_bytes = body.byteLength;
+                this.exports.wasm_network_http_response(
+                    entry.request_id_lo,
+                    entry.request_id_hi,
+                    entry.metadata_id_lo,
+                    entry.metadata_id_hi,
+                    200,
+                    headers_u8.ptr,
+                    headers_u8.len,
+                    body_u8.ptr,
+                    body_u8.len
+                );
+            } else {
+                const message_u8 = this.string_to_u8("offline peer sandbox");
+                this.exports.wasm_network_http_error(
+                    entry.request_id_lo,
+                    entry.request_id_hi,
+                    entry.metadata_id_lo,
+                    entry.metadata_id_hi,
+                    message_u8.ptr,
+                    message_u8.len
+                );
+            }
+            this.network_http_finish(entry);
+        });
     }
 
     remove_canvas_loader() {
@@ -1343,6 +2104,14 @@ export class WasmWebBrowser extends WasmBridge {
             }
             else {
                 break;
+            }
+        }
+        // The page that hosts a peer-shipped app fades its own loader now.
+        if (this.on_first_frame) {
+            try {
+                this.on_first_frame();
+            } catch (error) {
+                console.error("[makepad] onFirstFrame failed", error);
             }
         }
     }
@@ -1546,6 +2315,42 @@ export class WasmWebBrowser extends WasmBridge {
     }
     // @end geolocation
 
+    // `pump` false: the change goes with the batch the caller pumps next.
+    notify_pointer_lock(locked, pump = true) {
+        if (!this.to_wasm || makepad_crash_reporter.is_wasm_dead()) return;
+        this.to_wasm.ToWasmPointerLockChanged({ locked });
+        if (pump) this.do_wasm_pump();
+    }
+
+    // Runs inside the pump of the mouse or key event that asked, which keeps the
+    // user gesture the browser requires. A request the browser's state already
+    // answers is answered again (after this pump): the app asks only when it thinks
+    // otherwise, and would wait for a change that never comes.
+    FromWasmLockMousePointer(args) {
+        if (!args.lock) {
+            if (document.pointerLockElement) {
+                if (document.exitPointerLock) document.exitPointerLock();
+                return;
+            }
+            // The browser ended the lock without a pointerlockchange.
+            if (!this.pointer_lock_point) return;
+            this.pointer_lock_point = null;
+            queueMicrotask(() => this.notify_pointer_lock(false));
+            return;
+        }
+        if (document.pointerLockElement === this.canvas) {
+            this.pointer_lock_point ??= { x: this.last_mouse_state?.x ?? 0, y: this.last_mouse_state?.y ?? 0 };
+            queueMicrotask(() => this.notify_pointer_lock(true));
+            return;
+        }
+        if (!this.canvas.requestPointerLock) return;
+        // Pre-promise browsers return nothing and report a refusal through pointerlockerror.
+        const request = this.canvas.requestPointerLock();
+        if (request && typeof request.catch === "function") {
+            request.catch(() => this.handlers.on_pointer_lock_error());
+        }
+    }
+
     FromWasmFullScreen() {
         if (document.body.requestFullscreen) {
             document.body.requestFullscreen();
@@ -1581,18 +2386,48 @@ export class WasmWebBrowser extends WasmBridge {
         }
     }
 
+    flush_coalesced_input() {
+        const move = this._pending_mouse_move;
+        const wheel = this._pending_wheel;
+        if (!move && !wheel) return;
+        // Order the two retained samples by their last arrival, even when
+        // the browser gives them the same timestamp.
+        if (wheel && this._mouse_move_last) this.to_wasm.ToWasmScroll(wheel);
+        if (move) {
+            this.to_wasm.ToWasmMouseMove({
+                was_out: false, mouse: move, dx: this._pending_mouse_dx, dy: this._pending_mouse_dy,
+            });
+        }
+        if (wheel && !this._mouse_move_last) this.to_wasm.ToWasmScroll(wheel);
+        this._pending_mouse_move = null;
+        this._pending_mouse_dx = 0;
+        this._pending_mouse_dy = 0;
+        this._pending_wheel = null;
+    }
+
     FromWasmRequestAnimationFrame() {
-        if (this.webgl_context_lost || this.xr !== undefined || this.req_anim_frame_id) {
+        this.request_animation_frame();
+    }
+
+    request_animation_frame() {
+        if (this.req_anim_frame_id || (this.gpu_context_lost
+            ? !this._pending_mouse_move && !this._pending_wheel : this.xr !== undefined)) {
             return;
         }
+        // A frame asked for during an animation frame comes a display frame after it.
+        const in_a_row = this.in_animation_frame;
         this.req_anim_frame_id = window.requestAnimationFrame(time => {
             this.req_anim_frame_id = 0;
-            if (this.wasm == null || this.webgl_context_lost) {
-                return
+            if (this.wasm == null) return;
+            if (this.gpu_context_lost) {
+                // Input can still reach the app while rendering is paused.
+                this.flush_coalesced_input();
+                const flags = this.exports.wasm_check_signal();
+                if (flags !== 0) this.to_wasm.ToWasmSignal({ flags });
+                this.do_wasm_pump();
+                return;
             }
-            if (this.xr !== undefined) {
-                return
-            }
+            if (this.xr !== undefined) return;
             // Without threads the audio FIFO is topped up first: the frame's work may take long.
             this.pump_audio();
             this.first_draw_this_frame = false;
@@ -1602,11 +2437,12 @@ export class WasmWebBrowser extends WasmBridge {
                 this.FromWasmRequestAnimationFrame();
                 return
             }
+            this.flush_coalesced_input();
             // Programs whose compile finished are taken up before this
             // frame's GL work is queued: reading their status and locations
             // waits for the GPU process, which has least to do now (later in
             // the frame it was a 15-60 ms stall behind the frame's own work).
-            if (this.pending_webgl_shader_count > 0 && this.poll_pending_webgl_shaders() != 0) {
+            if (this.pending_webgl_shader_count > 0 && this.poll_pending_webgl_shaders().ready != 0) {
                 this.to_wasm.ToWasmRedrawAll();
             }
             // The signals that waited for this frame (deliver_signals),
@@ -1615,12 +2451,13 @@ export class WasmWebBrowser extends WasmBridge {
             if (flags !== 0) {
                 this.to_wasm.ToWasmSignal({ flags });
             }
-            this.gpu_timer_poll();
+            this.gpu_timer_poll(in_a_row);
             const gpu_query = this.gpu_timer_begin();
-            this.to_wasm.ToWasmAnimationFrame({ time: time / 1000.0 });
+            this.to_wasm.ToWasmAnimationFrame({ time: time / 1000.0, in_a_row });
             this.in_animation_frame = true;
             this.do_wasm_pump();
             this.in_animation_frame = false;
+            this.a11y?.afterFrame();
             this.gpu_timer_end(gpu_query);
             this.gpu_watchdog_submit();
             // Draws of programs waiting for their first draw were left out
@@ -1633,76 +2470,25 @@ export class WasmWebBrowser extends WasmBridge {
         })
     }
 
-    // GPU watchdog (see makepad_create_gpu_watchdog): polls the frames in
-    // flight; true while too many are, so this animation frame waits.
+    FromWasmRequestAnimationFrameAt(args) {
+        this.frame_at = args.at;
+    }
+
+    clear_frame_timer() {
+        if (this.frame_timer) {
+            window.clearTimeout(this.frame_timer);
+            this.frame_timer = 0;
+        }
+    }
+
+    // GPU watchdog (see makepad_create_gpu_watchdog): the driver polls the
+    // frames in flight; true while too many are, so this animation frame waits.
     gpu_watchdog_hold() {
-        const gl = this.gl;
-        if (!gl || this.webgl_context_lost || typeof gl.fenceSync !== "function") {
-            return false;
-        }
-        if (!this.gpu_watchdog) {
-            this.gpu_watchdog = makepad_create_gpu_watchdog();
-        }
-        const watchdog = this.gpu_watchdog;
-        const now = performance.now();
-        // A frame's latency is what was SEEN: the last poll that found it
-        // still running, minus its submission. An idle page (no animation
-        // frames for a while) therefore never reads as a slow GPU.
-        while (watchdog.in_flight.length > 0) {
-            const frame = watchdog.in_flight[0];
-            const signalled = gl.getSyncParameter(frame.sync, gl.SYNC_STATUS) === gl.SIGNALED;
-            if (!signalled) {
-                for (const queued of watchdog.in_flight) {
-                    queued.seen_running = now;
-                }
-                break;
-            }
-            watchdog.in_flight.shift();
-            gl.deleteSync(frame.sync);
-            const latency = frame.seen_running > 0 ? frame.seen_running - frame.submitted : 0;
-            if (makepad_gpu_watchdog_complete(watchdog, latency)) {
-                makepad_page_console.error(`makepad: a GPU frame ran ${Math.round(latency)} ms, over the ${MAKEPAD_GPU_HUNG_FRAME_MS} ms that keeps clear of the operating systems' GPU reset`);
-            }
-        }
-        if (watchdog.in_flight.length >= MAKEPAD_GPU_MAX_FRAMES_IN_FLIGHT) {
-            watchdog.held_frames += 1;
-            return true;
-        }
-        return false;
+        return this.gpu ? this.gpu.watchdog_hold() : false;
     }
 
     gpu_watchdog_submit() {
-        const gl = this.gl;
-        const watchdog = this.gpu_watchdog;
-        if (!gl || this.webgl_context_lost) {
-            return;
-        }
-        if (!watchdog) {
-            // No fences: nothing says when the GPU is idle.
-            this.check_allocations(true, false);
-            return;
-        }
-        const now = performance.now();
-        // getError waits for the GPU process, which behind a busy GPU is a
-        // 25-100 ms stall of this thread: with checks on (gl_checks, never
-        // in a shipped page) the frame's allocations are checked (see
-        // check_allocations) and the driver's own allocation failure read
-        // (at most once a second) only while no earlier frame is still on
-        // the GPU.
-        const idle = watchdog.in_flight.length === 0;
-        let error = this.check_allocations(false, idle);
-        if (this.gpu_ledger) {
-            if (this.gl_checks && !error && idle && !(now - (this.gpu_ledger_error_checked || 0) < 1000)) {
-                this.gpu_ledger_error_checked = now;
-                error = gl.getError();
-            }
-            makepad_gpu_ledger_frame(this.gpu_ledger, now, error, gl.OUT_OF_MEMORY, (message) => makepad_page_console.error(message));
-        }
-        const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-        if (sync) {
-            gl.flush();
-            watchdog.in_flight.push({ sync, submitted: now, seen_running: 0 });
-        }
+        if (this.gpu) this.gpu.watchdog_submit();
     }
 
     // Follows the context's live GPU bytes from its creation on (see
@@ -1713,6 +2499,11 @@ export class WasmWebBrowser extends WasmBridge {
         }
         this.gpu_ledger = makepad_create_gpu_ledger();
         makepad_install_gpu_ledger(gl, this.gpu_ledger);
+        this.publish_gpu_stats();
+    }
+
+    // `makepad_gpu_stats()` and `makepad_gpu_inventory()` on the page, whichever driver draws.
+    publish_gpu_stats() {
         if (typeof window !== "undefined" && window && !window.makepad_gpu_stats) {
             window.makepad_gpu_stats = () => this.gpu_safety_stats();
         }
@@ -1733,13 +2524,12 @@ export class WasmWebBrowser extends WasmBridge {
     }
 
     // A restored context starts without the old one's fences, timer queries
-    // (their extension is enabled again on first use) and objects.
+    // (the driver's) and objects.
     forget_lost_gpu_state() {
         if (this.gpu_watchdog) {
             this.gpu_watchdog.in_flight = [];
         }
-        this.gpu_timer_ext = undefined;
-        this.gpu_timer_pending = [];
+        if (this.gpu) this.gpu.forget_lost_gpu_state();
         if (this.gpu_ledger) {
             makepad_gpu_ledger_forget_all(this.gpu_ledger);
         }
@@ -1750,70 +2540,43 @@ export class WasmWebBrowser extends WasmBridge {
     gpu_safety_stats() {
         const watchdog = this.gpu_watchdog || makepad_create_gpu_watchdog();
         return {
+            backend: this.gpu ? this.gpu.backend : null,
+            // Why it draws with that API (makepad_gpu_choice), and whether WebGPU was chosen
+            // and did not start.
+            backend_reason: this.gpu_choice ? this.gpu_choice.reason : null,
+            backend_fallback: this.gpu_fallback,
             frames: watchdog.frames,
             held_frames: watchdog.held_frames,
             hung_frames: watchdog.hung_frames,
             worst_frame_ms: Math.round(watchdog.worst_ms),
             // null: no budget (the device's limits only).
             pixel_budget: Number.isFinite(this.ensure_render_quality().pixel_budget) ? this.ensure_render_quality().pixel_budget : null,
-            ledger: this.gpu_ledger ? makepad_gpu_ledger_stats(this.gpu_ledger) : null,
+            ledger: this.gpu ? this.gpu.ledger_stats() : null,
         };
     }
 
-    // Frame GPU time (gpu_frame_timer): one TIME_ELAPSED query around each
-    // animation frame's GL work, read when the GPU has it (a few frames
-    // later). Browsers without EXT_disjoint_timer_query_webgl2 (Safari,
-    // Firefox by default) report nothing.
+    // Frame GPU time (gpu_frame_timer): the driver measures each animation
+    // frame's GPU work and reports it (ToWasmGpuFrameTimes) when the GPU has
+    // it, a few frames later; a driver without timer queries reports nothing.
     FromWasmGpuFrameTimer(args) {
         this.gpu_timer_on = args.on;
+        if (!args.on) this.gpu_timer_reset();
+    }
+
+    gpu_timer_reset() {
+        if (this.gpu) this.gpu.timer_reset();
     }
 
     gpu_timer_begin() {
-        const gl = this.gl;
-        if (!this.gpu_timer_on || !gl || this.webgl_context_lost) {
-            return null;
-        }
-        if (this.gpu_timer_ext === undefined) {
-            this.gpu_timer_ext = gl.getExtension("EXT_disjoint_timer_query_webgl2") || null;
-            this.gpu_timer_pending = [];
-        }
-        if (!this.gpu_timer_ext || this.gpu_timer_pending.length >= 4) {
-            return null;
-        }
-        const query = gl.createQuery();
-        gl.beginQuery(this.gpu_timer_ext.TIME_ELAPSED_EXT, query);
-        return { query, start: performance.now() };
+        return this.gpu ? this.gpu.timer_begin() : null;
     }
 
     gpu_timer_end(entry) {
-        if (!entry || this.webgl_context_lost) {
-            return;
-        }
-        this.gl.endQuery(this.gpu_timer_ext.TIME_ELAPSED_EXT);
-        this.gpu_timer_pending.push(entry);
+        if (this.gpu) this.gpu.timer_end(entry);
     }
 
-    gpu_timer_poll() {
-        const gl = this.gl;
-        const pending = this.gpu_timer_pending;
-        if (!pending || pending.length === 0 || this.webgl_context_lost) {
-            return;
-        }
-        const disjoint = gl.getParameter(this.gpu_timer_ext.GPU_DISJOINT_EXT);
-        const starts = [];
-        const times = [];
-        while (pending.length > 0 && gl.getQueryParameter(pending[0].query, gl.QUERY_RESULT_AVAILABLE)) {
-            const entry = pending.shift();
-            const ns = gl.getQueryParameter(entry.query, gl.QUERY_RESULT);
-            gl.deleteQuery(entry.query);
-            if (!disjoint) {
-                starts.push(entry.start);
-                times.push(ns / 1e6);
-            }
-        }
-        if (starts.length > 0) {
-            this.to_wasm.ToWasmGpuFrameTimes({ starts, times });
-        }
+    gpu_timer_poll(in_a_row) {
+        if (this.gpu) this.gpu.timer_poll(in_a_row);
     }
 
     FromWasmSetDocumentTitle(args) {
@@ -1835,7 +2598,156 @@ export class WasmWebBrowser extends WasmBridge {
 
     // @section clipboard
     FromWasmTextCopyResponse(args) {
+        this.has_copy_response = true;
         this.text_copy_response = args.response
+        this.text_copy_html = args.html
+        this.text_copy_markdown = args.markdown
+    }
+
+    // A copy or cut with richer flavours writes them all into the event's clipboard
+    // (text/markdown stays on this browser's clipboard for a paste into a page);
+    // a plain copy leaves the textarea's selected text to the browser.
+    write_copy_flavours(e) {
+        if (!this.text_copy_html && !this.text_copy_markdown) {
+            return;
+        }
+        e.clipboardData.setData('text/plain', this.text_copy_response);
+        if (this.text_copy_html) {
+            e.clipboardData.setData('text/html', this.text_copy_html);
+        }
+        if (this.text_copy_markdown) {
+            e.clipboardData.setData('text/markdown', this.text_copy_markdown);
+        }
+        e.preventDefault();
+    }
+
+    clear_copy_flavours() {
+        this.has_copy_response = false;
+        this.text_copy_response = "";
+        this.text_copy_html = "";
+        this.text_copy_markdown = "";
+    }
+
+    bind_clipboard() {
+        const should_handle = e => (this.a11y?.enabled || this.use_renderstack_keyboard) && !this.programmatic_copy
+            && this.a11y.ownsDomFocus() && !this.a11y.isSemanticTextElement(document.activeElement)
+            && !this.a11y.isSemanticTextElement(e.target);
+        document.addEventListener("beforecopy", e => {
+            if (should_handle(e)) e.preventDefault();
+        });
+        document.addEventListener("beforecut", e => {
+            if (should_handle(e) && this.key_focus_takes_text) e.preventDefault();
+        });
+        for (const type of ["copy", "cut"]) {
+            document.addEventListener(type, e => {
+                if (!e.clipboardData) return;
+                if (type === "copy" && this.programmatic_copy) {
+                    const {text, html} = this.programmatic_copy;
+                    e.clipboardData.setData("text/plain", text);
+                    if (html) e.clipboardData.setData("text/html", html);
+                } else {
+                    if (!should_handle(e)) return;
+                    this.clear_copy_flavours();
+                    if (type === "cut") this.to_wasm.ToWasmTextCut();
+                    else this.to_wasm.ToWasmTextCopy();
+                    this.do_wasm_pump();
+                    // The app wrote nothing (a collapsed caret): the clipboard stays as it was.
+                    if (!this.has_copy_response) return;
+                    e.clipboardData.setData("text/plain", this.text_copy_response);
+                    if (this.text_copy_html) e.clipboardData.setData("text/html", this.text_copy_html);
+                    if (this.text_copy_markdown) e.clipboardData.setData("text/markdown", this.text_copy_markdown);
+                }
+                e.preventDefault();
+            });
+        }
+        document.addEventListener("paste", e => {
+            if (!should_handle(e) || !e.clipboardData) return;
+            e.preventDefault();
+            const text = e.clipboardData.getData("text/plain");
+            this.clipboard_read_awaits_paste = false;
+            this.to_wasm.ToWasmPasteFlavours({text, html: e.clipboardData.getData("text/html"),
+                markdown: e.clipboardData.getData("text/markdown")});
+            if (text) this.to_wasm.ToWasmTextInput({was_paste: true, replace_last: false, input: text});
+            this.do_wasm_pump();
+        });
+    }
+
+    copy_via_exec_command(text, html) {
+        const previous = document.activeElement;
+        // Set until focus is back where it was: the copy listener writes these flavours,
+        // and the legacy textarea's blur handler leaves the temporary textarea its focus.
+        this.programmatic_copy = {text, html};
+        const copy = () => {
+            try { return !!document.execCommand?.("copy"); }
+            catch { return false; }
+        };
+        let ta;
+        try {
+            if (copy()) return true;
+            ta = document.createElement("textarea");
+            ta.style.cssText = "position:fixed;left:-100px;top:-100px;opacity:0";
+            ta.value = text;
+            document.body.appendChild(ta);
+            ta.select();
+            return copy();
+        } finally {
+            try {
+                if (ta) {
+                    ta.remove();
+                    // This runs inside a wasm pump. Focus going back is not the user's: a semantic
+                    // node must not answer it with a focus action, a pump inside this one.
+                    if (this.a11y?.enabled) this.a11y.focusElement(previous);
+                    else previous?.focus?.({preventScroll: true});
+                }
+            } finally { this.programmatic_copy = null; }
+        }
+    }
+
+    // A read the app asked for outside a paste event (`Cx::read_clipboard`, from a Paste
+    // button's tap): the page reads the clipboard now, in the turn of the user's gesture that
+    // asked, as a browser requires (it may ask the user first), and answers as a paste event's
+    // flavours do (ToWasmPasteFlavours), empty where it may not read (an opaque-origin frame
+    // without `allow="clipboard-read"`). Asked in a paste shortcut's key, the paste event that
+    // follows answers instead.
+    FromWasmReadClipboard() {
+        const answer = (text) => {
+            this.clipboard_read_awaits_paste = false;
+            this.to_wasm.ToWasmPasteFlavours({text, html: "", markdown: ""});
+            this.do_wasm_pump();
+        };
+        const key = window.event;
+        if (key && key.type === "keydown" && (key.ctrlKey || key.metaKey)
+            && (key.code === "KeyV" || String(key.key).toLowerCase() === "v")) {
+            this.clipboard_read_awaits_paste = true;
+            setTimeout(() => {
+                if (this.clipboard_read_awaits_paste) answer("");
+            }, 0);
+            return;
+        }
+        let reading;
+        try {
+            reading = navigator.clipboard?.readText?.();
+        } catch (_error) {
+        }
+        Promise.resolve(reading).then(text => answer(typeof text === "string" ? text : ""), () => answer(""));
+    }
+
+    async FromWasmCopyToClipboard(args) {
+        if (window.origin === "null" || !navigator.clipboard?.writeText) {
+            return this.copy_via_exec_command(args.text, args.html);
+        }
+        try {
+            if (args.html) {
+                await navigator.clipboard.write([new ClipboardItem({
+                    'text/plain': new Blob([args.text], {type: 'text/plain'}),
+                    'text/html': new Blob([args.html], {type: 'text/html'})
+                })]);
+            } else {
+                await navigator.clipboard.writeText(args.text);
+            }
+        } catch {
+            return this.copy_via_exec_command(args.text, args.html);
+        }
     }
     // @end clipboard
 
@@ -1902,6 +2814,67 @@ export class WasmWebBrowser extends WasmBridge {
         });
     }
     // @end storage
+
+    // The page that hosts a peer-shipped app (its `host_bridge`, a MessagePort or anything
+    // with postMessage and addEventListener/onmessage) and the app trade `{ channel, bytes }`
+    // messages: `bytes` an ArrayBuffer (or a typed array), `channel` a u32 whose meaning is
+    // theirs. Bound with the other input once the app is initialised, so nothing reaches it
+    // early; a MessagePort holds what arrives before then.
+    bind_host_bridge() {
+        const bridge = this.host_bridge;
+        if (!bridge) {
+            return;
+        }
+        const receive = (event) => {
+            const data = event ? event.data : undefined;
+            if (!data || !Number.isInteger(data.channel) || data.channel < 0 || data.channel > 0xFFFFFFFF) {
+                console.warn("makepad: host bridge message without a u32 channel; ignored");
+                return;
+            }
+            const bytes = data.bytes;
+            if (!(bytes instanceof ArrayBuffer) && !ArrayBuffer.isView(bytes)) {
+                console.warn("makepad: host bridge message without bytes; ignored");
+                return;
+            }
+            this.host_bytes_to_wasm(data.channel, ArrayBuffer.isView(bytes)
+                ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+                : bytes);
+        };
+        if (typeof bridge.addEventListener === "function") {
+            bridge.addEventListener("message", receive);
+            if (typeof bridge.start === "function") {
+                bridge.start();
+            }
+        } else {
+            bridge.onmessage = receive;
+        }
+    }
+
+    // Bytes from the host page to the app: `Event::WebHostBytes`.
+    host_bytes_to_wasm(channel, bytes) {
+        if (makepad_crash_reporter.is_wasm_dead()) {
+            makepad_crash_reporter.suppress_followup();
+            return;
+        }
+        this.to_wasm.ToWasmHostBytes({ channel, bytes });
+        this.do_wasm_pump();
+    }
+
+    // Bytes from the app to the host page (`Cx::send_web_host_bytes`): copied out of the
+    // wasm memory and transferred.
+    FromWasmHostBytes(args) {
+        const bytes = this.clone_data_u8(args.bytes);
+        this.free_data_u8(args.bytes);
+        const bridge = this.host_bridge;
+        if (!bridge || typeof bridge.postMessage !== "function") {
+            if (!this.host_bridge_warned) {
+                this.host_bridge_warned = true;
+                console.warn("makepad: the app sent host bytes, but this page has no host bridge; dropped");
+            }
+            return;
+        }
+        bridge.postMessage({ channel: args.channel, bytes: bytes.buffer }, [bytes.buffer]);
+    }
 
     // Runtime-generated modules (wasm_link.rs): instantiated against our
     // memory, their exports placed in our function table and called from
@@ -2084,8 +3057,102 @@ export class WasmWebBrowser extends WasmBridge {
     // @end storage
 
     // @section text-input
+    FromWasmKeyFocusTakesText(args) {
+        this.key_focus_takes_text = args.takes_text;
+        this.a11y?.onKeyFocusTakesText(args.takes_text);
+    }
+
+    should_prevent_ime_keydown(e) {
+        // A synthetic keydown (autofill) can come without `key`.
+        const key = e.key || "", k = key.toLowerCase();
+        if (e.getModifierState?.("AltGraph")) return false;
+        if (e.ctrlKey && e.altKey && !e.metaKey && key.length === 1 && !/^[0-6]$/.test(key)) return false;
+        if (key === "F5" || key === "F12") return false;
+        if (e.ctrlKey || e.metaKey) {
+            if (!e.altKey && !e.shiftKey && ["c", "x", "v", "r", "w", "t", "n", "q", "l"].includes(k)) return false;
+            if (e.altKey && !e.shiftKey && k === "i") return false;
+            if (e.shiftKey && !e.altKey && (k === "i" || k === "j")) return false;
+            return true;
+        }
+        if (e.keyCode === 121 && e.shiftKey && !e.altKey) return true;
+        return ["Enter", "Tab", "Backspace", "Delete", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft",
+            "ArrowRight", "Home", "End", "PageUp", "PageDown", "Insert"].includes(key);
+    }
+
+    ensure_ime_input() {
+        // With the in-app keyboard no DOM text input exists: focusing one opens the browser's.
+        if (this.ime_input || !this.a11y?.enabled || this.use_renderstack_keyboard) return;
+        const ta = this.ime_input = document.createElement("textarea");
+        ta.tabIndex = -1;
+        ta.spellcheck = false;
+        ta.setAttribute("aria-hidden", "true");
+        for (const attr of ["autocomplete", "autocorrect", "autocapitalize"]) ta.setAttribute(attr, "off");
+        ta.style.cssText = "position:fixed;left:-100px;top:-100px;width:1px;height:1px;opacity:0;border:0;padding:0;margin:0;resize:none;outline:none;overflow:hidden;pointer-events:none;z-index:1000";
+        const send_text = input => {
+            if (!input) return;
+            this.to_wasm.ToWasmTextInput({was_paste: false, replace_last: false, input});
+            this.do_wasm_pump();
+        };
+        const key_message = (e, key_code) => ({key: {
+            key_code, char_code: e.charCode || 0, is_repeat: !!e.repeat,
+            time: e.timeStamp / 1000, modifiers: pack_key_modifier(e),
+        }});
+        ta.addEventListener("compositionstart", () => { this.ime_composing = true; });
+        ta.addEventListener("compositionend", e => {
+            this.ime_composing = false;
+            const text = ta.value || e.data || "";
+            ta.value = "";
+            send_text(text);
+        });
+        ta.addEventListener("input", e => {
+            if (this.ime_composing || e.isComposing) return;
+            const text = ta.value;
+            ta.value = "";
+            if (text === "\n") {
+                // A soft keyboard can commit Enter without an identifiable keydown.
+                const message = key_message(e, 13);
+                this.flush_coalesced_input();
+                this.to_wasm.ToWasmKeyDown(message);
+                this.to_wasm.ToWasmKeyUp(message);
+                this.do_wasm_pump();
+            } else send_text(text);
+        });
+        for (const [type, down] of [["keydown", true], ["keyup", false]]) {
+            ta.addEventListener(type, e => {
+                e.stopPropagation();
+                if (down) this.resume_audio_from_gesture();
+                if (e.isComposing || this.ime_composing || e.keyCode === 229) return;
+                if (down && this.should_prevent_ime_keydown(e)) e.preventDefault();
+                this.to_wasm[down ? "ToWasmKeyDown" : "ToWasmKeyUp"](key_message(e, e.keyCode));
+                this.do_wasm_pump();
+            });
+        }
+        ta.addEventListener("blur", () => {
+            this.ime_composing = false;
+            ta.value = "";
+        });
+        document.body.appendChild(ta);
+    }
+
+    remove_ime_input() {
+        this.ime_input?.remove();
+        this.ime_input = null;
+        this.ime_composing = false;
+    }
+
+    update_ime_input_pos(pos) {
+        if (!this.ime_input) return;
+        const r = pos && this.canvas.getBoundingClientRect();
+        const at = pos && this.logical_to_physical_point(pos.x, pos.y);
+        this.ime_input.style.left = (pos ? r.left + at.x : -100) + "px";
+        this.ime_input.style.top = (pos ? r.top + at.y : -100) + "px";
+    }
+
     FromWasmShowTextIME(args) {
-        this.update_text_area_pos(args);
+        if (this.use_renderstack_keyboard) return;
+        if (this.a11y?.enabled) {
+            if (!this.a11y.isSemanticEditableFocus()) this.update_ime_input_pos(args);
+        } else this.update_text_area_pos(this.logical_to_page_point(args.x, args.y));
     }
 
     FromWasmA11yUpdate(args) {
@@ -2096,14 +3163,17 @@ export class WasmWebBrowser extends WasmBridge {
     }
 
     FromWasmA11yActionDone(args) {
-        // Automation can listen without an ever-growing pending-request table in the adapter.
+        const req = (BigInt(args.req_hi) << 32n) | BigInt(args.req_lo);
+        this.a11y?.actionDone(req, args.result);
         window.dispatchEvent(new CustomEvent("makepad-a11y-action-done", {detail: {
-            req: (BigInt(args.req_hi) << 32n) | BigInt(args.req_lo), result: args.result,
+            req, result: args.result,
         }}));
     }
 
     FromWasmHideTextIME() {
-        this.update_text_area_pos({ x: -3000, y: -3000 });
+        if (this.use_renderstack_keyboard) return;
+        if (this.a11y?.enabled) this.update_ime_input_pos(null);
+        else this.update_text_area_pos({ x: -3000, y: -3000 });
     }
     // @end text-input
 
@@ -2366,10 +3436,12 @@ export class WasmWebBrowser extends WasmBridge {
             if (this.audio_context !== audio_context) {
                 throw new Error("audio startup cancelled");
             }
-            // Shared memory: the wasm renders on the audio thread (audio_worklet.js). Else the
-            // UI thread renders ahead into a FIFO the worklet plays (makepad_audio_fifo_worklet).
+            // Shared memory: the wasm renders on the audio thread (the threads' worklet). Else
+            // the UI thread renders ahead into a FIFO the worklet plays (makepad_audio_fifo_worklet).
             const threaded = this.wasm._has_thread_support;
             let thread_info = null;
+            let module_url = null;
+            // @section threads
             if (threaded) {
                 // alloc_thread_stack(request_id, context_ptr, stack_size): the audio thread has no
                 // spawn request, and its context pointer is the wasm audio access — passing it as
@@ -2378,10 +3450,12 @@ export class WasmWebBrowser extends WasmBridge {
                 if (!thread_info) {
                     throw new Error("thread stack allocation prerequisites are unavailable");
                 }
+                module_url = globalThis.makepad_audio_worklet_url || "./makepad_platform/audio_worklet.js";
             }
-            const module_url = threaded
-                ? (globalThis.makepad_audio_worklet_url || "./makepad_platform/audio_worklet.js")
-                : makepad_audio_fifo_worklet_url();
+            // @end threads
+            if (module_url === null) {
+                module_url = makepad_audio_fifo_worklet_url();
+            }
 
             // A stalled module load (seen: it never settles until a second context exists)
             // is not waited on forever — the deadline fails this attempt, and the retry below
@@ -2450,7 +3524,7 @@ export class WasmWebBrowser extends WasmBridge {
 
                     case "wake_ui":
                         // the audio thread raised the UI signal (meters, transport state): pump like a wake
-                        this.do_wasm_pump();
+                        this.js_wake_ui();
                         break;
 
                     case "audio_callback_started":
@@ -2639,43 +3713,45 @@ export class WasmWebBrowser extends WasmBridge {
             memory: this.wasm._memory,
             context_ptr
         };
+        // @section bindgen
         if (typeof this.exports.__wbindgen_start !== 'undefined') {
             if (requested_stack_size && requested_stack_size !== this.thread_stack_size) {
                 console.warn("custom worker stack size is unavailable for wasm-bindgen workers");
                 return null;
             }
             ret.wasm_bindgen = true;
-        } else {
-            if (this.exports.__tls_size === undefined) {
-                console.warn("alloc_thread_stack unavailable: missing __tls_size export");
-                return null;
-            }
-            if (typeof this.exports.wasm_thread_alloc_tls_and_stack !== "function") {
-                console.warn("alloc_thread_stack unavailable: missing wasm_thread_alloc_tls_and_stack export");
-                return null;
-            }
-            const raw_tls_size = this.exports.__tls_size.value;
-            const tls_size = (raw_tls_size + 7) & ~7;
-            // Manual workers use a real 2 MiB default. A validated Rust
-            // ThreadOptions::stack_size can override it per worker.
-            const stack_size = requested_stack_size || this.thread_stack_size;
-            if (((tls_size + stack_size) & 7) !== 0) {
-                console.warn("alloc_thread_stack unavailable: stack size is not 8-byte aligned");
-                return null;
-            }
-            const alloc_words = (tls_size + stack_size) >> 3;
-            const arena_index = this.thread_stack_arena.findIndex(block => block.words === alloc_words);
-            if (arena_index >= 0) {
-                const block = this.thread_stack_arena.splice(arena_index, 1)[0];
-                ret.tls_ptr = block.ptr;
-            } else {
-                ret.tls_ptr = this.exports.wasm_thread_alloc_tls_and_stack(alloc_words);
-                this.update_array_buffer_refs();
-            }
-            ret.alloc_words = alloc_words;
-            ret.stack_ptr = ret.tls_ptr + tls_size + stack_size - 8;
-            ret.wasm_bindgen = false;
+            return ret;
         }
+        // @end bindgen
+        if (this.exports.__tls_size === undefined) {
+            console.warn("alloc_thread_stack unavailable: missing __tls_size export");
+            return null;
+        }
+        if (typeof this.exports.wasm_thread_alloc_tls_and_stack !== "function") {
+            console.warn("alloc_thread_stack unavailable: missing wasm_thread_alloc_tls_and_stack export");
+            return null;
+        }
+        const raw_tls_size = this.exports.__tls_size.value;
+        const tls_size = (raw_tls_size + 7) & ~7;
+        // Manual workers use a real 2 MiB default. A validated Rust
+        // ThreadOptions::stack_size can override it per worker.
+        const stack_size = requested_stack_size || this.thread_stack_size;
+        if (((tls_size + stack_size) & 7) !== 0) {
+            console.warn("alloc_thread_stack unavailable: stack size is not 8-byte aligned");
+            return null;
+        }
+        const alloc_words = (tls_size + stack_size) >> 3;
+        const arena_index = this.thread_stack_arena.findIndex(block => block.words === alloc_words);
+        if (arena_index >= 0) {
+            const block = this.thread_stack_arena.splice(arena_index, 1)[0];
+            ret.tls_ptr = block.ptr;
+        } else {
+            ret.tls_ptr = this.exports.wasm_thread_alloc_tls_and_stack(alloc_words);
+            this.update_array_buffer_refs();
+        }
+        ret.alloc_words = alloc_words;
+        ret.stack_ptr = ret.tls_ptr + tls_size + stack_size - 8;
+        ret.wasm_bindgen = false;
         return ret;
     }
 
@@ -2699,9 +3775,16 @@ export class WasmWebBrowser extends WasmBridge {
                 throw new Error("thread stack allocation prerequisites are missing");
             }
             allocated_thread_info = thread_info;
+            // A classic worker (web_worker.js imports nothing): an opaque-origin,
+            // cross-origin-isolated frame refuses a module worker from a blob.
+            const worker_options = { name: args.name || `makepad-worker-${args.request_id}` };
+            // @section bindgen
+            // wasm-bindgen's worker imports its glue (cargo-makepad --bindgen).
+            if (thread_info.wasm_bindgen) worker_options.type = 'module';
+            // @end bindgen
             let worker = new Worker(
                 globalThis.makepad_web_worker_url || './makepad_platform/web_worker.js',
-                { type: 'module', name: args.name || `makepad-worker-${args.request_id}` }
+                worker_options
             );
             const record = { worker, thread_info, started: false, closed: false };
             this.workers.set(args.request_id, record);
@@ -2823,6 +3906,7 @@ export class WasmWebBrowser extends WasmBridge {
                 release();
             });
             worker.postMessage(thread_info);
+            this.start_signal_poll();
         })().catch(err => {
             console.error(err);
             report_browser_issue("worker.error", {
@@ -2851,12 +3935,17 @@ export class WasmWebBrowser extends WasmBridge {
     // @end threads
 
     start_signal_poll() {
-        this.poll_timer = window.setInterval(e => {
-            if (makepad_crash_reporter.is_wasm_dead()) {
-                return;
+        // Workers post wake_ui for immediate delivery. Keep a fallback only
+        // while a worker exists, including its final outstanding signals.
+        if (this.poll_timer || !this.wasm?._has_thread_support || !this.workers.size) return;
+        this.poll_timer = window.setInterval(() => {
+            const dead = makepad_crash_reporter.is_wasm_dead();
+            if (dead || !this.workers.size) {
+                window.clearInterval(this.poll_timer);
+                this.poll_timer = 0;
             }
-            this.deliver_signals();
-        }, 0.016 * 1000.0);
+            if (!dead) this.deliver_signals();
+        }, 250);
     }
 
     // @section legacy-http
@@ -3016,6 +4105,10 @@ export class WasmWebBrowser extends WasmBridge {
     }
 
     network_http_dispatch(entry) {
+        if (this.offline_resources_only) {
+            this.network_http_dispatch_offline(entry);
+            return;
+        }
         entry.state = "active";
         entry.controller = new AbortController();
         entry.started_at = performance.now();
@@ -3688,33 +4781,47 @@ export class WasmWebBrowser extends WasmBridge {
         }
         let started = performance.now();
         let from_wasm = null;
+        const gpu = this.gpu;
         try {
             this.buffer_upload_serial += 1;
             let to_wasm = this.to_wasm;
             this.to_wasm = this.new_to_wasm();
+            if (gpu) gpu.on_pump_begin();
             from_wasm = this.wasm_process_msg(to_wasm);
+            // The reply says when the next `time_fps` frame wants its animation frame, if it does.
+            this.frame_at = NaN;
             from_wasm.dispatch_on_app();
             const dispatched = from_wasm;
             from_wasm = null;
             dispatched.free();
+            if (gpu) gpu.on_pump_end();
+            const at = this.frame_at;
+            if (!Number.isFinite(at) || this.req_anim_frame_id || this.xr !== undefined || this.gpu_context_lost) {
+                this.clear_frame_timer();
+            } else if (!this.frame_timer || this.frame_timer_at !== at) {
+                this.clear_frame_timer();
+                this.frame_timer_at = at;
+                const wait = () => {
+                    this.frame_timer = 0;
+                    const now = this.js_monotonic_now();
+                    if (now >= at) {
+                        this.FromWasmRequestAnimationFrame();
+                        return;
+                    }
+                    // setTimeout counts whole milliseconds, so we round up and check again.
+                    this.frame_timer = window.setTimeout(wait, Math.min(Math.ceil((at - now) * 1000.0), 2147483647));
+                };
+                wait();
+            }
             this.update_startup_loader(performance.now() - started);
         } catch (error) {
-            let context_lost = this.webgl_context_lost;
-            if (!context_lost && this.gl && typeof this.gl.isContextLost === "function") {
-                try {
-                    context_lost = this.gl.isContextLost();
-                } catch (_query_error) {
-                }
-            }
-            if (context_lost) {
+            if (gpu && gpu.is_context_lost()) {
                 // The context went away under this batch: the rest of it is
                 // dropped (the restore repaints) and the app runs on.
                 if (from_wasm) {
                     from_wasm.free();
                 }
-                if (typeof this.handle_webgl_context_lost === "function") {
-                    this.handle_webgl_context_lost();
-                }
+                gpu.on_context_lost();
                 return;
             }
             makepad_crash_reporter.mark_wasm_dead(error);
@@ -3749,16 +4856,19 @@ export class WasmWebBrowser extends WasmBridge {
 
 
     init_detection() {
+        const nav = window.navigator;
         this.detect = {
-            user_agent: window.navigator.userAgent,
-            is_mobile_safari: window.navigator.platform.match(/iPhone|iPad/i),
+            user_agent: nav.userAgent,
+            // iPadOS reports itself as a Mac: its touch points tell it apart.
+            is_mobile_safari: /iPhone|iPad|iPod/i.test(nav.platform || "") || makepad_is_touch_mac(nav),
             is_touch_device: ('ontouchstart' in window || navigator.maxTouchPoints),
             is_firefox: navigator.userAgent.toLowerCase().indexOf('firefox') > -1,
             use_touch_scroll_overlay: window.ontouchstart === null,
         };
 
         this.detect.is_android = this.detect.user_agent.match(/Android/i)
-        this.detect.is_add_to_homescreen_safari = this.is_mobile_safari && navigator.standalone
+        this.detect.is_add_to_homescreen_safari = this.detect.is_mobile_safari && navigator.standalone
+        this.use_renderstack_keyboard = makepad_use_renderstack_keyboard(window, nav, location.search);
     }
 
     ensure_render_quality() {
@@ -3771,10 +4881,11 @@ export class WasmWebBrowser extends WasmBridge {
             return makepad_positive_number(attribute, fallback);
         };
         // Optional page-author choices; without them the drawable follows
-        // the device (see MAKEPAD_WEBGL_PIXEL_BUDGET).
+        // the device (see MAKEPAD_WEBGL_PIXEL_BUDGET), a phone's at most at
+        // MAKEPAD_PHONE_MAX_DPR.
         this.render_quality = {
             pixel_budget: read_number("renderpixelbudget", MAKEPAD_WEBGL_PIXEL_BUDGET),
-            dpr_ceiling: read_number("maxdpr", Infinity),
+            dpr_ceiling: read_number("maxdpr", WasmBridge.is_phone() ? MAKEPAD_PHONE_MAX_DPR : Infinity),
         };
         return this.render_quality;
     }
@@ -3782,27 +4893,26 @@ export class WasmWebBrowser extends WasmBridge {
     update_window_info() {
         var w;
         var h;
-        var canvas = this.canvas;
+        let left = 0;
+        let top = 0;
+        const canvas = this.canvas;
 
-        if (canvas.getAttribute("fullpage")) {
-            if (this.detect.is_add_to_homescreen_safari) { // extremely ugly. but whatever.
-                if (window.orientation == 90 || window.orientation == -90) {
-                    h = screen.width;
-                    w = screen.height - 90;
-                }
-                else {
-                    w = screen.width;
-                    h = screen.height - 80;
-                }
+        if (canvas.getAttribute("fullpage") && this.detect.is_add_to_homescreen_safari) { // extremely ugly. but whatever.
+            if (window.orientation == 90 || window.orientation == -90) {
+                h = screen.width;
+                w = screen.height - 90;
             }
             else {
-                w = window.innerWidth;
-                h = window.innerHeight;
+                w = screen.width;
+                h = screen.height - 80;
             }
         }
         else {
-            w = canvas.offsetWidth;
-            h = canvas.offsetHeight;
+            const rect = canvas.getBoundingClientRect();
+            w = rect.width;
+            h = rect.height;
+            left = rect.left;
+            top = rect.top;
         }
         const physical_device_dpi = makepad_device_pixel_ratio(window.devicePixelRatio);
         this.physical_device_dpi = physical_device_dpi;
@@ -3813,7 +4923,12 @@ export class WasmWebBrowser extends WasmBridge {
             Math.min(physical_device_dpi, quality.dpr_ceiling),
             this.webgl_limits,
             quality.pixel_budget,
+            left,
+            top,
         );
+        if (canvas.width !== size.width || canvas.height !== size.height) {
+            this.gpu_timer_reset();
+        }
         if (canvas.width !== size.width) {
             canvas.width = size.width;
         }
@@ -3821,16 +4936,183 @@ export class WasmWebBrowser extends WasmBridge {
             canvas.height = size.height;
         }
 
-        if (this.gl && !this.webgl_context_lost) {
-            this.gl.viewport(0, 0, size.width, size.height);
-        }
+        if (this.gpu) this.gpu.on_canvas_resized(size.width, size.height);
 
         this.dpi_factor = size.scale;
+        // The drawable stays the canvas's own size whatever the display rotation: the app gets
+        // the turned picture's size and draws it turned (set_display_rotation).
+        const rotation = makepad_normalize_display_rotation(this.display_rotation);
+        const swap = rotation === 90 || rotation === 270;
+        this.display_frame = {left: left + (window.scrollX || 0), top: top + (window.scrollY || 0),
+            width: size.logical_width, height: size.logical_height};
+        this.window_info.display_rotation = rotation;
         this.window_info.dpi_factor = size.scale;
-        this.window_info.inner_width = size.logical_width;
-        this.window_info.inner_height = size.logical_height;
+        this.window_info.inner_width = swap ? size.logical_height : size.logical_width;
+        this.window_info.inner_height = swap ? size.logical_width : size.logical_height;
         this.window_info.is_fullscreen = is_fullscreen();
         this.window_info.can_fullscreen = can_fullscreen();
+        // The page's safe area (a notch, a home indicator) where it overlaps the canvas. A canvas
+        // that reaches past the layout viewport (sized to `100lvh` while iOS shrinks `innerHeight`)
+        // still ends at the screen's edge: there it takes the edge's whole inset, never more.
+        const insets = this.measure_safe_area_insets();
+        const view_w = window.innerWidth || 0, view_h = window.innerHeight || 0;
+        const safe = makepad_rotate_safe_area_insets({
+            top: Math.max(0, insets.top - top),
+            left: Math.max(0, insets.left - left),
+            bottom: view_h > 0 ? Math.max(0, insets.bottom - Math.max(0, view_h - (top + h))) : insets.bottom,
+            right: view_w > 0 ? Math.max(0, insets.right - Math.max(0, view_w - (left + w))) : insets.right,
+        }, rotation);
+        this.window_info.safe_top = safe.top;
+        this.window_info.safe_left = safe.left;
+        this.window_info.safe_bottom = safe.bottom;
+        this.window_info.safe_right = safe.right;
+        // Measured on the canvas, then turned with the picture, top-left first again.
+        const fold = makepad_measure_fold(window, navigator, {left, top, width: w, height: h},
+            (column, row) => this.measure_env_viewport_segment(column, row), this.external_fold);
+        this.window_info.posture_folded = fold.posture_folded;
+        this.window_info.posture_api_available = fold.posture_api_available;
+        this.window_info.viewport_segments = rotation === 0 ? fold.viewport_segments : fold.viewport_segments
+            .map(segment => makepad_turn_rect(segment, (x, y) => this.physical_to_logical_point(x, y)))
+            .sort((a, b) => a.y - b.y || a.x - b.x);
+    }
+
+    // Turns the app's picture `deg` clockwise on its canvas, a quarter turn at a time (-90 is
+    // 270; makepad_normalize_display_rotation), for a host that holds its display sideways:
+    // the canvas keeps its size and its place on the page, so the browser composites nothing
+    // new and reallocates nothing. The app gets the turned picture's size, safe area and fold,
+    // draws it turned and hears every pointer turned back. A change reaches the app at once;
+    // before it starts, ToWasmInit carries it.
+    set_display_rotation(deg) {
+        const next = makepad_normalize_display_rotation(deg);
+        if (next === this.display_rotation) return;
+        // Input already turned the old way goes first.
+        if (this.to_wasm !== undefined && !makepad_crash_reporter.is_wasm_dead()) this.flush_coalesced_input();
+        this.display_rotation = next;
+        if (typeof this.handlers?.on_screen_resize === "function") {
+            this.handlers.on_screen_resize();
+        }
+        this.a11y?.syncGeometry();
+    }
+
+    // A point on the canvas (CSS px from its top-left) as the app sees it, for a host that
+    // hands the app a position of its own (a drop it caught); logical_to_physical_point is
+    // the way back.
+    physical_to_logical_point(x, y) {
+        if (!this.display_rotation) return {x, y};
+        const frame = this.display_frame;
+        return makepad_physical_to_logical_point(x, y, frame.width, frame.height, this.display_rotation);
+    }
+
+    logical_to_physical_point(x, y) {
+        if (!this.display_rotation) return {x, y};
+        const frame = this.display_frame;
+        return makepad_logical_to_physical_point(x, y, frame.width, frame.height, this.display_rotation);
+    }
+
+    // A rect of the app's picture `{x, y, width, height}` as the canvas's (an overlay a host
+    // lays over something the app drew).
+    logical_to_physical_rect(rect) {
+        return makepad_turn_rect(rect, (x, y) => this.logical_to_physical_point(x, y));
+    }
+
+    // A point on the page (pointer events' `pageX`/`pageY`) as the app's: as it is upright;
+    // otherwise turned about the canvas, which keeps its place on the page.
+    page_to_logical_point(x, y) {
+        if (!this.display_rotation) return {x, y};
+        const frame = this.display_frame;
+        const point = this.physical_to_logical_point(x - frame.left, y - frame.top);
+        return {x: point.x + frame.left, y: point.y + frame.top};
+    }
+
+    logical_to_page_point(x, y) {
+        if (!this.display_rotation) return {x, y};
+        const frame = this.display_frame;
+        const point = this.logical_to_physical_point(x - frame.left, y - frame.top);
+        return {x: point.x + frame.left, y: point.y + frame.top};
+    }
+
+    // One viewport segment from CSS `env(viewport-segment-* column row)`, read off a hidden
+    // probe of its own, in CSS px over the layout viewport; null where there is no DOM to probe.
+    measure_env_viewport_segment(column, row) {
+        if (typeof document.createElement !== "function" || typeof window.getComputedStyle !== "function"
+            || !document.body) return null;
+        const probes = this.viewport_segment_probes ??= new Map();
+        const key = column + " " + row;
+        let probe = probes.get(key);
+        if (!probe) {
+            probe = document.createElement("div");
+            probe.setAttribute("aria-hidden", "true");
+            const env = name => `env(viewport-segment-${name} ${column} ${row}, 0px)`;
+            probe.style.cssText = "position:fixed;visibility:hidden;pointer-events:none;"
+                + `left:${env("left")};top:${env("top")};width:${env("width")};height:${env("height")}`;
+            document.body.appendChild(probe);
+            probes.set(key, probe);
+        }
+        const style = window.getComputedStyle(probe);
+        return {x: parseFloat(style?.left), y: parseFloat(style?.top),
+            width: parseFloat(style?.width), height: parseFloat(style?.height)};
+    }
+
+    // CSS `env(safe-area-inset-*)` in CSS pixels, read from one hidden probe whose padding is
+    // those insets, each side at least what the host measured for this frame
+    // (set_external_safe_area_insets). All zero where the page has no safe area or no DOM to
+    // probe, and no host said otherwise.
+    measure_safe_area_insets() {
+        const external = this.external_safe_area_insets;
+        const own = this.measure_own_safe_area_insets();
+        if (!external) return own;
+        return {top: Math.max(own.top, external.top), right: Math.max(own.right, external.right),
+            bottom: Math.max(own.bottom, external.bottom), left: Math.max(own.left, external.left)};
+    }
+
+    measure_own_safe_area_insets() {
+        const none = {top: 0, right: 0, bottom: 0, left: 0};
+        if (typeof document.createElement !== "function" || typeof window.getComputedStyle !== "function"
+            || !document.body) return none;
+        let probe = this.safe_area_probe;
+        if (!probe) {
+            probe = this.safe_area_probe = document.createElement("div");
+            probe.setAttribute("aria-hidden", "true");
+            probe.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;visibility:hidden;pointer-events:none;"
+                + "padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)";
+            document.body.appendChild(probe);
+        }
+        const style = window.getComputedStyle(probe);
+        const px = value => makepad_positive_number(parseFloat(value), 0);
+        return {top: px(style?.paddingTop), right: px(style?.paddingRight),
+            bottom: px(style?.paddingBottom), left: px(style?.paddingLeft)};
+    }
+
+    // The safe area a host page measured for this frame, which cannot read its own: inside an
+    // opaque-origin (sandboxed) iframe `env(safe-area-inset-*)` is 0. `{top, right, bottom,
+    // left}` in CSS px over this frame's viewport (the host's insets less where the frame sits
+    // in it), each side finite and non-negative; null hands the frame back its own. A change
+    // reaches the app at once.
+    set_external_safe_area_insets(insets) {
+        const next = makepad_safe_area_insets(insets);
+        const prev = this.external_safe_area_insets;
+        const same = prev === next || (prev && next && prev.top === next.top && prev.right === next.right
+            && prev.bottom === next.bottom && prev.left === next.left);
+        if (same) return;
+        this.external_safe_area_insets = next;
+        // Before the app started, ToWasmInit carries them.
+        if (typeof this.handlers?.on_screen_resize === "function") {
+            this.handlers.on_screen_resize();
+        }
+    }
+
+    // The fold a host page measured for this frame (makepad_fold_state), in CSS px over this
+    // frame's viewport: what an opaque-origin frame or a browser without the Device Posture API
+    // cannot see, or a split the person chose. It takes the place of the frame's own measure
+    // (makepad_measure_fold); null hands that back. A change reaches the app at once.
+    set_external_fold(fold) {
+        const next = makepad_fold_state(fold);
+        if (JSON.stringify(next) === JSON.stringify(this.external_fold ?? null)) return;
+        this.external_fold = next;
+        // Before the app started, ToWasmInit carries it.
+        if (typeof this.handlers?.on_screen_resize === "function") {
+            this.handlers.on_screen_resize();
+        }
     }
 
     // @section xr
@@ -3840,12 +5122,31 @@ export class WasmWebBrowser extends WasmBridge {
     // @end xr
 
     bind_screen_resize() {
+        this.sent_window_info = JSON.stringify(this.window_info);
+        // Many sources ask (below); the app hears of a change only.
         this.handlers.on_screen_resize = () => {
             this.update_window_info();
+            const info = JSON.stringify(this.window_info);
+            if (info === this.sent_window_info) return;
+            this.sent_window_info = info;
             if (this.to_wasm !== undefined) {
                 this.to_wasm.ToWasmResizeWindow({ window_info: this.window_info });
                 this.FromWasmRequestAnimationFrame();
             }
+        }
+        // A turn or a fold can land after its events: iOS reports the old bounds and safe area
+        // in `orientationchange` and a moment after, so the next two frames measure again.
+        let settle_frames = 0;
+        const settle = () => {
+            settle_frames -= 1;
+            this.handlers.on_screen_resize();
+            if (settle_frames > 0) window.requestAnimationFrame(settle);
+        };
+        this.handlers.on_screen_settle = () => {
+            const idle = settle_frames === 0;
+            settle_frames = 2;
+            this.handlers.on_screen_resize();
+            if (idle) window.requestAnimationFrame(settle);
         }
 
         // TODO! BIND THESE SOMEWHERE USEFUL
@@ -3860,7 +5161,31 @@ export class WasmWebBrowser extends WasmBridge {
         }
 
         window.addEventListener('resize', _ => this.handlers.on_screen_resize())
-        window.addEventListener('orientationchange', _ => this.handlers.on_screen_resize())
+        window.addEventListener('orientationchange', _ => this.handlers.on_screen_settle())
+        // A foldable can bend without resizing the window; its posture and segment queries say so.
+        const posture = navigator.devicePosture;
+        if (posture && typeof posture.addEventListener === "function") {
+            posture.addEventListener('change', _ => this.handlers.on_screen_settle());
+        }
+        this.fold_media = typeof window.matchMedia === "function"
+            ? MAKEPAD_FOLD_MEDIA_QUERIES.map(query => window.matchMedia(query)) : [];
+        for (const list of this.fold_media) {
+            if (typeof list?.addEventListener === "function") {
+                list.addEventListener('change', _ => this.handlers.on_screen_settle());
+            }
+        }
+        // The canvas's own box (a host's layout, a folding phone's frame) and the visual
+        // viewport (pinch zoom, a browser's bars) change without a window resize. The
+        // canvas's CSS box is the page's: its backing size never feeds back into it.
+        if (typeof ResizeObserver === "function") {
+            this.canvas_resize_observer = new ResizeObserver(_ => this.handlers.on_screen_resize());
+            this.canvas_resize_observer.observe(this.canvas);
+        }
+        const visual_viewport = window.visualViewport;
+        if (visual_viewport && typeof visual_viewport.addEventListener === "function") {
+            visual_viewport.addEventListener('resize', _ => this.handlers.on_screen_settle());
+            visual_viewport.addEventListener('scroll', _ => this.handlers.on_screen_resize());
+        }
         // Fullscreen is part of the window geometry (`is_fullscreen`), and
         // the browser leaves it on its own Esc without telling the page a
         // key was pressed — this is how the app learns. A resize does not
@@ -3870,7 +5195,26 @@ export class WasmWebBrowser extends WasmBridge {
         document.addEventListener('webkitfullscreenchange', _ => this.handlers.on_screen_resize())
     }
 
+    release_mouse_pointer_capture() {
+        const id = this.active_mouse_pointer_id;
+        this.active_mouse_pointer_id = null;
+        if (id === null || typeof this.canvas?.releasePointerCapture !== "function") return;
+        try {
+            if (typeof this.canvas.hasPointerCapture !== "function" || this.canvas.hasPointerCapture(id)) {
+                this.canvas.releasePointerCapture(id);
+            }
+        } catch (_) {} // The browser may already have retired the pointer.
+    }
+
     bind_mouse_and_touch() {
+        this.mouse_down_on_canvas = false;
+        this.mouse_buttons_down = new Map();
+        this.last_mouse_state = null;
+        this.pointer_lock_point = null;
+        this._pending_mouse_dx = 0;
+        this._pending_mouse_dy = 0;
+        this.mouse_press_gen = 0;
+        this.active_mouse_pointer_id = null;
 
         var canvas = this.canvas
         /*
@@ -3959,83 +5303,300 @@ export class WasmWebBrowser extends WasmBridge {
             return mf
         }*/
 
-        function mouse_to_wasm_wmouse(e) {
+        // Pointers are kept as the page reports them and turned into the app's picture as
+        // they go to it (page_to_logical_point).
+        const mouse_to_wasm_wmouse = e => {
+            // While the pointer is locked the app sees it pinned at the lock point.
+            const pin = this.pointer_lock_point;
+            const at = this.page_to_logical_point(pin ? pin.x : e.pageX, pin ? pin.y : e.pageY);
             return {
-                x: e.pageX,
-                y: e.pageY,
+                x: at.x,
+                y: at.y,
                 button: e.button,
                 time: e.timeStamp / 1000.0,
                 modifiers: pack_key_modifier(e)
             }
+        };
+        function normalize_mouse_button(e) {
+            return Number.isFinite(e?.button) ? e.button : 0;
         }
-        //let current_mouse_down = null;
+        function mouse_button_mask(button) {
+            if (button === 0) return 1;
+            if (button === 1) return 4;
+            if (button === 2) return 2;
+            if (Number.isInteger(button) && button >= 3 && button < 31) return 1 << button;
+            return 0;
+        }
+        const compute_expected_mask = (button, e) => {
+            const mask = mouse_button_mask(button);
+            if (typeof e.buttons !== "number" || (e.buttons & mask) !== 0) return mask;
+            // A synthetic mousedown can report no bits even while held.
+            if (e.buttons === 0) return 0;
+            // A macOS Ctrl+click can report the secondary button with the primary bit.
+            let held_mask = 0;
+            for (const [b, info] of this.mouse_buttons_down) {
+                if (b !== button) held_mask |= info.mask;
+            }
+            return (e.buttons & ~held_mask) || e.buttons;
+        };
+        const record_last_mouse = e => {
+            const last = this.last_mouse_state;
+            this.last_mouse_state = {
+                x: Number.isFinite(e.pageX) ? e.pageX : (last?.x ?? 0),
+                y: Number.isFinite(e.pageY) ? e.pageY : (last?.y ?? 0),
+                time: Number.isFinite(e.timeStamp) ? e.timeStamp / 1000 : (last?.time ?? 0),
+                modifiers: pack_key_modifier(e),
+            };
+        };
+        const synthetic_mouse_up_wmouse = (button, e, use_event_modifiers) => {
+            const last = this.last_mouse_state;
+            let time = last?.time ?? 0;
+            if (Number.isFinite(e?.timeStamp)) time = e.timeStamp / 1000;
+            else if (typeof performance !== "undefined" && typeof performance.now === "function") {
+                time = performance.now() / 1000;
+            }
+            const at = this.page_to_logical_point(last?.x ?? (Number.isFinite(e?.pageX) ? e.pageX : 0),
+                last?.y ?? (Number.isFinite(e?.pageY) ? e.pageY : 0));
+            return {
+                x: at.x,
+                y: at.y,
+                time, button, modifiers: use_event_modifiers && e ? pack_key_modifier(e) : 0,
+            };
+        };
+        const take_released_mouse_buttons = (e, ignore_button = null) => {
+            const released = [];
+            if (this.mouse_buttons_down.size && typeof e.buttons === "number") {
+                for (const [button, {mask}] of this.mouse_buttons_down) {
+                    if (button !== ignore_button && mask !== 0 && (e.buttons & mask) === 0) {
+                        this.mouse_buttons_down.delete(button);
+                        released.push(button);
+                    }
+                }
+            }
+            return released.reverse();
+        };
+        const end_canvas_press = () => {
+            this.mouse_down_on_canvas = false;
+            this.release_mouse_pointer_capture();
+        };
+        const emit_mouse_ups = (buttons, e, use_event_modifiers) => {
+            for (const button of buttons) {
+                this.to_wasm.ToWasmMouseUp({mouse: synthetic_mouse_up_wmouse(button, e, use_event_modifiers)});
+            }
+        };
+        const release_all_mouse_buttons = (e, use_event_modifiers = false) => {
+            end_canvas_press();
+            if (!this.mouse_buttons_down.size) return;
+            const buttons = Array.from(this.mouse_buttons_down.keys()).reverse();
+            this.mouse_buttons_down.clear();
+            if (!this.to_wasm || makepad_crash_reporter.is_wasm_dead()) return;
+            this.flush_coalesced_input();
+            emit_mouse_ups(buttons, e, use_event_modifiers);
+            this.do_wasm_pump();
+        };
+        const reset_touch_state = () => {
+            this.touch_active = false;
+            this.touch_moved = false;
+            this.touch_starts.clear();
+        };
+        this.handlers.on_window_blur = e => {
+            reset_touch_state();
+            release_all_mouse_buttons(e);
+        };
+        this.handlers.on_visibility_change = e => {
+            if (!document.hidden) return;
+            reset_touch_state();
+            release_all_mouse_buttons(e);
+        };
+        window.addEventListener('blur', e => this.handlers.on_window_blur(e));
+        document.addEventListener('visibilitychange', e => this.handlers.on_visibility_change(e));
+
+        const focus_mouse = e => {
+            const r = canvas.getBoundingClientRect();
+            this.focus_keyboard_input(true, this.physical_to_logical_point(e.clientX - r.left, e.clientY - r.top));
+        };
         this.handlers.on_mouse_down = e => {
+            const button = normalize_mouse_button(e);
+            // A second down can be the first evidence that the previous up was lost.
+            const previous_order = this.mouse_buttons_down.has(button) ? Array.from(this.mouse_buttons_down.keys()).reverse() : null;
+            let stale = take_released_mouse_buttons(e, button);
+            if (previous_order) {
+                this.mouse_buttons_down.delete(button);
+                stale = previous_order.filter(b => !this.mouse_buttons_down.has(b));
+            }
+            if (!this.to_wasm || makepad_crash_reporter.is_wasm_dead()) return;
+            const mask = compute_expected_mask(button, e);
+            this.mouse_down_on_canvas = true;
+            this.mouse_press_gen += 1;
+            this.mouse_buttons_down.set(button, {mask});
             this.resume_audio_from_gesture();
             e.preventDefault();
-            this.focus_keyboard_input();
-            //if (current_mouse_down === null || current_mouse_down === e.button){
-            //    current_mouse_down = e.button;
-            this.to_wasm.ToWasmMouseDown({ mouse: mouse_to_wasm_wmouse(e) });
-            this.do_wasm_pump();
-            // The gesture can synchronously cause the app to open its first
-            // output. Resume that newly-created context before returning to
-            // the browser and losing user activation.
+            this.defer_focus_sync = true;
+            try {
+                this.flush_coalesced_input();
+                // A lock the browser ended without a pointerlockchange: the app hears of it
+                // before the press, which is where a game asks for the lock again.
+                if (this.pointer_lock_point && document.pointerLockElement !== canvas) {
+                    this.pointer_lock_point = null;
+                    this.notify_pointer_lock(false, false);
+                }
+                emit_mouse_ups(stale, e, true);
+                record_last_mouse(e);
+                this.to_wasm.ToWasmMouseDown({mouse: mouse_to_wasm_wmouse(e)});
+                this.do_wasm_pump();
+            } finally { this.defer_focus_sync = false; }
+            focus_mouse(e);
             this.resume_audio_from_gesture();
-            //}
-        }
+        };
 
         this.handlers.on_mouse_up = e => {
+            const button = normalize_mouse_button(e);
+            const from_canvas = this.mouse_down_on_canvas;
+            this.mouse_buttons_down.delete(button);
+            const extra_released = take_released_mouse_buttons(e);
+            if (!this.mouse_buttons_down.size) end_canvas_press();
+            if (!this.to_wasm || makepad_crash_reporter.is_wasm_dead()) return;
             e.preventDefault();
-            //if (current_mouse_down == e.button){
-            //    current_mouse_down = null;
-            this.to_wasm.ToWasmMouseUp({ mouse: mouse_to_wasm_wmouse(e) });
-            this.do_wasm_pump();
-            //}
-        }
+            this.defer_focus_sync = from_canvas;
+            try {
+                this.flush_coalesced_input();
+                emit_mouse_ups(extra_released, e, true);
+                record_last_mouse(e);
+                this.to_wasm.ToWasmMouseUp({mouse: mouse_to_wasm_wmouse(e)});
+                this.do_wasm_pump();
+            } finally { this.defer_focus_sync = false; }
+            if (from_canvas) focus_mouse(e);
+        };
 
         this.handlers.on_mouse_move = e => {
-            document.body.scrollTop = 0;
-            document.body.scrollLeft = 0;
-            this.to_wasm.ToWasmMouseMove({ was_out: false, mouse: mouse_to_wasm_wmouse(e) });
-            this.do_wasm_pump();
+            if (document.body.scrollTop) document.body.scrollTop = 0;
+            if (document.body.scrollLeft) document.body.scrollLeft = 0;
+            const released = take_released_mouse_buttons(e);
+            if (released.length && !this.mouse_buttons_down.size) end_canvas_press();
+            if (!this.to_wasm || makepad_crash_reporter.is_wasm_dead()) return;
+            if (released.length) {
+                this.flush_coalesced_input();
+                emit_mouse_ups(released, e, true);
+                this.do_wasm_pump();
+            }
+            if (!this.pointer_lock_point) record_last_mouse(e);
+            this._pending_mouse_move = mouse_to_wasm_wmouse(e);
+            // Coalesced moves add up; the browser reports movement only while locked.
+            if (this.pointer_lock_point) {
+                const moved = makepad_physical_to_logical_delta(Number.isFinite(e.movementX) ? e.movementX : 0,
+                    Number.isFinite(e.movementY) ? e.movementY : 0, this.display_rotation);
+                this._pending_mouse_dx += moved.x;
+                this._pending_mouse_dy += moved.y;
+            }
+            this._mouse_move_last = true;
+            this.request_animation_frame();
         }
 
         this.handlers.on_mouse_out = e => {
-            this.to_wasm.ToWasmMouseMove({ was_out: true, mouse: mouse_to_wasm_wmouse(e) });
+            const released = take_released_mouse_buttons(e);
+            if (released.length && !this.mouse_buttons_down.size) end_canvas_press();
+            if (!this.to_wasm || makepad_crash_reporter.is_wasm_dead()) return;
+            this.flush_coalesced_input();
+            emit_mouse_ups(released, e, true);
+            record_last_mouse(e);
+            this.to_wasm.ToWasmMouseMove({ was_out: true, mouse: mouse_to_wasm_wmouse(e), dx: 0, dy: 0 });
             this.do_wasm_pump();
         }
 
+        this.handlers.on_pointer_down = e => {
+            if (e.pointerType !== "mouse" || typeof canvas.setPointerCapture !== "function" || !Number.isInteger(e.pointerId)) return;
+            try {
+                canvas.setPointerCapture(e.pointerId);
+                this.active_mouse_pointer_id = e.pointerId;
+            } catch (_) {} // Fall back to the window's mouse events.
+        };
+        this.handlers.on_pointer_cancel = e => {
+            if (e.pointerType !== "mouse") return;
+            if (this.active_mouse_pointer_id === e.pointerId) this.active_mouse_pointer_id = null;
+            release_all_mouse_buttons(e);
+        };
+        this.handlers.on_lost_pointer_capture = e => {
+            if (e.pointerType !== "mouse") return;
+            if (this.active_mouse_pointer_id === e.pointerId) this.active_mouse_pointer_id = null;
+            if (!this.mouse_buttons_down.size) return;
+            // A real mouseup can follow capture loss in the same task.
+            const gen = this.mouse_press_gen;
+            Promise.resolve().then(() => {
+                if (this.mouse_press_gen !== gen || !this.mouse_buttons_down.size) return;
+                release_all_mouse_buttons(e);
+            });
+        };
+        canvas.addEventListener('pointerdown', e => this.handlers.on_pointer_down(e));
+        canvas.addEventListener('pointercancel', e => this.handlers.on_pointer_cancel(e));
+        canvas.addEventListener('lostpointercapture', e => this.handlers.on_lost_pointer_capture(e));
         canvas.addEventListener('mousedown', e => this.handlers.on_mouse_down(e))
+        // The mouseup of a canvas press can miss the window (a semantic text input keeps its
+        // own). A press anywhere else ends it, so that press's release takes no focus here.
+        window.addEventListener('mousedown', e => {
+            if (e.target !== canvas) this.mouse_down_on_canvas = false;
+        }, true);
         window.addEventListener('mouseup', e => this.handlers.on_mouse_up(e))
         window.addEventListener('mousemove', e => this.handlers.on_mouse_move(e));
         window.addEventListener('mouseout', e => this.handlers.on_mouse_out(e));
 
+        // The browser grants, refuses or ends the pointer lock (Esc, focus loss) on its own.
+        this.handlers.on_pointer_lock_change = () => {
+            const locked = document.pointerLockElement === canvas;
+            if (locked) {
+                this.flush_coalesced_input();
+                this.pointer_lock_point = {
+                    x: this.last_mouse_state?.x ?? 0,
+                    y: this.last_mouse_state?.y ?? 0,
+                };
+            } else {
+                if (!this.pointer_lock_point) return;
+                this.flush_coalesced_input();
+                this.pointer_lock_point = null;
+            }
+            this.notify_pointer_lock(locked);
+        };
+        this.handlers.on_pointer_lock_error = () => {
+            this.pointer_lock_point = null;
+            this.notify_pointer_lock(false);
+        };
+        document.addEventListener('pointerlockchange', () => this.handlers.on_pointer_lock_change());
+        document.addEventListener('pointerlockerror', () => this.handlers.on_pointer_lock_error());
+
+        // Semantic inputs handle their own keys and may stop propagation.
+        for (const type of ["keydown", "keyup", "mouseleave"]) {
+            window.addEventListener(type, () => this.flush_coalesced_input(), true);
+        }
         this.handlers.on_contextmenu = e => {
+            this.flush_coalesced_input();
             e.preventDefault()
             return false
         }
 
         canvas.addEventListener('contextmenu', e => this.handlers.on_contextmenu(e))
 
-        function touch_to_wasm_wtouch(t, state, time) {
+        const touch_to_wasm_wtouch = (t, state, time, i) => {
+            const at = this.page_to_logical_point(t.pageX, t.pageY);
+            // A quarter turn lays the contact ellipse's x radius along the picture's y; its
+            // angle stays.
+            const swap = this.display_rotation === 90 || this.display_rotation === 270;
             return {
                 time,
                 state,
-                x: t.pageX,
-                y: t.pageY,
-                radius_x: t.radiusX,
-                radius_y: t.radiusY,
+                x: at.x,
+                y: at.y,
+                radius_x: swap ? t.radiusY : t.radiusX,
+                radius_y: swap ? t.radiusX : t.radiusY,
                 rotation_angle: t.rotationAngle,
                 force: t.force,
                 uid: t.identifier === undefined ? i : t.identifier,
             }
-        }
+        };
 
-        function touches_to_wasm_wtouches(e, state) {
+        const touches_to_wasm_wtouches = (e, state) => {
             let f = [];
 
             for (let i = 0; i < e.changedTouches.length; i++) {
-                f.push(touch_to_wasm_wtouch(e.changedTouches[i], state, e.timeStamp / 1000.0));
+                f.push(touch_to_wasm_wtouch(e.changedTouches[i], state, e.timeStamp / 1000.0, i));
             }
 
             touch_loop:
@@ -4046,7 +5607,7 @@ export class WasmWebBrowser extends WasmBridge {
                         continue touch_loop;
                     }
                 }
-                f.push(touch_to_wasm_wtouch(t, 0, e.timeStamp / 1000.0));
+                f.push(touch_to_wasm_wtouch(t, 0, e.timeStamp / 1000.0, i));
             }
             /*
             let dump = "";
@@ -4056,11 +5617,46 @@ export class WasmWebBrowser extends WasmBridge {
             }
             console.log(dump);*/
             return f
-        }
+        };
+
+        const TOUCH_DRAG_SLOP = 5; // matches Makepad TAP_COUNT_DISTANCE
+        const touch_coords = t => ({
+            x: t.clientX ?? t.pageX ?? 0,
+            y: t.clientY ?? t.pageY ?? 0,
+        });
+        // Where a finger is on the canvas, as the app's picture (a semantic field's bounds).
+        const touch_canvas_point = t => {
+            if (!t) return null;
+            const r = canvas.getBoundingClientRect();
+            if (t.clientX !== undefined && t.clientY !== undefined) {
+                return this.physical_to_logical_point(t.clientX - r.left, t.clientY - r.top);
+            }
+            return this.physical_to_logical_point(
+                (t.pageX ?? 0) - (r.left + (window.scrollX || 0)),
+                (t.pageY ?? 0) - (r.top + (window.scrollY || 0)),
+            );
+        };
 
         this.handlers.on_touchstart = e => {
             this.resume_audio_from_gesture();
-            e.preventDefault()
+            e.preventDefault();
+            // A finger on the screen: the next hardware key says again that a keyboard is there,
+            // after a tap on a field brought the in-app keyboard back.
+            this.physical_keyboard_seen = false;
+            if (!this.touch_active) {
+                this.touch_active = true;
+                this.touch_moved = false;
+                this.touch_starts.clear();
+            }
+            if (this.touch_starts.size > 0 || (e.touches?.length ?? 0) > 1 || (e.changedTouches?.length ?? 0) > 1) {
+                this.touch_moved = true;
+            }
+            for (let i = 0; i < (e.changedTouches?.length ?? 0); i++) {
+                const t = e.changedTouches[i];
+                const id = t.identifier === undefined ? i : t.identifier;
+                this.touch_starts.set(id, touch_coords(t));
+            }
+            this.flush_coalesced_input();
             this.to_wasm.ToWasmTouchUpdate({
                 time: e.timeStamp / 1000.0,
                 modifiers: pack_key_modifier(e),
@@ -4068,32 +5664,82 @@ export class WasmWebBrowser extends WasmBridge {
             });
             this.do_wasm_pump();
             this.resume_audio_from_gesture();
-            return false
-        }
+            return false;
+        };
 
         this.handlers.on_touchmove = e => {
             e.preventDefault();
+            if ((e.touches?.length ?? 0) > 1) {
+                this.touch_moved = true;
+            }
+            for (let i = 0; i < (e.changedTouches?.length ?? 0); i++) {
+                const t = e.changedTouches[i];
+                const id = t.identifier === undefined ? i : t.identifier;
+                const pos = touch_coords(t);
+                const start = this.touch_starts.get(id);
+                if (!start) {
+                    this.touch_starts.set(id, pos);
+                } else if (Math.hypot(pos.x - start.x, pos.y - start.y) >= TOUCH_DRAG_SLOP) {
+                    this.touch_moved = true;
+                }
+            }
+            this.flush_coalesced_input();
             this.to_wasm.ToWasmTouchUpdate({
                 time: e.timeStamp / 1000.0,
                 modifiers: pack_key_modifier(e),
                 touches: touches_to_wasm_wtouches(e, 2)
             });
             this.do_wasm_pump();
-            return false
-        }
+            return false;
+        };
 
         this.handlers.on_touch_end_cancel_leave = e => {
             // WebKit lets audio start in a touchend, not in a touchstart.
             this.resume_audio_from_gesture();
             e.preventDefault();
-            this.to_wasm.ToWasmTouchUpdate({
-                time: e.timeStamp / 1000.0,
-                modifiers: pack_key_modifier(e),
-                touches: touches_to_wasm_wtouches(e, e.type === "touchend" ? 3 : 4)
-            });
-            this.do_wasm_pump();
-            return false
-        }
+            const is_end = e.type === "touchend";
+            if (!is_end) {
+                this.touch_moved = true;
+            }
+            for (let i = 0; i < (e.changedTouches?.length ?? 0); i++) {
+                const t = e.changedTouches[i];
+                const id = t.identifier === undefined ? i : t.identifier;
+                const start = this.touch_starts.get(id);
+                if (start) {
+                    const pos = touch_coords(t);
+                    if (Math.hypot(pos.x - start.x, pos.y - start.y) >= TOUCH_DRAG_SLOP) {
+                        this.touch_moved = true;
+                    }
+                    this.touch_starts.delete(id);
+                }
+            }
+            const remaining = e.touches?.length ?? 0;
+            this.touch_active = true;
+            try {
+                this.flush_coalesced_input();
+                this.to_wasm.ToWasmTouchUpdate({
+                    time: e.timeStamp / 1000.0,
+                    modifiers: pack_key_modifier(e),
+                    touches: touches_to_wasm_wtouches(e, is_end ? 3 : 4)
+                });
+                this.do_wasm_pump();
+            } finally {
+                if (remaining === 0) {
+                    this.touch_active = false;
+                }
+            }
+            if (remaining === 0) {
+                const was_moved = this.touch_moved;
+                this.touch_moved = false;
+                this.touch_starts.clear();
+                if (is_end && !was_moved) {
+                    this.focus_keyboard_input(true, touch_canvas_point(e.changedTouches?.[0]));
+                } else {
+                    this.a11y?.onTouchDragOrCancel();
+                }
+            }
+            return false;
+        };
 
         canvas.addEventListener('touchstart', e => this.handlers.on_touchstart(e), { passive: false })
         canvas.addEventListener('touchmove', e => this.handlers.on_touchmove(e), { passive: false })
@@ -4133,16 +5779,26 @@ export class WasmWebBrowser extends WasmBridge {
             if (e.deltaMode === 1) fac = 40
             else if (e.deltaMode === 2) fac = window.offsetHeight
 
-            this.to_wasm.ToWasmScroll({
-                x: e.pageX,
-                y: e.pageY,
-                modifiers: pack_key_modifier(e),
-                is_touch: !last_was_wheel,
-                scroll_x: e.deltaX * fac,
-                scroll_y: e.deltaY * fac,
-                time: e.timeStamp / 1000.0,
-            });
-            this.do_wasm_pump();
+            const modifiers = pack_key_modifier(e);
+            const is_touch = !last_was_wheel;
+            let wheel = this._pending_wheel;
+            if (wheel && (wheel.modifiers !== modifiers || wheel.is_touch !== is_touch)) {
+                this.flush_coalesced_input();
+                wheel = null;
+            }
+            if (!wheel) {
+                wheel = { modifiers, is_touch, scroll_x: 0, scroll_y: 0 };
+                this._pending_wheel = wheel;
+            }
+            const at = this.page_to_logical_point(e.pageX, e.pageY);
+            const scroll = makepad_physical_to_logical_delta(e.deltaX * fac, e.deltaY * fac, this.display_rotation);
+            wheel.x = at.x;
+            wheel.y = at.y;
+            wheel.time = e.timeStamp / 1000.0;
+            wheel.scroll_x += scroll.x;
+            wheel.scroll_y += scroll.y;
+            this._mouse_move_last = false;
+            this.request_animation_frame();
         };
         canvas.addEventListener('wheel', e => this.handlers.on_mouse_wheel(e))
     }
@@ -4150,53 +5806,71 @@ export class WasmWebBrowser extends WasmBridge {
     // @section file-dialog
     bind_file_drop() {
         const canvas = this.canvas;
-        const file_count = event => {
-            if (event.dataTransfer.files && event.dataTransfer.files.length) {
-                return event.dataTransfer.files.length;
+        const file_count = transfer => {
+            if (!transfer) return 0;
+            if (transfer.files?.length) return transfer.files.length;
+            let count = 0;
+            for (const item of transfer.items || []) {
+                if (item.kind === 'file') count++;
             }
-            return Array.from(event.dataTransfer.items || [])
-                .filter(item => item.kind === 'file').length;
+            if (count) return count;
+            // Protected drag data can expose only a type until the drop.
+            for (const type of transfer.types || []) {
+                if (type === 'Files' || type === 'application/x-moz-file') return 1;
+            }
+            return 0;
         };
         const position = event => {
             const rect = canvas.getBoundingClientRect();
-            return {
-                x: event.clientX - rect.left,
-                y: event.clientY - rect.top,
-            };
+            return this.physical_to_logical_point(event.clientX - rect.left, event.clientY - rect.top);
         };
-        const emit_drag = (event, left) => {
+        const emit_drag = (event, count, left) => {
             const pos = position(event);
             this.to_wasm.ToWasmFileDrag({
                 x: pos.x,
                 y: pos.y,
                 modifiers: pack_key_modifier(event),
-                file_count: file_count(event),
+                file_count: count,
                 left,
             });
             this.do_wasm_pump();
         };
 
-        canvas.addEventListener('dragenter', event => {
+        let active_file_count = 0;
+        const hover = event => {
+            active_file_count = file_count(event.dataTransfer);
+            if (!active_file_count) return;
             event.preventDefault();
-            emit_drag(event, false);
-        });
-        canvas.addEventListener('dragover', event => {
-            event.preventDefault();
-            if (event.dataTransfer) {
-                event.dataTransfer.dropEffect = 'copy';
-            }
-            emit_drag(event, false);
-        });
-        canvas.addEventListener('dragleave', event => {
-            event.preventDefault();
-            emit_drag(event, true);
-        });
-        canvas.addEventListener('drop', event => {
+            event.dataTransfer.dropEffect = 'copy';
+            emit_drag(event, active_file_count, false);
+        };
+        // A focused semantic input can receive the drag above the canvas.
+        window.addEventListener('dragenter', hover, true);
+        window.addEventListener('dragover', hover, true);
+        window.addEventListener('dragleave', event => {
+            if (event.relatedTarget !== null || !active_file_count) return;
+            const count = active_file_count;
+            active_file_count = 0;
+            emit_drag(event, count, true);
+        }, true);
+        window.addEventListener('drop', event => {
+            active_file_count = 0;
+            const transfer = event.dataTransfer;
+            if (!file_count(transfer)) return;
             event.preventDefault();
             const pos = position(event);
             const modifiers = pack_key_modifier(event);
+            let file_list = transfer.files;
+            if (!file_list?.length) {
+                file_list = [];
+                for (const item of transfer.items || []) {
+                    if (item.kind !== 'file') continue;
+                    const file = item.getAsFile();
+                    if (file) file_list.push(file);
+                }
+            }
             this.read_virtual_files(
-                event.dataTransfer.files,
+                file_list,
                 this.virtual_file_max_size,
                 this.virtual_file_max_total_size,
             ).then(files => {
@@ -4211,12 +5885,13 @@ export class WasmWebBrowser extends WasmBridge {
                 this.to_wasm.ToWasmFileDropError({error: "" + error});
                 this.do_wasm_pump();
             });
-        });
+        }, true);
     }
     // @end file-dialog
 
     bind_keyboard() {
-        if (this.a11y?.enabled) return;
+        // The in-app keyboard types for itself, and the canvas hears hardware keys (a11y.js).
+        if (this.a11y?.enabled || this.use_renderstack_keyboard) return;
         if (this.detect.is_mobile_safari || this.detect.is_android) { // mobile keyboards are unusable on a UI like this. Not happening.
             return
         }
@@ -4274,8 +5949,10 @@ export class WasmWebBrowser extends WasmBridge {
 
         // @section clipboard
         this.handlers.on_cut = e => {
+            this.write_copy_flavours(e);
             setTimeout(_ => {
                 ta.value = "";
+                this.clear_copy_flavours();
                 last_len = 0;
             }, 0)
         }
@@ -4283,8 +5960,10 @@ export class WasmWebBrowser extends WasmBridge {
         ta.addEventListener('cut', e => this.handlers.on_cut(e));
 
         this.handlers.on_copy = e => {
+            this.write_copy_flavours(e);
             setTimeout(_ => {
                 ta.value = "";
+                this.clear_copy_flavours();
                 last_len = 0;
             }, 0)
         }
@@ -4293,6 +5972,16 @@ export class WasmWebBrowser extends WasmBridge {
 
         this.handlers.on_paste = e => {
             was_paste = true;
+            // the reads this paste asks for get what its clipboard holds
+            const data = e.clipboardData;
+            if (data) {
+                this.clipboard_read_awaits_paste = false;
+                this.to_wasm.ToWasmPasteFlavours({
+                    text: data.getData('text/plain'),
+                    html: data.getData('text/html'),
+                    markdown: data.getData('text/markdown'),
+                });
+            }
         }
 
         ta.addEventListener('paste', e => this.handlers.on_paste(e));
@@ -4385,7 +6074,8 @@ export class WasmWebBrowser extends WasmBridge {
         ta.addEventListener('contextmenu', e => this.handlers.on_contextmenu(e));
 
         ta.addEventListener('blur', e => {
-            this.focus_keyboard_input();
+            // A programmatic copy focuses its own textarea and restores this one itself.
+            if (!this.programmatic_copy) this.focus_keyboard_input();
         })
 
         var ugly_ime_hack = false;
@@ -4403,7 +6093,9 @@ export class WasmWebBrowser extends WasmBridge {
             // @section clipboard
             if ((code === 88 || code == 67) && (e.metaKey || e.ctrlKey)) { // copy or cut
                 // we need to request the clipboard
-                this.to_wasm.ToWasmTextCopy();
+                this.clear_copy_flavours();
+                if (code === 88) this.to_wasm.ToWasmTextCut();
+                else this.to_wasm.ToWasmTextCopy();
                 this.do_wasm_pump();
                 ta.value = this.text_copy_response;
                 ta.selectionStart = 0;
@@ -4493,13 +6185,21 @@ export class WasmWebBrowser extends WasmBridge {
     }
     // @end text-input
 
-    focus_keyboard_input() {
+    focus_keyboard_input(from_user = false, point = null) {
         if (this.a11y?.enabled) {
-            this.a11y.focusKeyboard();
+            this.a11y.focusKeyboard(from_user, point);
+            return;
+        }
+        if (this.use_renderstack_keyboard) {
+            // The canvas takes hardware keys; inside a sandboxed iframe this focus is also what
+            // brings the frame its keyboard.
+            if (!from_user && !document.hasFocus()) return;
+            if (document.activeElement !== this.canvas) this.canvas.focus({preventScroll: true});
             return;
         }
         if (!this.text_area) return;
-        this.text_area.focus();
+        if (!from_user && !document.hasFocus()) return;
+        this.text_area.focus({preventScroll: true});
     }
 }
 

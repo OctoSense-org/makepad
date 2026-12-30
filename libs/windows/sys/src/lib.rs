@@ -1546,6 +1546,7 @@ impl ::core::ops::BitXor for D3D11_CREATE_DEVICE_FLAG { type Output = Self; fn b
 impl ::core::ops::Not for D3D11_CREATE_DEVICE_FLAG { type Output = Self; fn not(self) -> Self { Self(!self.0) } }
 pub const D3D11_CREATE_DEVICE_VIDEO_SUPPORT: crate::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_FLAG = crate::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_FLAG(2048u64 as _);
 pub const D3D11_CULL_BACK: crate::Win32::Graphics::Direct3D11::D3D11_CULL_MODE = crate::Win32::Graphics::Direct3D11::D3D11_CULL_MODE(3i64 as _);
+pub const D3D11_CULL_FRONT: crate::Win32::Graphics::Direct3D11::D3D11_CULL_MODE = crate::Win32::Graphics::Direct3D11::D3D11_CULL_MODE(2i64 as _);
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 pub struct D3D11_CULL_MODE(pub i32);
@@ -15228,6 +15229,7 @@ impl MFT_INPUT_STREAM_INFO { pub fn default() -> Self { unsafe { ::core::mem::ze
 impl ::core::default::Default for MFT_INPUT_STREAM_INFO { fn default() -> Self {Self::default()} }
 pub const MFT_MESSAGE_COMMAND_DRAIN: crate::Win32::Media::MediaFoundation::MFT_MESSAGE_TYPE = crate::Win32::Media::MediaFoundation::MFT_MESSAGE_TYPE(1i64 as _);
 pub const MFT_MESSAGE_NOTIFY_BEGIN_STREAMING: crate::Win32::Media::MediaFoundation::MFT_MESSAGE_TYPE = crate::Win32::Media::MediaFoundation::MFT_MESSAGE_TYPE(268435456i64 as _);
+pub const MFT_MESSAGE_NOTIFY_END_OF_STREAM: crate::Win32::Media::MediaFoundation::MFT_MESSAGE_TYPE = crate::Win32::Media::MediaFoundation::MFT_MESSAGE_TYPE(268435458i64 as _);
 pub const MFT_MESSAGE_NOTIFY_START_OF_STREAM: crate::Win32::Media::MediaFoundation::MFT_MESSAGE_TYPE = crate::Win32::Media::MediaFoundation::MFT_MESSAGE_TYPE(268435459i64 as _);
 pub const MFT_MESSAGE_SET_D3D_MANAGER: crate::Win32::Media::MediaFoundation::MFT_MESSAGE_TYPE = crate::Win32::Media::MediaFoundation::MFT_MESSAGE_TYPE(2i64 as _);
 #[repr(transparent)]
@@ -18648,6 +18650,11 @@ impl ::core::ops::BitAnd for CONTEXT_FLAGS { type Output = Self; fn bitand(self,
 impl ::core::ops::BitXor for CONTEXT_FLAGS { type Output = Self; fn bitxor(self, rhs: Self) -> Self { Self(self.0 ^ rhs.0) } }
 impl ::core::ops::Not for CONTEXT_FLAGS { type Output = Self; fn not(self) -> Self { Self(!self.0) } }
 pub const CONTEXT_INTEGER_AMD64: crate::Win32::System::Diagnostics::Debug::CONTEXT_FLAGS = crate::Win32::System::Diagnostics::Debug::CONTEXT_FLAGS(1048578u64 as _);
+mod import_GetErrorMode { #[link(name = "KERNEL32", kind = "raw-dylib")] extern "system" { #[link_name = "GetErrorMode"] pub fn call() -> u32; } }
+pub use import_GetErrorMode::call as GetErrorMode_raw;
+#[inline]
+pub unsafe fn GetErrorMode() -> u32 {
+import_GetErrorMode::call()}
 mod import_GetThreadContext { #[link(name = "KERNEL32", kind = "raw-dylib")] extern "system" { #[link_name = "GetThreadContext"] pub fn call(hThread: crate::Win32::Foundation::HANDLE,lpContext: *mut crate::Win32::System::Diagnostics::Debug::CONTEXT) -> crate::core::BOOL; } }
 pub use import_GetThreadContext::call as GetThreadContext_raw;
 #[inline]
@@ -18670,6 +18677,14 @@ pub unsafe fn ReadProcessMemory(hProcess: crate::Win32::Foundation::HANDLE,lpBas
 let hr__ = import_ReadProcessMemory::call(hProcess,lpBaseAddress,lpBuffer,nSize,lpNumberOfBytesRead.unwrap_or(::core::ptr::null_mut())); hr__.ok()?;
 Ok(())
 }
+pub const SEM_FAILCRITICALERRORS: crate::Win32::System::Diagnostics::Debug::THREAD_ERROR_MODE = crate::Win32::System::Diagnostics::Debug::THREAD_ERROR_MODE(1u64 as _);
+pub const SEM_NOGPFAULTERRORBOX: crate::Win32::System::Diagnostics::Debug::THREAD_ERROR_MODE = crate::Win32::System::Diagnostics::Debug::THREAD_ERROR_MODE(2u64 as _);
+pub const SEM_NOOPENFILEERRORBOX: crate::Win32::System::Diagnostics::Debug::THREAD_ERROR_MODE = crate::Win32::System::Diagnostics::Debug::THREAD_ERROR_MODE(32768u64 as _);
+mod import_SetErrorMode { #[link(name = "KERNEL32", kind = "raw-dylib")] extern "system" { #[link_name = "SetErrorMode"] pub fn call(uMode: crate::Win32::System::Diagnostics::Debug::THREAD_ERROR_MODE) -> crate::Win32::System::Diagnostics::Debug::THREAD_ERROR_MODE; } }
+pub use import_SetErrorMode::call as SetErrorMode_raw;
+#[inline]
+pub unsafe fn SetErrorMode(uMode: crate::Win32::System::Diagnostics::Debug::THREAD_ERROR_MODE) -> crate::Win32::System::Diagnostics::Debug::THREAD_ERROR_MODE {
+import_SetErrorMode::call(uMode)}
 mod import_SetThreadErrorMode { #[link(name = "KERNEL32", kind = "raw-dylib")] extern "system" { #[link_name = "SetThreadErrorMode"] pub fn call(dwNewMode: crate::Win32::System::Diagnostics::Debug::THREAD_ERROR_MODE,lpOldMode: *mut crate::Win32::System::Diagnostics::Debug::THREAD_ERROR_MODE) -> crate::core::BOOL; } }
 pub use import_SetThreadErrorMode::call as SetThreadErrorMode_raw;
 #[inline]
@@ -18790,6 +18805,28 @@ pub unsafe fn Thread32Next(hSnapshot: crate::Win32::Foundation::HANDLE,lpte: *mu
 let hr__ = import_Thread32Next::call(hSnapshot,lpte); hr__.ok()?;
 Ok(())
 }
+}
+}
+pub mod ErrorReporting {
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct WER_FAULT_REPORTING(pub u32);
+impl WER_FAULT_REPORTING { pub fn default() -> Self { unsafe { ::core::mem::zeroed() } } pub fn is_invalid(self) -> bool { self.0 as isize == 0 || self.0 as isize == -1 } }
+impl ::core::default::Default for WER_FAULT_REPORTING { fn default() -> Self {Self::default()} }
+impl ::core::cmp::PartialEq for WER_FAULT_REPORTING { fn eq(&self, other: &Self) -> bool { self.0 == other.0 } }
+impl ::core::cmp::Eq for WER_FAULT_REPORTING {}
+impl ::core::fmt::Debug for WER_FAULT_REPORTING { fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result { ::core::fmt::Debug::fmt(&self.0, f) } }
+impl ::core::ops::BitOr for WER_FAULT_REPORTING { type Output = Self; fn bitor(self, rhs: Self) -> Self { Self(self.0 | rhs.0) } }
+impl ::core::ops::BitAnd for WER_FAULT_REPORTING { type Output = Self; fn bitand(self, rhs: Self) -> Self { Self(self.0 & rhs.0) } }
+impl ::core::ops::BitXor for WER_FAULT_REPORTING { type Output = Self; fn bitxor(self, rhs: Self) -> Self { Self(self.0 ^ rhs.0) } }
+impl ::core::ops::Not for WER_FAULT_REPORTING { type Output = Self; fn not(self) -> Self { Self(!self.0) } }
+pub const WER_FAULT_REPORTING_NO_UI: u32 = 32;
+mod import_WerSetFlags { #[link(name = "KERNEL32", kind = "raw-dylib")] extern "system" { #[link_name = "WerSetFlags"] pub fn call(dwFlags: crate::Win32::System::ErrorReporting::WER_FAULT_REPORTING) -> crate::core::HRESULT; } }
+pub use import_WerSetFlags::call as WerSetFlags_raw;
+#[inline]
+pub unsafe fn WerSetFlags(dwFlags: crate::Win32::System::ErrorReporting::WER_FAULT_REPORTING) -> Result<(), crate::core::HRESULT> {
+let hr__ = import_WerSetFlags::call(dwFlags); hr__.ok()?;
+Ok(())
 }
 }
 pub mod IO {
@@ -25826,6 +25863,11 @@ pub use import_GetCapture::call as GetCapture_raw;
 #[inline]
 pub unsafe fn GetCapture() -> crate::Win32::Foundation::HWND {
 import_GetCapture::call()}
+mod import_GetDoubleClickTime { #[link(name = "USER32", kind = "raw-dylib")] extern "system" { #[link_name = "GetDoubleClickTime"] pub fn call() -> u32; } }
+pub use import_GetDoubleClickTime::call as GetDoubleClickTime_raw;
+#[inline]
+pub unsafe fn GetDoubleClickTime() -> u32 {
+import_GetDoubleClickTime::call()}
 mod import_GetKeyState { #[link(name = "USER32", kind = "raw-dylib")] extern "system" { #[link_name = "GetKeyState"] pub fn call(nVirtKey: i32) -> i16; } }
 pub use import_GetKeyState::call as GetKeyState_raw;
 #[inline]
@@ -28215,9 +28257,11 @@ impl ::core::ops::BitAnd for SHOW_WINDOW_CMD { type Output = Self; fn bitand(sel
 impl ::core::ops::BitXor for SHOW_WINDOW_CMD { type Output = Self; fn bitxor(self, rhs: Self) -> Self { Self(self.0 ^ rhs.0) } }
 impl ::core::ops::Not for SHOW_WINDOW_CMD { type Output = Self; fn not(self) -> Self { Self(!self.0) } }
 pub const SIZE_MINIMIZED: u32 = 1;
+pub const SM_CXDOUBLECLK: crate::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX = crate::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX(36i64 as _);
 pub const SM_CXICON: crate::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX = crate::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX(11i64 as _);
 pub const SM_CXSMICON: crate::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX = crate::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX(49i64 as _);
 pub const SM_CXVIRTUALSCREEN: crate::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX = crate::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX(78i64 as _);
+pub const SM_CYDOUBLECLK: crate::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX = crate::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX(37i64 as _);
 pub const SM_CYICON: crate::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX = crate::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX(12i64 as _);
 pub const SM_CYSMICON: crate::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX = crate::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX(50i64 as _);
 pub const SM_CYVIRTUALSCREEN: crate::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX = crate::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX(79i64 as _);
@@ -28475,6 +28519,7 @@ pub const WM_NCCALCSIZE: u32 = 131;
 pub const WM_NCCREATE: u32 = 129;
 pub const WM_NCDESTROY: u32 = 130;
 pub const WM_NCHITTEST: u32 = 132;
+pub const WM_NCLBUTTONDBLCLK: u32 = 163;
 pub const WM_NCLBUTTONDOWN: u32 = 161;
 pub const WM_NCMOUSELEAVE: u32 = 674;
 pub const WM_NCRBUTTONDOWN: u32 = 164;
@@ -32103,4 +32148,101 @@ match implementation.Invoke(match &sender_borrow {Some(v)=>Some(&**v),None=>None
 unsafe fn destroy_SpeechHypothesisHandler(raw:*mut ::core::ffi::c_void){drop(Box::from_raw(raw as *mut Box<dyn SpeechHypothesisHandlerImpl>));}
 impl crate::core::ObjectBuilder {pub fn add_SpeechHypothesisHandler(&mut self,implementation:Box<dyn SpeechHypothesisHandlerImpl>){let mut iids=Vec::new();iids.push(IID_SpeechHypothesisHandler); iids.push(crate::Win32::System::Com::IAgileObject::IID); unsafe{self.add(&VTABLE_SpeechHypothesisHandler as *const SpeechHypothesisHandler_Vtbl as *const ::core::ffi::c_void,Box::into_raw(Box::new(implementation)) as *mut ::core::ffi::c_void,destroy_SpeechHypothesisHandler,iids);}}}
 impl SpeechHypothesisHandler {pub fn implement(implementation:Box<dyn SpeechHypothesisHandlerImpl>)->Self{let mut object=crate::core::ObjectBuilder::new();object.add_SpeechHypothesisHandler(implementation);unsafe{Self::from_raw(object.finish().expect("delegate")).expect("delegate pointer")}}}
+}
+
+/// Desktop capture APIs that supplement the generated Win32 subset.
+pub mod desktop_capture {
+    use crate::{
+        core::{BOOL, HRESULT},
+        Win32::{
+            Foundation::HWND,
+            Graphics::Gdi::{HBITMAP, HDC, MONITORINFO},
+        },
+    };
+    use core::ffi::c_void;
+
+    #[repr(C)]
+    pub struct MONITORINFOEXW {
+        pub info: MONITORINFO,
+        pub device: [u16; 32],
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct BITMAPINFOHEADER {
+        pub size: u32,
+        pub width: i32,
+        pub height: i32,
+        pub planes: u16,
+        pub bits: u16,
+        pub compression: u32,
+        pub image_bytes: u32,
+        pub x_ppm: i32,
+        pub y_ppm: i32,
+        pub colors: u32,
+        pub important: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct BITMAPINFO {
+        pub header: BITMAPINFOHEADER,
+        pub color: u32,
+    }
+
+    #[link(name = "USER32", kind = "raw-dylib")]
+    extern "system" {
+        pub fn GetWindowTextLengthW(window: HWND) -> i32;
+        pub fn GetWindowTextW(window: HWND, text: *mut u16, count: i32) -> i32;
+        pub fn SetWindowDisplayAffinity(window: HWND, affinity: u32) -> BOOL;
+        pub fn GetWindowDisplayAffinity(window: HWND, affinity: *mut u32) -> BOOL;
+        pub fn PrintWindow(window: HWND, dc: HDC, flags: u32) -> BOOL;
+        pub fn ReleaseDC(window: HWND, dc: HDC) -> i32;
+        pub fn DrawIconEx(
+            dc: HDC,
+            x: i32,
+            y: i32,
+            icon: *mut c_void,
+            w: i32,
+            h: i32,
+            step: u32,
+            brush: *mut c_void,
+            flags: u32,
+        ) -> BOOL;
+    }
+    #[link(name = "dwmapi", kind = "raw-dylib")]
+    extern "system" {
+        pub fn DwmGetWindowAttribute(
+            window: HWND,
+            attribute: u32,
+            value: *mut c_void,
+            size: u32,
+        ) -> HRESULT;
+    }
+    #[link(name = "GDI32", kind = "raw-dylib")]
+    extern "system" {
+        pub fn CreateCompatibleDC(dc: HDC) -> HDC;
+        pub fn CreateCompatibleBitmap(dc: HDC, w: i32, h: i32) -> HBITMAP;
+        pub fn SelectObject(dc: HDC, object: *mut c_void) -> *mut c_void;
+        pub fn BitBlt(
+            dst: HDC,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            src: HDC,
+            sx: i32,
+            sy: i32,
+            rop: u32,
+        ) -> BOOL;
+        pub fn GetDIBits(
+            dc: HDC,
+            bitmap: HBITMAP,
+            start: u32,
+            lines: u32,
+            bits: *mut c_void,
+            info: *mut BITMAPINFO,
+            usage: u32,
+        ) -> i32;
+        pub fn DeleteObject(object: *mut c_void) -> BOOL;
+        pub fn DeleteDC(dc: HDC) -> BOOL;
+    }
 }

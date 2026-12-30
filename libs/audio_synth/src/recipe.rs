@@ -335,14 +335,7 @@ impl Recipe {
                 if value.is_empty() {
                     // A bare word names the source: `saw`, `pink`, `pluck`.
                     if let Some(w) = Wave::parse(key) {
-                        layer.set_str("osc", match w {
-                            Wave::Sine => "sine",
-                            Wave::Triangle => "tri",
-                            Wave::Saw => "saw",
-                            Wave::Square => "square",
-                            Wave::Pulse => "pulse",
-                            Wave::SoftSaw => "softsaw",
-                        })?;
+                        layer.set_str("osc", wave_name(w))?;
                     } else if NoiseColor::parse(key).is_some() {
                         layer.set_str("noise", key)?;
                     } else if key == "pluck" {
@@ -376,6 +369,86 @@ impl Recipe {
     }
 }
 
+fn wave_name(wave: Wave) -> &'static str {
+    match wave {
+        Wave::Sine => "sine",
+        Wave::Triangle => "tri",
+        Wave::Saw => "saw",
+        Wave::Square => "square",
+        Wave::Pulse => "pulse",
+        Wave::SoftSaw => "softsaw",
+    }
+}
+
+/// Write a parsed recipe as inline sound text, including an `=` even for
+/// a single default oscillator so sound playback recognises the result.
+impl std::fmt::Display for Recipe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Compare bits to preserve signed zero and omit the default NaN sweep sentinels.
+        // Debug's round-trip float spelling uses an exponent for extreme magnitudes.
+        macro_rules! fields {
+            ($emit:ident, $value:ident, $default:ident, $($key:literal => $field:ident),+ $(,)?) => {
+                $(if $value.$field.to_bits() != $default.$field.to_bits() {
+                    $emit(format_args!("{}={:?}", $key, $value.$field))?;
+                })+
+            };
+        }
+        let default = Layer::default();
+        for (i, layer) in self.layers().iter().enumerate() {
+            if i != 0 { f.write_str("; ")?; }
+            let mut separator = "";
+            let mut token = |value: std::fmt::Arguments<'_>| {
+                f.write_str(separator)?;
+                separator = " ";
+                f.write_fmt(value)
+            };
+            match layer.source {
+                Source::None | Source::Osc(Wave::Sine) => {}
+                Source::Osc(wave) => token(format_args!("osc={}", wave_name(wave)))?,
+                Source::Fm { carrier, ratio } => {
+                    token(format_args!("fm={ratio:?}"))?;
+                    if carrier != Wave::Sine { token(format_args!("osc={}", wave_name(carrier)))?; }
+                }
+                Source::Noise(color) => token(format_args!("noise={}", match color {
+                    NoiseColor::White => "white",
+                    NoiseColor::Pink => "pink",
+                    NoiseColor::Brown => "brown",
+                    NoiseColor::Blue => "blue",
+                    NoiseColor::Velvet => "velvet",
+                }))?,
+                Source::Pluck { damping } => token(format_args!("pluck={damping:?}"))?,
+            }
+            fields!(token, layer, default,
+                "freq" => freq, "to" => freq_to, "glide" => glide, "vib" => vib_hz,
+                "vib_depth" => vib_depth, "detune" => detune_cents, "index" => fm_index,
+                "index_to" => fm_index_to, "cutoff" => cutoff, "cutoff_to" => cutoff_to,
+                "q" => q, "drive" => drive, "a" => attack, "d" => decay, "s" => sustain,
+                "r" => release, "hold" => hold, "gain" => gain, "delay" => delay, "pan" => pan,
+                "width" => width, "pwm" => pwm_hz, "pwm_depth" => pwm_depth, "density" => density,
+                "every" => every, "falloff" => repeat_decay,
+            );
+            if layer.repeat != default.repeat { token(format_args!("repeat={}", layer.repeat))?; }
+            // Parsing a cutoff also switches an off filter to low-pass.
+            let implicit = if layer.cutoff != default.cutoff { FilterMode::Lowpass } else { default.filter };
+            if layer.filter != implicit {
+                token(format_args!("filter={}", match layer.filter {
+                    FilterMode::Off => "off",
+                    FilterMode::Lowpass => "lp",
+                    FilterMode::Highpass => "hp",
+                    FilterMode::Bandpass => "bp",
+                    FilterMode::Notch => "notch",
+                    FilterMode::Ladder => "ladder",
+                }))?;
+            }
+            if separator.is_empty() { f.write_str("osc=sine")?; }
+        }
+        let default = Recipe::default();
+        let mut token = |value: std::fmt::Arguments<'_>| write!(f, " {value}");
+        fields!(token, self, default, "volume" => volume, "jitter" => jitter, "reverb" => reverb, "pitch" => pitch);
+        Ok(())
+    }
+}
+
 /// Render state for one layer of a playing recipe.
 #[derive(Clone, Copy)]
 pub struct LayerState {
@@ -396,6 +469,9 @@ pub struct LayerState {
     ctl: u32,
     /// Current oscillator frequency (control rate).
     hz: f32,
+    /// The layer's left and right gains in stereo: equal power, scaled so a
+    /// centred layer is (1, 1).
+    pan: (f32, f32),
 }
 
 impl LayerState {
@@ -434,6 +510,12 @@ impl LayerState {
             pluck_z: 0.0,
             ctl: 0,
             hz: layer.freq,
+            pan: if layer.pan == 0.0 {
+                (1.0, 1.0)
+            } else {
+                let angle = (layer.pan.clamp(-1.0, 1.0) + 1.0) * (TAU / 8.0);
+                (angle.cos() * std::f32::consts::SQRT_2, angle.sin() * std::f32::consts::SQRT_2)
+            },
         }
     }
 }
@@ -447,6 +529,8 @@ pub struct RecipeVoice {
     pluck: [f32; PLUCK_LEN],
     /// Pitch multiplier (jitter × caller pitch × doppler at start).
     pub pitch: f32,
+    /// Strike-dependent filter and FM depth, independent of the host's gain.
+    brightness: f32,
     /// Seconds since trigger (at pitch 1 time runs at real time).
     pub t: f32,
     length: f32,
@@ -459,6 +543,8 @@ pub struct RecipeVoice {
     /// its period, a driven or swept layer sit off centre; a 10 Hz high-pass
     /// takes the offset out (a 40 Hz kick loses 0.3 dB).
     dc: [f32; 2],
+    /// The right channel's, in stereo.
+    dc_right: [f32; 2],
 }
 
 impl RecipeVoice {
@@ -485,12 +571,20 @@ impl RecipeVoice {
             states,
             pluck: [0.0; PLUCK_LEN],
             pitch: finite(pitch * jitter * recipe.pitch, 1.0).clamp(0.05, 8.0),
+            brightness: 1.0,
             t: 0.0,
             held,
             rng,
             level: 0.0,
             dc: [0.0; 2],
+            dc_right: [0.0; 2],
         }
+    }
+
+    /// Set the strike timbre at note-on. A full strike plays the authored
+    /// patch, a soft one closes the filter by up to 15 semitones.
+    pub fn set_velocity(&mut self, velocity: f32) {
+        self.brightness = (1.25 * (finite(velocity, 1.0).clamp(0.0, 1.0) - 1.0)).exp2();
     }
 
     /// Release a held voice (note off).
@@ -516,14 +610,33 @@ impl RecipeVoice {
     /// Render `out.len()` mono samples, ADDING into `out`. `pitch_mod` is a
     /// live multiplier (doppler, bend).
     pub fn render(&mut self, out: &mut [f32], rate: f32, pitch_mod: f32) {
+        self.render_with_cutoff(out, rate, pitch_mod, &[]);
+    }
+
+    /// As `render`, with a sample-rate cutoff envelope in Hz overriding
+    /// the start of each filtered layer's sweep where present.
+    pub fn render_with_cutoff(&mut self, out: &mut [f32], rate: f32, pitch_mod: f32, cutoff: &[f32]) {
+        self.render_channels::<false>(out, &mut [], rate, pitch_mod, cutoff);
+    }
+
+    /// As [`RecipeVoice::render_with_cutoff`], each layer at its pan,
+    /// ADDING into `left` and `right` (of one length). A centred layer is
+    /// the mono render on both sides.
+    pub fn render_stereo(&mut self, left: &mut [f32], right: &mut [f32], rate: f32, pitch_mod: f32, cutoff: &[f32]) {
+        self.render_channels::<true>(left, right, rate, pitch_mod, cutoff);
+    }
+
+    fn render_channels<const STEREO: bool>(&mut self, out: &mut [f32], right: &mut [f32], rate: f32, pitch_mod: f32, cutoff: &[f32]) {
         let inv = 1.0 / rate;
         let pitch = self.pitch * pitch_mod;
         let dt = inv * pitch.min(4.0).max(0.1);
         let count = self.recipe.count;
         let vol = self.recipe.volume;
         let mut peak = 0.0f32;
-        for sample in out.iter_mut() {
+        for (frame, sample) in out.iter_mut().enumerate() {
+            let live_cutoff = cutoff.get(frame).copied();
             let mut acc = 0.0f32;
+            let mut acc_right = 0.0f32;
             for i in 0..count {
                 let layer = &self.recipe.layers[i];
                 let st = &mut self.states[i];
@@ -589,7 +702,7 @@ impl RecipeVoice {
                         } else {
                             layer.fm_index
                         };
-                        let m = st.modu.next(hz * ratio, inv, 0.0) * index / TAU;
+                        let m = st.modu.next(hz * ratio, inv, 0.0) * index * self.brightness / TAU;
                         st.osc.next(hz, inv, m)
                     }
                     Source::Pluck { damping } => {
@@ -609,13 +722,18 @@ impl RecipeVoice {
                     let tri = 4.0 * (ph - (ph + 0.5).floor()).abs() - 1.0;
                     st.osc.width = (layer.width + layer.pwm_depth * tri).clamp(0.02, 0.98);
                 }
-                if layer.filter != FilterMode::Off && st.ctl == 0 {
+                if layer.filter != FilterMode::Off && (st.ctl == 0 || live_cutoff.is_some()) {
+                    let start = live_cutoff.unwrap_or(layer.cutoff);
                     let c = if layer.cutoff_to.is_finite() {
-                        layer.cutoff * (layer.cutoff_to / layer.cutoff).powf(u)
+                        start * (layer.cutoff_to / start).powf(u)
                     } else {
-                        layer.cutoff
+                        start
                     };
-                    st.filter.set(c * pitch.sqrt(), layer.q, rate);
+                    let scale = match layer.filter {
+                        FilterMode::Lowpass | FilterMode::Ladder | FilterMode::Bandpass => self.brightness,
+                        _ => 1.0,
+                    };
+                    st.filter.set(c * pitch.sqrt() * scale, layer.q, rate);
                 }
                 st.ctl = (st.ctl + 1) & 15;
                 let mut y = st.filter.process(raw);
@@ -623,7 +741,13 @@ impl RecipeVoice {
                     y = soft_clip(y * (1.0 + layer.drive)) / (1.0 + layer.drive * 0.3).min(2.0);
                 }
                 let e = st.env.next(dt);
-                acc += y * e * layer.gain * st.rep_gain;
+                let v = y * e * layer.gain * st.rep_gain;
+                if STEREO {
+                    acc += v * st.pan.0;
+                    acc_right += v * st.pan.1;
+                } else {
+                    acc += v;
+                }
                 st.t += dt;
             }
             self.t += dt;
@@ -632,6 +756,13 @@ impl RecipeVoice {
             self.dc = [x, v];
             peak = peak.max(v.abs());
             *sample += v;
+            if STEREO {
+                let x = acc_right * vol;
+                let v = x - self.dc_right[0] + DC_POLE * self.dc_right[1];
+                self.dc_right = [x, v];
+                peak = peak.max(v.abs());
+                right[frame] += v;
+            }
         }
         self.level = self.level * 0.5 + peak * 0.5;
     }
@@ -740,11 +871,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_builtin_parses() {
+    fn every_builtin_round_trips_as_inline_text() {
+        fn round_trip(name: &str, text: &str) -> usize {
+            let recipe = Recipe::parse(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let line = recipe.to_string();
+            assert!(line.contains('='), "{name} remains recognisable as an inline sound");
+            let copy = Recipe::parse(&line).unwrap_or_else(|e| panic!("{name} canonical line: {e}"));
+            // Debug distinguishes every finite f32 (including -0). Unset sweeps
+            // in both parsed values carry Layer::default's identical NaN sentinel.
+            assert_eq!(format!("{copy:?}"), format!("{recipe:?}"), "{name} preserves every parsed field");
+            line.len()
+        }
         for name in BUILTIN_NAMES {
             let text = builtin(name).unwrap_or_else(|| panic!("{name} missing"));
-            Recipe::parse(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+            round_trip(name, text);
         }
+        round_trip("default sine", "freq=440");
+        round_trip("disabled filter and signed zero", "blue cutoff=512 filter=off pan=-0");
+        let layer = concat!(
+            "osc=softsaw fm=1.2345679 freq=1234.5679 to=2345.6787 glide=3.4028235e38 ",
+            "vib=1.2345679 vib_depth=2.3456788 detune=-1.2345678e-32 index=1.2345679 index_to=2.3456788 ",
+            "ladder=1234.5679>2345.6787 q=1.2345679 drive=2.3456788 a=0.12345678 d=0.23456788 ",
+            "s=0.3456789 r=0.45678902 hold=1.2345679 gain=2.3456788 delay=0.12345678 pan=-0.12345678 ",
+            "width=0.3456789 pwm=2.3456788 pwm_depth=0.12345678 density=0.23456788 ",
+            "repeat=64 every=0.3456789 falloff=0.45678902",
+        );
+        let text = format!("volume=1.2345679 jitter=0.12345678 reverb=0.23456788 pitch=2.3456788; {}",
+            [layer; MAX_LAYERS].join("; "));
+        let bytes = round_trip("six fully specified layers", &text);
+        assert!(bytes < 4096, "six fully specified layers must fit under 4 KiB, got {bytes} bytes");
     }
 
     #[test]
@@ -769,6 +924,64 @@ mod tests {
         assert!(Recipe::parse("saw frq=100").is_err());
         assert!(Recipe::parse("sawz").is_err());
         assert!(Recipe::parse("").is_err());
+    }
+
+    #[test]
+    fn softer_strikes_lower_filter_and_fm_spectral_centroids() {
+        // 750 Hz has a 64-sample period. Measure each harmonic of a
+        // settled cycle, normalized by total magnitude (independent of level).
+        fn centroid(x: &[f32]) -> f32 {
+            let (mut moment, mut total) = (0.0, 0.0);
+            for h in 1..=32 {
+                let (mut re, mut im) = (0.0, 0.0);
+                for (i, &v) in x.iter().enumerate() {
+                    let (sin, cos) = (TAU * (i * h) as f32 / 64.0).sin_cos();
+                    re += v * cos;
+                    im += v * sin;
+                }
+                let mag = (re * re + im * im).sqrt();
+                moment += mag * h as f32;
+                total += mag;
+            }
+            moment / total
+        }
+        for patch in ["saw lp=6000 freq=750 a=0 s=1", "fm=4 index=1.6 freq=750 a=0 s=1"] {
+            let recipe = Recipe::parse(patch).unwrap();
+            let render = |velocity: Option<f32>| {
+                let mut voice = RecipeVoice::new(&recipe, 1.0, None, true, 1);
+                if let Some(v) = velocity {
+                    voice.set_velocity(v);
+                }
+                let mut out = [0.0; 1024];
+                voice.render(&mut out, 48_000.0, 1.0);
+                out
+            };
+            let full = render(Some(1.0));
+            assert_eq!(full, render(None));
+            let bright = centroid(&full[960..]);
+            let soft = centroid(&render(Some(0.3))[960..]);
+            assert!(soft < bright * 0.85, "{patch}: {soft} vs {bright}");
+        }
+    }
+
+    #[test]
+    fn stereo_places_layers_by_their_pans_and_keeps_centred_ones() {
+        let render = |text: &str| {
+            let recipe = Recipe::parse(text).unwrap();
+            let (mut left, mut right, mut mono) = ([0.0; 2048], [0.0; 2048], [0.0; 2048]);
+            RecipeVoice::new(&recipe, 1.0, None, true, 3).render_stereo(&mut left, &mut right, 48_000.0, 1.0, &[]);
+            RecipeVoice::new(&recipe, 1.0, None, true, 3).render(&mut mono, 48_000.0, 1.0);
+            (left, right, mono)
+        };
+        let (left, right, mono) = render("saw freq=220 s=1; noise=pink s=1 gain=0.2");
+        assert_eq!((left, right), (mono, mono), "centred layers are the mono voice");
+        let (left, right, _) = render("saw freq=220 s=1 pan=-0.7; saw freq=223 s=1 pan=0.4");
+        let side: f32 = left.iter().zip(&right).map(|(l, r)| (l - r) * (l - r)).sum();
+        assert!(side > 1.0, "{side}");
+        let (swapped_l, swapped_r, _) = render("saw freq=220 s=1 pan=0.7; saw freq=223 s=1 pan=-0.4");
+        for i in 0..left.len() {
+            assert!((left[i] - swapped_r[i]).abs() < 1e-5 && (right[i] - swapped_l[i]).abs() < 1e-5, "frame {i}");
+        }
     }
 
     #[test]

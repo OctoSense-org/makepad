@@ -13,11 +13,13 @@ pub mod kind {
     pub const SDF: u32 = 1;
     /// The outline's curves for the slug coverage shader.
     pub const SLUG: u32 = 2;
+    /// Native analytical coverage for small text, otherwise a plain distance field.
+    pub const COVERAGE: u32 = 3;
 }
 
 /// `AtlasInfo::kind` / `AtlasEvicted::kind`: which atlas.
 pub mod atlas {
-    /// The glyph image atlas: BGRA8, four distance-field planes (or colour / MSDF in all four).
+    /// The glyph image atlas: BGRA8, four grayscale planes (or colour / MSDF in all four).
     pub const RASTER: u32 = 0;
     /// The slug curve texture: RGBA32F, two texels per curve.
     pub const SLUG: u32 = 1;
@@ -31,6 +33,13 @@ pub mod glyph {
     pub const SLUG: u32 = 3;
     /// the glyph has nothing to draw (a space), or cannot be rasterised
     pub const EMPTY: u32 = 4;
+    /// The glyphs on screen fill the atlas, so this one has no room for now: it's drawn as nothing,
+    /// and asked for again once there may be room (after an eviction, a release or a new atlas size).
+    pub const NO_ROOM: u32 = 5;
+    /// Direct grayscale coverage in one raster plane. The rectangle names
+    /// phase zero, followed on its right by the other equal-sized cells.
+    /// `size_h` is the cell count (zero for a single-cell host).
+    pub const COVERAGE: u32 = 6;
 }
 
 /// `FontOpened::status`.
@@ -53,8 +62,9 @@ pub mod source {
 /// A rasterised glyph as the HAL tells an app. `glyph`, `dpxs_bits` and `kind` repeat the
 /// request. A raster entry names a rectangle of the atlas (`rect` = x, y, w, h in pixels, the
 /// plane its distance field is in) and the metrics Cx draws with; a slug entry names the curves
-/// (`rect[0]` = first curve, `rect[1]` = curve count) and the glyph's box in ems (`origin`,
-/// `scale` = width, `size_h` = height). `slot` / `slot_gen` name the atlas slot: an eviction
+/// (`rect[0]` = first curve, `rect[1]` = curve count, `rect[2]` = where its band block starts in
+/// texels from that curve, `rect[3]` = bands per axis, 0 for none) and the glyph's box in ems
+/// (`origin`, `scale` = width, `size_h` = height). `slot` / `slot_gen` name the atlas slot: an eviction
 /// lists slots. `replaces` != 0: this entry upgrades slot `replaces` (a multi-channel field
 /// replacing a plain one); the app rewrites every entry it holds for that slot.
 #[derive(Clone, Copy, Debug, PartialEq)]

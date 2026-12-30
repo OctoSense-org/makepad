@@ -21,7 +21,7 @@ pub use once::init_once;
 pub use dep_graph::{context_ptr, swap_context};
 
 use crate::fxhash::HashMap;
-use dep_graph::{DepGraph, TaskDeps, TaskGuard, TaskReads};
+use dep_graph::{AnonIndex, DepGraph, TaskDeps, TaskGuard, TaskReads};
 use job::{ActiveJob, QueryJob, QueryLatch, WaitGuard};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -59,7 +59,8 @@ pub(super) fn next_id() -> u64 {
 #[derive(Default)]
 struct State {
     graph: DepGraph,
-    jobs: HashMap<DepNodeIndex, QueryJob>,
+    // A job needs a typed key even when there is no incremental graph.
+    jobs: HashMap<QueryId, QueryJob>,
     // Zero denotes an input kind; other owners are typed table identities.
     kinds: HashMap<u16, u64>,
 }
@@ -67,13 +68,21 @@ struct State {
 pub struct QueryEngine {
     id: u64,
     revision: u64,
+    incremental: bool,
     state: Mutex<State>,
     task_reads: Mutex<Vec<TaskReads>>,
     empty_anon: std::sync::OnceLock<DepNodeIndex>,
-    /// Input nodes as read (index, fingerprint): every query reads inputs, and taking `state`
-    /// for each read serialised the parallel `makepad check`. Inputs change only through
-    /// `set_input` (`&mut self`), which clears this.
-    inputs: crate::conc::ShardMap<QueryId, (DepNodeIndex, Fingerprint)>,
+    anon_index: std::sync::OnceLock<AnonIndex>,
+}
+
+thread_local! {
+    /// The input nodes this thread read (index, fingerprint), for one engine at one revision:
+    /// every query reads inputs, so taking `state` for each read serialised the parallel
+    /// `makepad check`, and one map shared by its threads bounced its lock between their cores.
+    /// Inputs change only through `set_input` (`&mut self`), which starts a revision when one
+    /// changes.
+    static INPUTS_SEEN: std::cell::RefCell<(u64, u64, HashMap<QueryId, (DepNodeIndex, Fingerprint)>)> =
+        std::cell::RefCell::new((0, 0, HashMap::default()));
 }
 
 impl Default for QueryEngine {
@@ -84,8 +93,25 @@ impl Default for QueryEngine {
 
 impl QueryEngine {
     pub fn new() -> Self {
-        Self { id: next_id(), revision: 1, state: Mutex::new(State::default()), task_reads: Mutex::new(Vec::new()), empty_anon: Default::default(), inputs: Default::default() }
+        Self {
+            id: next_id(),
+            revision: 1,
+            incremental: true,
+            state: Mutex::new(State::default()),
+            task_reads: Mutex::new(Vec::new()),
+            empty_anon: Default::default(),
+            anon_index: Default::default(),
+        }
     }
+
+    /// A one-shot compilation only reuses values within the same revision.
+    /// This is irreversible: after any input change even queries computed
+    /// before the switch can transitively depend on an unrecorded read.
+    pub fn disable_incremental(&mut self) {
+        self.incremental = false;
+    }
+
+    pub fn incremental(&self) -> bool { self.incremental }
 
     /// Exact backing capacities for the graph's compact stores. Called by the
     /// opt-in memory report, never on the query hit path.
@@ -93,6 +119,10 @@ impl QueryEngine {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut lines = state.graph.mem_lines();
         lines.push((format!("query jobs ({} active)", state.jobs.len()), dep_graph::map_bytes(&state.jobs)));
+        // A cold anon insertion takes its shard lock before it takes state.
+        drop(state);
+        let (nodes, bytes) = self.anon_index.get().map_or((0, 0), AnonIndex::mem_stats);
+        lines.push((format!("query graph anon ({nodes})"), bytes as u64));
         for (name, bytes) in &mut lines { name.push_str(&format!("; bytes={bytes}")); }
         lines
     }
@@ -130,7 +160,6 @@ impl QueryEngine {
     /// Inputs are eval_always roots (rustc_middle/src/dep_graph/graph.rs:334,921).
     pub fn set_input(&mut self, kind: u16, key: u32, fingerprint: Fingerprint) -> Result<(), QueryError> {
         let query = QueryId { kind, key };
-        self.inputs.clear();
         let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
         let index = state.graph.find(query).ok_or(QueryError::MissingInput(query))?;
         if !state.graph.eval_always(index) {
@@ -140,6 +169,9 @@ impl QueryEngine {
             return Ok(());
         }
         self.revision = self.revision.checked_add(1).expect("query revision limit");
+        if let Some(anon) = self.anon_index.get_mut() {
+            anon.clear_for_new_revision();
+        }
         state.graph.set_fingerprint(index, self.revision, fingerprint);
         state.graph.compact();
         Ok(())
@@ -147,7 +179,12 @@ impl QueryEngine {
 
     pub fn input(&self, kind: u16, key: u32) -> Result<Fingerprint, QueryError> {
         let query = QueryId { kind, key };
-        let (index, fingerprint) = match self.inputs.get(&query) {
+        // (a query run by a thread-local destructor reads past the map's own teardown)
+        let seen = INPUTS_SEEN.try_with(|c| {
+            let c = c.borrow();
+            if c.0 == self.id && c.1 == self.revision { c.2.get(&query).copied() } else { None }
+        }).ok().flatten();
+        let (index, fingerprint) = match seen {
             Some(x) => x,
             None => {
                 let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -156,7 +193,16 @@ impl QueryEngine {
                     return Err(QueryError::KindConflict(kind));
                 }
                 let x = (index, state.graph.fingerprint(index).ok_or(QueryError::MissingInput(query))?);
-                self.inputs.insert(query, x);
+                drop(state);
+                let _ = INPUTS_SEEN.try_with(|c| {
+                    // the system heap: the map outlives any one compile on this thread
+                    let _k = crate::zone_alloc::kept();
+                    let mut c = c.borrow_mut();
+                    if c.0 != self.id || c.1 != self.revision {
+                        *c = (self.id, self.revision, HashMap::default());
+                    }
+                    c.2.insert(query, x);
+                });
                 x
             }
         };
@@ -175,30 +221,35 @@ impl QueryEngine {
 
     /// Every value read, including a memo hit, passes here (graph.rs:450 in rustc).
     pub fn read_index(&self, index: DepNodeIndex) {
-        dep_graph::read_index(self.id, index, &self.task_reads);
+        if self.incremental { dep_graph::read_index(self.id, index, &self.task_reads); }
+    }
+
+    fn empty_anon(&self) -> DepNodeIndex {
+        *self.empty_anon.get_or_init(|| {
+            crate::solver_work::count(crate::solver_work::ANON_LOCKS);
+            let (key, _) = dep_graph::anon_fingerprint(0, &[]);
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.graph.push_anon(0, key, &[])
+        })
     }
 
     /// graph.rs:347-365,405-481: retain the task's ordered reads and record
     /// its node in the caller. Cached consumers must call read_index again.
     pub fn with_anon_task<R>(&self, op: &mut dyn FnMut() -> R) -> (R, DepNodeIndex) {
         crate::solver_work::count(crate::solver_work::ANON_TASKS);
+        if !self.incremental { return (op(), self.empty_anon()); }
         let frame = TaskDeps::new(self.id, dep_graph::current_job(self.id), true);
         let task = TaskGuard::enter(&frame, &self.task_reads);
         let result = op();
         let mut index = None;
         task.with_reads(&mut |reads| {
-            // rustc_middle dep_graph/graph.rs: zero/single-read tasks reuse a node.
-            // intern_anon already gives the empty set revision-independent identity.
-            let intern = || {
-                crate::solver_work::count(crate::solver_work::ANON_LOCKS);
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let index = state.graph.intern_anon(self.revision, reads);
-                index
-            };
             index = Some(match reads {
                 [only] => DepNodeIndex(*only),
-                [] => *self.empty_anon.get_or_init(intern),
-                _ => intern(),
+                [] => self.empty_anon(),
+                _ => self.anon_index.get_or_init(AnonIndex::new).intern(self.revision, reads, |key| {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.graph.push_anon(self.revision, key, reads)
+                }),
             });
         });
         drop(task);
@@ -209,62 +260,68 @@ impl QueryEngine {
 
     fn with_task(
         &self,
+        query: QueryId,
         index: DepNodeIndex,
         compute: &mut dyn FnMut() -> Result<Fingerprint, QueryError>,
         force: &dyn Fn(QueryId) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
         loop {
             let parent = dep_graph::current_job(self.id);
-            let latch = {
+            let (latch, validate) = {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((revision, error)) = state.graph.errors.get(&index) {
+                if let Some((revision, error)) = state.graph.errors.get(&query) {
                     if *revision == self.revision { return Err(error.clone()); }
                 }
-                if state.graph.revision(index, false) == self.revision {
+                if self.incremental && state.graph.revision(index, false) == self.revision {
                     return Ok(());
                 }
+                // A new node has no earlier reads to validate. Only its active
+                // job can publish a fingerprint while this revision is live.
+                let validate = self.incremental && state.graph.nodes[index.0 as usize].has_fingerprint();
                 if let Some(parent) = parent {
-                    job::check_cycle(&state, parent, index)?;
-                    state.jobs.get_mut(&parent).unwrap().waiting_on = Some(index);
+                    job::check_cycle(&state, parent, query)?;
+                    state.jobs.get_mut(&parent).unwrap().waiting_on = Some(query);
                 }
-                let job = state.jobs.entry(index).or_default();
-                if job.active {
+                let job = state.jobs.entry(query).or_default();
+                let latch = if job.active {
                     Some((Arc::clone(job.latch.get_or_insert_with(|| Arc::new(QueryLatch::new()))), job.runner))
                 } else {
                     job.active = true;
                     job.runner = job::runner_id();
                     None
-                }
+                };
+                (latch, validate)
             };
-            let _waiting = WaitGuard { engine: self, parent };
+            let mut waiting = WaitGuard { engine: self, parent };
             if let Some((latch, runner)) = latch {
                 match latch.wait(runner) {
                     job::Completion::Value(result) => return result,
                     job::Completion::Retry => { crate::preempt::point(); continue; },
                 }
             }
-            let job = ActiveJob { engine: self, index };
+            let job = ActiveJob { engine: self, query, index };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // Validation must not leak forced dependencies into the caller's read set.
-                let frame = TaskDeps::new(self.id, Some(index), false);
+                let frame = TaskDeps::new(self.id, Some(query), false);
                 let task = TaskGuard::enter(&frame, &self.task_reads);
-                (|| {
-                    if self.try_mark_green(index, force)? {
-                        return Ok(());
-                    }
-                    task.record();
-                    let fingerprint = compute()?;
-                    task.with_reads(&mut |reads| {
-                        self.state.lock().unwrap_or_else(|e| e.into_inner()).graph.complete(index, self.revision, fingerprint, reads);
-                    });
-                    Ok(())
-                })()
+                let computed = (|| {
+                    if validate && self.try_mark_green(index, force)? { return Ok(None); }
+                    if self.incremental { task.record(); }
+                    compute().map(Some)
+                })();
+                let mut wake = None;
+                task.with_reads(&mut |reads| wake = job.finish(&mut waiting, &computed, reads));
+                (computed.map(|_| ()), wake)
             }));
             match result {
-                Ok(result) => { job.complete(result.clone()); return result; }
+                Ok((result, wake)) => {
+                    // Wake after releasing the graph lock and restoring the caller's task.
+                    if let Some(latch) = wake { latch.complete(job::Completion::Value(result.clone())); }
+                    return result;
+                }
                 Err(payload) => {
                     // The task/read frame has already dropped, before waiters may retry.
-                    drop(_waiting);
+                    drop(waiting);
                     job.cancel();
                     std::panic::resume_unwind(payload);
                 }
@@ -331,11 +388,12 @@ impl QueryEngine {
 
     pub fn color(&self, query: QueryId) -> DepNodeColor {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.graph.errors.get(&query).is_some_and(|(rev, _)| *rev == self.revision) {
+            return DepNodeColor::Red;
+        }
         let Some(index) = state.graph.find(query) else { return DepNodeColor::Unknown };
         let node = &state.graph.nodes[index.0 as usize];
-        if state.graph.errors.get(&index).is_some_and(|(rev, _)| *rev == self.revision) {
-            DepNodeColor::Red
-        } else if !node.has_fingerprint() || (!state.graph.eval_always(index) && state.graph.revision(index, false) != self.revision) {
+        if !node.has_fingerprint() || (!state.graph.eval_always(index) && state.graph.revision(index, false) != self.revision) {
             DepNodeColor::Unknown
         } else if state.graph.revision(index, true) == self.revision {
             DepNodeColor::Red

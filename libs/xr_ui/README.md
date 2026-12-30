@@ -12,18 +12,18 @@ wrist menu, cards, pointing, haptic ticks and grab-to-edit.
    - `makepad-xr-nav`: move, turn and scale the scene with the grips and sticks.
    - `makepad-xr-ui`: this crate.
 
-   The headset runs the `apps/xr_remote` viewer. The app itself never builds for the headset.
+   The headset runs the companion app, which shows the stream. The app itself never builds for
+   the headset.
 
 2. **Register the script modules** in `AppMain::script_mod`:
 
    ```rust
-   makepad_xr_stream::script_mod(vm);
    makepad_xr_stream::serve_script_mod(vm);
    makepad_xr_ui::script_mod(vm);
    ```
 
 3. **Put the caption control in the window's caption:**
-   `xr := XrCaptionButton{app: "my-app"}`. It starts the app's XR server and pairs a headset
+   `xr := XrCaptionButton{app: "my-app"}`. It starts the app's XR server and pairs a device
    by its PIN. When a headset links, the process gets an XR display (`cx.xr_display()`).
    Optionally, an `XrMirrorView{}` somewhere shows the headset's left eye.
 
@@ -49,10 +49,15 @@ wrist menu, cards, pointing, haptic ticks and grab-to-edit.
     Update a slider with `panel.set_slider_value(id, value)` without changing the rows' key:
     its track and knob are geometry and do not repaint the text texture.
 
-  `menu.step(state, &buttons, now)` opens the menu, places it and finds the hover. It returns
-  the cell pressed this frame and the hover and press haptics. `MenuStep::slider` reports
-  `SliderDrag { id, value, ended }`: trigger/index pinch captures a slider until release,
-  following the aim or touching fingertip even outside the cell, clamped to its ends.
+  `menu.step(state, &buttons, now)` opens the menu, places it and finds the hover: the cell
+  the right tip touches (a controller's tip or a tracked hand's fingertip, within `POKE_M` of
+  the card on either side), else the cell the right aim ray meets. It returns the cell pressed
+  this frame and the hover and press haptics. The trigger/index pinch presses the hovered
+  cell; so does the tip pushed `PUSH_M` through the card's face, at the cell it went through
+  (once per touch: it presses again after coming back out in front, and the trigger does not
+  press that touch again). `MenuStep::slider` reports `SliderDrag { id, value, ended }`: a
+  trigger/index pinch captures a slider until release, a push until the tip comes back out,
+  following the aim or the touching tip even outside the cell, clamped to its ends.
   Release reports `ended: true`; travel ticks every 5% with `haptic::HOVER`.
 
   The menu opens with `MenuOpen::Button(XrController::CLICK_Y)` by default. Apps whose buttons
@@ -110,3 +115,40 @@ wrist menu, cards, pointing, haptic ticks and grab-to-edit.
 
 Panel colours come from the system theme: `color_bg_app`, `color_outset`, `color_focus` for
 toggles that are on, `color_text`, and the error, warning, info and success colours for tones.
+
+## Split rendering
+
+Keep the host authoritative for actions. Use `server.split_active()` for markers and require
+`server.multi_quad_active()` as well for panels. Turn off `set_render_local_mode` on each
+component when its corresponding capability goes away. The toggle skips host painting while
+layout, hit testing, slider state and wrist placement continue. Route actions through a single
+input path per control so a remote press and the streamed controller trigger cannot both fire it.
+
+Build `makepad_desk_link::xr::LocalOverlayFrame` snapshots as follows.
+
+- Call `tips.set_input(state)` and export `tips.to_local_tips_state(touching)`. Leave both
+  `overrides` empty to follow live tracking. Custom overrides are absolute room poses.
+- `shapes.write_local_shapes(&mut frame.shapes)` reuses a list. `shapes.to_local_shapes()`
+  returns a new one. Set optional `LocalShape::ACTIVE` or `PULSE` bits on individual items.
+- Use `panel.to_local_quad_panel(panel_id, card.pose(), card.size)` for a room card.
+  `menu.to_local_quad_panel(panel_id, state)` returns a wrist card when open. To attach a
+  card to a tracked anchor, set `anchor` and give a relative pose. Poses are metres xyz
+  followed by a unit quaternion xyzw. Every interactive cell needs a stable action id
+  unique within its panel. Keep panel ids stable across frames.
+- Populate `omit_flags` for the items skipped in the eyes. Send the complete frame with
+  `server.set_split_overlay(frame)`. Removing a panel from the list hides it. Keep within
+  `Cx::MAX_XR_QUADS` and leave any extra cards in the host eye pass.
+
+On the headset, register this crate's `script_mod` and create one `RemoteRenderer::new(cx)`
+per connection. Advertise multi-quad only when `cx.xr_quad_limit()` reports usable dimensions.
+
+1. Pass every overlay in order to `renderer.set_overlay(cx, frame)`. The first is complete.
+   Later messages may use `KEEP_SHAPES` or `KEEP_PANELS` to retain an unchanged list.
+2. Each tracking update, call `renderer.step(state, &mut events).play(cx)`. Send the appended
+   events back to the server and clear the buffer. HOVER values are 1 on entry and 0 on exit.
+   PRESS and RELEASE delimit a capture. TOGGLE reports the desired boolean value, SLIDER
+   reports the stepped value in the declared range. Hand 0 is left and hand 1 is right.
+3. Within the XR pass, call `renderer.render(cx2d)` for quads. It returns the submitted count.
+   After writing scene depth, call `renderer.draw(cx3d, state)` for the 3D overlays in room
+   coordinates. Movement updates only quad poses. Content and input changes repaint the card.
+4. Call `renderer.reset(cx)` on disconnect or when split mode is switched off.

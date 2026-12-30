@@ -25,7 +25,11 @@ use std::collections::HashMap;
 
 #[derive(Default)]
 pub struct ServiceBus {
+    /// The window manager has spoken for itself (`os`): it hosts this chat,
+    /// and its voice serves the composer.
+    under_wm: bool,
     hosts: HashMap<EndpointId, ServiceLinkHost>,
+    logged_rejection: bool,
     #[cfg(not(target_arch = "wasm32"))]
     parent: Option<makepad_widgets::makepad_platform::os::hal::HalParentSender>,
 }
@@ -36,10 +40,47 @@ impl ServiceBus {
         { self.parent = _cx.hal_parent_sender(); }
     }
 
-    /// An up-frame from the WM. `None` for frames that are not the bus's.
+    pub fn under_window_manager(&self) -> bool {
+        self.under_wm
+    }
+
+    /// Consume an up-frame from the WM, including one the bus rejects.
     pub fn on_custom(&mut self, registry: &ServiceRegistry, json: &str) -> bool {
-        let Some(frame) = HostedUp::parse(json) else { return false };
+        let frame = match HostedUp::parse_checked(json) {
+            None => return false,
+            Some(Ok(frame)) => frame,
+            Some(Err(rejected)) => {
+                if !self.logged_rejection {
+                    self.logged_rejection = true;
+                    error!("AI chat rejected a frame from the window manager: {}", rejected.error);
+                }
+                let reply = rejected.mismatch || rejected.kind == RejectedKind::Result;
+                let (true, Some(from), Some(call_id)) = (
+                    reply,
+                    rejected.endpoint.filter(|ep| is_opaque_id(ep)),
+                    rejected.call_id.filter(|id| is_opaque_id(id)),
+                ) else {
+                    return true;
+                };
+                let mut result = if rejected.mismatch {
+                    ToolResult::unavailable(call_id, HOSTED_BUILD_MISMATCH)
+                } else {
+                    ToolResult::failed(call_id, format!("tool reply rejected: {}", rejected.error))
+                };
+                result.bound();
+                HostedUp {
+                    from: Some(EndpointId(from)),
+                    msg: ServiceUp::Result(result),
+                }
+            }
+        };
         let Some(from) = frame.from.clone() else { return true };
+        // The WM's own word (it drops one a client sends).
+        self.under_wm |= from.as_str() == "os";
+        if frame.msg == ServiceUp::Focused {
+            registry.focus(&from);
+            return true;
+        }
         match (&frame.msg, self.hosts.get(&from)) {
             (ServiceUp::Register { manifest, .. }, None) => {
                 let (link, host) = ServiceLink::pair(manifest.clone());
@@ -113,6 +154,25 @@ mod tests {
     use makepad_ai_services::engine::{EngineCore, NoModelWithReason, RegistryUp};
 
     #[test]
+    fn rejected_result_reaches_registry_as_failed_and_bad_progress_is_dropped() {
+        let registry = ServiceRegistry::new();
+        let mut bus = ServiceBus::default();
+        let w4 = EndpointId("w4".into());
+        let frame = |msg| HostedUp { from: Some(w4.clone()), msg }.to_json();
+        let register = ServiceUp::Register { manifest: ServiceManifest::new("files", "Files", "The file browser."), port_tag: 4 };
+        assert!(bus.on_custom(&registry, &frame(register)), "the bus consumes the registration");
+        let result = ToolResult::ok("c1", "x".repeat(MAX_RESULT_WIRE_BYTES + 1), "");
+        assert!(bus.on_custom(&registry, &frame(ServiceUp::Result(result))), "the bus consumes the oversized reply");
+        assert!(matches!(registry.pump().as_slice(), [RegistryUp::Result(from, r)]
+            if from == &w4 && r.call_id == "c1" && r.outcome == ToolOutcome::Failed && r.text.contains("result: payload over wire cap")),
+            "the registry receives the failed result for the original endpoint and call");
+
+        let progress = ServiceUp::Progress { call_id: "c2".into(), note: String::new(), permille: 1001, task: None };
+        assert!(bus.on_custom(&registry, &frame(progress)), "the bus consumes invalid progress");
+        assert!(registry.pump().is_empty(), "invalid progress leaves the call open");
+    }
+
+    #[test]
     fn hosted_subscriptions_and_messages_cross_the_adapter_unchanged() {
         let registry = ServiceRegistry::new();
         let mut bus = ServiceBus::default();
@@ -156,6 +216,22 @@ mod tests {
             [RegistryUp::Message { endpoint: from, sub_id, message }]
                 if from == &endpoint && sub_id == "s1" && message.final_
         ));
+    }
+
+    #[test]
+    fn a_focus_frame_from_the_window_manager_names_the_focused_app() {
+        let registry = ServiceRegistry::new();
+        let mut bus = ServiceBus::default();
+        let w4 = EndpointId("w4".into());
+        let register = ServiceUp::Register { manifest: ServiceManifest::new("files", "Files", "The file browser."), port_tag: 4 };
+        assert!(bus.on_custom(&registry, &HostedUp { from: Some(w4.clone()), msg: register }.to_json()));
+        assert!(!registry.dynamic_context().contains("Focused now:"));
+        assert!(!bus.under_window_manager(), "an app's frame is not the desktop's");
+        assert!(bus.on_custom(&registry, &HostedUp { from: Some(w4), msg: ServiceUp::Focused }.to_json()));
+        assert!(registry.dynamic_context().starts_with("Focused now: Files (w4, app=files)\n"));
+        // A window with no service takes the focus: nothing is claimed.
+        assert!(bus.on_custom(&registry, &HostedUp { from: Some(EndpointId("w9".into())), msg: ServiceUp::Focused }.to_json()));
+        assert!(!registry.dynamic_context().contains("Focused now:"));
     }
 
     #[test]

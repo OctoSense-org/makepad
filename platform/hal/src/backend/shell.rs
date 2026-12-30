@@ -1,6 +1,6 @@
 //! Shell diagnostics copied by their owners; inspection never waits for a shell turn.
 
-use makepad_remote::json_str;
+use makepad_remote_core::json_str;
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
@@ -19,11 +19,12 @@ pub(crate) struct Snapshot {
     pub reason: String,
     pub wm_socket: Option<String>,
     pub protocol: Option<u32>,
+    pub wire: Option<u64>,
     pub admitted: Option<u64>,
     pub refused: Option<String>,
     pub hub: &'static str,
     // A retiring reader must not mark a replacement connection broken.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     pub hub_id: usize,
     pub app_frame_shown: Option<bool>,
     /// When the first app frame went to the WM (`crate::clock_ns`).
@@ -38,9 +39,9 @@ impl Snapshot {
     pub(crate) fn new(backend: &'static str, reason: String) -> Self {
         Self {
             backend, reason,
-            wm_socket: None, protocol: None, admitted: None, refused: None,
+            wm_socket: None, protocol: None, wire: None, admitted: None, refused: None,
             hub: "none",
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
             hub_id: 0,
             app_frame_shown: None, app_frame_at: None, detached: false,
             windows: HashMap::new(),
@@ -58,6 +59,7 @@ pub(crate) fn end_run() {
     s.app_frame_at = None;
 }
 
+#[cfg_attr(makepad_os, allow(dead_code))]
 pub(crate) fn window_made() {
     snapshot().windows_made += 1;
 }
@@ -80,9 +82,9 @@ pub(crate) fn line() -> String {
         number(w.starved.map(|at| at.elapsed().as_millis() as u64)), w.pending_swapchain,
     )).collect::<Vec<_>>().join(",");
     format!(
-        "{{\"backend\":{},\"reason\":{},\"wm_socket\":{},\"protocol\":{},\"admitted\":{},\"refused\":{},\"hub\":{},\"app_frame_shown\":{},\"app_frame_ago_ms\":{},\"detached\":{},\"windows\":[{}],\"windows_made\":{}}}",
+        "{{\"backend\":{},\"reason\":{},\"wm_socket\":{},\"protocol\":{},\"wire\":{},\"admitted\":{},\"refused\":{},\"hub\":{},\"app_frame_shown\":{},\"app_frame_ago_ms\":{},\"detached\":{},\"windows\":[{}],\"windows_made\":{}}}",
         json_str(s.backend), json_str(&s.reason), string(s.wm_socket.as_deref()),
-        number(s.protocol.map(u64::from)), number(s.admitted), string(s.refused.as_deref()),
+        number(s.protocol.map(u64::from)), string(s.wire.map(|wire| format!("{wire:016x}")).as_deref()), number(s.admitted), string(s.refused.as_deref()),
         json_str(s.hub), s.app_frame_shown.map_or_else(|| "null".into(), |b| b.to_string()),
         number(s.app_frame_at.map(|at| crate::clock_ns().saturating_sub(at) / 1_000_000)), s.detached, windows, s.windows_made,
     )

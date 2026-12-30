@@ -195,7 +195,7 @@ impl DropTree {
 
         // Sort so that we only need to check the last value.
         let entry_points = &mut self.entry_points;
-        entry_points.sort();
+        entry_points.sort_unstable();
 
         for drop_idx in (0..self.drop_nodes.len()).rev() {
             let drop_node = &self.drop_nodes[drop_idx];
@@ -547,8 +547,7 @@ impl Builder<'_> {
         let ast = &self.root.cx.prog.files[file as usize].ast;
         let range = match self.root.scope_tree.scopes[region_scope.0 as usize].node {
             crate::region_scope::Node::Expr(e) => {
-                let e = ast.expr(crate::ast::ExprId(e));
-                Some((e.lo, e.hi))
+                Some(self.root.scope_tree.expr_span(ast, crate::ast::ExprId(e)))
             }
             crate::region_scope::Node::Block(b) => {
                 let b = ast.block(crate::ast::BlockId(b));
@@ -590,7 +589,7 @@ impl Builder<'_> {
     pub fn schedule_drop(&mut self, span: Span, region_scope: ScopeId, local: Local, drop_kind: DropKind) -> BuildResult<()> {
         let needs_drop = match drop_kind {
             DropKind::Value | DropKind::ForLint => {
-                if !self.needs_drop(self.local_decls[local.0 as usize].ty) {
+                if !self.needs_drop(self.local_decls.ty(local)) {
                     return Ok(());
                 }
                 true
@@ -647,7 +646,7 @@ impl Builder<'_> {
     ///
     /// Example: when compiling the call to `foo` here:
     ///
-    /// ```ignore (illustrative)
+    /// ```text
     /// foo(bar(), ...)
     /// ```
     ///
@@ -656,7 +655,7 @@ impl Builder<'_> {
     /// unwind (it would ensure that `_X` gets dropped). However, if no unwind occurs, then `_X` will be
     /// unconditionally consumed by the `foo` call:
     ///
-    /// ```ignore (illustrative)
+    /// ```text
     /// _R = CALL(foo, _X, ...)
     /// ```
     ///
@@ -670,7 +669,7 @@ impl Builder<'_> {
         // look for moves of a local variable, like `MOVE(_X)`
         let locals_moved = operands.iter().flat_map(|operand| match operand {
             Operand::Copy(_) | Operand::Constant(_) | Operand::RuntimeChecks(_) => None,
-            Operand::Move(place) => place.projection.is_empty().then_some(place.local),
+            Operand::Move(place) => place.proj.is_empty().then_some(place.local),
         });
         for local in locals_moved {
             // check if we have a Drop for this operand and -- if so -- add it to the list of moved operands. Note

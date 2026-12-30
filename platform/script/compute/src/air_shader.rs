@@ -62,8 +62,11 @@ pub(crate) struct Tr<'a> {
 
 impl<'a> Tr<'a> {
     /// The translation of `program` into `f`; `control` is its control word buffer.
-    pub fn new(program: &'a air::Program, control: Option<u8>, f: IrFunction) -> Tr<'a> {
-        Tr { program, control, f, vals: Vec::new(), vars: Vec::new(), frame: None, jump: None }
+    pub fn new(program: &'a air::Program, control: Option<u8>, f: IrFunction) -> Result<Tr<'a>, String> {
+        if air::has_narrow(program) {
+            return Err("narrow host buffers have no shader representation".into());
+        }
+        Ok(Tr { program, control, f, vals: Vec::new(), vars: Vec::new(), frame: None, jump: None })
     }
     pub fn e(&mut self, kind: ExprKind, ty: TyId) -> ExprId {
         self.f.expr(kind, ty)
@@ -426,6 +429,7 @@ impl<'a> Tr<'a> {
         let mut out = Vec::new();
         for s in b {
             match s {
+                air::Stmt::Mark(_) => {}
                 air::Stmt::Def(v, op) => {
                     let ty = ir_ty(program.vals[v.0 as usize])?;
                     let e = self.op(io, op, ty)?;
@@ -510,6 +514,7 @@ impl<'a> Tr<'a> {
                 }
                 air::Stmt::Call { .. } => return Err("a call (not flattened)".into()),
                 air::Stmt::CallHost { .. } => return Err("a host call".into()),
+                air::Stmt::Port { .. } => return Err("a port call".into()),
             }
         }
         Ok(out)

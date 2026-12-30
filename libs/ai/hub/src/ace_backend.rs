@@ -207,11 +207,10 @@ mod ace_gen {
         }
 
         pub fn unload(&mut self) -> Result<(), AssetAiError> {
-            if self.loaded.is_some() {
-                makepad_ai_common::backend::release_gpu_runtime_namespaces(&["acete::"])
+            if self.loaded.take().is_some() {
+                makepad_ai_common::backend::gpu_runtime_trim()
                     .map_err(|error| AssetAiError::Backend(format!("ace unload: {error}")))?;
             }
-            self.loaded = None;
             Ok(())
         }
 
@@ -233,7 +232,7 @@ mod ace_gen {
                     )));
                 }
                 let mut load_hook = |label: &str, fraction: f64| -> Result<(), DiffusionError> {
-                    if cancel.is_cancelled() {
+                    if cancel.yield_if_preempted().is_err() {
                         return Err(DiffusionError::Cancelled);
                     }
                     progress(label, super::load_fraction(fraction));
@@ -255,7 +254,7 @@ mod ace_gen {
                 vocal_language: "en".into(),
             };
             let mut gen_hook = |label: &str, fraction: f64| -> Result<(), DiffusionError> {
-                if cancel.is_cancelled() {
+                if cancel.yield_if_preempted().is_err() {
                     return Err(DiffusionError::Cancelled);
                 }
                 progress(label, super::gen_fraction(fraction));

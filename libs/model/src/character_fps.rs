@@ -147,15 +147,19 @@ fn pose_on_weapon<'a>(rig: &'a RigInfo, arms: &FpsArms, grip: [f64; 3]) -> (Pose
         Hold::Rifle | Hold::Long => {
             let far = if arms.hold == Hold::Long { -0.36 } else { -0.32 };
             let mut s = add(grip, arms.support.unwrap_or([0., 0.075, far]));
-            // Palm under the handguard, fingers wrapping up its right side;
+            // Palm under the handguard, rolled a little up its near side,
+            // and the hand turned forward along it so the wrist stays
+            // straight; fingers wrapping up the far side;
             // as far forward as the arm reaches (sliding back along it).
-            let d = norm([1., 0.1, 0.]);
-            let n = norm(sub([0., 1., 0.], mul(d, dot([0., 1., 0.], d))));
+            // The heel is thicker than the knuckles, so it stands off a little.
+            let up = norm([0.35, 0.94, 0.]);
+            let d = norm(add([0.89 * up[1], -0.89 * up[0], -0.45], mul(up, 0.1)));
+            let n = norm(sub(up, mul(d, dot(up, d))));
             for _ in 0..30 {
-                if grip_hand(&mut p, rig, 0, s, arms.support_radius, d, n, [-1., -1., 0.2], 0.8) { break; }
+                if grip_hand(&mut p, rig, 0, s, arms.support_radius + 0.002, d, n, [-1., -1., 0.2], 0.8) { break; }
                 s = add(s, [0., 0., 0.01]);
             }
-            handles.push(Handle { side: 0, point: s, dir: norm(cross(d, n)), r: arms.support_radius, index_extra: 0.0 });
+            handles.push(Handle { side: 0, point: s, dir: [0., 0., 1.], r: arms.support_radius, index_extra: 0.0 });
         }
         Hold::Pistol => {
             // Support hand wraps the trigger hand's fingers from the left:
@@ -190,12 +194,33 @@ fn segment_vertices<'p>(rig: &RigInfo, parts: &'p [Part], side: usize, chain: &s
     let d0 = norm(sub(rig.rest[j2 as usize], k1));
     let span = if seg == "1" { (0.2 * l1, l1) } else { (l1, f64::MAX) };
     parts.iter().flat_map(|part| part.positions.iter().zip(&part.weights))
-        .filter(|(pos, w)| {
+        .enumerate().filter_map(|(i, (pos, w))| {
+            if i % 512 == 0 { crate::mesh::pace(); }
             let chain_w: f64 = w.iter().filter(|t| t.joint == j1 || t.joint == j2).map(|t| t.weight).sum();
-            let along = dot(sub(**pos, k1), d0);
-            chain_w >= 0.5 && along >= span.0 && along < span.1
+            let along = dot(sub(*pos, k1), d0);
+            (chain_w >= 0.5 && along >= span.0 && along < span.1).then_some((pos, w))
         })
         .collect()
+}
+
+/// The axis (in the parent's rest frame, as `Pose::set` takes it) that
+/// turns a thumb segment from straight toward the handle's axis. Curling a
+/// thumb toward the palm never meets a handle that runs along the thumb (a
+/// rifle's handguard under the support hand): it stood off the handle, open.
+/// Turning it toward the axis lays it against the handle's side whatever
+/// the handle's direction. `None` when the segment already points at it.
+fn thumb_turn(p: &mut Pose, name: &str, rest_dir: [f64; 3], h: &Handle) -> Option<[f64; 3]> {
+    let ji = crate::character::j(name) as usize;
+    let parent = CHARACTER_JOINTS[ji].1?;
+    p.set(name, [0., 0., 0., 1.]);
+    let (prot, _) = p.global(parent);
+    let (_, at) = p.global(ji);
+    let t = norm(quat_rotate(prot, rest_dir));
+    let rel = sub(at, h.point);
+    let to_axis = sub(mul(h.dir, dot(rel, h.dir)), rel);
+    let w = sub(to_axis, mul(t, dot(to_axis, t)));
+    if length(w) < 1e-6 { return None; }
+    Some(quat_rotate(quat_inverse(prot), norm(cross(t, w))))
 }
 
 /// Close each finger chain onto its handle, joint by joint from the
@@ -218,13 +243,22 @@ fn close_fingers(p: &mut Pose, rig: &RigInfo, parts: &[Part], handles: &[Handle]
             let (a, b) = (rig.rest[crate::character::j(&format!("{chain}_1_{x}")) as usize], rig.rest[crate::character::j(&format!("{chain}_2_{x}")) as usize]);
             let curl = norm(cross(norm(sub(b, a)), n0));
             for seg in ["1", "2"] {
-                let verts = segment_vertices(rig, parts, h.side, chain, seg);
+                let mut verts = segment_vertices(rig, parts, h.side, chain, seg);
+                // The thumb's base sits a palm's thickness off the handle: its
+                // first joint turns until the whole thumb, held straight, meets
+                // it (the tip then closes from there, never from inside).
+                if chain == "thumb" && seg == "1" {
+                    verts.extend(segment_vertices(rig, parts, h.side, chain, "2"));
+                    p.set(&format!("thumb_2_{x}"), [0., 0., 0., 1.]);
+                }
                 if verts.is_empty() { continue; }
                 let name = format!("{chain}_{seg}_{x}");
+                let curl = if chain == "thumb" { thumb_turn(p, &name, sub(b, a), h).unwrap_or(curl) } else { curl };
                 let gap = |p: &mut Pose, deg: f64| -> f64 {
                     p.set(&name, qaxis(curl, deg));
                     let mut best = f64::MAX;
-                    for (pos, w) in &verts {
+                    for (i, (pos, w)) in verts.iter().enumerate() {
+                        if i % 128 == 0 { crate::mesh::pace(); }
                         let mut q = [0.; 3];
                         for jw in w.iter() {
                             let (rq, t) = p.global(jw.joint as usize);
@@ -265,11 +299,40 @@ fn close_fingers(p: &mut Pose, rig: &RigInfo, parts: &[Part], handles: &[Handle]
 
 /// Build the static first-person arms model.
 pub fn build_fps_arms(spec: &CharacterSpec, arms: &FpsArms, limits: &Limits) -> Result<CharacterBuild> {
+    let mesh = posed_arms(spec, arms);
+    let mut operations = Vec::new();
+    let mut late = Vec::new();
+    if let Some(pivot) = mesh.support_pivot {
+        for (op, paint) in mesh.part.export_split("support", &mesh.support_faces, limits)? {
+            operations.push(op);
+            late.extend(paint);
+        }
+        late.push(Operation::Scene(crate::SceneOperation::VehicleWheel {
+            object: "support".into(),
+            wheel: crate::VehicleWheel { connection: "support".into(), pivot, radius: 0.01, width: 0.01, visual: None },
+        }));
+    } else {
+        let (op, paint) = mesh.part.export_static(limits)?;
+        operations.push(op);
+        late.extend(paint);
+    }
+    late.push(Operation::Scene(crate::SceneOperation::Socket(crate::Socket { name: "grip".into(), attachment: crate::Attachment::Object("arms".into()), transform: crate::Transform::default() })));
+    Ok(CharacterBuild { operations, late, early: mesh.mats.ops(limits)?, warnings: spec.warnings.clone(), joints: Vec::new() })
+}
+
+pub(super) struct PosedArms {
+    pub(super) part: Part,
+    pub(super) support_pivot: Option<[f64; 3]>,
+    pub(super) support_faces: Vec<bool>,
+    mats: Mats,
+}
+
+pub(super) fn posed_arms(spec: &CharacterSpec, arms: &FpsArms) -> PosedArms {
     let b = body::Body::new(spec);
     let mut g = Gen { spec, b, mats: Mats { list: Vec::new(), base: spec.material_base }, parts: Vec::new(), sockets: Vec::new() };
     body::build(&mut g);
     head::place_face_joints(spec, &mut g.b);
-    gear::build(&mut g);
+    gear::build(&mut g, spec.outfit.iter());
     let rig = RigInfo::new(&g.b);
     // First-person grip placement relative to the eyes (camera space).
     let eyes = mul(add(g.b.jp("eye_l"), g.b.jp("eye_r")), 0.5);
@@ -278,11 +341,16 @@ pub fn build_fps_arms(spec: &CharacterSpec, arms: &FpsArms, limits: &Limits) -> 
     close_fingers(&mut pose, &rig, &g.parts, &handles);
     let frames: Vec<([f64; 4], [f64; 3])> = (0..rig.rest.len()).map(|i| pose.global(i)).collect();
     let keep: Vec<bool> = CHARACTER_JOINTS.iter().map(|(n, _)| arm_joint(n)).collect();
-    let one_handed = matches!(arms.hold, Hold::One | Hold::Blade);
+    let support_pivot = handles.iter().find(|h| h.side == 0).map(|h| sub(h.point, grip));
+    let one_handed = support_pivot.is_none();
+    let support_joint = CHARACTER_JOINTS.map(|(n, _)| arm_joint(n) && n.ends_with("_l") && n != "upper_arm_l");
+    let mut support_faces = Vec::new();
     let mut part = Part::new("arms");
     for src in &g.parts {
+        crate::mesh::pace();
         let mut map = vec![u32::MAX; src.positions.len()];
-        for poly in &src.polys {
+        for (i, poly) in src.polys.iter().enumerate() {
+            if i % 256 == 0 { crate::mesh::pace(); }
             // Keep a face only if every corner is mostly an arm vertex.
             let ok = poly.vertices.iter().all(|&v| {
                 let w = &src.weights[v as usize];
@@ -312,15 +380,35 @@ pub fn build_fps_arms(spec: &CharacterSpec, arms: &FpsArms, limits: &Limits) -> 
                 let (a, b_, c) = (verts[0], verts[k], verts[k + 1]);
                 if a == b_ || b_ == c || a == c { continue; }
                 part.poly(vec![a, b_, c], vec![uv(0), uv(k), uv(k + 1)], poly.material);
+                if !one_handed && support_faces.len() < part.polys.len() {
+                    let weight: f64 = [0, k, k + 1].into_iter()
+                        .flat_map(|i| &src.weights[poly.vertices[i] as usize])
+                        .filter(|w| support_joint[w.joint as usize]).map(|w| w.weight).sum();
+                    support_faces.push(weight > 1.5);
+                }
             }
         }
     }
     let sides: &[usize] = if one_handed { &[1] } else { &[0, 1] };
-    fps_detail(&mut g, &mut part, &frames, grip, sides);
-    let (op, paint) = part.export_static(limits)?;
-    let mut late = paint;
-    late.push(Operation::Scene(crate::SceneOperation::Socket(crate::Socket { name: "grip".into(), attachment: crate::Attachment::Object("arms".into()), transform: crate::Transform::default() })));
-    Ok(CharacterBuild { operations: vec![op], late, early: g.mats.ops(limits)?, warnings: spec.warnings.clone(), joints: Vec::new() })
+    let left_detail = fps_detail(&mut g, &mut part, &frames, grip, sides);
+    if support_pivot.is_some() {
+        let pos = |name| sub(frames[j(name) as usize].1, grip);
+        let (shoulder, elbow, wrist, knuckles) = (pos("upper_arm_l"), pos("lower_arm_l"), pos("hand_l"), pos("fingers_1_l"));
+        support_faces.resize(part.polys.len(), false);
+        for i in left_detail {
+            if i % 256 == 0 { crate::mesh::pace(); }
+            let face = &part.polys[i].vertices;
+            let centre = mul(face.iter().fold([0.; 3], |s, &v| add(s, part.positions[v as usize])), 1. / face.len() as f64);
+            let distance_sq = |a, b| {
+                let axis = sub(b, a);
+                let t = (dot(sub(centre, a), axis) / dot(axis, axis).max(f64::MIN_POSITIVE)).clamp(0., 1.);
+                let delta = sub(centre, add(a, mul(axis, t)));
+                dot(delta, delta)
+            };
+            support_faces[i] = distance_sq(elbow, wrist).min(distance_sq(wrist, knuckles)) < distance_sq(shoulder, elbow);
+        }
+    }
+    PosedArms { part, support_pivot, support_faces, mats: g.mats }
 }
 
 // ── first-person detail ───────────────────────────────────────────────────
@@ -342,6 +430,7 @@ fn outer_profile(part: &Part, vmat: &[u32], a: [f64; 3], b: [f64; 3], samples: u
     let mut buckets: Vec<Vec<(f64, u32)>> = vec![Vec::new(); samples + 1];
     // `vmat` covers the cut arms only: detail added since is not measured.
     for (i, &p) in part.positions.iter().enumerate().take(vmat.len()) {
+        if i % 512 == 0 { crate::mesh::pace(); }
         if vmat[i] == u32::MAX { continue; }
         let t = dot(sub(p, a), d) / len;
         if !(-0.02..=1.02).contains(&t) { continue; }
@@ -357,12 +446,31 @@ fn outer_profile(part: &Part, vmat: &[u32], a: [f64; 3], b: [f64; 3], samples: u
         // The material of the outermost vertices.
         let out = &b[b.len() * 3 / 4..];
         let mut best = (0usize, top.1);
-        for &(_, m) in out { let n = out.iter().filter(|x| x.1 == m).count(); if n > best.0 { best = (n, m); } }
+        for (i, &(_, m)) in out.iter().enumerate() {
+            if i % 64 == 0 { crate::mesh::pace(); }
+            let n = out.iter().filter(|x| x.1 == m).count(); if n > best.0 { best = (n, m); }
+        }
         (top.0, best.1)
     }).collect()
 }
 
-fn fps_detail(g: &mut Gen, part: &mut Part, frames: &[([f64; 4], [f64; 3])], grip: [f64; 3], sides: &[usize]) {
+/// The measured radii as one smooth envelope: the body's coarse rings fall
+/// unevenly into the samples, and following them stacks the sleeve in steps.
+fn smooth_envelope(profile: &mut [(f64, u32)]) {
+    let near = |values: &[f64], k: usize| -> Vec<(f64, f64)> {
+        (k.saturating_sub(2)..(k + 3).min(values.len())).filter(|&i| values[i] > 0.)
+            .map(|i| (values[i], 3. - i.abs_diff(k) as f64)).collect()
+    };
+    let raw: Vec<f64> = profile.iter().map(|p| p.0).collect();
+    let hull: Vec<f64> = (0..raw.len()).map(|k| near(&raw, k).iter().fold(0., |m, v| v.0.max(m))).collect();
+    for (k, p) in profile.iter_mut().enumerate().filter(|(_, p)| p.0 > 0.) {
+        let (sum, weight) = near(&hull, k).iter().fold((0., 0.), |s, v| (s.0 + v.0 * v.1, s.1 + v.1));
+        p.0 = sum / weight;
+    }
+}
+
+/// Returns the faces added on the left, including for a bare hand without glove detail.
+fn fps_detail(g: &mut Gen, part: &mut Part, frames: &[([f64; 4], [f64; 3])], grip: [f64; 3], sides: &[usize]) -> std::ops::Range<usize> {
     let u = g.b.u;
     let pos = |name: &str| sub(frames[j(name) as usize].1, grip);
     let mut vmat = vec![u32::MAX; part.positions.len()];
@@ -372,23 +480,27 @@ fn fps_detail(g: &mut Gen, part: &mut Part, frames: &[([f64; 4], [f64; 3])], gri
     // Moulded knuckles on tactical (nylon) gloves, a thicker leather pad on
     // leather ones; the strap is dark webbing either way.
     let (guard_m, strap_m) = match glove {
-        Some((c, Some(Tex::Leather))) => (g.mats.id(MatDef::new(c.map(|v| v * 0.8), Tex::Leather)), g.mats.id(MatDef::new(c.map(|v| v * 0.6), Tex::Leather))),
+        Some((c, Some(Tex::Leather))) => (g.mats.id(MatDef::new(c.map(|v| v * 0.55), Tex::Leather)), g.mats.id(MatDef::new(c.map(|v| v * 0.6), Tex::Leather))),
         Some((c, _)) => (g.mats.id(MatDef::new(c.map(|v| v * 0.55), Tex::Rubber)), g.mats.id(MatDef::new(c.map(|v| v * 0.7), Tex::Nylon))),
         None => (u32::MAX, u32::MAX),
     };
+    let watch = (glove.is_some() && sides.contains(&0)).then(|| (
+        g.mats.id(MatDef::new([0.16, 0.17, 0.18], Tex::Metal)), g.mats.id(MatDef::new([0.012, 0.02, 0.028], Tex::Glossy))));
     let w0: W = Vec::new();
-    for &side in sides {
+    let add_side = |part: &mut Part, side| {
         let x = if side == 0 { "l" } else { "r" };
         let (sh, el, wr) = (pos(&format!("upper_arm_{x}")), pos(&format!("lower_arm_{x}")), pos(&format!("hand_{x}")));
-        let fore = outer_profile(part, &vmat, el, wr, 24, 0.09 * u);
-        let upper = outer_profile(part, &vmat, sh, el, 24, 0.11 * u);
+        let mut fore = outer_profile(part, &vmat, el, wr, 24, 0.09 * u);
+        let mut upper = outer_profile(part, &vmat, sh, el, 24, 0.11 * u);
+        smooth_envelope(&mut fore);
+        smooth_envelope(&mut upper);
         // The sleeve is the commonest outer material over the mid forearm.
         let mut counts: Vec<(u32, usize)> = Vec::new();
         for &(_, m) in &fore[4..14] { if m == u32::MAX { continue; } match counts.iter_mut().find(|c| c.0 == m) { Some(c) => c.1 += 1, None => counts.push((m, 1)) } }
-        let Some(&(sleeve, _)) = counts.iter().max_by_key(|c| c.1) else { continue };
+        let Some(&(sleeve, _)) = counts.iter().max_by_key(|c| c.1) else { return };
         // Where the sleeve ends on the forearm (the cuff).
         let end = (0..fore.len()).rev().find(|&k| fore[k].1 == sleeve && fore[k].0 > 0.).map_or(0.8, |k| k as f64 / 24.);
-        if end < 0.3 { continue; }
+        if end < 0.3 { return; }
         let flen = length(sub(wr, el));
         let ulen = length(sub(el, sh));
         let fd = norm(sub(wr, el));
@@ -408,22 +520,32 @@ fn fps_detail(g: &mut Gen, part: &mut Part, frames: &[([f64; 4], [f64; 3])], gri
         while t < 1. { let d = (t - 1.) * ulen; let blend = smooth01(-0.04 * u, 0.0, d) * 0.5; line.push((lerp3(sh, el, t), norm(lerp3(ud, fd, blend)), radius(&upper, t), d)); t += step / ulen; }
         let mut t = 0.;
         while t <= end - 0.02 { let d = t * flen; let blend = 0.5 + smooth01(0.0, 0.04 * u, d) * 0.5; line.push((lerp3(el, wr, t), norm(lerp3(ud, fd, blend)), radius(&fore, t), d)); t += step / flen; }
-        if line.len() < 4 { continue; }
+        if line.len() < 4 { return; }
         let cuff_d = (end - 0.02) * flen;
-        let rings: Vec<Ring> = line.iter().enumerate().map(|(i, &(c, axis, r, d))| {
-            // Folds: rings of fabric bunched either side of the elbow and
-            // stacked above the cuff, each crease a little tilted, plus a
-            // slow spiral of shallow drag lines along the forearm.
+        // (place round the arm in turns, winding in radians per metre, length
+        // of one swell in metres, half width in radians, depth in metres).
+        const CREASES: [(f64, f64, f64, f64, f64); 6] = [
+            (0.03, 5.0, 0.21, 0.34, 0.0046), (0.19, -6.0, 0.17, 0.28, 0.0036), (0.36, 4.0, 0.26, 0.38, 0.0042),
+            (0.52, -5.0, 0.19, 0.30, 0.0044), (0.69, 6.5, 0.23, 0.34, 0.0038), (0.85, -4.0, 0.16, 0.28, 0.0036),
+        ];
+        let rings: Vec<Ring> = line.iter().map(|&(c, axis, r, d)| {
+            // Folds: creases that wind round the arm and die away again,
+            // deepest at the elbow and above the cuff. None closes into a
+            // ring: a stack of rings reads as a hose, not cloth.
             let elbow = (-(d / (0.07 * u)).powi(2)).pexp();
             let cuff = smooth01(cuff_d - 0.12 * u, cuff_d - 0.02 * u, d);
-            let fold = (d / (0.018 * u) * TAU).psin().max(0.).powi(3) * (0.0045 * elbow + 0.0035 * cuff) * u;
-            let mut ring = Ring::around(c, axis, up, r + 0.004 * u + fold, r + 0.004 * u + fold, w0.clone());
-            let phase = i as f64 * 0.11 + side as f64 * 1.7;
-            ring.bumps = vec![(phase, 0.35, 0.0022 * u), (phase + 2.4, 0.3, -0.0016 * u), (phase + 4.1, 0.45, 0.0018 * u * (1. + elbow))];
+            let mut ring = Ring::around(c, axis, up, r + 0.005 * u, r + 0.005 * u, w0.clone());
+            // Flat under the cuff band.
+            let bunch = (0.75 + 0.6 * elbow + 0.5 * cuff) * (1. - smooth01(cuff_d - 0.055 * u, cuff_d - 0.036 * u, d));
+            ring.bumps = CREASES.iter().map(|&(start, wind, pitch, width, depth)| {
+                let along = d / u;
+                let swell = ((along / pitch + start) * TAU).psin();
+                (start * TAU + side as f64 * 1.7 + along * wind, width, depth * swell * bunch * u)
+            }).collect();
             ring
         }).collect();
         let mat = |_: usize, _: f64| sleeve;
-        tube(part, &rings, 28, Cap::Open, Cap::Open, &mat, 1., 0., None);
+        tube(part, &rings, 32, Cap::Open, Cap::Open, &mat, 1., 0., None);
         // Cuff: a doubled band just proud of the sleeve end, turned in at
         // the lip, and its hook-and-loop tab on top.
         if let Some(&(c, axis, r, _)) = line.last() {
@@ -440,10 +562,24 @@ fn fps_detail(g: &mut Gen, part: &mut Part, frames: &[([f64; 4], [f64; 3])], gri
             tube(part, &cuff_rings, 28, Cap::Open, Cap::Open, &mat, 1., 0., None);
             let top = norm(sub(up, mul(axis, dot(up, axis))));
             let side_v = cross(axis, top);
-            let tab_c = add(sub(c, mul(axis, band * 0.5)), mul(top, rb + 0.0025 * u));
-            rounded_box(part, add(tab_c, mul(side_v, 0.012 * u)), [0.016 * u, 0.0025 * u, band * 0.42], [side_v, top, axis], 5., w0.clone(), sleeve, 12);
+            let mid = sub(c, mul(axis, band * 0.5));
+            if let (0, Some((case_m, glass_m))) = (side, watch) {
+                // The support wrist wears a watch over the cuff: strap,
+                // case, bezel, crown and glass.
+                let strap: Vec<Ring> = [(-0.0105, -0.001), (-0.0085, 0.002), (0.0085, 0.002), (0.0105, -0.001)].iter()
+                    .map(|&(o, dr)| Ring::around(add(mid, mul(axis, o * u)), axis, up, rb + dr * u, rb + dr * u, w0.clone())).collect();
+                tube(part, &strap, 28, Cap::Open, Cap::Open, &|_: usize, _: f64| strap_m, 1., 0., None);
+                let at = |out: f64| add(mid, mul(top, rb + out * u));
+                rounded_box(part, at(0.0045), [0.0175 * u, 0.0045 * u, 0.0170 * u], [side_v, top, axis], 5., w0.clone(), case_m, 20);
+                rounded_box(part, at(0.0088), [0.0148 * u, 0.0015 * u, 0.0148 * u], [side_v, top, axis], 2.4, w0.clone(), case_m, 20);
+                rounded_box(part, at(0.0100), [0.0122 * u, 0.0010 * u, 0.0122 * u], [side_v, top, axis], 2.2, w0.clone(), glass_m, 20);
+                rounded_box(part, add(at(0.0045), mul(side_v, 0.0185 * u)), [0.0018 * u, 0.0022 * u, 0.0026 * u], [side_v, top, axis], 3., w0.clone(), case_m, 8);
+            } else {
+                let tab_c = add(mid, mul(top, rb + 0.0025 * u));
+                rounded_box(part, add(tab_c, mul(side_v, 0.012 * u)), [0.016 * u, 0.0025 * u, band * 0.42], [side_v, top, axis], 5., w0.clone(), sleeve, 12);
+            }
         }
-        if guard_m == u32::MAX { continue; }
+        if guard_m == u32::MAX { return; }
         // ── the glove ──
         let (i1, i2) = (pos(&format!("index_1_{x}")), pos(&format!("index_2_{x}")));
         let (f1, f2) = (pos(&format!("fingers_1_{x}")), pos(&format!("fingers_2_{x}")));
@@ -463,11 +599,18 @@ fn fps_detail(g: &mut Gen, part: &mut Part, frames: &[([f64; 4], [f64; 3])], gri
         let span = length(sub(f1, i1));
         let guard_c = add(add(knuck, mul(spread, span * 0.55)), mul(back, tk + 0.002 * u));
         let across = norm(cross(back, fwd));
-        rounded_box(part, guard_c, [span * 1.05 + 0.008 * u, 0.0045 * u, 0.011 * u], [across, back, fwd], 3.2, w0.clone(), guard_m, 16);
-        // Segmented ridges on the guard.
+        rounded_box(part, guard_c, [span * 1.05 + 0.008 * u, 0.0035 * u, 0.012 * u], [across, back, fwd], 3.2, w0.clone(), guard_m, 16);
+        // One moulded cap over each knuckle.
+        for k in 0..4 {
+            let o = (k as f64 - 1.5) * (span * 0.5 + 0.0038 * u);
+            rounded_box(part, add(add(guard_c, mul(across, o)), mul(back, 0.0032 * u)), [0.0068 * u, 0.0042 * u, 0.0095 * u], [across, back, fwd], 2.3, w0.clone(), guard_m, 14);
+        }
+        // A stitched panel over the tendons, from the knuckles to the wrist.
+        let hand = length(sub(knuck, wr));
         for k in 0..3 {
-            let o = (k as f64 - 1.) * (span * 0.7 + 0.005 * u);
-            rounded_box(part, add(add(guard_c, mul(across, o)), mul(back, 0.004 * u)), [0.0065 * u, 0.0025 * u, 0.008 * u], [across, back, fwd], 3., w0.clone(), guard_m, 10);
+            let c = add(add(wr, mul(fwd, hand * (0.38 + 0.17 * k as f64))), mul(spread, span * 0.55));
+            let t = thick(part, &vmat, c, back, 0.018 * u, 0.004 * u);
+            rounded_box(part, add(c, mul(back, t + 0.0004 * u)), [span * 0.8 + (0.002 + 0.0016 * k as f64) * u, 0.0016 * u, 0.0052 * u], [across, back, fwd], 3.4, w0.clone(), strap_m, 12);
         }
         // Knuckle pads on the middle joints: index, then the three fingers.
         let pads = [(i2, i1, 0.), (f2, f1, -0.019), (f2, f1, 0.), (f2, f1, 0.019)];
@@ -490,7 +633,14 @@ fn fps_detail(g: &mut Gen, part: &mut Part, frames: &[([f64; 4], [f64; 3])], gri
         tube(part, &strap, 24, Cap::Open, Cap::Open, &smat, 1., 0., None);
         let sb = norm(sub(back, mul(wax, dot(back, wax))));
         rounded_box(part, add(wc, mul(sb, rw + 0.004 * u)), [0.013 * u, 0.0025 * u, 0.012 * u], [norm(cross(sb, wax)), sb, wax], 5., w0.clone(), strap_m, 12);
+    };
+    let mut left = 0..0;
+    for &side in sides {
+        let start = part.polys.len();
+        add_side(part, side);
+        if side == 0 { left = start..part.polys.len(); }
     }
+    left
 }
 
 #[cfg(test)]
@@ -510,7 +660,7 @@ mod grip_tests {
                 let mut g = Gen { spec: &spec, b, mats: Mats { list: Vec::new(), base: spec.material_base }, parts: Vec::new(), sockets: Vec::new() };
                 body::build(&mut g);
                 head::place_face_joints(&spec, &mut g.b);
-                gear::build(&mut g);
+                gear::build(&mut g, spec.outfit.iter());
                 let rig = RigInfo::new(&g.b);
                 let eyes = mul(add(g.b.jp("eye_l"), g.b.jp("eye_r")), 0.5);
                 let grip = add(eyes, [0.17, -0.215, -0.36]);

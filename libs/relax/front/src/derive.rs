@@ -66,11 +66,6 @@ pub fn default_const_name(ty: &str, variant: Option<&str>, field: &str) -> Strin
     }
 }
 
-/// Only plain structs take `#[rust(expr)]` defaults (enum variants' fields never grow live).
-fn variant_is_none_live(groups: &[(Option<String>, Vec<FieldDef>)]) -> bool {
-    groups.len() == 1 && groups[0].0.is_none()
-}
-
 impl<'a> Parser<'a> {
 
 
@@ -97,38 +92,15 @@ impl<'a> Parser<'a> {
         }
         let name = String::from_utf8_lossy(self.bytes(it.name.lo, it.name.hi)).trim_start_matches("r#").to_string();
         let mut g = Gen::new(self.edition);
-        // live sessions (M10): a struct field's `#[rust(expr)]` initial value (makepad's) is its
-        // default too, for running values when an edit adds the field (lower.rs ext_project)
-        let live = variant_is_none_live(&groups) && self.session.options.live;
         for (variant, fields) in &groups {
             for f in fields {
-                let Some(fname) = f.name else { continue };
-                // the initial value's tokens: a byte span of the item's tokens, or the attribute's token range
-                let init = match f.default {
-                    Some(e) => {
-                        let ex = self.ast.expr(e);
-                        (ex.lo, ex.hi, None)
-                    }
-                    None if live => match self.rust_attr_expr(self.ast.list(f.attrs)) {
-                        Some(r) => (0, 0, Some(r)),
-                        None => continue,
-                    },
-                    None => continue,
-                };
+                let (Some(fname), Some(e)) = (f.name.get(), f.default.get()) else { continue };
+                let (lo, hi) = self.ast.expr_span(e);
                 let fname = String::from_utf8_lossy(self.bytes(fname.lo, fname.hi)).trim_start_matches("r#").to_string();
-                // a `#[rust(expr)]` initial value is a run-time expression, not a constant of the
-                // program: marked, so the const checker leaves it alone (a real default field
-                // value is an anonymous const like any other)
-                if f.default.is_none() {
-                    tg!(&mut g; #[relax_live_default]);
-                }
                 tg!(&mut g; #[allow(non_upper_case_globals)] const #word(&default_const_name(&name, variant.as_deref(), &fname)) :);
                 self.copy_bytes(&mut g, tok_lo, f.ty_span.0, f.ty_span.1);
                 tg!(&mut g; =);
-                match init.2 {
-                    None => self.copy_bytes(&mut g, tok_lo, init.0, init.1),
-                    Some((a, b)) => self.copy_toks(&mut g, a, b),
-                }
+                self.copy_bytes(&mut g, tok_lo, lo, hi);
                 tg!(&mut g; ;);
             }
         }
@@ -141,22 +113,6 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// The tokens of a field attribute `#[rust(expr)]` (makepad's initial value): their range.
-    fn rust_attr_expr(&self, attrs: &[Attr]) -> Option<(usize, usize)> {
-        for a in attrs {
-            let (lo, hi) = (a.toks.lo as usize, a.toks.hi as usize);
-            if hi < lo + 3 || self.tok_text(self.toks.at(lo)) != b"rust" || self.tok_text(self.toks.at(lo + 1)) != b"(" {
-                continue;
-            }
-            let (s, e) = (self.toks.at(lo + 2).lo, self.toks.at(hi - 2).hi);
-            if self.tok_text(self.toks.at(hi - 1)) != b")" || e <= s {
-                continue;
-            }
-            return Some((lo + 2, hi - 1));
-        }
-        None
-    }
-
     /// Token `i` as the source spelled it (split generic delimiters are restored).
     fn copy_tok(&self, g: &mut Gen, i: usize) {
         let t = self.toks.at(i);
@@ -164,34 +120,14 @@ impl<'a> Parser<'a> {
             g.punct(T::Gt);
             g.punct(T::Gt);
         } else {
-            // The parser splits a compound token in place (`break_and_eat`): `<-25` lexes as
-            // `<-` `25`, and reading the generic arguments leaves the buffer with a `-` token that
-            // begins one byte after the previous token ends, the `<` being the byte in the gap.
-            // The same holds for `<<`, `<=`, `<<=`, `&&`, `&=`, `||`, `|=` and `+=`. A copied
-            // field type must give that byte back, or `X<-25, 25>` comes out as `X -25, 25>`.
-            if let Some(k) = self.split_before(i) {
-                g.punct(k);
+            // `Foo<-1>` is lexed with `<-`, `<<T as A>::B as C>::D` with `<<`. Parsing
+            // consumes the first `<` and leaves the rest in place (`-`, `<`), just as `>>`
+            // leaves `>`: the copy puts the `<` back.
+            let prev_hi = if i > 0 { self.toks.at(i - 1).hi } else { 0 };
+            if matches!(t.kind, T::Minus | T::Lt) && t.lo > prev_hi && self.bytes(t.lo - 1, t.lo) == b"<" {
+                g.punct(T::Lt);
             }
             g.put(t.kind, &String::from_utf8_lossy(self.tok_text(t)));
-        }
-    }
-
-    /// The first half of a compound token the parser split at `i`, if any: see `copy_tok`.
-    fn split_before(&self, i: usize) -> Option<T> {
-        if i == 0 {
-            return None;
-        }
-        let t = self.toks.at(i);
-        let prev_hi = self.toks.at(i - 1).hi;
-        if t.lo != prev_hi + 1 {
-            return None;
-        }
-        match (self.bytes(t.lo - 1, t.lo), t.kind) {
-            (b"<", T::Minus | T::Lt | T::Eq | T::Le) => Some(T::Lt),
-            (b"&", T::And | T::Eq) => Some(T::And),
-            (b"|", T::Or | T::Eq) => Some(T::Or),
-            (b"+", T::Eq) => Some(T::Plus),
-            _ => None,
         }
     }
 
@@ -352,7 +288,7 @@ impl<'a> Parser<'a> {
                     while gparams.iter().any(|g| g.1 == h) {
                         h.push('_');
                     }
-                    gen_hash(&mut body, &name, is_enum, &shapes, &h, packed)
+                    gen_hash(&mut body, &name, is_enum, &shapes, &h, &disc_ty, packed)
                 }
                 "PartialOrd" => gen_ord(&mut body, &name, is_enum, &shapes, true, &disc_ty, packed),
                 _ => gen_ord(&mut body, &name, is_enum, &shapes, false, &disc_ty, packed),
@@ -441,14 +377,6 @@ impl<'a> Parser<'a> {
         self.token_origins.extend(self.toks.range(start, self.toks.len()).iter().filter(|t| t.kind != T::Eof)
             .map(|t| crate::source::TokenOrigin { lo: t.lo, hi: t.hi, source }));
         let items = self.in_expansion(start, |p| p.items_until(T::Eof))?;
-        // every impl made here is the front's own text: the sandbox's source check passes its
-        // `unsafe impl` (derive(Clone)'s TrivialClone) and the `unsafe` blocks of its bodies (an
-        // enum's discriminant reads in PartialEq, PartialOrd, Ord and Hash)
-        for &iid in &items {
-            if let ItemKind::Impl(r) = self.ast.item(iid).kind {
-                self.ast.row_mut(r).builtin_derive = true;
-            }
-        }
         self.extra_items.extend(items);
         Ok(())
     }
@@ -500,7 +428,8 @@ impl<'a> Parser<'a> {
             }
             end_generics = j + 1;
             for p in params {
-                // drop attributes and defaults
+                // Evaluate cfg before dropping attributes and defaults.
+                let mut keep = true;
                 let mut toks: Vec<usize> = Vec::new();
                 let mut k = 0;
                 let mut ad = 0i32;
@@ -522,12 +451,17 @@ impl<'a> Parser<'a> {
                         // #[..]
                         let mut d = 0;
                         k += 1;
+                        let lo = p[k] as u32 + 1;
                         while k < p.len() {
                             match self.toks.at(p[k]).kind {
                                 T::OpenBracket => d += 1,
                                 T::CloseBracket => {
                                     d -= 1;
                                     if d == 0 {
+                                        if toks.is_empty() {
+                                            let a = Attr { inner: false, toks: TokRange { lo, hi: p[k] as u32 } };
+                                            keep &= self.cfg_present(&[a]);
+                                        }
                                         k += 1;
                                         break;
                                     }
@@ -544,7 +478,7 @@ impl<'a> Parser<'a> {
                     toks.push(p[k]);
                     k += 1;
                 }
-                if toks.is_empty() {
+                if !keep || toks.is_empty() {
                     continue;
                 }
                 if toks[0] == GT {
@@ -851,22 +785,25 @@ fn gen_default(g: &mut Gen, ty: &str, is_enum: bool, shapes: &[Shape]) -> bool {
     true
 }
 
-fn gen_hash(g: &mut Gen, _ty: &str, is_enum: bool, shapes: &[Shape], h: &str, packed: bool) {
-    tg!(g; fn hash < #word(h) : #core() :: hash :: Hasher > (& self , state : & mut #word(h)));
+fn gen_hash(g: &mut Gen, _ty: &str, is_enum: bool, shapes: &[Shape], h: &str, disc_ty: &str, packed: bool) {
+    tg!(g; #[inline] fn hash < #word(h) : #core() :: hash :: Hasher > (& self , state : & mut #word(h)));
     g.open_brace();
     if is_enum && shapes.is_empty() {
         tg!(g; match * self { });
     } else {
+        if is_enum && shapes.len() > 1 {
+            // deriving/hash.rs: the discriminant's value (explicit `= n` included) as the
+            // discriminant type (`#[repr(u8)]` ..), then the variant's fields
+            tg!(g; let __sd = #core() :: intrinsics_mem :: discriminant_value (self) as #word(disc_ty) ;);
+            tg!(g; #core() :: hash :: Hash :: hash (& __sd , state) ;);
+        }
         tg!(g; match self);
         g.open_brace();
-        for (vi, s) in shapes.iter().enumerate() {
+        for s in shapes {
             if packed { tg!(g; _); } else { pat(g, s, "__s"); }
             tg!(g; =>);
             g.open_brace();
             if packed { packed_fields(g, s, "__s", "self"); }
-            if is_enum && shapes.len() > 1 {
-                tg!(g; #core() :: hash :: Hash :: hash (& (#int(format!("{}isize", vi))), state) ;);
-            }
             for i in 0..s.fields.len() {
                 tg!(g; #core() :: hash :: Hash :: hash (#word(&format!("__s{}", i)), state) ;);
             }
@@ -908,7 +845,7 @@ fn gen_ord(g: &mut Gen, _ty: &str, is_enum: bool, shapes: &[Shape], partial: boo
         // variants order by their discriminant values (explicit `= n` included), compared as
         // the discriminant type
         for (local, of) in [("__si", "self"), ("__oi", "other")] {
-            tg!(g; let #word(local) = unsafe { #core() :: intrinsics_mem :: discriminant_value (#word(of)) } as #word(disc_ty) ;);
+            tg!(g; let #word(local) = #core() :: intrinsics_mem :: discriminant_value (#word(of)) as #word(disc_ty) ;);
         }
         tg!(g; if __si != __oi { return #core() :: cmp :: #word(tr) :: #word(m) (& __si , & __oi) ; });
     }
@@ -988,13 +925,13 @@ impl Parser<'_> {
             Ty::Path(path) => {
                 let segments = self.ast.segs(path.segs);
                 if let Some(first) = segments.first() {
-                    let name = String::from_utf8_lossy(self.bytes(first.name.lo, first.name.hi));
+                    let name = String::from_utf8_lossy(self.seg_bytes(*first));
                     if names.contains(&name.to_string()) && segments.len() > 1 {
                         out.push(TypeParameter { ty, bound_generic_params: bound.clone() });
                     }
                 }
                 if path.has_qself() { self.find_type_parameters(self.ast.qself(&path).unwrap().ty, names, bound, out); }
-                for seg in segments { self.find_args_type_parameters(seg.args(), names, bound, out); }
+                for seg in segments { self.find_args_type_parameters(self.ast.seg_args(*seg), names, bound, out); }
             }
             Ty::Ref(_, _, t) | Ty::Ptr(_, t) | Ty::Slice(t) | Ty::Array(t, _) | Ty::Paren(t) => self.find_type_parameters(t, names, bound, out),
             Ty::Tuple(ts) => for &t in self.ast.list(ts) { self.find_type_parameters(t, names, bound, out); },
@@ -1002,7 +939,7 @@ impl Parser<'_> {
                 let f = self.ast.fn_ptr(f);
                 let len = bound.len(); bound.extend_from_slice(self.ast.list(f.hrtb));
                 for &t in self.ast.list(f.params) { self.find_type_parameters(t, names, bound, out); }
-                if let Some(t) = f.ret { self.find_type_parameters(t, names, bound, out); }
+                if let Some(t) = f.ret.get() { self.find_type_parameters(t, names, bound, out); }
                 bound.truncate(len);
             }
             Ty::ImplTrait(bs) | Ty::DynTrait(bs, _) => self.find_bounds_type_parameters(bs, names, bound, out),
@@ -1010,18 +947,27 @@ impl Parser<'_> {
         }
     }
     fn find_args_type_parameters(&self, args: GenericArgsId, names: &[String], bound: &mut Vec<GenericParam>, out: &mut Vec<TypeParameter>) {
-        match self.ast.gargs(args) {
-            Some(GenericArgs::Angle(args)) => for &arg in self.ast.list(*args) {
-                match arg {
-                    GenericArg::Type(t) => self.find_type_parameters(t, names, bound, out),
-                    GenericArg::Binding(_, args, t) => { self.find_args_type_parameters(args, names, bound, out); self.find_type_parameters(t, names, bound, out); }
-                    GenericArg::Constraint(_, args, bs) => { self.find_args_type_parameters(args, names, bound, out); self.find_bounds_type_parameters(bs, names, bound, out); },
+        match self.ast.gargs_kind(args) {
+            Some(GenericArgsKind::Angle(args)) => for &arg in self.ast.list(args) {
+                match arg.kind() {
+                    GenericArgKind::Type(t) => self.find_type_parameters(t, names, bound, out),
+                    GenericArgKind::Binding(row) => {
+                        let row = self.ast.row(row);
+                        self.find_args_type_parameters(row.args, names, bound, out);
+                        self.find_type_parameters(row.ty, names, bound, out);
+                    }
+                    GenericArgKind::Constraint(row) => {
+                        let row = self.ast.row(row);
+                        self.find_args_type_parameters(row.args, names, bound, out);
+                        self.find_bounds_type_parameters(row.bounds, names, bound, out);
+                    }
                     _ => {}
                 }
             },
-            Some(GenericArgs::Paren(ts, ret)) => {
+            Some(GenericArgsKind::Paren(row)) => {
+                let ParenArgsRow { inputs: ts, ret } = self.ast.row(row);
                 for &t in self.ast.list(*ts) { self.find_type_parameters(t, names, bound, out); }
-                if let Some(t) = ret { self.find_type_parameters(*t, names, bound, out); }
+                if let Some(t) = &ret.get() { self.find_type_parameters(*t, names, bound, out); }
             }
             None => {}
         }
@@ -1030,7 +976,7 @@ impl Parser<'_> {
         for &b in self.ast.list(bs) {
             if let Bound::Trait { hrtb, path, .. } = b {
                 let len = bound.len(); bound.extend_from_slice(self.ast.list(hrtb));
-                for seg in self.ast.segs(path.segs) { self.find_args_type_parameters(seg.args(), names, bound, out); }
+                for seg in self.ast.segs(path.segs) { self.find_args_type_parameters(self.ast.seg_args(*seg), names, bound, out); }
                 bound.truncate(len);
             }
         }
@@ -1106,6 +1052,7 @@ impl Parser<'_> {
         // (`items_until` hands earlier extras back with the new item: the newest id is the one just installed)
         let iid = *self.extra_items.iter().max_by_key(|i| i.0).expect("derived impl");
         let impl_row = match self.ast.item(iid).kind { ItemKind::Impl(r) => r, _ => unreachable!() };
+        self.ast.row_mut(impl_row).builtin_derive = unsafe_;
         let mut generics = self.ast.row(impl_row).generics;
         if !field_params.is_empty() {
             // The generated type parameter has exactly the additional derive bounds
@@ -1152,8 +1099,8 @@ impl Parser<'_> {
             for f in fields {
                 if let Ty::Path(p) = *self.ast.ty(f.ty) {
                     let segs = self.ast.segs(p.segs);
-                    if p.no_qself() && segs.len() == 1 && segs[0].args().is_none() {
-                        let n = String::from_utf8_lossy(self.bytes(segs[0].name.lo, segs[0].name.hi)).into_owned();
+                    if p.no_qself() && segs.len() == 1 && self.ast.seg_args(segs[0]).is_none() {
+                        let n = String::from_utf8_lossy(self.seg_bytes(segs[0])).into_owned();
                         if seen.contains(&n) { continue; } seen.push(n);
                     }
                 }
@@ -1184,7 +1131,7 @@ impl Parser<'_> {
         for (name, data, fields) in self.deriving_fields(it) {
             let mut values = Vec::new(); let mut pattern = Vec::new();
             for (i, f) in fields.iter().enumerate() {
-                let n = f.name.map_or(i.to_string(), |n| String::from_utf8_lossy(self.bytes(n.lo, n.hi)).into_owned());
+                let n = f.name.get().map_or(i.to_string(), |n| String::from_utf8_lossy(self.bytes(n.lo, n.hi)).into_owned());
                 let mut value = Gen::new(self.edition);
                 if let VariantData::Struct(_) = data {
                     value.word(&n);
@@ -1249,7 +1196,7 @@ impl Parser<'_> {
             Ty::Tuple(ts) => ts.is_empty(),
             Ty::Path(p) if p.no_qself() && p.segs.len() == 1 => {
                 let seg = self.ast.segs(p.segs)[0];
-                seg.args().is_none() && matches!(self.bytes(seg.name.lo, seg.name.hi), b"i8" | b"i16" | b"i32" | b"i64" | b"i128" | b"u8" | b"u16" | b"u32" | b"u64" | b"u128" | b"f16" | b"f32" | b"f64" | b"f128" | b"char" | b"bool")
+                self.ast.seg_args(seg).is_none() && matches!(self.seg_bytes(seg), b"i8" | b"i16" | b"i32" | b"i64" | b"i128" | b"u8" | b"u16" | b"u32" | b"u64" | b"u128" | b"f16" | b"f32" | b"f64" | b"f128" | b"char" | b"bool")
             }
             _ => false,
         }
@@ -1265,7 +1212,7 @@ impl Parser<'_> {
             for scalar in [true, false] {
                 for (i, f) in fields.iter().enumerate() {
                     if self.maybe_scalar(f.ty) != scalar { continue; }
-                    let n = f.name.map_or(i.to_string(), |n| String::from_utf8_lossy(self.bytes(n.lo, n.hi)).into_owned());
+                    let n = f.name.get().map_or(i.to_string(), |n| String::from_utf8_lossy(self.bytes(n.lo, n.hi)).into_owned());
                     if checks > 0 {
                         check.punct(T::AndAnd);
                     }
@@ -1311,7 +1258,7 @@ impl Parser<'_> {
             return out;
         }
         let mut discr = Gen::new(self.edition);
-        tg!(&mut discr; unsafe { #core() :: intrinsics_mem :: discriminant_value (self) == #core() :: intrinsics_mem :: discriminant_value (other) });
+        tg!(&mut discr; #core() :: intrinsics_mem :: discriminant_value (self) == #core() :: intrinsics_mem :: discriminant_value (other));
         if variants.iter().all(|v| v.2.is_empty()) { return discr; }
         tg!(&mut out; (#append(&discr)) && match (self , other) { #append(&arms) _ => true });
         out
@@ -1382,7 +1329,10 @@ mod tests {
         for d in &p.defs {
             if d.kind != DefKind::AssocFn || p.syms.str(d.name) != "clone" { continue; }
             let f = &p.files[d.file as usize];
-            let ItemKind::Fn(_, Some(b), _) = f.ast.item(d.item).kind else { panic!("derive body absent") };
+            let b = match f.ast.item(d.item).kind {
+                ItemKind::Fn(_, body, _) if let Some(b) = body.get() => b,
+                _ => panic!("derive body absent"),
+            };
             let block = f.ast.block(b);
             clone_bodies.push(String::from_utf8_lossy(f.bytes(block.lo, block.hi)).replace(' ', ""));
         }
@@ -1391,6 +1341,15 @@ mod tests {
         assert!(!clone_bodies[0].contains("AssertParamIsCopy"));
         assert!(clone_bodies[1].contains("Clone::clone(&self.0)"));
         assert!(clone_bodies[2].contains("AssertParamIsCopy<Self>"));
+    }
+
+    #[test]
+    fn derive_hash_marks_method_inline() {
+        let p = program("#[derive(Hash)] struct Key(u32);", "hash_inline");
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        let hash = p.defs.iter().find(|d| d.kind == DefKind::AssocFn && p.syms.str(d.name) == "hash").unwrap();
+        let ast = &p.files[hash.file as usize].ast;
+        assert!(crate::lang_items::has_attr(&p, hash.file, ast.list(ast.item(hash.item).attrs), "inline"));
     }
 
     #[test]

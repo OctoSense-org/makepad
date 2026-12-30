@@ -4,7 +4,7 @@
 //! [`ScriptQueryOut`] as bytes on numbered channels (text, or the bytes of a repr(C) record);
 //! the `ScriptVm` methods that used to be one op each keep their names and are inline decoders
 //! of it, so the text and the records land in the caller's own `String`s and `Vec`s.
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 
 use crate::docs::ScriptFieldDocsOut;
 use crate::makepad_live_id::LiveId;
@@ -44,6 +44,8 @@ pub const QUERY_BODY_INITIAL_SCOPE: u32 = 20;
 pub const QUERY_BODY_TEXT: u32 = 21;
 /// `index`: the body, `id`: the binding's name; the doc of that `let` / `var` is on text0.
 pub const QUERY_BODY_LET_DOC: u32 = 22;
+/// Per active `for` loop of the running thread, outermost first: its iteration position (u32).
+pub const QUERY_LOOP_POSITIONS: u32 = 23;
 
 /// The channels a query writes on.
 pub const CH_TEXT0: u32 = 0;
@@ -55,7 +57,7 @@ pub const CH_FIELD_ID: u32 = 3;
 pub const CH_FIELD_TEXT: u32 = 4;
 
 /// What [`QUERY_LOOP_VALUES`] writes per loop variable.
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ScriptLoopValue {
@@ -64,7 +66,7 @@ pub struct ScriptLoopValue {
 }
 
 /// Where a query writes: `write(ctx, channel, bytes, len)`, made on the caller's side.
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 pub struct ScriptQueryOut<'a> {
     ctx: *mut u8,
@@ -75,12 +77,10 @@ pub struct ScriptQueryOut<'a> {
 impl<'a> ScriptQueryOut<'a> {
     /// # Safety
     /// The callback and context must remain valid for the writer's lifetime.
-    #[inline(always)]
     pub unsafe fn from_callback(ctx: *mut u8, write: unsafe extern "C-unwind" fn(*mut u8, u32, *const u8, usize)) -> Self {
         Self { ctx, write, _out: std::marker::PhantomData }
     }
 
-    #[inline(always)]
     pub fn discard() -> ScriptQueryOut<'static> {
         unsafe extern "C-unwind" fn nowhere(_ctx: *mut u8, _channel: u32, _ptr: *const u8, _len: usize) {}
         ScriptQueryOut { ctx: std::ptr::null_mut(), write: nowhere, _out: std::marker::PhantomData }
@@ -97,7 +97,7 @@ impl<'a> ScriptQueryOut<'a> {
     }
 }
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 pub struct ScriptQueryReq<'a> {
     pub kind: u32,
@@ -116,7 +116,6 @@ pub struct ScriptQueryReq<'a> {
 }
 
 impl<'a> ScriptQueryReq<'a> {
-    #[inline(always)]
     pub fn new(kind: u32, out: ScriptQueryOut<'a>) -> Self {
         Self { kind, ip: ScriptIp::default(), id: LiveId(0), index: 0, flag: false, value: NIL, text: "", at: ScriptLineCol::default(), out }
     }
@@ -135,31 +134,27 @@ pub struct ScriptQuerySink<'a> {
 }
 
 impl<'a> ScriptQuerySink<'a> {
-    #[inline(always)]
     pub fn new() -> Self {
         Self { text0: std::ptr::null_mut(), text1: std::ptr::null_mut(), fields: std::ptr::null_mut(), records: None, field_id: 0, _sink: std::marker::PhantomData }
     }
 
     /// Where [`CH_TEXT0`] goes.
-    #[inline(always)]
     pub fn text0(&mut self, out: &'a mut ScriptTextOut) {
         self.text0 = out as *mut ScriptTextOut as *mut ScriptTextOut<'static>;
     }
 
     /// Where [`CH_TEXT1`] goes.
-    #[inline(always)]
     pub fn text1(&mut self, out: &'a mut ScriptTextOut) {
         self.text1 = out as *mut ScriptTextOut as *mut ScriptTextOut<'static>;
     }
 
     /// Where [`CH_FIELD_ID`] / [`CH_FIELD_TEXT`] go.
-    #[inline(always)]
     pub fn fields(&mut self, out: &'a mut ScriptFieldDocsOut) {
         self.fields = out as *mut ScriptFieldDocsOut as *mut ScriptFieldDocsOut<'static>;
     }
 
     /// The writer for this sink (the sink must not move while the query runs).
-    #[inline(always)]
+    #[inline(never)]
     pub fn out(&mut self) -> ScriptQueryOut<'_> {
         unsafe extern "C-unwind" fn write(ctx: *mut u8, channel: u32, ptr: *const u8, len: usize) {
             let sink = &mut *(ctx as *mut ScriptQuerySink<'static>);
@@ -208,7 +203,7 @@ pub struct ScriptQueryAnswer {
 
 /// Runs the op `run` on a request of kind `kind`, `set` filling the request in and its text and
 /// records going to `sink`.
-#[inline(always)]
+#[inline]
 fn run_query<'q>(kind: u32, sink: &'q mut ScriptQuerySink, set: impl FnOnce(&mut ScriptQueryReq<'q>), run: impl FnOnce(&mut ScriptQueryReq<'q>) -> bool) -> ScriptQueryAnswer {
     let mut req = ScriptQueryReq::new(kind, sink.out());
     set(&mut req);
@@ -219,7 +214,7 @@ fn run_query<'q>(kind: u32, sink: &'q mut ScriptQuerySink, set: impl FnOnce(&mut
 impl ScriptVmBase {
     /// Runs the thread-and-heap query `kind` ([`Self::vm_query`]) with `set` filling in the
     /// request, its text and records going to `sink`.
-    #[inline(always)]
+    #[inline]
     pub fn query<'q>(&self, kind: u32, sink: &'q mut ScriptQuerySink, set: impl FnOnce(&mut ScriptQueryReq<'q>)) -> ScriptQueryAnswer {
         run_query(kind, sink, set, |req| self.vm_query(req))
     }
@@ -227,7 +222,7 @@ impl ScriptVmBase {
 
 impl ScriptCode {
     /// The doc on the `let` / `var` named `name` in body `body` (JIT-callable: a query, not a field read).
-    #[inline(always)]
+    #[inline(never)]
     pub fn body_let_doc(&self, body: u16, name: LiveId) -> Option<String> {
         let mut text = String::new();
         let mut out = crate::vm_api::ScriptTextOut::new(&mut text);
@@ -242,7 +237,7 @@ impl ScriptCode {
 
     /// Runs the code query `kind` ([`Self::code_query`]) with `set` filling in the request, its
     /// text and records going to `sink`.
-    #[inline(always)]
+    #[inline]
     pub fn query<'q>(&self, kind: u32, sink: &'q mut ScriptQuerySink, set: impl FnOnce(&mut ScriptQueryReq<'q>)) -> ScriptQueryAnswer {
         run_query(kind, sink, set, |req| self.code_query(req))
     }
@@ -273,13 +268,13 @@ macro_rules! text_channels {
     };
 }
 
-#[relax_api]
+#[relax_api(run)]
 impl ScriptVmBase {
     /// Answers a question about the running threads and the heap by `req.kind` (QUERY_*): the
     /// formats, the loops and calls running now, the threads' footprints, the injected globals.
     /// The answer's text and records go to `req.out`, its scalars to the request. The result:
     /// whether there was an answer.
-    #[relax_api]
+    #[relax_api(run)]
     pub fn vm_query(&self, req: &mut ScriptQueryReq) -> bool {
         text_channels!(req, text0, text1);
         match req.kind {
@@ -314,6 +309,14 @@ impl ScriptVmBase {
                 }
                 true
             }
+            QUERY_LOOP_POSITIONS => {
+                for frame in self.threads.cur_ref().loops.iter() {
+                    if let Some(values) = &frame.values {
+                        req.out.record(CH_RECORD, &values.pos);
+                    }
+                }
+                true
+            }
             QUERY_CALL_SITES => {
                 let thread = self.threads.cur_ref();
                 req.out.record(CH_RECORD, &thread.trap.ip);
@@ -322,8 +325,8 @@ impl ScriptVmBase {
                     if count >= req.index {
                         break;
                     }
-                    if let Some(ip) = frame.return_ip {
-                        req.out.record(CH_RECORD, &ScriptIp { body: ip.body, index: ip.index.saturating_sub(1) });
+                    if let Some(ip) = frame.call_site() {
+                        req.out.record(CH_RECORD, &ip);
                         count += 1;
                     }
                 }
@@ -349,13 +352,13 @@ impl ScriptVmBase {
     }
 }
 
-#[relax_api]
+#[relax_api(run)]
 impl ScriptCode {
     /// Answers a question about the compiled code by `req.kind` (QUERY_*): where an instruction
     /// is written, a fn's text, a literal's docs, the manifests, the bodies and their scopes.
     /// The answer's text and records go to `req.out`, its scalars to the request. The result:
     /// whether there was an answer.
-    #[relax_api]
+    #[relax_api(run)]
     pub fn code_query(&self, req: &mut ScriptQueryReq) -> bool {
         text_channels!(req, text0, text1);
         match req.kind {

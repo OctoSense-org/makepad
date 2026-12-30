@@ -2,8 +2,19 @@
 //! belong to the device, not the authoritative simulation.
 use makepad_math::*;
 
-pub const MAX_ENTITY_LIGHTS: usize = 16;
 pub const MAX_LIGHT_NAME_BYTES: usize = 64;
+
+/// The emitting surface of a lamp. Dimensions are world metres.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum LightShape {
+    #[default]
+    Point,
+    Spot,
+    /// A one-sided rectangle facing `dir`, its width along `tangent`.
+    Rect { width: f32, height: f32 },
+    /// A capsule along `tangent`.
+    Tube { length: f32, radius: f32 },
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct EntityLight {
@@ -20,6 +31,13 @@ pub struct EntityLight {
     pub outer_angle: f32,
     pub enabled: bool,
     pub shadows: bool,
+    /// Scatter in the participating medium.
+    pub volumetric: bool,
+    /// New producers set this and leave `spot` false; read it through
+    /// [`EntityLight::effective_shape`].
+    pub shape: LightShape,
+    /// Entity-local roll of a rectangle, or axis of a tube.
+    pub tangent: Vec3f,
 }
 
 impl Default for EntityLight {
@@ -36,11 +54,21 @@ impl Default for EntityLight {
             outer_angle: 25.0,
             enabled: true,
             shadows: false,
+            volumetric: false,
+            shape: LightShape::Point,
+            tangent: vec3f(1.0, 0.0, 0.0),
         }
     }
 }
 
 impl EntityLight {
+    /// `shape`, with a `Point` that carries the older `spot` flag read as a spot.
+    pub fn effective_shape(&self) -> LightShape {
+        match self.shape {
+            LightShape::Point if self.spot => LightShape::Spot,
+            shape => shape,
+        }
+    }
     pub fn validate(&self) -> Result<(), &'static str> {
         let finite = |v: Vec3f| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
         if self.name.is_empty() || self.name.len() > MAX_LIGHT_NAME_BYTES {
@@ -76,6 +104,19 @@ impl EntityLight {
         {
             return Err("cone half-angles require 0 <= inner <= outer, outer in 0.5..85 degrees");
         }
+        let size = |v: f32| v.is_finite() && v > 0.0 && v <= 10000.0;
+        let sized = match self.shape {
+            LightShape::Point | LightShape::Spot => true,
+            LightShape::Rect { width, height } => size(width) && size(height),
+            LightShape::Tube { length, radius } => size(length) && size(radius),
+        };
+        if !sized {
+            return Err("rectangle and tube dimensions must be positive metres up to 10000");
+        }
+        let t = self.tangent.dot(self.tangent);
+        if !finite(self.tangent) || !t.is_finite() || t < 1.0e-12 {
+            return Err("tangent must be finite and nonzero");
+        }
         Ok(())
     }
 }
@@ -86,9 +127,6 @@ pub fn set_light(lights: &mut Vec<EntityLight>, light: EntityLight) -> Result<()
     if let Some(old) = lights.iter_mut().find(|l| l.name == light.name) {
         *old = light;
     } else {
-        if lights.len() >= MAX_ENTITY_LIGHTS {
-            return Err("at most 16 lights per entity");
-        }
         lights.push(light);
     }
     Ok(())
@@ -121,10 +159,6 @@ const BRAKE_INTENSITY: f32 = 1.8;
 /// the model's lamps are; reach and intensity do not scale. `shadows`
 /// makes the headlights cast (a player's car), never the taillights.
 pub fn set_vehicle_lamps(lights: &mut Vec<EntityLight>, half: Vec3f, enabled: bool, shadows: bool) -> Result<(), &'static str> {
-    let missing = LAMP_NAMES.iter().filter(|name| !lights.iter().any(|l| l.name == **name)).count();
-    if lights.len() + missing > MAX_ENTITY_LIGHTS {
-        return Err("not enough light slots for the vehicle lamps");
-    }
     for (i, name) in LAMP_NAMES.iter().enumerate() {
         if let Some(light) = lights.iter_mut().find(|l| l.name == *name) {
             light.enabled = enabled;
@@ -145,6 +179,9 @@ pub fn set_vehicle_lamps(lights: &mut Vec<EntityLight>, half: Vec3f, enabled: bo
                 outer_angle: 40.0,
                 enabled,
                 shadows,
+                volumetric: false,
+                shape: LightShape::Point,
+                tangent: vec3f(1.0, 0.0, 0.0),
             }
         } else {
             EntityLight {
@@ -160,6 +197,9 @@ pub fn set_vehicle_lamps(lights: &mut Vec<EntityLight>, half: Vec3f, enabled: bo
                 outer_angle: 70.0,
                 enabled,
                 shadows: false,
+                volumetric: false,
+                shape: LightShape::Point,
+                tangent: vec3f(1.0, 0.0, 0.0),
             }
         };
         set_light(lights, light)?;
@@ -243,7 +283,7 @@ mod tests {
         assert_eq!(snap.entities[0].lights.len(), 1);
     }
     #[test]
-    fn headlights_are_two_named_forward_spots_and_budget_is_bounded() {
+    fn headlights_are_two_named_forward_spots_and_a_seventeenth_light_is_kept() {
         let mut e = crate::Entity {
             half: vec3f(1.0, 0.5, 2.0),
             ..Default::default()
@@ -263,19 +303,21 @@ mod tests {
         set_lamp_points(&mut e.lights, Some([vec3f(-0.4, 0.1, -2.3), vec3f(0.4, 0.1, -2.3)]), None);
         assert_eq!(e.lights[0].pos, vec3f(-0.4, 0.1, -2.3));
         assert!(lamp_level(0.9, 0.0) < 1e-6 && lamp_level(-0.3, 0.0) > 0.99 && lamp_level(0.9, 0.05) > 0.99);
-        for i in 4..MAX_ENTITY_LIGHTS {
+        for i in 4..16 {
             e.set_light(EntityLight {
                 name: format!("l{i}"),
                 ..Default::default()
             })
             .unwrap();
         }
-        assert!(e.set_light(EntityLight::default()).is_err());
+        e.set_light(EntityLight::default()).unwrap();
+        assert_eq!(e.lights.len(), 17);
+        assert_eq!(e.lights[16].name, "light");
     }
     #[test]
-    fn headlights_capacity_failure_is_atomic() {
+    fn vehicle_lamps_are_added_to_sixteen_existing_lights() {
         let mut e = crate::Entity::default();
-        for i in 0..MAX_ENTITY_LIGHTS - 3 {
+        for i in 0..16 {
             e.set_light(EntityLight {
                 name: format!("l{i}"),
                 ..Default::default()
@@ -283,7 +325,9 @@ mod tests {
             .unwrap();
         }
         let before = e.lights.clone();
-        assert!(e.set_headlights(true).is_err());
-        assert_eq!(e.lights, before);
+        set_vehicle_lamps(&mut e.lights, e.half, true, true).unwrap();
+        assert_eq!(e.lights.len(), 20);
+        assert_eq!(e.lights[..16], before);
+        assert!(LAMP_NAMES.iter().all(|name| e.lights[16..].iter().any(|l| l.name == *name)));
     }
 }

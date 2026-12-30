@@ -3,19 +3,61 @@
 //! Cx writes a [`CmdWriter`] (fire-and-forget commands, FramePackets inside) and submits it once
 //! per loop turn; the HAL answers only through events ([`EventQueue`] -> [`EventReader`]). Ids are
 //! chosen by Cx, the HAL keys its tables by (session, kind, index) and checks generations
-//! ([`session`]). Four synchronous entries cross the boundary as `#[relax_api]` ops:
-//! [`hal_open`], [`hal_submit`], [`hal_pump`], [`hal_wake`] (OS nested loops block the main thread
-//! only, where the HAL runs; the sessions go on, so no call into the app is needed). Types are in
-//! [`types`], the command and event tables in [`cmds`] and [`events`], the GPU ledger in
-//! [`ledger`]. This crate ships the headless backend; the platform backends come with their phases.
+//! ([`session`]). Synchronous entries cross the boundary as `#[relax_api]` ops, including
+//! [`hal_open`], [`hal_submit`], [`hal_pump`], [`hal_wake`], [`expect_main_loop`],
+//! [`run_main_loop`], [`stop_main_loop`], [`hal_close_all`] and [`hal_before_exit`]. OS nested loops
+//! block the main thread only, where the HAL runs; the sessions go on, so no call into the app
+//! is needed. Types are in [`types`], the command and event tables in [`cmds`] and [`events`],
+//! the GPU ledger in [`ledger`]. This crate ships the headless backend; the platform backends
+//! come with their phases.
+
+// thread-locals take no pthread key each on Android (libs/thread_local)
+#[macro_use(thread_local)]
+extern crate makepad_thread_local;
 
 /// The HAL's maps of objects, keyed by small ids ((session, index) pairs, string ids): hashed
 /// with the in-tree FxHash. The per-draw path looks textures, buffers and pipelines up in them
 /// many times a frame, where std's SipHash was ~4% of the main thread's encode samples.
 pub type FastMap<K, V> = std::collections::HashMap<K, V, fxhash::FxBuildHasher>;
 
-pub mod backend;
-#[cfg(target_os = "linux")]
+pub(crate) mod backend;
+/// The Android backend's items the platform crate and the Android host use.
+#[cfg(target_os = "android")]
+pub mod android {
+    pub use crate::backend::android::{
+        assets, inject, media::AUDIO_BLOCK_FRAMES, performance_hint::PerformanceHint, register_natives, socket, standalone,
+        system_property,
+    };
+}
+/// The OpenHarmony backend's items the platform crate uses.
+#[cfg(target_env = "ohos")]
+pub mod ohos {
+    pub use crate::backend::ohos::{frame_requests_held, standalone, OhosBackend, OhosParams};
+}
+/// The Linux backend's media items the platform crate and the camera example use.
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
+pub mod linux {
+    pub use crate::backend::linux::media::{capture_surface, v4l2_camera, AUDIO_BLOCK_FRAMES};
+}
+/// A click on a native media layer (macOS remote control).
+#[cfg(target_os = "macos")]
+pub use backend::apple::media::native_click;
+/// Compiles MSL on the Metal device, as the HAL builds pipelines (shader tests).
+#[cfg(target_vendor = "apple")]
+pub use backend::apple::metal::compile_msl;
+/// The HAL's own integration tests: a lost device, and a texture's byte size.
+pub use backend::exec::{device_lost, texture_bytes};
+/// One-shot first-window-frame notification for the headless HAL backend.
+pub use backend::headless::{clear_headless_first_frame_callback, on_headless_first_frame_callback};
+pub use backend::WindowRead;
+/// What a backend made outside this crate implements and uses ([`Hal::register_backend`]): the
+/// backend's trait, the executor that walks a session's commands into [`exec::Gpu`] calls, and
+/// the signal that makes one session's pump look. Named only where the backend is outside the
+/// crate (MakepadOS): everywhere else the executor stays the crate's own, as the JIT's
+/// provided-crate check requires of code that reaches the session table and the font service.
+#[cfg(makepad_os)]
+pub use backend::{exec, Backend, Pixels, SessionNotify};
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 pub mod dmabuf;
 /// Shared textures outside any session on Windows (frame rings): a producer's copy or upload
 /// into a slot a host shared, a slot read back.
@@ -24,37 +66,40 @@ pub use backend::windows::d3d11::share_copy as shared_texture;
 pub mod spirv;
 pub mod hlsl;
 pub mod glsl;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 pub mod gl_interop;
 pub mod automation;
 pub mod buffers;
 pub mod call_scope;
 pub mod completion;
+pub mod confine;
+pub mod desktop_capture;
 pub mod clock;
 #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
 mod xr_carry;
+pub mod xr_layers;
 pub mod fake_camera;
 pub mod clipboard;
 pub mod drag_promise;
 pub mod direct;
 pub mod display_profiles;
 pub mod user_input;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 pub mod wide_desktop;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 pub mod wm_socket;
 /// Descriptor I/O over Unix sockets: hosted clients and hosts, and frame rings (app_host).
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 pub mod linux_ipc;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 pub mod hosted_ipc;
 /// The native-layer bridge used by process-hosted Cx; the WM HAL shell uses it directly.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 pub use backend::linux::wm::native as hosted_native;
 /// The WM connection kept across an exec of a WM-hosted process (a restart into a rebuilt
 /// makepad): the next image resumes on it as the same client and window.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 pub use backend::linux::wm::{prepare_exec as wm_prepare_exec, undo_exec as wm_undo_exec};
 pub mod cmds;
 #[cfg(test)]
@@ -71,13 +116,13 @@ pub mod gpu_limits;
 pub mod gpu_prof;
 pub mod gpu_pressure;
 pub mod h264_bits;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
 pub mod stream_encode;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod stream_decode;
 pub mod stream_pack;
 pub mod xr_remote;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
 pub mod frame_tap;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod framecap;
@@ -85,13 +130,21 @@ pub mod framecap;
 pub mod inspect;
 pub mod a11y;
 pub mod media;
+#[cfg(any(makepad_os, test))]
+pub mod audio_host;
+#[cfg(any(makepad_os, test))]
+pub mod game_host;
 pub mod native_layer;
 pub mod profile;
 pub mod threadcpu;
 pub mod session;
+pub mod sources;
+pub(crate) mod table;
 pub mod types;
 pub mod window_controls;
 pub use window_controls::{host_caption, host_window_controls, HostCaption, WindowControls};
+pub mod window_size;
+pub use window_size::window_pixels;
 
 #[cfg(target_vendor = "apple")]
 pub use backend::apple::media::{can_play_type, video_h264_probe};
@@ -99,10 +152,12 @@ pub use backend::apple::media::{can_play_type, video_h264_probe};
 /// stacking and its focus (the exec restart).
 #[cfg(target_os = "macos")]
 pub use backend::apple::appkit::restack_handover;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 pub use backend::linux::media::can_play_type;
 #[cfg(target_os = "android")]
 pub use backend::android::media::can_play_type;
+#[cfg(target_env = "ohos")]
+pub use backend::ohos::media::can_play_type;
 #[cfg(windows)]
 pub use backend::windows::media::can_play_type;
 pub use buffers::{CmdWriter, EventQueue, EventReader, EventStore};
@@ -111,8 +166,181 @@ pub use events::{event_tag, HalEvent};
 pub use session::World;
 pub use types::*;
 
-use backend::{headless::Headless, Backend};
-use makepad_relax_api::relax_api;
+// Options JIT code reaches in this crate's unmarked items; the binding refuses a tagged Option with no entry.
+relax_api::option_layouts! {
+    DrawExt,
+    RenderStateDesc,
+    #[cfg(windows)]
+    (),
+    #[cfg(target_os = "android")]
+    (*mut core::ffi::c_void, *mut core::ffi::c_void),
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
+    (*mut backend::linux::media::gstreamer_sys::GstElement, *mut backend::linux::media::gstreamer_sys::GstElement),
+    #[cfg(all(target_os = "ios", target_arch = "aarch64"))]
+    (*mut u8, usize),
+    ([u32; 2], [u32; 2], [i32; 2]),
+    #[cfg(target_os = "android")]
+    ([u32; 2], f32),
+    #[cfg(target_os = "android")]
+    ([types::XrController; 2], [types::XrHand; 2]),
+    (f32, f32),
+    #[cfg(windows)]
+    (f64, f64),
+    (f64, f64, f64),
+    (f64, u64, f64),
+    (i32, i32, u32, u32),
+    #[cfg(target_vendor = "apple")]
+    (makepad_apple_sys::CVPixelBufferRef, makepad_apple_sys::CVMetalTextureRef),
+    #[cfg(target_vendor = "apple")]
+    (makepad_apple_sys::ObjcId, u64),
+    #[cfg(target_vendor = "apple")]
+    (makepad_apple_sys::ObjcId, usize),
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
+    (makepad_vulkan::vk::Buffer, makepad_vulkan::vk::DeviceMemory, *mut u8, u64),
+    (types::Id, [f32; 4]),
+    (types::Id, types::Id),
+    #[cfg(target_vendor = "apple")]
+    (types::Id, makepad_apple_sys::ObjcId),
+    #[cfg(target_os = "android")]
+    (types::XrHand, i64),
+    (u16, u32, u32),
+    #[cfg(target_os = "android")]
+    (u32, [f32; 7]),
+    (u32, types::Id),
+    (u32, types::Id, u64),
+    #[cfg(any(windows, target_os = "android"))]
+    (u32, u32),
+    (u32, u32, f64),
+    (u32, u32, u32),
+    #[cfg(windows)]
+    (u32, u32, u32, u32),
+    (u32, u32, u64),
+    (u32, u64),
+    (u64, f64, usize, usize),
+    (u64, makepad_a11y::NodeId),
+    #[cfg(windows)]
+    (u64, u32),
+    (u64, u64),
+    (u64, u64, makepad_a11y::NodeId),
+    #[cfg(windows)]
+    (u64, u64, u64),
+    #[cfg(target_os = "android")]
+    (usize, i64),
+    (usize, u32),
+    (usize, u32, i32),
+    (usize, u64),
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
+    *mut backend::linux::media::pulse_sys::pa_threaded_mainloop,
+    #[cfg(target_os = "android")]
+    [f32; 2],
+    [f32; 3],
+    #[cfg(windows)]
+    [f32; 4],
+    [f32; 5],
+    #[cfg(target_os = "ios")]
+    [f64; 10],
+    [f64; 12],
+    [f64; 2],
+    [i32; 2],
+    #[cfg(windows)]
+    [i32; 3],
+    [i32; 4],
+    #[cfg(target_vendor = "apple")]
+    [makepad_apple_sys::ObjcId; 3],
+    [u32; 2],
+    [u32; 3],
+    [u32; 4],
+    #[cfg(all(target_os = "ios", target_arch = "aarch64"))]
+    backend::apple::media::ar::Picture,
+    #[cfg(all(target_os = "ios", target_arch = "aarch64"))]
+    backend::apple::media::ar::Rows,
+    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
+    backend::gl::surface::Display,
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
+    backend::vulkan::share::OpaqueMemory,
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
+    backend::vulkan::share::copy::Layout,
+    lease::Held,
+    makepad_a11y::NodeId,
+    makepad_a11y::Rect,
+    #[cfg(target_vendor = "apple")]
+    makepad_apple_sys::IOSurfaceRef,
+    #[cfg(target_vendor = "apple")]
+    makepad_apple_sys::ObjcId,
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
+    makepad_studio_protocol::PresentableDraw,
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
+    makepad_studio_protocol::shared_framebuf::LinuxVulkanSharedImage,
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
+    makepad_vulkan::vk::DisplayPlaneAlphaFlagsKHR,
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
+    makepad_vulkan::vk::Extent2D,
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
+    makepad_vulkan::vk::Format,
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
+    makepad_vulkan::vk::ImageView,
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
+    makepad_vulkan::vk::QueryPool,
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
+    makepad_vulkan::vk::Sampler,
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
+    makepad_vulkan::vk::Semaphore,
+    #[cfg(windows)]
+    makepad_windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(windows)]
+    makepad_windows_sys::Win32::Foundation::HGLOBAL,
+    #[cfg(windows)]
+    makepad_windows_sys::Win32::Foundation::HWND,
+    #[cfg(windows)]
+    makepad_windows_sys::Win32::Foundation::LRESULT,
+    #[cfg(windows)]
+    makepad_windows_sys::Win32::Foundation::POINT,
+    #[cfg(windows)]
+    makepad_windows_sys::Win32::Foundation::RECT,
+    #[cfg(windows)]
+    makepad_windows_sys::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE,
+    #[cfg(windows)]
+    makepad_windows_sys::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    #[cfg(windows)]
+    makepad_windows_sys::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS,
+    #[cfg(windows)]
+    makepad_windows_sys::Win32::System::Threading::AVRT_TASK_HANDLE,
+    #[cfg(windows)]
+    makepad_windows_sys::Win32::UI::Input::Ime::HIMC,
+    #[cfg(windows)]
+    makepad_windows_sys::Win32::UI::WindowsAndMessaging::HCURSOR,
+    #[cfg(windows)]
+    makepad_windows_sys::Win32::UI::WindowsAndMessaging::HICON,
+    session::Embedded,
+    session::LentRef,
+    types::HalInfo,
+    types::Id,
+    #[cfg(target_os = "android")]
+    types::Layer,
+    types::Range,
+    types::RawEvent,
+    #[cfg(target_os = "android")]
+    types::XrDepth,
+    #[cfg(target_os = "android")]
+    types::XrFrame,
+    #[cfg(target_os = "android")]
+    types::XrHand,
+    #[cfg(target_os = "android")]
+    types::XrHeadAt,
+    types::XrPose,
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
+    wide_desktop::SliceRect,
+    window_controls::HostCaption,
+    window_controls::HostedAppFrame,
+    window_controls::HostedResize,
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
+    wm_socket::Versions,
+}
+
+#[cfg(not(makepad_os))]
+use backend::Backend;
+use backend::headless::Headless;
+use relax_api::relax_api;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
@@ -127,6 +355,7 @@ pub type VirtualRead = fn(&str) -> Option<std::io::Result<Vec<u8>>>;
 static VIRTUAL_READ: OnceLock<VirtualRead> = OnceLock::new();
 
 /// Set once, by the loader, before a session opens fonts or loads an automation script.
+#[relax_api::relax_api(loader = "the runner sets the reader of its virtual files: JIT code has no use for it")]
 pub fn set_virtual_reader(read: VirtualRead) {
     let _ = VIRTUAL_READ.set(read);
 }
@@ -194,6 +423,13 @@ struct Signal {
     cvs: HashMap<u32, Arc<Condvar>>,
     /// what each session's pump did, by cause (`hal pump`)
     counts: HashMap<u32, PumpCounts>,
+    /// the sessions whose pump found the state held and waits for its release ([`Hal::try_state`])
+    contended: Vec<u32>,
+    /// per session: releases of the state its pump found held (never reset: a pump compares it)
+    released: HashMap<u32, u64>,
+    /// each session's published events, which its pump takes while the state is held by another
+    /// call ([`session::Session::published`])
+    published: HashMap<u32, Arc<Mutex<EventQueue>>>,
 }
 
 /// One session's pump loop, counted: every turn steps the backend under the state lock, so an
@@ -213,6 +449,10 @@ pub struct PumpCounts {
     pub by_wake: u64,
     pub by_all: u64,
     pub by_timeout: u64,
+    /// calls' looks that found the state held by another session's call (no turn: nothing
+    /// stepped): they delivered the session's published events or waited for the release,
+    /// never for the call itself
+    pub contended: u64,
 }
 
 /// The counters a pump compares across its wait.
@@ -222,6 +462,7 @@ struct Ticks {
     per: u64,
     wake_all: u64,
     wake_one: u64,
+    released: u64,
 }
 
 impl Signal {
@@ -231,6 +472,7 @@ impl Signal {
             per: self.per.get(&sid).copied().unwrap_or(0),
             wake_all: self.wake_all,
             wake_one: self.wake_one.get(&sid).copied().unwrap_or(0),
+            released: self.released.get(&sid).copied().unwrap_or(0),
         }
     }
 
@@ -263,6 +505,9 @@ impl Signal {
         self.wake_one.remove(&sid);
         self.taken.remove(&sid);
         self.counts.remove(&sid);
+        self.published.remove(&sid);
+        self.contended.retain(|&id| id != sid);
+        self.released.remove(&sid);
     }
 }
 
@@ -304,6 +549,55 @@ impl Sig {
         drop(s);
         self.cv.notify_all();
     }
+
+    /// The state was released with these sessions' events published: the pumps that found it
+    /// held look again.
+    fn released(&self, published: Vec<(u32, Arc<Mutex<EventQueue>>)>) {
+        let mut s = lock(&self.signal);
+        for (id, queue) in published {
+            s.published.insert(id, queue);
+        }
+        if s.contended.is_empty() {
+            return;
+        }
+        let Signal { contended, released, cvs, .. } = &mut *s;
+        for id in contended.drain(..) {
+            *released.entry(id).or_default() += 1;
+            if let Some(cv) = cvs.get(&id) {
+                cv.notify_all();
+            }
+        }
+    }
+}
+
+/// The HAL's state, held. Its release publishes the sessions' queued events and lets the pumps
+/// that found it held look again ([`Hal::try_state`]): a pump never waits for another session's
+/// call, and finds what was queued for it before that call.
+pub(crate) struct StateGuard<'a> {
+    guard: Option<MutexGuard<'a, State>>,
+    sig: &'a Sig,
+}
+
+impl std::ops::Deref for StateGuard<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        match &self.guard { Some(g) => g, None => unreachable!("released only on drop") }
+    }
+}
+
+impl std::ops::DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        match &mut self.guard { Some(g) => g, None => unreachable!("released only on drop") }
+    }
+}
+
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        let Some(mut guard) = self.guard.take() else { return };
+        let published = guard.world.publish_all();
+        drop(guard);
+        self.sig.released(published);
+    }
 }
 
 /// One HAL instance: the session tables, the backends and the wake signal. The four ops use the
@@ -319,37 +613,110 @@ pub struct Hal {
     /// the automation runs by session (started by `hal_open` when `MAKEPAD_HAL_SCRIPT` is set)
     runners: Mutex<std::collections::HashMap<u32, automation::Running>>,
     domain_host: Mutex<Option<Arc<dyn DomainHost>>>,
+    /// backends made outside this crate, by the id an open names ([`Hal::register_backend`])
+    registered: Mutex<Vec<(u32, BackendFactory)>>,
 }
 
-/// Lifts this process's soft open-file limit to its hard limit (Linux, Android): every process
-/// that makes a HAL (`Hal::new`), the WM and its hosted apps alike. NVIDIA's Linux driver holds
-/// one file descriptor on /dev/nvidiaN per memory allocation, and the usual soft limit is 1024:
-/// a game with a few hundred buffers, textures and upload arenas reached it, and from then on every create on the device -- fences, command pools, upload
-/// arenas, descriptor pools -- failed with OUT_OF_HOST/DEVICE_MEMORY while the GPU had 16 GB free
-/// (a node, an app at ~1 fps). The hard limit is the system's real bound (524288 on a node).
+/// What a registered backend is made with ([`Hal::register_backend`]): the open's flags and
+/// the HAL's three signals.
+pub struct BackendCtx {
+    /// `OpenReq::flags` of the open that makes the backend
+    pub flags: u32,
+    /// Wakes every session's pump, each with a `Wake` event.
+    pub wake: Arc<dyn Fn() + Send + Sync>,
+    /// Makes every session's pump look, with no event of its own.
+    pub notify: Arc<dyn Fn() + Send + Sync>,
+    /// Makes one session's pump look: a GPU completion's call for the session that owns it.
+    pub sessions: backend::SessionNotify,
+}
+
+/// Makes a registered backend, or says why it cannot ([`Hal::register_backend`]).
+pub type BackendFactory = Box<dyn Fn(&BackendCtx) -> Result<Box<dyn Backend>, String> + Send + Sync>;
+
+/// Lifts this process's soft open-file limit toward the system's per-process cap (Linux, Android,
+/// macOS): every process that makes a HAL (`Hal::new`), the WM and its hosted apps alike.
+/// - Linux/Android: NVIDIA's Linux driver holds one fd per memory allocation and the usual soft
+///   limit is 1024.
+/// - macOS: LaunchServices starts GUI app bundles with a soft limit of 256 while `limit.max` is
+///   `RLIM_INFINITY` (which `setrlimit` rejects with `EINVAL` unless clamped to
+///   `kern.maxfilesperproc`); an app holding Relax cache packs, Metal caches, fonts and sockets
+///   exhausts 256 immediately with `EMFILE`.
 /// Hosted children inherit the raised limit from their host.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android", target_os = "macos"))]
 pub fn raise_open_file_limit() {
+    #[cfg(target_os = "macos")]
+    type Rlim = u64;
+    #[cfg(not(target_os = "macos"))]
+    type Rlim = std::ffi::c_ulong;
     #[repr(C)]
-    struct Rlimit { current: std::ffi::c_ulong, max: std::ffi::c_ulong }
+    struct Rlimit { current: Rlim, max: Rlim }
     extern "C" {
         fn getrlimit(resource: std::ffi::c_int, limit: *mut Rlimit) -> std::ffi::c_int;
         fn setrlimit(resource: std::ffi::c_int, limit: *const Rlimit) -> std::ffi::c_int;
     }
+    #[cfg(target_os = "macos")]
+    const RLIMIT_NOFILE: std::ffi::c_int = 8;
+    #[cfg(not(target_os = "macos"))]
     const RLIMIT_NOFILE: std::ffi::c_int = 7;
+
     let mut limit = Rlimit { current: 0, max: 0 };
-    if unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) } != 0 || limit.current >= limit.max { return; }
-    let raised = Rlimit { current: limit.max, max: limit.max };
+    // SAFETY: `limit` is a valid writable `rlimit` struct for `getrlimit(RLIMIT_NOFILE, ...)`.
+    if unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) } != 0 { return; }
+
+    #[cfg(target_os = "macos")]
+    let target = {
+        extern "C" {
+            fn sysctlbyname(
+                name: *const std::ffi::c_char,
+                oldp: *mut std::ffi::c_void,
+                oldlenp: *mut usize,
+                newp: *mut std::ffi::c_void,
+                newlen: usize,
+            ) -> std::ffi::c_int;
+        }
+        let mut max_per_proc: std::ffi::c_int = 0;
+        let mut len = std::mem::size_of::<std::ffi::c_int>();
+        // SAFETY: `kern.maxfilesperproc` is NUL-terminated and `max_per_proc` matches `len`.
+        let cap = if unsafe {
+            sysctlbyname(
+                c"kern.maxfilesperproc".as_ptr(),
+                (&mut max_per_proc as *mut std::ffi::c_int).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        } == 0 && max_per_proc > 0 {
+            max_per_proc as Rlim
+        } else {
+            10240
+        };
+        limit.max.min(cap)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let target = limit.max;
+
+    if limit.current >= target { return; }
+    let raised = Rlimit { current: target, max: limit.max };
+    // SAFETY: `raised` is a valid `rlimit` struct with `current <= max`.
     if unsafe { setrlimit(RLIMIT_NOFILE, &raised) } != 0 {
-        eprintln!("[hal] open-file limit stays at {} (raising it to {} failed: {})", limit.current, limit.max, std::io::Error::last_os_error());
+        #[cfg(target_os = "macos")]
+        {
+            let fallback = limit.max.min(10240);
+            if fallback > limit.current && fallback < target {
+                let low = Rlimit { current: fallback, max: limit.max };
+                // SAFETY: `low` is a valid `rlimit` struct with `current <= max`.
+                if unsafe { setrlimit(RLIMIT_NOFILE, &low) } == 0 { return; }
+            }
+        }
+        eprintln!("[hal] open-file limit stays at {} (raising it to {} failed: {})", limit.current, target, std::io::Error::last_os_error());
     }
 }
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(all(target_os = "linux", not(makepad_os)), target_os = "android", target_os = "macos")))]
 pub fn raise_open_file_limit() {}
 
 /// The process's open file descriptors and its soft limit, for an out-of-memory report: at the
 /// limit the driver answers every create with out of memory (`raise_open_file_limit`).
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 pub(crate) fn open_files() -> Option<(usize, u64)> {
     let open = std::fs::read_dir("/proc/self/fd").ok()?.count();
     let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
@@ -358,10 +725,201 @@ pub(crate) fn open_files() -> Option<(usize, u64)> {
 }
 /// Whether `open` descriptors are at the soft limit `soft` for the driver's purposes (a few kept
 /// for the sockets and files a create may open besides its allocation).
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 pub(crate) fn at_file_limit(open: usize, soft: u64) -> bool { open as u64 + 16 >= soft }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+#[cfg(test)]
+mod session_info_tests {
+    use super::*;
+    use crate::buffers::CmdView;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn raise_open_file_limit_exceeds_launchservices_default() {
+        #[repr(C)]
+        struct Rlimit { current: u64, max: u64 }
+        extern "C" {
+            fn getrlimit(resource: std::ffi::c_int, limit: *mut Rlimit) -> std::ffi::c_int;
+        }
+        raise_open_file_limit();
+        let mut limit = Rlimit { current: 0, max: 0 };
+        // SAFETY: `limit` is a valid writable `rlimit` struct for `getrlimit(RLIMIT_NOFILE = 8)`.
+        assert_eq!(unsafe { getrlimit(8, &mut limit) }, 0);
+        assert!(limit.current >= limit.max.min(10240), "soft NOFILE limit {} was not raised above LaunchServices' 256 default (hard {})", limit.current, limit.max);
+    }
+
+    /// One backend over two adapters: a domain's sessions on one, every other on the second.
+    struct Composite;
+
+    impl Backend for Composite {
+        fn info(&self) -> HalInfo {
+            HalInfo { backend: backend_id::NVCHANNEL, ..Default::default() }
+        }
+        fn session_info(&self, world: &World, session: u32) -> Option<HalInfo> {
+            let child = world.session(session).is_some_and(|s| s.parent != 0);
+            let dialect = if child { dialect::INTEL_XE } else { dialect::SASS };
+            // the session id, density and grant flags here are the HAL's to replace
+            let flags = info_flags::DIRECT_DISPLAY | info_flags::PRIVILEGED | info_flags::EMBEDDED;
+            Some(HalInfo { session: 999, dpi: 9.0, dialect, flags, ..self.info() })
+        }
+        fn submit(&mut self, _world: &mut World, _session: u32, _view: &CmdView) {}
+        fn step(&mut self, _world: &mut World, _session: u32) {}
+        fn next_due(&self, _world: &World, _session: u32) -> Option<u64> { None }
+    }
+
+    #[test]
+    fn composite_backend_returns_distinct_dialects_per_session() {
+        let hal = Hal::new();
+        hal.register_backend(backend_id::NVCHANNEL, Box::new(|_| Ok(Box::new(Composite))));
+        let req = |app_key, parent, dpi_hint| {
+            OpenReq { backend: backend_id::NVCHANNEL, app_key, flags: 0, dpi_hint, parent }
+        };
+        let wm = hal.open_domain(&req(1, 0, 2.0), Caps { privileged: true });
+        let child = hal.open_domain(&req(2, wm.session, 1.5), Caps::default());
+        assert_eq!((wm.dialect, child.dialect), (dialect::SASS, dialect::INTEL_XE));
+        assert!(wm.session != 0 && child.session != 0 && wm.session != child.session);
+        assert!(wm.session != 999 && child.session != 999);
+        assert_eq!((wm.dpi, child.dpi), (2.0, 2.0), "a child takes its parent's density");
+        let ours = info_flags::DIRECT_DISPLAY | info_flags::PRIVILEGED | info_flags::EMBEDDED;
+        assert_eq!(wm.flags & ours, info_flags::DIRECT_DISPLAY | info_flags::PRIVILEGED);
+        assert_eq!(child.flags & ours, info_flags::EMBEDDED);
+    }
+}
+
+#[cfg(test)]
+mod state_contention_tests {
+    use super::*;
+    use crate::buffers::CmdView;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+
+    #[test]
+    fn a_host_capture_releases_the_hal_and_late_replies_cannot_reach_the_next_read() {
+        struct Captures(mpsc::Sender<mpsc::SyncSender<Option<backend::Pixels>>>);
+        impl Backend for Captures {
+            fn info(&self) -> HalInfo { HalInfo { backend: backend_id::NVCHANNEL, ..Default::default() } }
+            fn submit(&mut self, _: &mut World, _: u32, _: &CmdView) {}
+            fn step(&mut self, _: &mut World, _: u32) {}
+            fn next_due(&self, _: &World, _: u32) -> Option<u64> { None }
+            fn begin_window_read(&mut self, _: &mut World, _: u32, _: Option<Id>) -> Option<WindowRead> {
+                let (reply, rx) = mpsc::sync_channel(1);
+                self.0.send(reply).ok()?;
+                Some(WindowRead::Pending(rx))
+            }
+        }
+
+        let hal = Hal::new();
+        let (tx, rx) = mpsc::channel();
+        hal.register_backend(backend_id::NVCHANNEL, Box::new(move |_| Ok(Box::new(Captures(tx.clone())))));
+        let sid = hal.open(&OpenReq { backend: backend_id::NVCHANNEL, ..Default::default() }).session;
+        let timeout = Duration::from_secs(1);
+        assert!(hal.window_pixels_timeout(sid, None, Duration::ZERO).is_none());
+        let late = rx.recv_timeout(timeout).unwrap();
+        std::thread::scope(|scope| {
+            let capture = scope.spawn(|| hal.window_pixels_timeout(sid, None, timeout));
+            let reply = rx.recv_timeout(timeout).unwrap();
+            assert!(hal.with_world(|world| world.session(sid).is_some()));
+            assert!(late.send(None).is_err());
+            assert!(reply.send(Some(backend::Pixels { w: 1, h: 1, rgba: vec![1, 2, 3, 255] })).is_ok());
+            assert_eq!(capture.join().unwrap().unwrap().rgba, [1, 2, 3, 255]);
+        });
+    }
+
+    /// A backend whose submit of a child session works under the state lock until the test lets
+    /// it go (a long pipeline compile, an upload), then tells the parent.
+    struct Busy {
+        started: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+        busy: Arc<AtomicBool>,
+    }
+
+    impl Backend for Busy {
+        fn info(&self) -> HalInfo {
+            HalInfo { backend: backend_id::NVCHANNEL, ..Default::default() }
+        }
+        fn submit(&mut self, world: &mut World, session: u32, _view: &CmdView) {
+            let Some(parent) = world.session(session).map(|s| s.parent).filter(|&p| p != 0) else { return };
+            self.busy.store(true, Ordering::SeqCst);
+            let _ = self.started.send(());
+            let _ = lock(&self.release).recv_timeout(Duration::from_secs(10));
+            self.busy.store(false, Ordering::SeqCst);
+            world.to_session(parent, |q| q.wake());
+        }
+        fn step(&mut self, _world: &mut World, _session: u32) {}
+        fn next_due(&self, _world: &World, _session: u32) -> Option<u64> { None }
+    }
+
+    #[test]
+    fn a_childs_long_submit_never_blocks_the_parents_pump() {
+        let hal = Hal::new();
+        let (started_tx, started) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let busy = Arc::new(AtomicBool::new(false));
+        let made = Mutex::new(Some(Busy { started: started_tx, release: Mutex::new(release_rx), busy: busy.clone() }));
+        hal.register_backend(backend_id::NVCHANNEL, Box::new(move |_| {
+            lock(&made).take().map(|b| Box::new(b) as Box<dyn Backend>).ok_or_else(|| "made once".to_string())
+        }));
+        let req = |app_key, parent| OpenReq { backend: backend_id::NVCHANNEL, app_key, flags: 0, dpi_hint: 1.0, parent };
+        let wm = hal.open_domain(&req(1, 0), Caps { privileged: true }).session;
+        let child = hal.open_domain(&req(2, wm), Caps::default()).session;
+        let mut store = EventStore::new(wm, 64, 1 << 16);
+        let mut out = store.buf();
+        hal.pump(0, &mut out);
+        // the WM got an event before the child's call took the state
+        hal.with_world(|w| w.to_session(wm, |q| q.wake()));
+        let submitter = {
+            let hal = hal.clone();
+            std::thread::spawn(move || hal.submit(&CmdWriter::new(child).buf()))
+        };
+        started.recv().unwrap();
+
+        // the WM's pump delivers what was published for it while the child's call runs on
+        let n = hal.pump(0, &mut out);
+        assert!(busy.load(Ordering::SeqCst), "the pump waited for the child's call");
+        assert_eq!(n, 1);
+        assert!(matches!(store.reader(n, out.arena_len).next(), Some((_, HalEvent::Wake {}))));
+        // with nothing published it waits out its own timeout, not the call
+        assert_eq!(hal.pump(20_000_000, &mut out), 0);
+        assert!(busy.load(Ordering::SeqCst), "the pump waited for the child's call");
+        assert!(hal.window_pixels_timeout(wm, None, Duration::from_millis(10)).is_none());
+        assert!(busy.load(Ordering::SeqCst), "a host capture waited past its deadline for the child's call");
+        let counts = hal.pump_counts().into_iter().find(|(id, _)| *id == wm).unwrap().1;
+        assert!(counts.contended >= 2, "{counts:?}");
+
+        // the call's end wakes the pump that found the state held, with what the call told it
+        let letgo = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            release.send(()).unwrap();
+        });
+        let t0 = std::time::Instant::now();
+        let n = hal.pump(5_000_000_000, &mut out);
+        assert!(t0.elapsed() < Duration::from_secs(4), "the release did not wake the pump");
+        assert_eq!(n, 1);
+        assert!(matches!(store.reader(n, out.arena_len).next(), Some((_, HalEvent::Wake {}))));
+        letgo.join().unwrap();
+        submitter.join().unwrap();
+        assert!(!busy.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn merged_events_keep_the_queue_rules() {
+        let mut published = EventQueue::new();
+        let mut queued = EventQueue::new();
+        let frame = |q: &mut EventQueue, frame| q.child_frame(Id { index: 1, gen: 1 }, 7, Id { index: 2, gen: 1 }, frame);
+        frame(&mut published, 1);
+        frame(&mut queued, 2);
+        queued.wake();
+        published.merge(&mut queued);
+        assert!(queued.is_empty());
+        let mut store = EventStore::new(1, 8, 1024);
+        let mut out = store.buf();
+        let n = published.drain_into(&mut out);
+        let got: Vec<_> = store.reader(n, out.arena_len).map(|(_, e)| e).collect();
+        assert!(matches!(got[..], [HalEvent::ChildFrame { frame: 2, .. }, HalEvent::Wake {}]), "{got:?}");
+    }
+}
+
+#[cfg(all(test, any(all(target_os = "linux", not(makepad_os)), target_os = "android")))]
 mod open_file_limit_tests {
     #[test]
     fn a_hal_lifts_the_soft_open_file_limit_to_the_hard_one() {
@@ -405,17 +963,23 @@ static GLOBAL: OnceLock<Arc<Hal>> = OnceLock::new();
 /// exit() then ran the driver's exit handlers under them (a SIGSEGV in a batch's completion).
 /// Registered once the backend, and with it the driver, is made: exit() runs the handlers
 /// last registered first, so this one runs before those the driver registered as it loaded.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// The C library's list only, not the process's exit work (`makepad_core_util::process_end`): a
+/// process that ends that way stopped the HAL already (a native app's `run_app`), or hosts it
+/// (the JIT, whose own exit work still draws and reads the run's window: stopped first, the runs
+/// of `makepad run` ended with 1).
+#[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "macos"))]
 fn before_exit_at_exit() {
     extern "C" { fn atexit(f: extern "C" fn()) -> i32; }
     extern "C" fn at_exit() { if let Some(hal) = GLOBAL.get() { hal.before_exit(); } }
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| { unsafe { atexit(at_exit) }; });
 }
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "macos")))]
 fn before_exit_at_exit() {}
 
+#[relax_api::relax_api(loader = "the loader's HAL: JIT code reaches it through the `hal_*` ops")]
 impl Hal {
+    #[relax_api::relax_api(loader = "the loader makes the one HAL: JIT code reaches it through the `hal_*` ops (`makepad_hal::hal_open` opens a session)")]
     pub fn new() -> Arc<Hal> {
         raise_open_file_limit();
         Arc::new_cyclic(|me| Hal {
@@ -425,11 +989,43 @@ impl Hal {
             next_req: AtomicU32::new(1),
             runners: Mutex::new(Default::default()),
             domain_host: Mutex::new(None),
+            registered: Mutex::new(Vec::new()),
         })
     }
 
+    #[relax_api::relax_api(loader = "the loader's one HAL: JIT code reaches it through the `hal_*` ops (`makepad_hal::hal_open` opens a session)")]
     pub fn global() -> &'static Hal {
         GLOBAL.get_or_init(Hal::new)
+    }
+
+    /// The state, held until the guard drops.
+    pub(crate) fn state(&self) -> StateGuard<'_> {
+        StateGuard { guard: Some(lock(&self.state)), sig: &self.sig }
+    }
+
+    /// The state for `sid`'s pump, or None while another call holds it: the pump is then
+    /// registered to look again when that call releases it.
+    fn try_state(&self, sid: u32) -> Option<StateGuard<'_>> {
+        let held = |g| Some(StateGuard { guard: Some(g), sig: &self.sig });
+        match self.state.try_lock() {
+            Ok(g) => return held(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => return held(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        {
+            let mut sig = lock(&self.sig.signal);
+            if !sig.contended.contains(&sid) {
+                sig.contended.push(sid);
+            }
+        }
+        // the holder may have released before this pump was registered
+        let g = match self.state.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        lock(&self.sig.signal).contended.retain(|&id| id != sid);
+        held(g)
     }
 
     // ---- the four ops
@@ -438,26 +1034,38 @@ impl Hal {
     /// refused. A non-zero `app_key` of an already open session closes that session first. A
     /// request naming a `parent` is accepted only as the opening of a domain that parent
     /// started with `DomainStart` (its `app_key` is the proof).
+    #[relax_api::relax_api(loader = "JIT code opens a session with `makepad_hal::hal_open`")]
     pub fn open(&self, req: &OpenReq) -> HalInfo {
         self.open_as(req, Caps::default(), false, false)
     }
 
     /// The host's open: like [`Hal::open`] with capabilities, and `req.parent` taken as given.
+    #[relax_api::relax_api(loader = "the host's open of a domain: JIT code opens a session with `makepad_hal::hal_open`")]
     pub fn open_domain(&self, req: &OpenReq, caps: Caps) -> HalInfo {
         self.open_as(req, caps, true, false)
     }
 
     /// Opens the host's permanent session on the same backend its apps will use.
     /// Session 0 is never lent or closed; only its windows are lent.
+    #[relax_api::relax_api(loader = "the host's own session: JIT code opens a session with `makepad_hal::hal_open`")]
     pub fn open_host(&self, req: &OpenReq) -> HalInfo {
         self.open_as(req, Caps { privileged: true }, true, true)
     }
 
     fn open_as(&self, req: &OpenReq, caps: Caps, trusted: bool, host_session: bool) -> HalInfo {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         backend::linux::atspi::start();
+        let mut req_val = *req;
+        let auxiliary = !host_session && req_val.flags & open_flags::AUXILIARY != 0;
+        if auxiliary {
+            req_val.parent = 0;
+            req_val.app_key = 0;
+            req_val.flags |= open_flags::OFFSCREEN_WINDOWS;
+        }
+        let req = &req_val;
+        let caps = if auxiliary { Caps::default() } else { caps };
         let refused = HalInfo { backend: backend_id::NONE, ..Default::default() };
-        let mut guard = lock(&self.state);
+        let mut guard = self.state();
         let st = &mut *guard;
         let sig = self.sig.clone();
         #[allow(unused_variables)]
@@ -486,12 +1094,27 @@ impl Hal {
         });
         let make = |id: u32| -> Option<Box<dyn Backend>> {
             match id {
-                #[cfg(target_os = "linux")]
+                #[cfg(makepad_os)]
+                backend_id::AUTO => {
+                    let registered = lock(&self.registered);
+                    let ctx = BackendCtx { flags: req.flags, wake: wake.clone(), notify: notify.clone(), sessions: sessions.clone() };
+                    for (reg_id, factory) in registered.iter() {
+                        match factory(&ctx) {
+                            Ok(b) => return Some(b),
+                            Err(e) => eprintln!("[hal] backend {reg_id}: {e}"),
+                        }
+                    }
+                    drop(registered);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    { *backend::shell::snapshot() = backend::shell::Snapshot::new("headless", "no registered backend available".into()); }
+                    Some(Box::new(Headless::default()))
+                }
+                #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
                 backend_id::AUTO => match backend::linux::open(req.flags, wake.clone(), sessions.clone(), notify.clone()) {
                     Ok(b) => Some(b),
                     Err(e) => { eprintln!("[hal] {e}"); None }
                 },
-                #[cfg(target_os = "linux")]
+                #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
                 backend_id::GL => match backend::gl::GlBackend::new(req.flags, wake.clone(), notify.clone()) {
                     Ok(gl) => Some(Box::new(gl)),
                     Err(e) => {
@@ -512,7 +1135,7 @@ impl Hal {
                     Ok(d) => Some(Box::new(d)),
                     Err(e) => { eprintln!("[hal-d3d11] {e}"); None }
                 },
-                #[cfg(target_os = "linux")]
+                #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
                 backend_id::VULKAN => match backend::vulkan::Vulkan::new(req.flags, sessions.clone(), notify.clone()) {
                     Ok(v) => Some(Box::new(v)),
                     Err(e) => { eprintln!("[hal-vulkan] {e}"); None }
@@ -520,11 +1143,26 @@ impl Hal {
                 #[cfg(target_os = "android")]
                 // the Activity's events and frame callbacks make the pumps look (no `Wake` for every
                 // app); a GPU result its own session's
-                backend_id::VULKAN => match backend::android::AndroidBackend::new(req.flags, sessions.clone(), notify.clone()) {
-                    Ok(v) => Some(Box::new(v)),
+                backend_id::AUTO | backend_id::VULKAN | backend_id::GL => match backend::android::open(id, req.flags, sessions.clone(), wake.clone(), notify.clone()) {
+                    Ok(b) => Some(b),
                     Err(e) => { eprintln!("[hal-android] {e}"); None }
                 },
-                _ => None,
+                #[cfg(target_env = "ohos")]
+                // the ability's events and vsync callbacks make the pumps look
+                backend_id::AUTO | backend_id::GL => match backend::ohos::open(id, req.flags, wake.clone(), notify.clone()) {
+                    Ok(b) => Some(b),
+                    Err(e) => { eprintln!("[hal-ohos] {e}"); None }
+                },
+                // a backend made outside this crate, by the id it was registered under
+                _ => {
+                    let registered = lock(&self.registered);
+                    let (_, factory) = registered.iter().find(|(known, _)| *known == id)?;
+                    let ctx = BackendCtx { flags: req.flags, wake: wake.clone(), notify: notify.clone(), sessions: sessions.clone() };
+                    match factory(&ctx) {
+                        Ok(b) => Some(b),
+                        Err(e) => { eprintln!("[hal] backend {id}: {e}"); None }
+                    }
+                }
             }
         };
         match &st.backend {
@@ -538,7 +1176,7 @@ impl Hal {
                     #[cfg(not(target_arch = "wasm32"))]
                     if b.info().backend != backend_id::HEADLESS {
                         let offscreen = req.flags & open_flags::OFFSCREEN_WINDOWS != 0;
-                        if offscreen || !cfg!(target_os = "linux") {
+                        if offscreen || !cfg!(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))) {
                             *backend::shell::snapshot() = if offscreen {
                                 backend::shell::Snapshot::new("offscreen", "hidden windows: no shell or WM".into())
                             } else {
@@ -546,6 +1184,7 @@ impl Hal {
                             };
                         }
                     }
+                    st.world.surfaces = b.embedded_surfaces();
                     st.backend = Some((b.info().backend, b));
                     st.backend_inits += 1;
                     if GLOBAL.get().is_some_and(|hal| std::ptr::eq(&**hal, self)) { before_exit_at_exit(); }
@@ -560,6 +1199,7 @@ impl Hal {
             st.world.font_notify = Some(notify.clone());
         }
         let mut info = backend_info_of(&*st.backend.as_ref().expect("backend").1);
+        st.world.max_texture = info.max_texture;
         if req.parent != 0 || req.flags & open_flags::OFFSCREEN_WINDOWS != 0 {
             info.flags &= !info_flags::DIRECT_DISPLAY;
         }
@@ -589,20 +1229,39 @@ impl Hal {
         };
         if let Some(s) = st.world.session_mut(id) {
             s.privileged = caps.privileged;
+            s.auxiliary = auxiliary;
         }
         let backend = &mut st.backend.as_mut().expect("backend").1;
         backend.session_opened(&mut st.world, id);
+        if let Some(mut own) = backend.session_info(&st.world, id) {
+            own.flags |= xr_remote::info_flags();
+            if req.parent != 0 || req.flags & open_flags::OFFSCREEN_WINDOWS != 0 {
+                own.flags &= !info_flags::DIRECT_DISPLAY;
+            }
+            own.dpi = info.dpi;
+            info = own;
+        }
         lock(&self.sig.signal).start(id);
-        if st.world.domain(id).is_some() || st.world.session(id).is_some_and(|s| s.parent != 0) {
+        let launched_domain = st.world.domain(id).is_some();
+        if launched_domain || st.world.session(id).is_some_and(|s| s.parent != 0) {
             st.world.attach_domain(id, info.dpi);
         }
+        // A DomainStart child draws the window controls for its parent. A
+        // standalone embedded surface need not belong to a window manager.
+        if launched_domain && req.parent != 0 { info.flags |= info_flags::WM_HOSTED; }
         info.session = id;
         info.flags &= !(info_flags::PRIVILEGED | info_flags::EMBEDDED);
         if caps.privileged { info.flags |= info_flags::PRIVILEGED; }
         if req.parent != 0 { info.flags |= info_flags::EMBEDDED; }
         if let Some(s) = st.world.session_mut(id) {
             s.dpi = info.dpi;
-            s.events.startup();
+            if !auxiliary {
+                s.events.startup();
+                #[cfg(any(makepad_os, test))]
+                if let Some(host) = audio_host::registered() {
+                    s.events.audio_devices(&media::pack_audio_devices(&host.list_devices()));
+                }
+            }
         }
         self.finish(guard, &[id]);
         info
@@ -613,6 +1272,10 @@ impl Hal {
     fn settle(st: &mut State) -> Vec<(u32, bool)> {
         let mut closed = Vec::new();
         while let Some((id, how)) = st.world.pop_close() {
+            #[cfg(any(makepad_os, test))]
+            if let Some(host) = audio_host::registered() {
+                host.session_closed(id);
+            }
             if let Some((_, b)) = st.backend.as_mut() {
                 b.session_closed(&mut st.world, id);
             }
@@ -626,7 +1289,7 @@ impl Hal {
     /// Ends an operation on the world: queued closes run, the sessions that got events are
     /// woken, the host is asked for what the commands requested, finished automation runs report.
     /// Nothing is held while the host is called.
-    fn finish(&self, mut guard: MutexGuard<'_, State>, notify: &[u32]) {
+    fn finish(&self, mut guard: StateGuard<'_>, notify: &[u32]) {
         let st = &mut *guard;
         let closed = Self::settle(st);
         let mut targets = st.world.take_notified();
@@ -635,6 +1298,8 @@ impl Hal {
         drop(guard);
         self.sig.notify(&targets);
         for (id, relaunched) in closed {
+            #[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows"))]
+            desktop_capture::session_closed(id);
             if !relaunched {
                 lock(&self.sig.signal).forget(id);
             }
@@ -643,7 +1308,7 @@ impl Hal {
         // Stopping or relaunching an app waits for its threads and frees its heap: never on the caller's
         // thread (a window manager's render thread would stall for the whole teardown). Starts already
         // run on the host's loader threads.
-        let off_thread = std::env::var_os("MAKEPAD_SYNC_STOP").is_none()
+        let off_thread = relax_api::env::var_os("MAKEPAD_SYNC_STOP").is_none()
             && calls.iter().any(|c| matches!(c, session::HostCall::Stop { .. } | session::HostCall::Relaunch(_)));
         // the thread runs them on this instance (not the process-wide one: a test's or a runner's
         // own Hal has its own domain host)
@@ -651,13 +1316,13 @@ impl Hal {
             let _ = std::thread::Builder::new().name("hal-host-calls".into()).spawn(move || {
                 let t0 = std::time::Instant::now();
                 hal.run_host_calls(calls);
-                if std::env::var_os("MAKEPAD_FRAME_LOG").is_some() { eprintln!("[hal] domain stop/relaunch host calls took {:.0} ms (off the caller's thread)", t0.elapsed().as_secs_f64() * 1e3); }
+                if relax_api::env::var_os("MAKEPAD_FRAME_LOG").is_some() { eprintln!("[hal] domain stop/relaunch host calls took {:.0} ms (off the caller's thread)", t0.elapsed().as_secs_f64() * 1e3); }
             });
             return;
         }
         let t0 = std::time::Instant::now();
         self.run_host_calls(calls);
-        if std::env::var_os("MAKEPAD_FRAME_LOG").is_some() { eprintln!("[hal] host calls took {:.0} ms on the caller's thread", t0.elapsed().as_secs_f64() * 1e3); }
+        if relax_api::env::var_os("MAKEPAD_FRAME_LOG").is_some() { eprintln!("[hal] host calls took {:.0} ms on the caller's thread", t0.elapsed().as_secs_f64() * 1e3); }
     }
 
     fn run_host_calls(&self, calls: Vec<session::HostCall>) {
@@ -668,10 +1333,10 @@ impl Hal {
                     // Old threads must never pump events or submit commands to
                     // the replacement. Retire the old session and its key too.
                     let previous = l.domain;
-                    let mut guard = lock(&self.state);
+                    let mut guard = self.state();
                     guard.world.schedule_close(previous, CloseAs::Exit("relaunch".into()));
                     self.finish(guard, &[]);
-                    let mut guard = lock(&self.state);
+                    let mut guard = self.state();
                     if !guard.world.session(l.parent).is_some_and(|parent| !parent.closing) {
                         self.finish(guard, &[]);
                         continue;
@@ -680,7 +1345,7 @@ impl Hal {
                     self.finish(guard, &[]);
                     if let Some(h) = &host { h.domain_replaced(previous, l.domain); }
                 } else {
-                    let mut guard = lock(&self.state);
+                    let mut guard = self.state();
                     guard.world.relaunch_domain(l.domain);
                     self.finish(guard, &[]);
                 }
@@ -706,11 +1371,22 @@ impl Hal {
         *lock(&self.domain_host) = Some(host);
     }
 
+    /// Registers a backend made outside this crate under `id`: an open that names `id` makes it
+    /// with `make` (once: the Hal keeps one backend), and its `info().backend` answers `id`. A
+    /// platform's own backend ids are never looked up here; registering an id again replaces
+    /// its factory for the opens that follow. The factory runs under the Hal's state lock: it
+    /// must not call [`Hal::open`] or `register_backend`.
+    pub fn register_backend(&self, id: u32, make: BackendFactory) {
+        let mut registered = lock(&self.registered);
+        registered.retain(|(known, _)| *known != id);
+        registered.push((id, make));
+    }
+
     /// The host reports a domain's progress (`domain_state::COMPILING` with a phase and percent),
     /// its crash or its exit; the parent hears `DomainState`. A crash or exit frees the session
     /// (its windows leave the parent, children go with it). False for an unknown domain.
     pub fn report_domain(&self, domain: u32, state: u32, phase: u32, pct: f32, msg: &str) -> bool {
-        let mut guard = lock(&self.state);
+        let mut guard = self.state();
         let st = &mut *guard;
         if !st.world.report_domain(domain, state, phase, pct, msg) {
             return false;
@@ -726,12 +1402,18 @@ impl Hal {
 
     /// How many backend instances this Hal has created (1 once opened, however many relaunches).
     pub fn backend_inits(&self) -> u32 {
-        lock(&self.state).backend_inits
+        self.state().backend_inits
     }
 
     /// The backend this Hal runs (`backend_id`) and its shader dialect, once one is open.
+    #[relax_api::relax_api(loader = "the loader's HAL: JIT code reads its backend from the answer of `makepad_hal::hal_open`")]
     pub fn backend_info(&self) -> Option<HalInfo> {
-        lock(&self.state).backend.as_ref().map(|(_, b)| backend_info_of(&**b))
+        self.state().backend.as_ref().map(|(_, b)| backend_info_of(&**b))
+    }
+
+    /// Ready GPU adapters. Querying inventory never powers up a device.
+    pub fn adapter_infos(&self) -> Vec<HalInfo> {
+        self.state().backend.as_ref().map_or_else(Vec::new, |(_, b)| b.adapter_infos())
     }
 
     /// Executes a batch. The slices in `buf` are read during this call only.
@@ -739,7 +1421,7 @@ impl Hal {
         let sid = buf.session;
         // SAFETY: the slices are borrowed for this call (hal_submit contract)
         let Some(view) = (unsafe { buf.view() }) else {
-            if let Some(s) = lock(&self.state).world.session_mut(sid) {
+            if let Some(s) = self.state().world.session_mut(sid) {
                 s.stats.bad_bufs += 1;
             }
             return;
@@ -747,14 +1429,14 @@ impl Hal {
         // the batch's long driver work (pipeline variants its frames use first) runs on this
         // session's thread before the batch, without the lock: only this session waits for it
         let ahead = {
-            let mut guard = lock(&self.state);
+            let mut guard = self.state();
             let st = &mut *guard;
             st.backend.as_mut().and_then(|(_, b)| b.work_ahead(&st.world, sid, &view))
         };
         if let Some(work) = ahead {
             work();
         }
-        let mut guard = lock(&self.state);
+        let mut guard = self.state();
         let st = &mut *guard;
         match st.world.session_mut(sid) {
             None => return,
@@ -782,7 +1464,7 @@ impl Hal {
         let run = lock(&self.runners).remove(&session);
         if let Some(run) = run {
             if !run.finish(self) {
-                std::process::exit(1);
+                makepad_core_util::process_end::end(1);
             }
         }
     }
@@ -791,6 +1473,9 @@ impl Hal {
     /// early by [`Hal::wake`], an event for this session, or a due timer). Returns the event
     /// count. A turn steps the backend under the state lock; the pump blocks until there is news
     /// for its own session, so other sessions' traffic costs it no turn and an idle system none.
+    /// While another session's call holds the state, a turn delivers the session's published
+    /// events or waits for the release, the news or the deadline: never for that call.
+    #[relax_api::relax_api(loader = "JIT code pumps with `makepad_hal::hal_pump`")]
     pub fn pump(&self, timeout_ns: u64, out: &mut EventBuf) -> u32 {
         let sid = out.session;
         let t0 = std::time::Instant::now();
@@ -801,23 +1486,54 @@ impl Hal {
             sig.cv(sid)
         };
         loop {
-            let seen = {
-                let mut sig = lock(&self.sig.signal);
-                sig.counts.entry(sid).or_default().turns += 1;
-                sig.ticks(sid)
+            let seen = lock(&self.sig.signal).ticks(sid);
+            let Some(mut guard) = self.try_state(sid) else {
+                // another session's call holds the state: what was published for this session
+                // goes out now, else the pump waits for the release, news or the deadline
+                let published = {
+                    let mut sig = lock(&self.sig.signal);
+                    sig.counts.entry(sid).or_default().contended += 1;
+                    sig.published.get(&sid).cloned()
+                };
+                if let Some(published) = published {
+                    let woken = lock(&self.sig.signal).take_wake(sid);
+                    let mut q = session::lock_queue(&published);
+                    if woken {
+                        q.wake();
+                    }
+                    if !q.is_empty() {
+                        lock(&self.sig.signal).counts.entry(sid).or_default().delivered += 1;
+                        return q.drain_into(out);
+                    }
+                }
+                let wait = deadline.saturating_duration_since(std::time::Instant::now());
+                if wait.is_zero() {
+                    out.arena_len = 0;
+                    return 0;
+                }
+                self.wait_news(sid, &cv, seen, wait);
+                continue;
             };
             let wait = {
-                let mut guard = lock(&self.state);
                 let st = &mut *guard;
                 if let Some((_, b)) = st.backend.as_mut() {
                     b.step(&mut st.world, sid);
+                    // embedded surfaces a step's frame completion retired leave the GPU
+                    if let Some(gpu) = b.host_gpu() {
+                        backend::exec::free_retired_surfaces(gpu, &mut st.world);
+                    }
                     xr_remote::drain_events(sid, &mut st.world);
-                    #[cfg(target_os = "linux")]
+                    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
                     hosted_native::drain_events(sid, &mut st.world);
                     // glyphs the font workers finished go to the atlas and to the sessions
                     if let Some(gpu) = b.host_gpu() {
                         font::service(gpu, &mut st.world);
+                        font::trim(gpu, &mut st.world);
                     }
+                }
+                #[cfg(any(makepad_os, test))]
+                if let Some((game, session)) = st.world.game_session(sid) {
+                    game.deliver(session);
                 }
                 // A completion or a lent window's geometry can notify another session while
                 // this pump steps the backend. Wake it now, even when no later submit follows.
@@ -825,18 +1541,23 @@ impl Hal {
                 if !notified.is_empty() {
                     self.sig.notify(&notified);
                 }
-                let woken = lock(&self.sig.signal).take_wake(sid);
+                let woken = {
+                    let mut sig = lock(&self.sig.signal);
+                    sig.counts.entry(sid).or_default().turns += 1;
+                    sig.take_wake(sid)
+                };
                 let now = st.world.now();
                 // embedded windows' frames (no display link of their own) at display rate
                 let embedded_due = st.world.deliver_embedded_frames(sid, now);
                 let due = st.backend.as_ref().and_then(|(_, b)| b.next_due(&st.world, sid));
-                let due = match (due, embedded_due) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) };
+                let due = [due, embedded_due, font::trim_at(&st.world)].into_iter().flatten().min();
                 if st.world.session(sid).is_none() {
                     // the session was ended under its app (killed, crashed, its parent closed):
                     // the app hears one quit request and ends its run
                     let mut sig = lock(&self.sig.signal);
                     sig.cvs.remove(&sid);
                     sig.counts.remove(&sid);
+                    sig.published.remove(&sid);
                     drop(sig);
                     if st.world.take_ended(sid) {
                         let mut q = EventQueue::new();
@@ -852,10 +1573,13 @@ impl Hal {
                     s.events.set_time(now);
                     s.events.wake();
                 }
-                if !s.events.is_empty() {
+                let mut q = session::lock_queue(&s.published);
+                q.merge(&mut s.events);
+                if !q.is_empty() {
                     lock(&self.sig.signal).counts.entry(sid).or_default().delivered += 1;
-                    return s.events.drain_into(out);
+                    return q.drain_into(out);
                 }
+                drop(q);
                 // nothing yet: sleep until the deadline or the next timer (manual clocks do not
                 // advance by sleeping, only by automation)
                 let real = std::time::Instant::now();
@@ -865,34 +1589,41 @@ impl Hal {
                 }
                 wait
             };
+            drop(guard);
             if wait.is_zero() {
                 out.arena_len = 0;
                 return 0;
             }
-            // Block until this session has news or the wait ends. Only its own events, a wake,
-            // or an all-sessions look end the wait early; a spurious condvar return waits on.
-            let until = std::time::Instant::now() + wait;
-            let mut sig = lock(&self.sig.signal);
-            loop {
-                let now = sig.ticks(sid);
-                if now != seen {
-                    let c = sig.counts.entry(sid).or_default();
-                    if now.wake_all != seen.wake_all || now.wake_one != seen.wake_one {
-                        c.by_wake += 1;
-                    } else if now.per != seen.per {
-                        c.by_event += 1;
-                    } else {
-                        c.by_all += 1;
-                    }
-                    break;
+            self.wait_news(sid, &cv, seen, wait);
+        }
+    }
+
+    /// Blocks `sid`'s pump until it has news since `seen` or `wait` ends. Only its own events, a
+    /// wake, an all-sessions look or the release of the state it found held end the wait early;
+    /// a spurious condvar return waits on.
+    fn wait_news(&self, sid: u32, cv: &Condvar, seen: Ticks, wait: Duration) {
+        let until = std::time::Instant::now() + wait;
+        let mut sig = lock(&self.sig.signal);
+        loop {
+            let now = sig.ticks(sid);
+            if now != seen {
+                let c = sig.counts.entry(sid).or_default();
+                if now.wake_all != seen.wake_all || now.wake_one != seen.wake_one {
+                    c.by_wake += 1;
+                } else if now.per != seen.per {
+                    c.by_event += 1;
+                } else if now.all != seen.all {
+                    c.by_all += 1;
                 }
-                let left = until.saturating_duration_since(std::time::Instant::now());
-                if left.is_zero() {
-                    sig.counts.entry(sid).or_default().by_timeout += 1;
-                    break;
-                }
-                sig = cv.wait_timeout(sig, left).unwrap_or_else(|e| e.into_inner()).0;
+                // (else the state it found held was released: counted as `contended`)
+                break;
             }
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                sig.counts.entry(sid).or_default().by_timeout += 1;
+                break;
+            }
+            sig = cv.wait_timeout(sig, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 
@@ -912,10 +1643,10 @@ impl Hal {
 
     /// Tests and automation: the backend handles its device as lost on its next step and replaces
     /// it (sessions hear `DeviceLost`, then `DeviceReset`). No effect on a backend without a
-    /// device reset (headless; Metal and Vulkan implement the two hooks after the HAL push).
+    /// device reset (`info_flags::DEVICE_RESET`: headless has none).
     pub fn simulate_device_loss(&self) {
         {
-            let mut guard = lock(&self.state);
+            let mut guard = self.state();
             if let Some((_, b)) = guard.backend.as_mut() {
                 b.simulate_device_loss();
             }
@@ -931,8 +1662,12 @@ impl Hal {
     /// ends, and the process's exit calls it for the global Hal (`before_exit_at_exit`); once is
     /// enough.
     pub fn before_exit(&self) {
+        // a host may end the process without exit handlers after this (`_exit`, TerminateProcess),
+        // which would leave the makepad-remote endpoint's socket and discovery file behind
+        #[cfg(not(target_arch = "wasm32"))]
+        makepad_remote_core::carrier::unix::withdraw();
         let backend = {
-            let mut guard = lock(&self.state);
+            let mut guard = self.state();
             guard.exited = true;
             guard.backend.take()
         };
@@ -947,7 +1682,7 @@ impl Hal {
 
     /// A quit request waits for `session`'s next pump (World::quit_on_its_way).
     pub fn quit_on_its_way(&self, session: u32) -> bool {
-        lock(&self.state).world.quit_on_its_way(session)
+        self.state().world.quit_on_its_way(session)
     }
 
     /// Wakes one session's pump (a `Wake` event for it alone).
@@ -966,10 +1701,47 @@ impl Hal {
     /// The pixels of a window of the session as the GPU holds them now (the newest finished
     /// frame), for the host side: automation snapshots. `None` without a raster or a frame.
     pub fn window_pixels(&self, session: u32, window: Option<Id>) -> Option<backend::Pixels> {
-        let mut guard = lock(&self.state);
+        let mut guard = self.state();
         let st = &mut *guard;
         let (_, b) = st.backend.as_mut()?;
         b.window_pixels(&mut st.world, session, window)
+    }
+
+    /// Capture on a host thread. Release the HAL before waiting for a GPU
+    /// worker so other sessions can present and the owner can keep pumping.
+    pub fn window_pixels_timeout(&self, session: u32, window: Option<Id>, timeout: Duration) -> Option<backend::Pixels> {
+        let start = std::time::Instant::now();
+        let read = {
+            let mut guard = self.state_timeout(timeout)?;
+            let st = &mut *guard;
+            let (_, b) = st.backend.as_mut()?;
+            b.begin_window_read(&mut st.world, session, window)?
+        };
+        read.wait(timeout.saturating_sub(start.elapsed()))
+    }
+
+    /// Read host metadata without waiting indefinitely behind a guest submit.
+    pub fn read_world<R>(&self, timeout: Duration, f: impl FnOnce(&World) -> R) -> Option<R> {
+        Some(f(&self.state_timeout(timeout)?.world))
+    }
+
+    fn state_timeout(&self, timeout: Duration) -> Option<StateGuard<'_>> {
+        let start = std::time::Instant::now();
+        loop {
+            // A pipeline compile can hold the state longer than the whole
+            // capture budget. Wait on releases without consuming app events.
+            let released = lock(&self.sig.signal).ticks(session::HOST).released;
+            let Some(guard) = self.try_state(session::HOST) else {
+                let mut sig = lock(&self.sig.signal);
+                let left = timeout.saturating_sub(start.elapsed());
+                if left.is_zero() { return None }
+                let cv = sig.cv(session::HOST);
+                let wait = cv.wait_timeout_while(sig, left, |s| s.ticks(session::HOST).released == released);
+                if wait.unwrap_or_else(|e| e.into_inner()).1.timed_out() { return None }
+                continue;
+            };
+            return Some(guard);
+        }
     }
 
     // ---- host / automation API (plain Rust, not relax ops)
@@ -977,7 +1749,7 @@ impl Hal {
     /// Puts an event into the session's queue, as if the OS had delivered it.
     pub fn inject(&self, session: u32, e: RawEvent) {
         {
-            let mut st = lock(&self.state);
+            let mut st = self.state();
             // (a badge's press is the host session's, as the OS's would be)
             if st.world.injected_on_badge(session, &e) {
                 drop(st);
@@ -993,13 +1765,13 @@ impl Hal {
 
     /// Sets a manual clock: HAL time stops following the real one until [`Hal::clock_real`].
     pub fn clock_set(&self, ns: u64) {
-        lock(&self.state).world.clock.manual = Some(ns);
+        self.state().world.clock.manual = Some(ns);
         self.sig.notify_all(false);
     }
 
     /// Advances the manual clock (starting from now when it was real).
     pub fn clock_advance(&self, ns: u64) {
-        let mut st = lock(&self.state);
+        let mut st = self.state();
         let now = st.world.now();
         st.world.clock.manual = Some(now + ns);
         drop(st);
@@ -1007,17 +1779,17 @@ impl Hal {
     }
 
     pub fn clock_real(&self) {
-        lock(&self.state).world.clock.manual = None;
+        self.state().world.clock.manual = None;
         self.sig.notify_all(false);
     }
 
     pub fn now(&self) -> u64 {
-        lock(&self.state).world.now()
+        self.state().world.now()
     }
 
     /// Pushes events built with the queue's own constructors (those with payloads need its arena).
     pub fn with_events(&self, session: u32, f: impl FnOnce(&mut EventQueue)) {
-        if let Some(s) = lock(&self.state).world.session_mut(session) {
+        if let Some(s) = self.state().world.session_mut(session) {
             f(&mut s.events);
         }
         self.sig.notify(&[session]);
@@ -1029,7 +1801,7 @@ impl Hal {
         let deadline = std::time::Instant::now() + timeout;
         loop {
             let seen = lock(&self.sig.signal).epoch;
-            if done(&lock(&self.state).world) {
+            if done(&self.state().world) {
                 return true;
             }
             let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -1056,11 +1828,18 @@ impl Hal {
 
     /// Asks the app: a `Query` event carrying `request`, answered by a `QueryReply` command.
     /// Returns the reply bytes, or `None` when the app did not answer within `timeout`.
+    /// A request for the session that wants no reply (`query` without the wait): it reaches the
+    /// session in order with the queries and events after it.
+    pub fn post(&self, session: u32, request: &[u8]) {
+        let req = self.next_req.fetch_add(1, Ordering::Relaxed);
+        self.with_events(session, |q| q.query(req, request));
+    }
+
     pub fn query(&self, session: u32, request: &[u8], timeout: Duration) -> Option<Vec<u8>> {
         let req = self.next_req.fetch_add(1, Ordering::Relaxed);
         self.with_events(session, |q| q.query(req, request));
         self.wait_until(timeout, |w| w.session(session).is_none_or(|s| s.replies.iter().any(|r| r.0 == req)));
-        let mut st = lock(&self.state);
+        let mut st = self.state();
         let s = st.world.session_mut(session)?;
         let i = s.replies.iter().position(|r| r.0 == req)?;
         Some(s.replies.swap_remove(i).1)
@@ -1069,7 +1848,7 @@ impl Hal {
     /// Closes a session (frees what it owns, returns lent objects to the host, closes its
     /// children first).
     pub fn close(&self, session: u32) -> bool {
-        let mut guard = lock(&self.state);
+        let mut guard = self.state();
         let st = &mut *guard;
         if session == session::HOST || st.world.session(session).is_none_or(|s| s.closing) {
             return false;
@@ -1079,31 +1858,34 @@ impl Hal {
         true
     }
 
-    /// Runs `f` on the world (tests, the runner's queries).
+    /// Runs `f` on the world (tests, the runner's queries), with every session's pending events
+    /// in its queue ([`World::unpublish_all`]).
     pub fn with_world<R>(&self, f: impl FnOnce(&mut World) -> R) -> R {
-        f(&mut lock(&self.state).world)
+        let mut st = self.state();
+        st.world.unpublish_all();
+        f(&mut st.world)
     }
 
     /// What the font service did so far (zeros before the first font command).
     pub fn font_stats(&self) -> font::FontStats {
-        lock(&self.state).world.fonts.as_ref().map(|f| f.stats()).unwrap_or_default()
+        self.state().world.fonts.as_ref().map(|f| f.stats()).unwrap_or_default()
     }
 
     /// What one session used of the font service.
     pub fn font_session_stats(&self, session: u32) -> font::SessionFontStats {
-        lock(&self.state).world.fonts.as_ref().map(|f| f.session_stats(session)).unwrap_or_default()
+        self.state().world.fonts.as_ref().map(|f| f.session_stats(session)).unwrap_or_default()
     }
 
     /// The ledger report of one session; groups idle after `idle_frames` frames.
     pub fn report(&self, session: u32, idle_frames: u64) -> Option<ledger::Report> {
-        let st = lock(&self.state);
+        let st = self.state();
         let s = st.world.session(session)?;
         Some(s.ledger.report(session, &s.strings, s.frame, idle_frames))
     }
 
     /// The reports of every session, merged.
     pub fn report_all(&self, idle_frames: u64) -> ledger::Report {
-        let st = lock(&self.state);
+        let st = self.state();
         let mut all = ledger::Report::default();
         for id in st.world.session_ids() {
             if let Some(s) = st.world.session(id) {
@@ -1151,9 +1933,11 @@ pub use backend::apple::shell::{keep_main_loop_alive, MainLoopGuard};
 
 /// Gives the calling thread, which must be the process's main thread, to the HAL: it becomes the
 /// window system's thread (on macOS `NSApp`'s event loop) and does not return until
-/// [`stop_main_loop`]. Every session's Cx runs on its own thread. A host API, not a relax op.
+/// [`stop_main_loop`]. Every session's Cx runs on its own thread. A host API; an op, so a
+/// standalone app under the JIT runs the host's main loop, not a copy of its state.
 /// Until a backend asks for windows (`hal_open` without `OFFSCREEN_WINDOWS`) the thread only
 /// serves its run loop (on macOS the main queue the system frameworks finish their work on).
+#[relax_api]
 pub fn run_main_loop() {
     main_loop::run()
 }
@@ -1162,6 +1946,7 @@ pub fn run_main_loop() {
 /// bar) like a bundle whose Info.plist says `LSUIElement`, for a binary that is not such a bundle
 /// (a host a launcher bundle starts). Set before the window system starts. A host API.
 #[cfg(target_os = "macos")]
+#[relax_api::relax_api]
 pub fn set_menu_bar_app(on: bool) {
     backend::apple::appkit::MENU_BAR_APP.store(on, std::sync::atomic::Ordering::Release);
 }
@@ -1213,9 +1998,22 @@ pub fn host_dark() -> Option<bool> {
     main_loop::host_dark()
 }
 
+/// How the OS launched this process (`launch::*`), for a session opened with
+/// `open_flags::BACKGROUND_LAUNCH`: `PENDING` until the window system says, then `NORMAL` or
+/// `BACKGROUND`. A person reopening the app (macOS: its Dock icon) turns a background launch
+/// into a normal one, and wakes the sessions. Readable from any thread.
+#[relax_api]
+pub fn hal_launch() -> u32 {
+    main_loop::launch()
+}
+
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
+pub use backend::apple::uikit::set_will_finish_launching;
+
 /// Announces that the host will run [`run_main_loop`] on its main thread (call it before the
 /// threads that open sessions start): a backend that wants windows without it fails at once
-/// instead of waiting for a main thread that never comes.
+/// instead of waiting for a main thread that never comes. An op, as [`run_main_loop`] is.
+#[relax_api]
 pub fn expect_main_loop() {
     main_loop::expect()
 }
@@ -1224,7 +2022,10 @@ pub fn expect_main_loop() {
 /// session goes, as a fresh process has it. The session's close frees the rest (`free_session`);
 /// the window, the GPU device and the host's own session stay.
 #[cfg(not(target_arch = "wasm32"))]
+#[relax_api::relax_api]
 pub fn end_run() {
+    #[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows"))]
+    desktop_capture::end_run();
     completion::end_run();
     framecap::end_run();
     gpu_prof::end_run();
@@ -1233,42 +2034,96 @@ pub fn end_run() {
     profile::end_run();
     a11y::end_run();
     stream_decode::end_run();
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
     stream_encode::end_run();
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
     frame_tap::end_run();
     backend::end_run();
 }
 
-/// Ends [`run_main_loop`] (any thread), as the app does when it is done.
+/// Before this process execs itself in place (a self-update that keeps its pid, from any thread):
+/// what the OS holds for the process by its pid and would keep past the exec goes. macOS: the
+/// activity an unseen app (menu-bar, no-focus) holds against App Nap, whose power assertion an
+/// exec would leave behind while the next image begins another. [`exec_failed`] takes it back.
+#[relax_api::relax_api]
+pub fn before_exec() {
+    #[cfg(target_os = "macos")]
+    backend::apple::appkit::end_unseen_activity();
+}
+
+/// The exec [`before_exec`] prepared for did not happen: the process goes on as it was.
+#[relax_api::relax_api]
+pub fn exec_failed() {
+    #[cfg(target_os = "macos")]
+    backend::apple::appkit::resume_unseen_activity();
+}
+
+/// Ends [`run_main_loop`] (any thread), as the app does when it is done. An op, as
+/// [`run_main_loop`] is.
+#[relax_api]
 pub fn stop_main_loop() {
     main_loop::stop()
+}
+
+/// [`stop_main_loop`] for a process that ends with `code`. A quit the OS holds for the app
+/// (macOS: NSTerminateLater) ends the process with `code` when it is not 0, instead of the OS's
+/// exit with 0; without such a quit the main loop returns and its caller exits with the code.
+/// An op, as [`run_main_loop`] is.
+#[relax_api]
+pub fn stop_main_loop_with(code: i32) {
+    #[cfg(target_os = "macos")]
+    backend::apple::appkit::stop_main_loop_with(code);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = code;
+        main_loop::stop()
+    }
+}
+
+/// Asks the system to quit this app on the path its own quit takes (macOS: NSApp `terminate:`,
+/// the call a logout's quit event, Cmd+Q and the Dock's Quit make: the sessions are asked and may
+/// hold the quit). False, and nothing asked, where the app has no such path: other platforms, and
+/// a macOS run without AppKit's app (an offscreen run). For automation (`makepad-remote ... quit
+/// native=1`). An op, as [`run_main_loop`] is: AppKit's app and its run state are the loader's.
+#[relax_api]
+pub fn ask_native_quit() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        backend::apple::appkit::ask_terminate()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
 }
 
 #[cfg(target_vendor = "apple")]
 mod main_loop {
     pub use super::backend::apple::shell::{expect_main_loop as expect, screens};
     #[cfg(target_os = "macos")]
-    pub use super::backend::apple::appkit::{host_dark, run_main_loop as run, stop_main_loop as stop};
+    pub use super::backend::apple::appkit::{host_dark, launch, run_main_loop as run, stop_main_loop as stop};
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
     pub use super::backend::apple::uikit::{host_dark, run_main_loop as run, stop_main_loop as stop};
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    pub fn launch() -> u32 { super::launch::NORMAL }
 }
 
 /// The Linux shell owns the display connection and all native window objects.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 mod main_loop {
     pub use super::backend::linux::{expect_main_loop as expect, run_main_loop as run, stop_main_loop as stop};
     pub use super::backend::linux::host_dark;
     pub fn screens() -> Vec<super::ScreenInfo> { super::backend::linux::screens() }
+    pub fn launch() -> u32 { super::launch::NORMAL }
 }
 
 /// The Win32 shell runs the message loop on the main thread and owns every HWND.
 #[cfg(windows)]
 mod main_loop {
-    pub use super::backend::windows::win32::{expect_main_loop as expect, host_dark, run_main_loop as run, screens, stop_main_loop as stop};
+    pub use super::backend::windows::win32::{expect_main_loop as expect, host_dark, launch, run_main_loop as run, screens, stop_main_loop as stop};
 }
 
-#[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
+#[cfg(not(any(target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), windows)))]
 mod main_loop {
     use std::sync::{Condvar, Mutex};
 
@@ -1282,6 +2137,10 @@ mod main_loop {
 
     pub fn screens() -> Vec<super::ScreenInfo> {
         Vec::new()
+    }
+
+    pub fn launch() -> u32 {
+        super::launch::NORMAL
     }
 
     pub fn run() {
@@ -1330,9 +2189,14 @@ pub fn with_launch<R>(launch: &DomainLaunch, f: impl FnOnce() -> R) -> R {
 pub fn hal_open(req: &OpenReq) -> HalInfo {
     let hal = Hal::global();
     // a domain's app opens with the parent and key its host launched it with (`with_launch`),
-    // so the app itself never names a parent
+    // so the app itself never names a parent; auxiliary GPU sessions never adopt LAUNCH or CAPS
     let mut req = *req;
-    if req.parent == 0 {
+    let auxiliary = req.flags & open_flags::AUXILIARY != 0;
+    if auxiliary {
+        req.parent = 0;
+        req.app_key = 0;
+        req.flags |= open_flags::OFFSCREEN_WINDOWS;
+    } else if req.parent == 0 {
         if let Some((parent, app_key)) = LAUNCH.with(|l| l.get()) {
             req.parent = parent;
             req.app_key = app_key;
@@ -1341,21 +2205,48 @@ pub fn hal_open(req: &OpenReq) -> HalInfo {
     let req = &req;
     // `MAKEPAD_HAL_SCRIPT=<file>`: the HAL runs the automation script next to the app (native
     // and under relax alike); a script that does not parse ends the process with status 2
-    let script = std::env::var_os("MAKEPAD_HAL_SCRIPT").map(|path| match automation::Script::load(path.as_ref()) {
-        Ok(script) => script,
-        Err(error) => {
-            println!("{{\"summary\":true,\"ok\":false,\"error\":{}}}", automation::json(&error));
-            std::process::exit(2);
-        }
-    });
-    let info = hal.open_as(req, CAPS.with(|c| c.get()), false, false);
+    let script = if auxiliary {
+        None
+    } else {
+        std::env::var_os("MAKEPAD_HAL_SCRIPT").map(|path| match automation::Script::load(path.as_ref()) {
+            Ok(script) => script,
+            Err(error) => {
+                println!("{{\"summary\":true,\"ok\":false,\"error\":{}}}", automation::json(&error));
+                makepad_core_util::process_end::end(2);
+            }
+        })
+    };
+    let caps = if auxiliary { Caps::default() } else { CAPS.with(|c| c.get()) };
+    let info = hal.open_as(req, caps, false, false);
+    // a quit AppKit still waits on from a run that ended in place goes to the new run's app
+    #[cfg(target_os = "macos")]
+    if !auxiliary && info.session != 0 && req.parent == 0 {
+        backend::apple::appkit::ask_if_quit_held(info.session);
+    }
     // (the script drives the app the process runs; the domains it starts are driven through it)
-    if let (Some(script), true) = (script, info.session != 0 && req.parent == 0) {
+    if let (Some(script), true) = (script, !auxiliary && info.session != 0 && req.parent == 0) {
         let mut cfg = automation::Config::new(info.session, info.dpi);
         cfg.snapshot_dir = std::env::var_os("MAKEPAD_HAL_SNAPSHOTS").map(Into::into);
         lock(&hal.runners).insert(info.session, automation::Running::start(hal, script, cfg));
     }
     info
+}
+
+/// Closes every session still open when a standalone app returns or unwinds without Quit.
+/// An op: the sessions are the host's global HAL's, which JIT-compiled HAL code would not see.
+#[relax_api]
+pub fn hal_close_all() {
+    let hal = Hal::global();
+    for session in hal.with_world(|world| world.session_ids()) {
+        hal.close(session);
+    }
+}
+
+/// Stops and joins the global HAL's driver threads before the process exits ([`Hal::before_exit`]).
+/// The last HAL call before exit; an op for the same reason as [`hal_close_all`].
+#[relax_api]
+pub fn hal_before_exit() {
+    Hal::global().before_exit()
 }
 
 /// The transport: one batch of commands per loop turn. Nothing is returned; borrowed slices in
@@ -1442,36 +2333,22 @@ pub fn hal_allocations(session: u32, out: &mut [Allocation]) -> Allocations {
     Allocations { open: true, count: count as u32, has_device: report.device_allocated.is_some(), device_allocated: report.device_allocated.unwrap_or(0) }
 }
 
-/// The directory of the app bundle's resources (Foundation, any thread).
+/// The directory of the app bundle's resources (Foundation, any thread). Its classes and
+/// selectors are looked up on each call, not through `class!` / `msg_send!`, whose caches are
+/// statics of this crate: JIT code compiles this fn from source (platform's asset reads, through
+/// `bundle_resource`), and a static of a provided crate it reaches is refused. Six runtime
+/// lookups per read, tens of ns each.
 #[cfg(target_vendor = "apple")]
 pub fn bundle_resource_dir() -> Option<String> {
-    use makepad_apple_sys::*;
+    use makepad_apple_sys::{nil, nsstring_to_string, Class, ObjcId, Sel};
+    use makepad_objc_sys::__send_message_or_panic as send;
+    let (pool_class, bundle_class) = (Class::get("NSAutoreleasePool")?, Class::get("NSBundle")?);
     unsafe {
-        let pool: ObjcId = msg_send![class!(NSAutoreleasePool), new];
-        let bundle: ObjcId = msg_send![class!(NSBundle), mainBundle];
-        let root: ObjcId = msg_send![bundle, resourcePath];
+        let pool: ObjcId = send(pool_class, Sel::register("new"), ());
+        let bundle: ObjcId = send(bundle_class, Sel::register("mainBundle"), ());
+        let root: ObjcId = send(bundle, Sel::register("resourcePath"), ());
         let path = (root != nil).then(|| nsstring_to_string(root));
-        let () = msg_send![pool, release];
-        path
-    }
-}
-
-/// The app's own cache directory (`Library/Caches` of its container), writable, kept across
-/// launches but not backed up; the OS may empty it when space runs low (Foundation, any thread).
-#[cfg(target_vendor = "apple")]
-pub fn app_cache_dir() -> Option<String> {
-    /// NSCachesDirectory, NSUserDomainMask
-    const CACHES: u64 = 13;
-    const USER_DOMAIN: u64 = 1;
-    use makepad_apple_sys::*;
-    unsafe {
-        let pool: ObjcId = msg_send![class!(NSAutoreleasePool), new];
-        let manager: ObjcId = msg_send![class!(NSFileManager), defaultManager];
-        let urls: ObjcId = msg_send![manager, URLsForDirectory: CACHES inDomains: USER_DOMAIN];
-        let url: ObjcId = if urls != nil { msg_send![urls, firstObject] } else { nil };
-        let path: ObjcId = if url != nil { msg_send![url, path] } else { nil };
-        let path = (path != nil).then(|| nsstring_to_string(path));
-        let () = msg_send![pool, release];
+        let () = send(pool, Sel::register("release"), ());
         path
     }
 }
@@ -1481,6 +2358,22 @@ pub fn app_cache_dir() -> Option<String> {
 #[cfg(target_vendor = "apple")]
 pub fn bundle_resource(path: &str) -> Option<Vec<u8>> {
     std::fs::read(std::path::Path::new(&bundle_resource_dir()?).join(path)).ok()
+}
+
+#[cfg(all(test, target_vendor = "apple"))]
+mod bundle_resource_tests {
+    /// Foundation's resource dir of the running executable, its classes and selectors looked up
+    /// per call: the same answer on each call, and its smallest file reads back whole through
+    /// `bundle_resource`.
+    #[test]
+    fn the_bundle_resource_dir_is_read_through_foundation() {
+        let dir = super::bundle_resource_dir().expect("the main bundle has a resource path");
+        assert_eq!(super::bundle_resource_dir().as_deref(), Some(dir.as_str()), "a second call answers the same");
+        let (name, len) = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok())
+            .filter_map(|e| Some((e.file_name().into_string().ok()?, e.metadata().ok().filter(|m| m.is_file())?.len())))
+            .min_by_key(|(_, len)| *len).expect("a file in the resource dir");
+        assert_eq!(super::bundle_resource(&name).map(|b| b.len() as u64), Some(len), "{name} in {dir} reads back through bundle_resource");
+    }
 }
 
 /// Queues activation of a running process. The OS may decline the request.
@@ -1525,6 +2418,32 @@ pub fn open_url(url: &str) -> bool {
     })
 }
 
+/// Android: the Activity's parameters as the shell last heard them (its paths, density, the OS's
+/// version and build, the app's build, night mode, rotation). An op: Java's callbacks fill them on
+/// the loader's side. Read at startup and with each `Display` (a configuration change), not per
+/// frame; `run`: its Strings are the program's to keep.
+#[cfg(target_os = "android")]
+#[relax_api(run)]
+pub fn hal_android_params() -> backend::android::AndroidParams {
+    backend::android::AndroidBackend::params()
+}
+
+/// Android: whether the app's frame requests wait (no XR session, and the Activity has no window
+/// or is paused); `resume` and a new surface post them. An op: the window and the Activity's state
+/// are the loader's. Allocates nothing (an atomic and two short locks): the main loop asks each turn.
+#[cfg(target_os = "android")]
+#[relax_api]
+pub fn hal_frame_requests_held() -> bool {
+    backend::android::jni::frame_requests_held()
+}
+
+/// OpenHarmony: whether the app's frame requests wait (no surface or paused).
+#[cfg(target_env = "ohos")]
+#[relax_api]
+pub fn hal_frame_requests_held() -> bool {
+    backend::ohos::frame_requests_held()
+}
+
 /// Reads an APK asset into caller-owned memory. Returns its size, or -1 on failure.
 /// A short buffer only queries the size; APK assets are immutable between the two calls.
 #[cfg(target_os = "android")]
@@ -1532,50 +2451,61 @@ pub fn open_url(url: &str) -> bool {
 pub fn hal_read_asset(path: &str, out: &mut [u8]) -> i64 {
     backend::android::assets::read(path, out)
 }
+/// OpenHarmony's package assets are the HAP's raw files.
+#[cfg(target_env = "ohos")]
+#[relax_api]
+pub fn hal_read_asset(path: &str, out: &mut [u8]) -> i64 {
+    backend::ohos::assets::read(path, out)
+}
 
 /// Socket streams for the app's network stack (Android has no libssl for native code, so TLS is the
-/// Activity's `openSocketStream` family). A stream is named by an `id` the caller picks and keeps
-/// unique; any thread may call. `flags` bit 0: TLS, bit 1: skip certificate validation.
+/// Activity's `openSocketStream` family; on OpenHarmony it is the ability's TLS sockets). A stream
+/// is named by an `id` the caller picks and keeps unique; any thread may call. `flags` bit 0: TLS,
+/// bit 1: skip certificate validation.
 #[cfg(target_os = "android")]
+use backend::android::socket as os_socket;
+#[cfg(target_env = "ohos")]
+use backend::ohos::socket as os_socket;
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 pub const SOCKET_TLS: u32 = 1;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 pub const SOCKET_IGNORE_CERT: u32 = 2;
 
-/// Opens stream `id`. Returns 1 when open, 0 when Java refused.
-#[cfg(target_os = "android")]
+/// Opens stream `id`. Returns 1 when open, 0 when the shell refused.
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 #[relax_api]
 pub fn hal_socket_open(id: i64, host: &str, port: i32, flags: u32) -> u32 {
-    backend::android::socket::open(id, host, port, flags & SOCKET_TLS != 0, flags & SOCKET_IGNORE_CERT != 0) as u32
+    os_socket::open(id, host, port, flags & SOCKET_TLS != 0, flags & SOCKET_IGNORE_CERT != 0) as u32
 }
 
 /// Reads into `out`, blocking until bytes arrive or the read timeout passes. Returns the byte count,
 /// 0 when the read timed out, -1 when the stream is closed or failed.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 #[relax_api]
 pub fn hal_socket_read(id: i64, out: &mut [u8]) -> i64 {
-    backend::android::socket::read_into(id, out).map_or(-1, |n| n as i64)
+    os_socket::read_into(id, out).map_or(-1, |n| n as i64)
 }
 
 /// Writes `data`. Returns the bytes written, or -1.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 #[relax_api]
 pub fn hal_socket_write(id: i64, data: &[u8]) -> i64 {
-    backend::android::socket::write(id, data) as i64
+    os_socket::write(id, data) as i64
 }
 
 /// Sets the read (`read` != 0) or write timeout in milliseconds (0: none).
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 #[relax_api]
 pub fn hal_socket_timeout(id: i64, read: u32, ms: i32) {
-    backend::android::socket::set_timeout(id, read != 0, ms)
+    os_socket::set_timeout(id, read != 0, ms)
 }
 
 /// Copies the server's leaf certificate DER into `out` when it fits. Returns the required
 /// byte length (call with an empty buffer to query it), or -1 when there is no certificate.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 #[relax_api]
 pub fn hal_socket_certificate(id: i64, out: &mut [u8]) -> i64 {
-    match backend::android::socket::peer_certificate(id) {
+    match os_socket::peer_certificate(id) {
         Some(der) => {
             if out.len() >= der.len() {
                 out[..der.len()].copy_from_slice(&der);
@@ -1587,10 +2517,10 @@ pub fn hal_socket_certificate(id: i64, out: &mut [u8]) -> i64 {
 }
 
 /// Closes stream `id`.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 #[relax_api]
 pub fn hal_socket_close(id: i64) {
-    backend::android::socket::close(id)
+    os_socket::close(id)
 }
 
 /// The phone's codecs for makepad_video: HEVC stills (the image tile libraries' frames) and
@@ -1612,6 +2542,73 @@ fn media_keep(id: i64, result: Result<Vec<u8>, String>) -> i64 {
     };
     media_results().lock().unwrap_or_else(|e| e.into_inner()).insert(id, result);
     len
+}
+
+/// World-tracked camera capabilities (`ar_caps`). Zero on a backend without AR.
+#[relax_api]
+pub fn hal_ar_caps() -> u32 {
+    #[cfg(all(target_os = "ios", target_arch = "aarch64"))]
+    return backend::apple::media::ar::caps();
+    #[cfg(not(all(target_os = "ios", target_arch = "aarch64")))]
+    { 0 }
+}
+
+/// On a worker thread, waits for a capture newer than the last one this thread read.
+/// Writes one `ArFrameInfo` (`buffers::Wire`) and returns its capture time in nanoseconds.
+/// Returns zero on timeout or a short buffer. While the camera is unavailable (no session,
+/// or one interrupted or stopped) it waits out the timeout too, so a loop on it never spins.
+#[relax_api]
+pub fn hal_ar_frame_next(timeout_ms: u32, out: &mut [u8]) -> u64 {
+    #[cfg(all(target_os = "ios", target_arch = "aarch64"))]
+    return backend::apple::media::ar::frame_next(timeout_ms, out);
+    #[cfg(not(all(target_os = "ios", target_arch = "aarch64")))]
+    {
+        // (no camera here: the wait, as for an unavailable one)
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::sleep(std::time::Duration::from_millis(u64::from(timeout_ms)));
+        let _ = (timeout_ms, out);
+        0
+    }
+}
+
+/// Picture selection bits for [`hal_ar_frame_pixels`].
+pub mod ar_pixels {
+    pub const CAMERA: u32 = 1;
+    pub const DEPTH: u32 = 2;
+    pub const CONFIDENCE: u32 = 4;
+}
+
+/// On a worker thread, copies pictures from one of the four newest AR frames into `out`.
+/// Pass the `seq` from the [`ArFrameInfo`] written by [`hal_ar_frame_next`].
+/// Selected parts follow the bit order in `what`, with rows packed without padding.
+/// [`ar_pixels::CAMERA`] writes one luma byte per pixel at the frame's `image` dimensions,
+/// followed by interleaved CbCr byte pairs at half the width and half the height.
+/// [`ar_pixels::DEPTH`] writes f32 metres and [`ar_pixels::CONFIDENCE`] writes u8 values.
+/// Both maps use the frame's `depth.width` and `depth.height`.
+/// Returns the byte count, or zero if the frame expired, a requested part is unavailable,
+/// the mask contains an unknown bit, or the output is too short. A zero return leaves `out` intact.
+#[relax_api]
+pub fn hal_ar_frame_pixels(seq: u64, what: u32, out: &mut [u8]) -> usize {
+    #[cfg(all(target_os = "ios", target_arch = "aarch64"))]
+    return backend::apple::media::ar::frame_pixels(seq, what, out);
+    #[cfg(not(all(target_os = "ios", target_arch = "aarch64")))]
+    {
+        let _ = (seq, what, out);
+        0
+    }
+}
+
+/// Casts through the newest sensor image at normalized (u, v), measured from its top left.
+/// On a hit, writes the position in session metres followed by the surface normal.
+#[relax_api]
+pub fn hal_ar_raycast(u: f32, v: f32, out: &mut [f32; 6]) -> bool {
+    #[cfg(all(target_os = "ios", target_arch = "aarch64"))]
+    return backend::apple::media::ar::raycast(u, v, out);
+    #[cfg(not(all(target_os = "ios", target_arch = "aarch64")))]
+    {
+        let _ = (u, v, out);
+        false
+    }
 }
 
 /// The headset's pose for a renderer elsewhere, once per display frame (Android XR: published by
@@ -1748,6 +2745,21 @@ pub fn hal_xr_environment_depth(on: bool) {
     let _ = on;
 }
 
+/// The head at `time_ns` (the HAL clock: OpenXR's on Android), as the runtime tracked or
+/// predicts it: a moment a little past (a camera frame's exposure) is interpolated from its
+/// history, never the newest pose. None without a running XR session, or when the runtime has
+/// no valid pose then (Android XR; elsewhere always None).
+#[relax_api]
+pub fn hal_xr_locate_head(time_ns: u64) -> Option<XrHeadAt> {
+    #[cfg(target_os = "android")]
+    return backend::android::xr::locate_head(time_ns);
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = time_ns;
+        None
+    }
+}
+
 /// The environment depth images are read back to the app for its room field (`on`; off at
 /// start: the app gets only the GPU image, no copy and no CPU work). Android XR; elsewhere
 /// nothing.
@@ -1792,6 +2804,16 @@ pub fn hal_xr_eye_scale_now() -> u64 {
     return { let (p, us) = backend::android::xr::eye_scale_now(); ((p as u64) << 32) | us as u64 };
     #[cfg(not(target_os = "android"))]
     { 100 << 32 }
+}
+
+/// Maximum quad or recommended SpaceWarp texture extent per eye. Width in the high
+/// word, height in the low word. Zero when no such compositor is present.
+#[relax_api]
+pub fn hal_xr_layer_extent(space_warp: bool) -> u64 {
+    #[cfg(target_os = "android")]
+    return backend::android::xr::layer_extent(space_warp);
+    #[cfg(not(target_os = "android"))]
+    { let _ = space_warp; 0 }
 }
 
 /// The uplink's poses are located `frames` display frames past the headset's newest one (the
@@ -1987,8 +3009,9 @@ pub fn hal_video_file_close(id: i64) {
     media_results().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
 }
 
-/// The path prefix naming a stored APK asset in a font open (`apk:<asset path>`).
-#[cfg(target_os = "android")]
+/// The path prefix naming a stored APK asset in a font open (`apk:<asset path>`); a HAP's raw
+/// file on OpenHarmony.
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 pub const APK_ASSET_PREFIX: &str = "apk:";
 
 /// Opens a stored APK asset as a file range so the caller can map it without a heap copy: returns
@@ -1998,6 +3021,11 @@ pub const APK_ASSET_PREFIX: &str = "apk:";
 #[relax_api]
 pub fn hal_map_asset(path: &str, out: &mut [i64]) -> i64 {
     backend::android::assets::range(path, out)
+}
+#[cfg(target_env = "ohos")]
+#[relax_api]
+pub fn hal_map_asset(path: &str, out: &mut [i64]) -> i64 {
+    backend::ohos::assets::range(path, out)
 }
 
 /// Opens an external URL on the process main thread. The OS handles the URL scheme.
@@ -2116,14 +3144,29 @@ pub fn hal_battery() -> i64 {
     backend::android::fleet::battery().map_or(-1, |(level, charging)| level as i64 | (charging as i64) << 8)
 }
 
+/// System thermal state from 0 (nominal) through 3 (critical), or -1 when unavailable.
+#[relax_api]
+pub fn hal_thermal_state() -> i32 {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    unsafe {
+        use makepad_apple_sys::*;
+        let process: ObjcId = msg_send![class!(NSProcessInfo), processInfo];
+        let state: isize = msg_send![process, thermalState];
+        state as i32
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    { -1 }
+}
+
 /// The host's hook for the Android BACKGROUND lifecycle (the activity stopped): an Android process
 /// is killed, never exited, so the makepad run host writes its compile cache from here (the loader's
 /// quit write) instead of at an exit that never comes. Set once, before the first stop.
 static BACKGROUND_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+#[relax_api::relax_api(loader = "the quit hook of the loader's run host (its compile cache write): JIT code has no use for it")]
 pub fn set_background_hook(f: fn()) {
     let _ = BACKGROUND_HOOK.set(f);
 }
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 pub(crate) fn background_hook() {
     if let Some(f) = BACKGROUND_HOOK.get() {
         f();

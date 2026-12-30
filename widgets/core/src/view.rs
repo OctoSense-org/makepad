@@ -2,7 +2,7 @@ use {
     crate::makepad_draw::event::{DigitId, FingerLongPressEvent},
     crate::{
         animator::*,
-        held_events::HeldEvents,
+        held_events::{self, HeldEvents},
         gauss_view::{arm_gauss_capture, bind_gauss_snapshot, request_window_gauss},
         makepad_derive_widget::*,
         makepad_draw::*,
@@ -12,7 +12,7 @@ use {
         widget_async::{
             CxWidgetToScriptCallExt, ScriptAsyncCalls, ScriptAsyncId, ScriptAsyncResult,
         },
-        widget_tree::CxWidgetExt,
+        widget_tree::{next_frame_branch, CxWidgetExt, NextFrameBranch},
     },
 };
 
@@ -74,6 +74,11 @@ pub struct View {
     uid: WidgetUid,
     #[source]
     pub source: ScriptObjectRef,
+
+    /// The name assistive technology announces for this view.
+    #[live]
+    a11y_name: ArcStringMut,
+
     // draw info per UI element
     #[live]
     pub draw_bg: DrawQuad,
@@ -152,14 +157,22 @@ pub struct View {
     grab_key_focus: bool,
     #[live(false)]
     block_signal_event: bool,
-    /// While hidden (`visible: false`) this view's subtree still gets frame
-    /// requests and actions as they happen (see `held_events`); without it
-    /// frame requests wait until it is shown again and actions are skipped.
-    /// Signals and timers reach a hidden subtree either way.
+    /// While hidden (`visible: false`) its subtree still gets every frame request, not just the
+    /// ones it's waiting on (see `held_events`). Signals, timers and actions reach it either way.
     #[live(false)]
     pub background_events: bool,
     #[rust]
-    held: Option<Box<HeldEvents>>,
+    held: HeldEvents,
+    /// This view was shown at its last event (see `held_events`).
+    #[rust]
+    was_shown: bool,
+    /// The pointer was over this view at the last mouse move, so the move that leaves still
+    /// reaches its children (their hover-outs). See `mouse_move_passes_by`.
+    #[rust]
+    pointer_was_inside: bool,
+    /// A mouse press began over this view and a button is still down: the drag keeps its moves.
+    #[rust]
+    mouse_down_inside: bool,
     #[live]
     pub cursor: Option<MouseCursor>,
     #[live(false)]
@@ -299,6 +312,7 @@ impl BgCache {
         // rendered at the texture's origin: its pixels do not depend on where the view is
         bg.rect_pos = vec2(0.0, 0.0);
         bg.rect_size = vec2(size.x as f32, size.y as f32);
+        bg.draw_vars.ensure_compiled(cx);
         let mut key = Vec::with_capacity(self.key.len().max(64));
         key.push(bg.draw_vars.draw_shader_id.map_or(u32::MAX, |s| s.index as u32));
         key.push((cx.current_dpi_factor() as f32).to_bits());
@@ -574,6 +588,43 @@ struct SelectionPart {
 }
 
 impl View {
+    /// Whether a mouse move passes this view by, its children and its own hover with it: the
+    /// pointer is outside it (a clipped or scrolling view shows nothing outside), it was
+    /// outside at the last move too (the move that leaves goes in, for the hover-outs), and no
+    /// press that began over it is held (a drag out of it keeps its moves). An unclipped view
+    /// can show children outside itself, and an open popover (it holds the sweep lock) can
+    /// draw outside its owner: they get every move. While the pointer is locked its moves are
+    /// deltas, so the views it was over when locked keep getting them.
+    fn mouse_move_passes_by(&mut self, cx: &mut Cx, event: &Event) -> bool {
+        match event {
+            Event::MouseDown(e) => {
+                self.mouse_down_inside |= self.area.is_valid(cx) && self.area.clipped_rect(cx).contains(e.abs);
+                false
+            }
+            Event::WindowLostFocus(_) => {
+                self.mouse_down_inside = false;
+                false
+            }
+            Event::MouseMove(e) => {
+                if cx.fingers.first_mouse_button.is_none() {
+                    self.mouse_down_inside = false;
+                }
+                if !self.area.is_valid(cx) {
+                    return false;
+                }
+                let inside = self.area.clipped_rect(cx).contains(e.abs);
+                let was_inside = self.pointer_was_inside;
+                if !cx.is_mouse_pointer_locked() {
+                    self.pointer_was_inside = inside;
+                }
+                let clipped = (self.layout.clip_x && self.layout.clip_y) || self.scroll_bars_obj.is_some();
+                self.visible && clipped && !inside && !was_inside && !self.mouse_down_inside
+                    && cx.sweep_lock_area().is_none()
+            }
+            _ => false,
+        }
+    }
+
     fn selection_separator(&self) -> &'static str {
         if matches!(self.layout.flow, Flow::Down) { "\n" } else { " " }
     }
@@ -825,6 +876,13 @@ impl ViewRef {
         }
     }
 
+    /// See [`View::smooth_scroll_to()`].
+    pub fn smooth_scroll_to(&self, cx: &mut Cx, v: Vec2d) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.smooth_scroll_to(cx, v)
+        }
+    }
+
     /// See [`View::scroll_extent`]. `None` when empty, as for a view
     /// without scroll bars.
     pub fn scroll_extent(&self) -> Option<ScrollExtent> {
@@ -864,558 +922,19 @@ impl ViewRef {
 }
 
 #[cfg(test)]
-mod contextual_size_tests {
-
-    fn test_cx() -> crate::PooledCx {
-        crate::checkout_test_cx()
-    }
-    use super::*;
-    use crate::makepad_draw::cx_draw::CxDraw;
-
-    #[test]
-    fn cached_view_re_resolves_contextual_width_after_parent_resize() {
-        crate::on_test_cx(|| {
-        let mut cx = test_cx();
-        let mut view = cx.with_vm(|vm| {
-            crate::script_mod(vm);
-            View::script_new_with_default(vm)
-        });
-        view.view_size = Some(dvec2(17.0, 23.0));
-        let event = DrawEvent::default();
-        let mut draw = CxDraw::new(&mut cx, &event);
-        let mut cx = Cx2d::new(&mut draw);
-        let declaration = Walk {
-            width: Size::Rel {
-                base: Base::Parent,
-                factor: 0.5,
-            },
-            height: Size::fit(),
-            max_width: Some(FitBound::Abs(300.0)),
-            ..Default::default()
-        };
-
-        cx.begin_root_turtle(dvec2(200.0, 100.0), Layout::default());
-        let first = view.walk_from_previous_size(&cx, declaration);
-        assert_eq!(first.width.to_fixed(), Some(100.0));
-        assert_eq!(first.height.to_fixed(), Some(23.0));
-        assert_eq!(first.max_width, declaration.max_width);
-        cx.end_turtle();
-
-        cx.begin_root_turtle(dvec2(400.0, 100.0), Layout::default());
-        let resized = view.walk_from_previous_size(&cx, declaration);
-        assert_eq!(resized.width.to_fixed(), Some(200.0));
-        assert_eq!(resized.height.to_fixed(), Some(23.0));
-        cx.end_turtle();
-        });
-    }
-
-    #[test]
-    fn texture_snapshot_detaches_only_a_completed_cache() {
-        crate::on_test_cx(|| {
-        let mut cx = test_cx();
-        let mut view = cx.with_vm(|vm| {
-            crate::script_mod(vm);
-            View::script_new_with_default(vm)
-        });
-        let pass = DrawPass::new(&mut cx);
-        let pass_id = pass.draw_pass_id();
-        let texture = Texture::new(&mut cx);
-        let texture_id = texture.texture_id();
-        view.texture_cache = Some(ViewTextureCache {
-            pass,
-            _depth_texture: Texture::new(&mut cx),
-            color_texture: texture,
-        });
-
-        cx.passes[pass_id].paint_dirty = true;
-        assert!(view.take_texture_snapshot(&mut cx).is_none());
-        assert!(view.texture_cache.is_some());
-
-        cx.passes[pass_id].paint_dirty = false;
-        cx.passes[pass_id].live_with_parent = true;
-        let snapshot = view.take_texture_snapshot(&mut cx).unwrap();
-        assert_eq!(snapshot.texture().texture_id(), texture_id);
-        assert!(view.texture_cache.is_none());
-        assert!(view.force_texture_redraw);
-        assert!(cx.passes[pass_id].main_draw_list_id.is_none());
-        assert!(matches!(
-            cx.passes[pass_id].parent,
-            CxDrawPassParent::None
-        ));
-        assert!(!cx.passes[pass_id].live_with_parent);
-        });
-    }
-}
+#[path = "view_contextual_size_tests.rs"]
+mod contextual_size_tests;
 
 /// A PANE OF GLASS: a view with `backdrop` is drawn, with everything in
 /// it, on an overlay over the body, so the window's capture holds what lies
 /// behind it and its face can read that blurred.
 #[cfg(test)]
-mod backdrop_tests {
-    use super::*;
-    use crate::makepad_draw::cx_draw::CxDraw;
-
-    const SIZE: DVec2 = dvec2(400.0, 300.0);
-
-    /// A window-less pass with the overlay a window keeps.
-    fn draw(cx: &mut Cx, root: &WidgetRef, pass: &DrawPass, body: &mut DrawList2d, overlay: &Overlay) {
-        pass.set_size(cx, SIZE);
-        let event = DrawEvent::default();
-        let mut draw = CxDraw::new(cx, &event);
-        let mut cx2d = Cx2d::new(&mut draw);
-        cx2d.begin_pass(pass, None);
-        body.begin_always(&mut cx2d);
-        overlay.begin(&mut cx2d);
-        cx2d.begin_root_turtle(SIZE, Layout::flow_down());
-        root.draw_all(&mut cx2d, &mut Scope::empty());
-        cx2d.end_pass_sized_turtle();
-        overlay.end(&mut cx2d);
-        body.end(&mut cx2d);
-        cx2d.end_pass(pass);
-    }
-
-    /// The list a view drew in this redraw. A view's area is a rect area
-    /// (its place in the list), not a draw call's instance, so it is read
-    /// as any area: valid this redraw, and its list.
-    fn list_of(cx: &Cx, area: Area) -> DrawListId {
-        assert!(area.is_valid(cx), "drawn this redraw");
-        area.draw_list_id().expect("drawn")
-    }
-
-    #[test]
-    fn a_pane_of_glass_and_what_is_in_it_draw_over_the_body() {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.with_vm(crate::script_mod);
-        let root = cx.with_vm(|vm| {
-            let value = crate::script_eval!(vm, {
-                use mod.prelude.widgets.*
-                use mod.widgets.*
-                View{
-                    width: Fill
-                    height: Fill
-                    flow: Down
-                    pane := View{
-                        width: 200.
-                        height: 100.
-                        show_bg: true
-                        backdrop: true
-                        inner := View{width: 50. height: 20. show_bg: true}
-                    }
-                    plain := View{width: 200. height: 100. show_bg: true}
-                }
-            });
-            WidgetRef::script_from_value(vm, value)
-        });
-        let pass = DrawPass::new(&mut cx);
-        let mut body = DrawList2d::new(&mut cx);
-        let overlay = cx.with_vm(|vm| Overlay::script_new(vm));
-        draw(&mut cx, &root, &pass, &mut body, &overlay);
-        draw(&mut cx, &root, &pass, &mut body, &overlay);
-
-        let pane = root.widget(&cx, ids!(pane));
-        let pane = pane.borrow::<View>().unwrap();
-        let inner = root.widget(&cx, ids!(inner));
-        let inner = inner.borrow::<View>().unwrap();
-        let plain = root.widget(&cx, ids!(plain));
-        let plain = plain.borrow::<View>().unwrap();
-        let glass = pane.backdrop_list.as_ref().map(|list| list.id());
-        assert!(glass.is_some(), "the pane opened an overlay of its own");
-        assert_eq!(Some(list_of(&cx, pane.area)), glass, "its face is on it");
-        assert_eq!(Some(list_of(&cx, inner.area)), glass, "and so is what is in it");
-        assert_eq!(list_of(&cx, plain.area), body.id(), "a view that does not ask stays in the body");
-        assert!(plain.backdrop_list.is_none());
-        assert!(!pane.backdrop_open, "the overlay is closed when the pane is done");
-    }
-
-    /// Where each list under the window's overlay paints, first to last.
-    fn paint_order(cx: &Cx, overlay: &Overlay) -> Vec<DrawListId> {
-        let list = &cx.draw_lists[overlay.draw_list.id()];
-        let order: Vec<usize> = match &list.draw_item_reorder {
-            Some(order) => order.clone(),
-            None => (0..list.draw_items.len()).collect(),
-        };
-        order.into_iter().filter_map(|i| list.draw_items[i].sub_list()).collect()
-    }
-
-    /// A popup paints over every pane of glass, whether it was opened from a
-    /// toolbar pane drawn before the pane it falls over or from inside that
-    /// pane itself: the panes are begun under the plain overlays.
-    #[test]
-    fn a_popup_paints_over_every_pane_wherever_it_was_opened() {
-        use crate::drop_down::*;
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.with_vm(crate::script_mod);
-        let root = cx.with_vm(|vm| {
-            let value = crate::script_eval!(vm, {
-                use mod.prelude.widgets.*
-                use mod.widgets.*
-                View{
-                    width: Fill
-                    height: Fill
-                    flow: Down
-                    toolbar := View{
-                        width: Fill
-                        height: Fit
-                        show_bg: true
-                        backdrop: true
-                        top_pick := DropDown{width: 150.}
-                    }
-                    pane := View{
-                        width: Fill
-                        height: 250.
-                        show_bg: true
-                        backdrop: true
-                        inner_pick := DropDown{width: 150.}
-                    }
-                }
-            });
-            WidgetRef::script_from_value(vm, value)
-        });
-        let labels = || vec!["One".to_string(), "Two".to_string(), "Three".to_string()];
-        root.drop_down(&cx, ids!(top_pick)).set_labels(&mut cx, labels());
-        root.drop_down(&cx, ids!(inner_pick)).set_labels(&mut cx, labels());
-        let pass = DrawPass::new(&mut cx);
-        let mut body = DrawList2d::new(&mut cx);
-        let overlay = cx.with_vm(|vm| Overlay::script_new(vm));
-        draw(&mut cx, &root, &pass, &mut body, &overlay);
-        let panes: Vec<DrawListId> = [ids!(toolbar), ids!(pane)]
-            .iter()
-            .map(|id| {
-                let view = root.widget(&cx, *id);
-                let view = view.borrow::<View>().unwrap();
-                view.backdrop_list.as_ref().expect("a pane of glass").id()
-            })
-            .collect();
-        let over_the_panes = |cx: &Cx| {
-            let order = paint_order(cx, &overlay);
-            let last_pane = order.iter().rposition(|id| panes.contains(id)).expect("the panes paint");
-            let popups: Vec<usize> = (0..order.len()).filter(|i| !panes.contains(&order[*i])).collect();
-            assert!(!popups.is_empty(), "no popup was drawn, so this test proves nothing");
-            popups.iter().all(|i| *i > last_pane)
-        };
-
-        for pick in [ids!(top_pick), ids!(inner_pick)] {
-            let widget = root.widget(&cx, pick);
-            widget.borrow_mut::<DropDown>().unwrap().set_active(&mut cx);
-            draw(&mut cx, &root, &pass, &mut body, &overlay);
-            assert!(over_the_panes(&cx), "the list opened from {pick:?} paints under a pane");
-            widget.borrow_mut::<DropDown>().unwrap().set_closed(&mut cx);
-            draw(&mut cx, &root, &pass, &mut body, &overlay);
-        }
-    }
-}
+#[path = "view_backdrop_tests.rs"]
+mod backdrop_tests;
 
 #[cfg(test)]
-mod pointer_capture_tests {
-
-    fn test_cx() -> crate::PooledCx {
-        crate::checkout_test_cx()
-    }
-    use super::*;
-    use crate::makepad_draw::cx_draw::CxDraw;
-    use std::cell::Cell;
-
-    const PANE: DVec2 = dvec2(300.0, 120.0);
-
-    /// One draw of a widget over the whole pane. Each widget gets its own draw
-    /// list, so two of them can overlap — a control over a view, the way a
-    /// child sits inside its container — without either draw invalidating the
-    /// other's area.
-    fn frame(cx: &mut Cx, widget: &mut dyn Widget, pass: &DrawPass, draw_list: &mut DrawList2d) {
-        let event = DrawEvent::default();
-        let mut draw = CxDraw::new(cx, &event);
-        let mut cx2d = Cx2d::new(&mut draw);
-        cx2d.begin_pass(pass, None);
-        draw_list.begin_always(&mut cx2d);
-        cx2d.begin_root_turtle(PANE, Layout::flow_down());
-        let _ = widget.draw_walk(&mut cx2d, &mut Scope::empty(), Walk::fixed(PANE.x, PANE.y));
-        cx2d.end_pass_sized_turtle();
-        draw_list.end(&mut cx2d);
-        cx2d.end_pass(pass);
-    }
-
-    /// What one press and its release got out of the View.
-    struct Pressed {
-        /// Where the key focus ended up.
-        focus: Area,
-        button: Area,
-        view: Area,
-        /// Whether the View reported the press out to the app.
-        reported_down: bool,
-        /// And whether it reported the release.
-        reported_up: bool,
-    }
-
-    /// The View's own action out of the batch a just-handled event left
-    /// pending, before `handle_actions` drains it.
-    fn reported(cx: &Cx, uid: WidgetUid) -> Option<ViewAction> {
-        cx.new_actions
-            .find_widget_action(uid)
-            .map(|action| action.cast::<ViewAction>())
-    }
-
-    fn mouse_down(at: DVec2) -> Event {
-        Event::MouseDown(MouseDownEvent {
-            abs: at,
-            button: MouseButton::PRIMARY,
-            window_id: WindowId(1, 1),
-            modifiers: KeyModifiers::default(),
-            handled: Cell::new(Area::Empty),
-            time: 1.0,
-        })
-    }
-
-    fn mouse_up(at: DVec2) -> Event {
-        Event::MouseUp(MouseUpEvent {
-            abs: at,
-            button: MouseButton::PRIMARY,
-            window_id: WindowId(1, 1),
-            modifiers: KeyModifiers::default(),
-            time: 2.0,
-        })
-    }
-
-    /// A press in the middle of a `capture_overload` View with a Button drawn
-    /// over it, and the release that follows. With `control`, the button is
-    /// handed the press first — the way a container's children are handled
-    /// before its own hits — and captures the mouse; the View then sees the
-    /// same press through the overload and has to decide how much of it is
-    /// its to take.
-    ///
-    /// A Button stands in for any continuously dragged control: what the rule
-    /// asks is who holds the mouse, not what kind of control it is.
-    fn press(control: bool) -> Pressed {
-        let mut cx = test_cx();
-        let mut view = cx.with_vm(View::script_new_with_default);
-        let mut button = cx.with_vm(crate::button::Button::script_new_with_default);
-        // The two things that make a View hit-test its own area at all.
-        view.capture_overload = true;
-        view.cursor = Some(MouseCursor::Default);
-        let uid = view.widget_uid();
-
-        let pass = DrawPass::new(&mut cx);
-        pass.set_size(&mut cx, PANE);
-        let mut view_list = DrawList2d::new(&mut cx);
-        let mut button_list = DrawList2d::new(&mut cx);
-        frame(&mut cx, &mut view, &pass, &mut view_list);
-        frame(&mut cx, &mut button, &pass, &mut button_list);
-
-        let at = PANE * 0.5;
-        assert!(
-            view.area().is_valid(&cx) && view.area().clipped_rect(&cx).contains(at),
-            "the press point is not over the view"
-        );
-        assert!(
-            button.area().is_valid(&cx) && button.area().clipped_rect(&cx).contains(at),
-            "the press point is not over the control"
-        );
-
-        cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, WindowId(1, 1)));
-        let event = mouse_down(at);
-        if control {
-            button.handle_event(&mut cx, &event, &mut Scope::empty());
-            assert!(
-                cx.fingers.any_areas_captured(),
-                "the control did not take the press, so this test proves nothing"
-            );
-        }
-        view.handle_event(&mut cx, &event, &mut Scope::empty());
-        let reported_down = matches!(reported(&cx, uid), Some(ViewAction::FingerDown(_)));
-        // `set_key_focus` only records the request; the focus moves when the
-        // cycle runs, which it does after the press's actions are dispatched.
-        cx.handle_actions();
-        let focus = cx.key_focus();
-
-        // The same pointer let go. The control that held it still holds it —
-        // nothing releases a digit in a test — so the release is the tail of
-        // exactly the press above.
-        let event = mouse_up(at);
-        if control {
-            button.handle_event(&mut cx, &event, &mut Scope::empty());
-        }
-        view.handle_event(&mut cx, &event, &mut Scope::empty());
-        let reported_up = matches!(reported(&cx, uid), Some(ViewAction::FingerUp(_)));
-        cx.fingers.first_mouse_button = None;
-        cx.handle_actions();
-
-        Pressed {
-            focus,
-            button: button.area(),
-            view: view.area(),
-            reported_down,
-            reported_up,
-        }
-    }
-
-    /// The rule, for the one press a View can be handed that is not its own: a
-    /// control holding the mouse keeps the keyboard it took with that press,
-    /// and the container co-capturing the same press does not pull the focus
-    /// out from under it.
-    #[test]
-    fn a_control_holding_the_mouse_keeps_the_key_focus_it_took() {
-        crate::on_test_cx(|| {
-        let pressed = press(true);
-        assert_eq!(
-            pressed.focus, pressed.button,
-            "the container took the control's key focus"
-        );
-        assert_ne!(
-            pressed.focus, pressed.view,
-            "the container took the control's key focus"
-        );
-        });
-    }
-
-    /// And the View is not broken while fixing it: a press nothing else holds
-    /// is its own, and still moves the keyboard to it.
-    #[test]
-    fn a_press_nothing_else_holds_still_focuses_the_view() {
-        crate::on_test_cx(|| {
-        let pressed = press(false);
-        assert_eq!(
-            pressed.focus, pressed.view,
-            "the view stopped grabbing key focus from its own press"
-        );
-        });
-    }
-
-    /// The focus is only one of the press-like states the rule names. A View
-    /// that stood down from the press must not report it either: a
-    /// `ViewAction::FingerDown` out to the app is the container claiming a
-    /// press the control holding the pointer already owns.
-    #[test]
-    fn a_control_holding_the_mouse_keeps_the_press_from_being_reported() {
-        crate::on_test_cx(|| {
-        assert!(
-            !press(true).reported_down,
-            "the container reported a press a control was holding"
-        );
-        assert!(
-            press(false).reported_down,
-            "the view stopped reporting its own press"
-        );
-        });
-    }
-
-    /// And the release that ends it. A View that stood down at the press has
-    /// no press to end, so an up for it would hand the app half a click out of
-    /// a gesture that was never the View's.
-    #[test]
-    fn a_press_a_view_stood_down_from_reports_no_release() {
-        crate::on_test_cx(|| {
-        assert!(
-            !press(true).reported_up,
-            "the container reported the release of a press it never took"
-        );
-        assert!(
-            press(false).reported_up,
-            "the view stopped reporting the release of its own press"
-        );
-        });
-    }
-
-    /// A View that scrolls, with content four panes tall so its vertical bar
-    /// has somewhere to run. Answers the View and the pass state that has to
-    /// outlive it.
-    fn scrolling_view(cx: &mut Cx) -> (View, DrawPass, DrawList2d) {
-        let mut view = cx.with_vm(View::script_new_with_default);
-        view.capture_overload = true;
-        view.cursor = Some(MouseCursor::Default);
-        view.scroll_bars_obj = Some(Box::new(cx.with_vm(ScrollBars::script_new_with_default)));
-
-        let mut tall = cx.with_vm(View::script_new_with_default);
-        tall.walk = Walk::fixed(PANE.x, PANE.y * 4.0);
-        view.children
-            .push((live_id!(tall), WidgetRef::new_with_inner(Box::new(tall))));
-
-        let pass = DrawPass::new(cx);
-        pass.set_size(cx, PANE);
-        let mut draw_list = DrawList2d::new(cx);
-        // Twice: the first draw is what tells the bars how tall the content is.
-        for _ in 0..2 {
-            frame(cx, &mut view, &pass, &mut draw_list);
-        }
-        (view, pass, draw_list)
-    }
-
-    /// The areas a View owns are its own and its bars': the set it hands
-    /// `is_mouse_held_outside`, which is what keeps it from reading its own
-    /// scroll bar as an outsider.
-    #[test]
-    fn a_views_own_areas_include_its_scroll_bars() {
-        crate::on_test_cx(|| {
-        let mut cx = test_cx();
-        let (view, _pass, _list) = scrolling_view(&mut cx);
-        let bars = view
-            .scroll_bars_obj
-            .as_ref()
-            .expect("the view lost its scroll bars")
-            .bar_areas();
-        let mine = view.pointer_areas();
-        assert_eq!(
-            mine.as_slice(),
-            &[view.area(), bars[0], bars[1]],
-            "a view asked about the pointer with something other than everything it owns"
-        );
-        });
-    }
-
-    /// FIX 2, the one a View can hit on its own: a press on its OWN scroll bar
-    /// is a press on its own furniture. The bar captures the mouse like any
-    /// dragged control, and a View that named only its content area would read
-    /// that as an outsider and stand down against itself — dropping the focus
-    /// and the press report for a press that was its all along.
-    #[test]
-    fn a_view_does_not_stand_down_against_its_own_scroll_bar() {
-        crate::on_test_cx(|| {
-        let mut cx = test_cx();
-        let (mut view, _pass, _list) = scrolling_view(&mut cx);
-        let uid = view.widget_uid();
-
-        let bar = view.pointer_areas()[2];
-        assert!(
-            bar.is_valid(&cx),
-            "the view drew no vertical scroll bar, so this test proves nothing"
-        );
-        let rect = bar.clipped_rect(&cx);
-        let at = rect.pos + rect.size * 0.5;
-
-        // The mouse arrives first, as a real one does: an idle bar fades
-        // out and lets a press through, and the pointer entering its strip
-        // is what shows it.
-        let arrive = Event::MouseMove(MouseMoveEvent {
-            abs: at,
-            lock_delta: DVec2::default(),
-            window_id: WindowId(1, 1),
-            modifiers: KeyModifiers::default(),
-            time: 0.5,
-            handled: Cell::new(Area::Empty),
-        });
-        view.handle_event(&mut cx, &arrive, &mut Scope::empty());
-        cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, WindowId(1, 1)));
-        let event = mouse_down(at);
-        view.handle_event(&mut cx, &event, &mut Scope::empty());
-        assert!(
-            cx.fingers.is_area_captured(bar),
-            "the scroll bar did not take the press, so this test proves nothing"
-        );
-        let reported = matches!(reported(&cx, uid), Some(ViewAction::FingerDown(_)));
-        cx.handle_actions();
-        let focus = cx.key_focus();
-        cx.fingers.first_mouse_button = None;
-
-        assert!(
-            reported,
-            "the view stood down from a press on its own scroll bar"
-        );
-        assert_eq!(
-            focus,
-            view.area(),
-            "the view refused the key focus of a press on its own scroll bar"
-        );
-        });
-    }
-}
+#[path = "view_tests.rs"]
+mod pointer_capture_tests;
 
 impl ViewSet {
     pub fn animator_cut(&self, cx: &mut Cx, state: &[LiveId; 2]) {
@@ -1662,7 +1181,9 @@ impl WidgetNode for View {
             // redraw is a no-op and the visibility change only lands on
             // the next unrelated full repaint (the classic "appears after
             // hot reload" bug). Escalate to a full redraw in that case.
-            if visible && matches!(self.area, Area::Empty) {
+            // Not during the draw walk though, since a view shown then (like a list
+            // filling an item) gets drawn by that same walk.
+            if visible && matches!(self.area, Area::Empty) && !cx.is_in_draw_walk {
                 cx.redraw_all();
             } else {
                 self.redraw(cx);
@@ -1676,9 +1197,12 @@ impl WidgetNode for View {
 }
 
 impl Widget for View {
-    fn semantics(&self, cx: &Cx, node: &mut a11y_tree::Node) {
-        let _ = cx;
+    fn semantics(&self, _cx: &Cx, node: &mut a11y_tree::Node) {
         node.role = a11y_tree::Role::Generic;
+        let name: &str = self.a11y_name.as_ref();
+        if !name.is_empty() {
+            makepad_platform::a11y::set_string(&mut node.name, name);
+        }
     }
 
     fn clips_content(&self) -> bool {
@@ -1773,15 +1297,29 @@ impl Widget for View {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        // A frame for some widgets alone goes down their branches only (`Cx::new_next_frame_for`).
+        let branch = next_frame_branch(cx, event, self.widget_uid());
+        if branch == NextFrameBranch::Skip {
+            return;
+        }
+        let mut next_frame_id_before = None;
         if !self.visible && !self.background_events {
-            if event.requires_visibility() || self.held.get_or_insert_with(Default::default).hold(event) {
+            if event.requires_visibility() || self.held.hold(cx, event, std::mem::take(&mut self.was_shown)) {
                 return;
             }
-        } else if let Some(held) = self.held.as_mut().filter(|held| !held.is_empty()) {
+            next_frame_id_before = Some(cx.next_frame_id());
+        } else if !self.held.is_empty() {
             // Shown again: what it waited for while hidden comes first.
-            for held in held.take() {
+            if let Some(held) = self.held.take(cx) {
                 self.handle_event(cx, &held, scope);
             }
+        }
+        self.was_shown = self.visible;
+        if !self.visible && matches!(event, Event::Actions(_)) && !held_events::in_hidden_subtree(cx) {
+            return held_events::handle_in_hidden_subtree(cx, |cx| self.handle_event(cx, event, scope));
+        }
+        if self.mouse_move_passes_by(cx, event) {
+            return;
         }
 
         let uid = self.widget_uid();
@@ -1825,12 +1363,16 @@ impl Widget for View {
             match &self.event_order {
                 EventOrder::Up => {
                     for (_id, child) in self.children.iter_mut().rev() {
-                        child.handle_event(cx, event, scope);
+                        if branch.reaches(cx, child) {
+                            child.handle_event(cx, event, scope);
+                        }
                     }
                 }
                 EventOrder::Down => {
                     for (_id, child) in self.children.iter_mut() {
-                        child.handle_event(cx, event, scope);
+                        if branch.reaches(cx, child) {
+                            child.handle_event(cx, event, scope);
+                        }
                     }
                 }
                 EventOrder::List(list) => {
@@ -1838,7 +1380,9 @@ impl Widget for View {
                         if let Some((_, child)) =
                             self.children.iter_mut().find(|(id2, _)| id2 == id)
                         {
-                            child.handle_event(cx, event, scope);
+                            if branch.reaches(cx, child) {
+                                child.handle_event(cx, event, scope);
+                            }
                         }
                     }
                 }
@@ -1884,8 +1428,9 @@ impl Widget for View {
                         if self.stood_down_press == Some(e.digit_id) {
                             self.stood_down_press = None;
                         }
-                        if self.grab_key_focus {
-                            cx.set_key_focus(self.area());
+                        // A touch waits until it's a tap, so a drag that scrolls from here keeps the keyboard up.
+                        if self.grab_key_focus && !e.device.is_touch() {
+                            cx.set_key_focus_from_user(self.area());
                         }
                         cx.widget_action(uid, ViewAction::FingerDown(e));
                         if self.animator.is_defined {
@@ -1912,6 +1457,12 @@ impl Widget for View {
                         // animation that never started.
                         self.stood_down_press = None;
                     } else {
+                        // A child that keeps the key focus, like a text input it's about to take, wins over us.
+                        if self.grab_key_focus && e.device.is_touch() && e.is_over && e.was_tap()
+                            && !cx.fingers.is_press_keeping_key_focus(e.digit_id)
+                        {
+                            cx.set_key_focus_from_user(self.area());
+                        }
                         cx.widget_action(uid, ViewAction::FingerUp(e));
                         if self.animator.is_defined {
                             self.animator_play(cx, ids!(down.off));
@@ -1970,6 +1521,11 @@ impl Widget for View {
                 }
                 _ => (),
             }
+        }
+
+        // Hidden, it gets the next frame if it asked for one just now.
+        if let Some(before) = next_frame_id_before {
+            self.held.note_handled(cx.next_frame_id() != before);
         }
     }
 
@@ -2186,6 +1742,7 @@ impl Widget for View {
 
                 if let Some(scroll_bars) = &mut self.scroll_bars_obj {
                     scroll_bars.set_area(self.area);
+                    scroll_bars.draw_scroll_bars_outside_view(cx);
                     scroll_bars.end_nav_area(cx);
                 };
 
@@ -2303,7 +1860,18 @@ impl View {
     /// first frame is drawn at a position put back from before a rebuild.
     pub fn set_scroll_pos_unclipped(&mut self, cx: &mut Cx, v: Vec2d) {
         if let Some(scroll_bars) = &mut self.scroll_bars_obj {
+            scroll_bars.stop_motion();
             scroll_bars.set_scroll_pos_no_clip(cx, v);
+        } else {
+            self.layout.scroll = v;
+        }
+    }
+
+    /// Like [`View::set_scroll_pos()`], but our scroll bars ease the content there over a short time.
+    /// A view without scroll bars just jumps there.
+    pub fn smooth_scroll_to(&mut self, cx: &mut Cx, v: Vec2d) {
+        if let Some(scroll_bars) = &mut self.scroll_bars_obj {
+            scroll_bars.smooth_scroll_to(cx, v);
         } else {
             self.layout.scroll = v;
         }

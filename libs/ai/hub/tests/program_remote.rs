@@ -14,6 +14,11 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 fn node() -> (MutexGuard<'static, ()>, Arc<KernelStream>) {
     static TEST: Mutex<()> = Mutex::new(());
     let guard = TEST.lock().unwrap_or_else(|e| e.into_inner());
+    (guard, stream())
+}
+
+/// A stream of an app of this machine to the test's node.
+fn stream() -> Arc<KernelStream> {
     static URL: OnceLock<String> = OnceLock::new();
     let url = URL.get_or_init(|| {
         let dir = std::env::temp_dir().join(format!("makepad-ai-hub-program-{}", std::process::id()));
@@ -32,8 +37,7 @@ fn node() -> (MutexGuard<'static, ()>, Arc<KernelStream>) {
         std::mem::forget(handle);
         url
     });
-    let stream = KernelStream::open(&KernelNode::new(url)).unwrap();
-    (guard, Arc::new(stream))
+    Arc::new(KernelStream::open(&KernelNode::new(url)).unwrap())
 }
 
 fn n(x: f64) -> Value {
@@ -141,7 +145,10 @@ fn an_open_goes_stale_on_a_silent_node_and_a_late_session_is_cancelled() {
             let n = link.read(&mut buf).unwrap();
             head.extend_from_slice(&buf[..n]);
         }
-        link.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n").unwrap();
+        let headers = std::str::from_utf8(&head).unwrap();
+        let key = headers.lines().filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("Sec-WebSocket-Key")).unwrap().1.trim();
+        link.write_all(WebSocketParser::create_upgrade_response(key).as_bytes()).unwrap();
         let mut parser = WebSocketParser::new();
         let mut next = |link: &mut std::net::TcpStream, kind: u8| loop {
             let n = link.read(&mut buf).unwrap();
@@ -178,6 +185,44 @@ fn an_open_goes_stale_on_a_silent_node_and_a_late_session_is_cancelled() {
     assert_eq!(cancelled.recv_timeout(std::time::Duration::from_secs(5)), Ok(77));
 }
 
+/// No open is refused for the sessions open. One app holds more sessions than a node used to let a
+/// client hold (4, counted per machine credential, so every app of a machine shared them) or hold
+/// at all (16), and each opens and completes. An open past what the node runs at once waits, its
+/// opener hears so, and it opens as one ends. (Three apps on one hub, each with a grown part's two
+/// sessions, had the fifth open refused, and that part "could not grow", L1249194, 11-17.)
+#[test]
+fn an_app_opens_past_the_nodes_sessions_and_every_one_completes() {
+    use makepad_ai_hub::program_serve::MAX_SESSIONS;
+    let (_guard, stream) = node();
+    let program = Program::new("t.splash", "{run: fn(s, p) { s.wait_inbox() return 1 }}");
+    let held: Vec<RemoteSession> = (0..MAX_SESSIONS)
+        .map(|n| RemoteSession::open(&stream, &program, RemoteConfig::default()).unwrap_or_else(|e| panic!("session {n} was refused: {e:?}")))
+        .collect();
+    // one more: the node runs as many as it may, so this one waits, and its opener hears why
+    let (heard_tx, heard_rx) = std::sync::mpsc::channel();
+    let late = {
+        let (stream, program) = (stream.clone(), program.clone());
+        std::thread::spawn(move || {
+            RemoteSession::open_waiting(&stream, &program, RemoteConfig::default(), &mut |queued| {
+                if let Some(why) = queued {
+                    let _ = heard_tx.send(why.to_string());
+                }
+                false
+            })
+        })
+    };
+    let why = heard_rx.recv().expect("an open past the node's sessions hears that it waits");
+    assert!(!late.is_finished(), "it waits for room ({why})");
+    // one ends: the late one opens
+    held[0].send("go", Value::Nil);
+    assert_eq!(held[0].wait_end(), Ok(Value::Number(1.0)));
+    let late = late.join().unwrap().expect("the late open").expect("opened, not given up");
+    for (n, session) in held.iter().skip(1).chain([&late]).enumerate() {
+        session.send("go", Value::Nil);
+        assert_eq!(session.wait_end(), Ok(Value::Number(1.0)), "session {}", n + 1);
+    }
+}
+
 #[test]
 fn a_remote_program_ends_with_its_typed_error() {
     let (_guard, stream) = node();
@@ -191,9 +236,12 @@ fn a_remote_program_ends_with_its_typed_error() {
     let waiting = open("{run: fn(s, p) { s.wait_inbox() return 1 }}", Limits::default());
     waiting.cancel();
     assert_eq!(waiting.wait_end(), Err(ProgramError::Cancelled));
-    // The node's ceiling, not the client's ask: a refusal value the program sees.
-    let big = open("use mod.pod.*\n{run: fn(s, p) { let b = s.buffer(f32, [32768, 16384, 3]) return b.refused }}", Limits { buffer_bytes: u64::MAX, ..Limits::default() });
-    assert_eq!(big.wait_end(), Ok(Value::Bool(true)));
+    // The node's ceiling, not the client's ask: a client asking without bound gets the machine's
+    // memory for its buffers (a buffer past what is left of it is a refusal value, `Session`'s
+    // own test), never a fixed size.
+    let big = open("{run: fn(s, p) { return s.device().buffer_bytes }}", Limits { buffer_bytes: u64::MAX, ..Limits::default() });
+    let machine = makepad_ai_hub::ram::query_ram().expect("this machine's memory").total_mb << 20;
+    assert_eq!(big.wait_end(), Ok(n(machine as f64)));
 }
 
 #[test]
@@ -220,6 +268,8 @@ use mod.pod.*
         let u = remote.wait();
         seen.extend(u.outputs.iter().map(|o| o.version));
         if !stopped && u.value("done").is_some() {
+            // a value said after a version comes with it or after it, as an in-process session's
+            assert_eq!(seen.iter().max(), Some(&200), "\"done\" came before the version published ahead of it: {seen:?}");
             remote.send("stop", Value::Bool(true));
             stopped = true;
         }

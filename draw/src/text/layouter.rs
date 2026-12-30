@@ -9,7 +9,7 @@ use {
         num::Zero,
         rasterizer::{self, RasterizedGlyph, Rasterizer},
         selection::{Cursor, CursorPosition, Selection},
-        shaper::{self, Direction, ShapedGlyph, ShapedText},
+        shaper::{self, Direction, ShapedGlyph, ShapedText, Shaper},
         substr::Substr,
     },
     fxhash::FxHashMap,
@@ -18,6 +18,7 @@ use {
         cell::RefCell,
         hash::{Hash, Hasher},
         mem,
+        ops::Range,
         rc::Rc,
     },
     unicode_segmentation::UnicodeSegmentation,
@@ -271,13 +272,27 @@ fn glyph_record_words(fonts: Vec<(u64, Vec<u64>)>) -> u32 {
 
 impl Layouter {
     pub fn new(settings: Settings) -> Self {
+        Self::from_loader(Loader::new(settings.loader), settings.cache_size)
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn new_with_web_fallback(settings: Settings, table: Rc<RefCell<super::web_fallback::WebFallbackTable>>) -> Self {
+        Self::from_loader(Loader::new_with_web_fallback(settings.loader, table), settings.cache_size)
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn web_fallback(&self) -> &Rc<RefCell<super::web_fallback::WebFallbackTable>> {
+        self.loader.web_fallback()
+    }
+
+    fn from_loader(loader: Loader, cache_size: usize) -> Self {
         Self {
-            loader: Loader::new(settings.loader),
-            cache_size: settings.cache_size,
+            loader,
+            cache_size,
             cache_bytes: 0,
             cache_generation: 0,
             cached_results: FxHashMap::with_capacity_and_hasher(
-                settings.cache_size,
+                cache_size,
                 Default::default(),
             ),
             cache_lru_order: LruList::default(),
@@ -322,6 +337,7 @@ impl Layouter {
             for row in &text.rows {
                 let mut fonts = std::collections::HashSet::new();
                 for glyph in &row.glyphs {
+                    if glyph.is_web_fallback() { continue; }
                     let hash = *self.font_hashes.entry(glyph.font.id()).or_insert_with(|| fnv64(glyph.font.data().as_slice()));
                     record.drawn.entry(hash).or_default().insert(glyph.id);
                     if fonts.insert(hash) {
@@ -341,6 +357,7 @@ impl Layouter {
         for row in &text.rows {
             let mut last: Option<FontId> = None;
             for glyph in &row.glyphs {
+                if glyph.is_web_fallback() { continue; }
                 let entry = map.entry(glyph.font.id()).or_insert_with(|| RecordedFont {
                     font: glyph.font.clone(),
                     glyphs: Default::default(),
@@ -367,7 +384,7 @@ impl Layouter {
     fn check_missing(&mut self, text: &LaidoutText) {
         for row in &text.rows {
             for glyph in &row.glyphs {
-                if glyph.id != 0 {
+                if !glyph.is_missing() {
                     continue;
                 }
                 let Some(c) = row.text.get(glyph.cluster..).and_then(|s| s.chars().next()) else { continue };
@@ -439,6 +456,18 @@ impl Layouter {
         self.loader.define_font(id, definition);
     }
 
+    pub fn undefine_font(&mut self, id: FontId) -> bool {
+        if !self.loader.undefine_font(id) {
+            return false;
+        }
+        self.font_family_generation += 1;
+        self.cached_results.clear();
+        self.cache_lru_order.clear();
+        self.cache_bytes = 0;
+        self.font_hashes.remove(&id);
+        true
+    }
+
     /// Appends an OS face to every family (see
     /// [`Loader::add_system_fallback`]): the laid-out texts are dropped, so
     /// the boxes they drew lay out again with real glyphs.
@@ -458,10 +487,35 @@ impl Layouter {
     }
 
     pub fn get_or_layout(&mut self, params: impl LayoutParams) -> Rc<LaidoutText> {
+        if !params.is_cached() {
+            return self.layout_uncached(params);
+        }
         let result = self.get_or_layout_uncounted(params);
         if self.recorded_glyphs.is_some() || RECORD_ALL.load(std::sync::atomic::Ordering::Relaxed) {
             self.note_glyphs(&result);
         }
+        result
+    }
+
+    /// Lays `params` out, keeping neither the layout nor the shapes of its text: for a text that
+    /// changes on every draw (a live readout), which would only fill the caches with texts no one
+    /// asks for again.
+    pub fn layout_uncached(&mut self, params: impl LayoutParams) -> Rc<LaidoutText> {
+        let params = params.to_owned();
+        let family = self.get_or_load_font_family(params.style.font_family_id);
+        // The family's fonts, with a shaper that keeps nothing.
+        let settings = shaper::Settings { cache_size: 0 };
+        #[cfg(any(target_arch = "wasm32", test))]
+        let shaper = Shaper::new_with_web_fallback(settings, self.loader.web_fallback().clone());
+        #[cfg(not(any(target_arch = "wasm32", test)))]
+        let shaper = Shaper::new(settings);
+        let shaper = Rc::new(RefCell::new(shaper));
+        let family = FontFamily::new(family.id(), shaper, family.fonts().into(), family.diagnostics().clone(), family.bundled_fonts().len(), family.is_bold());
+        let result = Rc::new(
+            LayoutContext::new(Rc::new(family), params.text, params.style, params.options).layout_multiline(),
+        );
+        self.check_missing(&result);
+        self.note_glyphs(&result);
         result
     }
 
@@ -936,6 +990,8 @@ impl LayoutContext {
                 font_size_in_lpxs: self.style.font_size_in_lpxs(),
                 color: self.style.color,
                 id: shaped.id,
+                #[cfg(any(target_arch = "wasm32", test))]
+                web_fallback: shaped.web_fallback,
                 cluster: cluster_start + shaped.cluster,
                 direction: shaped.direction,
                 advance_in_ems: shaped.advance_in_ems,
@@ -1079,7 +1135,7 @@ impl LayoutContext {
                     .unwrap_or(0.0),
                 last_row.origin_in_lpxs.y - last_row.descender_in_lpxs,
             ),
-            has_missing_glyph: self.rows.iter().flat_map(|row| &row.glyphs).any(|glyph| glyph.id == 0),
+            has_missing_glyph: self.rows.iter().flat_map(|row| &row.glyphs).any(LaidoutGlyph::is_missing),
             rows: self.rows,
             is_truncated,
             line_break_before_next_run,
@@ -1198,6 +1254,8 @@ impl LayoutContext {
                 font_size_in_lpxs,
                 color: self.style.color,
                 id: glyph.id,
+                #[cfg(any(target_arch = "wasm32", test))]
+                web_fallback: glyph.web_fallback,
                 cluster: last_row.text.len(), // beyond the text range
                 direction: glyph.direction,
                 advance_in_ems: glyph.advance_in_ems,
@@ -1452,6 +1510,37 @@ pub trait LayoutParams {
     fn text(&self) -> &str;
     fn style(&self) -> &Style;
     fn options(&self) -> &LayoutOptions;
+    /// Whether [`Layouter::get_or_layout`] keeps the layout (see [`UncachedLayoutParams`]).
+    fn is_cached(&self) -> bool {
+        true
+    }
+}
+
+/// Params that [`Layouter::get_or_layout`] lays out with [`Layouter::layout_uncached`], for
+/// callers that reach the layouter only through it.
+#[derive(Clone, Copy, Debug)]
+pub struct UncachedLayoutParams<P>(pub P);
+
+impl<P: LayoutParams> LayoutParams for UncachedLayoutParams<P> {
+    fn to_owned(self) -> OwnedLayoutParams {
+        self.0.to_owned()
+    }
+
+    fn text(&self) -> &str {
+        self.0.text()
+    }
+
+    fn style(&self) -> &Style {
+        self.0.style()
+    }
+
+    fn options(&self) -> &LayoutOptions {
+        self.0.options()
+    }
+
+    fn is_cached(&self) -> bool {
+        false
+    }
 }
 
 impl Eq for dyn LayoutParams + '_ {}
@@ -1735,10 +1824,13 @@ impl LaidoutText {
         (descender + cap_height - ascender) * 0.5
     }
 
+    /// Where `cursor` is: its row, and its x in the text's coordinates (the
+    /// row's alignment shift included, where the row draws). The positions,
+    /// points and selection spans of a laid-out text all share them.
     pub fn cursor_to_position(&self, cursor: Cursor) -> CursorPosition {
         let row_index = self.cursor_to_row_index(cursor);
         let row = &self.rows[row_index];
-        let x_in_lpxs = row.index_to_x_in_lpxs(cursor.index - row.text.start_in_parent());
+        let x_in_lpxs = row.origin_in_lpxs.x + row.index_to_x_in_lpxs(cursor.index - row.text.start_in_parent());
         CursorPosition {
             row_index,
             x_in_lpxs,
@@ -1793,7 +1885,7 @@ impl LaidoutText {
 
     pub fn position_to_cursor(&self, position: CursorPosition) -> Cursor {
         let row = &self.rows[position.row_index];
-        let index = row.x_in_lpxs_to_index(position.x_in_lpxs);
+        let index = row.x_in_lpxs_to_index(position.x_in_lpxs - row.origin_in_lpxs.x);
         Cursor {
             index: row.text.start_in_parent() + index,
             prefer_next_row: index == 0,
@@ -1809,13 +1901,20 @@ impl LaidoutText {
             row_index: end_row_index,
             x_in_lpxs: end_x_in_lpxs,
         } = self.cursor_to_position(selection.end());
+        // Both ends within their rows.
+        let start_x_in_lpxs = start_x_in_lpxs - self.rows[start_row_index].origin_in_lpxs.x;
+        let end_x_in_lpxs = end_x_in_lpxs - self.rows[end_row_index].origin_in_lpxs.x;
         let mut selection_rects = Vec::new();
         for row_index in start_row_index..=end_row_index {
             let row = &self.rows[row_index];
+            // Spans take x within the row, and sit where the row draws.
             let mut push_span = |x_in_lpxs: f32, width_in_lpxs: f32| {
                 selection_rects.push(SelectionRect {
                     rect_in_lpxs: Rect::new(
-                        Point::new(x_in_lpxs, row.origin_in_lpxs.y - row.ascender_in_lpxs),
+                        Point::new(
+                            row.origin_in_lpxs.x + x_in_lpxs,
+                            row.origin_in_lpxs.y - row.ascender_in_lpxs,
+                        ),
                         Size::new(width_in_lpxs, row.ascender_in_lpxs - row.descender_in_lpxs),
                     ),
                     ascender_in_lpxs: row.ascender_in_lpxs,
@@ -1824,7 +1923,7 @@ impl LaidoutText {
             let is_start_row = row_index == start_row_index;
             let is_end_row = row_index == end_row_index;
             if !is_start_row && !is_end_row {
-                push_span(row.origin_in_lpxs.x, row.width_in_lpxs);
+                push_span(0.0, row.width_in_lpxs);
                 continue;
             }
             let row_start = row.text.start_in_parent();
@@ -1900,6 +1999,16 @@ impl LaidoutRow {
         self.width_in_lpxs - self.hanging_width_in_lpxs
     }
 
+    /// The grapheme at the cluster of each glyph `keep` keeps, once per cluster: the glyphs of a
+    /// cluster (a base and its marks) sit side by side, and one grapheme of many is read once.
+    pub fn graphemes_of<'a>(&'a self, mut keep: impl FnMut(&LaidoutGlyph) -> bool + 'a) -> impl Iterator<Item = &'a str> + 'a {
+        let mut last_cluster = None;
+        self.glyphs
+            .iter()
+            .filter(move |&glyph| keep(glyph) && last_cluster.replace(glyph.cluster) != Some(glyph.cluster))
+            .filter_map(move |glyph| self.text.get(glyph.cluster..).and_then(|rest| rest.graphemes(true).next()))
+    }
+
     /// The wrap gap below this row under the flow rule: the flow's spacing or this row's own,
     /// whichever is larger, as the flow itself would use. `None` under font-metric spacing.
     pub fn wrap_spacing_below_in_lpxs(&self) -> Option<f32> {
@@ -1926,7 +2035,7 @@ impl LaidoutRow {
         };
         if self.is_left_to_right() {
             return self
-                .find_visual_grapheme(None, |grapheme| {
+                .find_visual_grapheme(|grapheme| {
                     is_before_middle(&grapheme).then_some(grapheme.start)
                 })
                 .unwrap_or(self.text.len());
@@ -1940,7 +2049,7 @@ impl LaidoutRow {
     pub fn index_to_x_in_lpxs(&self, index: usize) -> f32 {
         if self.is_left_to_right() {
             return self
-                .find_visual_grapheme(None, |grapheme| {
+                .find_visual_grapheme(|grapheme| {
                     (grapheme.start == index).then_some(grapheme.x_in_lpxs)
                 })
                 .unwrap_or(self.width_in_lpxs);
@@ -1973,47 +2082,56 @@ impl LaidoutRow {
 
     /// Returns the row's graphemes from left to right.
     fn get_visual_graphemes(&self) -> Vec<VisualGrapheme> {
-        // Clusters go down from left to right in RTL text.
-        let mut clusters: Vec<usize> = self.glyphs.iter().map(|glyph| glyph.cluster).collect();
-        clusters.sort_unstable();
         let mut graphemes = Vec::with_capacity(self.glyphs.len());
-        self.find_visual_grapheme(Some(&clusters), |grapheme| {
+        self.find_visual_grapheme(|grapheme| {
             graphemes.push(grapheme);
             None::<()>
         });
         graphemes
     }
 
-    /// Returns the first thing `f` finds in the row's graphemes, going from left to right.
-    ///
-    /// A cluster's text ends at the next larger cluster, which we find in `sorted_clusters` unless
-    /// the row is left to right. A ligature's width is split evenly between its graphemes.
-    fn find_visual_grapheme<T>(
+    /// Consecutive glyphs of each cluster, its text range and its right edge.
+    /// Empty ranges are kept so glyphs without their own text can still be captured.
+    pub(crate) fn glyph_clusters(
         &self,
-        sorted_clusters: Option<&[usize]>,
-        mut f: impl FnMut(VisualGrapheme) -> Option<T>,
-    ) -> Option<T> {
-        use {super::slice::SliceExt, unicode_segmentation::UnicodeSegmentation};
+    ) -> impl Iterator<Item = (&[LaidoutGlyph], Range<usize>, f32)> {
+        use super::slice::SliceExt;
 
-        let mut rtl_graphemes = Vec::new();
-        let mut glyph_groups = self
-            .glyphs
-            .group_by(|glyph_0, glyph_1| glyph_0.cluster == glyph_1.cluster)
-            .peekable();
-        while let Some(glyph_group) = glyph_groups.next() {
-            let start = glyph_group[0].cluster;
-            let start_x_in_lpxs = glyph_group[0].origin_in_lpxs.x;
-            let next_glyph_group = glyph_groups.peek();
-            let end_x_in_lpxs = next_glyph_group.map_or(self.width_in_lpxs, |next_glyph_group| {
-                next_glyph_group[0].origin_in_lpxs.x
-            });
-            let end = match sorted_clusters {
+        let sorted_clusters = (!self.is_left_to_right()).then(|| {
+            let mut clusters: Vec<usize> = self.glyphs.iter().map(|glyph| glyph.cluster).collect();
+            clusters.sort_unstable();
+            clusters
+        });
+        let mut groups = self.glyphs.group_by(|a, b| a.cluster == b.cluster).peekable();
+        std::iter::from_fn(move || {
+            let group = groups.next()?;
+            let start = group[0].cluster;
+            let next = groups.peek();
+            let end = match &sorted_clusters {
                 Some(clusters) => clusters
                     .get(clusters.partition_point(|&cluster| cluster <= start))
                     .copied(),
-                None => next_glyph_group.map(|next_glyph_group| next_glyph_group[0].cluster),
+                None => next.map(|group| group[0].cluster),
             };
-            let text = &self.text[start..end.unwrap_or(self.text.len())];
+            let end_x = next.map_or(self.width_in_lpxs, |group| group[0].origin_in_lpxs.x);
+            Some((group, start..end.unwrap_or(self.text.len()), end_x))
+        })
+    }
+
+    /// Returns the first thing `f` finds in the row's graphemes, going from left to right.
+    ///
+    /// A ligature's width is split evenly between its graphemes.
+    fn find_visual_grapheme<T>(
+        &self,
+        mut f: impl FnMut(VisualGrapheme) -> Option<T>,
+    ) -> Option<T> {
+        use unicode_segmentation::UnicodeSegmentation;
+
+        let mut rtl_graphemes = Vec::new();
+        for (glyph_group, range, end_x_in_lpxs) in self.glyph_clusters() {
+            let start = range.start;
+            let start_x_in_lpxs = glyph_group[0].origin_in_lpxs.x;
+            let text = &self.text[range];
             // The ellipsis has no text of its own.
             if text.is_empty() {
                 continue;
@@ -2154,6 +2272,8 @@ struct VisualGrapheme {
 
 #[derive(Clone, Debug)]
 pub struct LaidoutGlyph {
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub web_fallback: Option<super::web_fallback::WebFallbackGlyphId>,
     pub origin_in_lpxs: Point<f32>,
     pub font: Rc<Font>,
     pub font_size_in_lpxs: f32,
@@ -2166,6 +2286,15 @@ pub struct LaidoutGlyph {
 }
 
 impl LaidoutGlyph {
+    pub fn is_web_fallback(&self) -> bool {
+        #[cfg(any(target_arch = "wasm32", test))]
+        { self.web_fallback.is_some() }
+        #[cfg(not(any(target_arch = "wasm32", test)))]
+        { false }
+    }
+
+    pub fn is_missing(&self) -> bool { self.id == 0 && !self.is_web_fallback() }
+
     pub fn advance_in_lpxs(&self) -> f32 {
         self.advance_in_ems * self.font_size_in_lpxs
     }
@@ -2187,6 +2316,10 @@ impl LaidoutGlyph {
     }
 
     pub fn rasterize(&self, dpx_per_em: f32) -> Option<RasterizedGlyph> {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(id) = self.web_fallback { return self.font.rasterize_web_fallback(id, dpx_per_em); }
+        #[cfg(all(not(target_arch = "wasm32"), test))]
+        if self.is_web_fallback() { return None; }
         self.font.rasterize_glyph(self.id, dpx_per_em)
     }
 }
@@ -2422,6 +2555,7 @@ mod tests {
                 font_ids: vec![primary_id],
                 expected_member_count: 2,
                 diagnostics: diagnostics.clone(),
+                after_system_fallbacks: 0,
             },
         );
         let params = OwnedLayoutParams {
@@ -2457,6 +2591,7 @@ mod tests {
                 font_ids: vec![primary_id, fallback_id],
                 expected_member_count: 2,
                 diagnostics,
+                after_system_fallbacks: 0,
             },
         );
 
@@ -2477,6 +2612,7 @@ mod tests {
             expected_member_count: font_ids.len(),
             font_ids,
             diagnostics: Default::default(),
+            after_system_fallbacks: 0,
         };
         let generation = layouter.font_family_generation();
         layouter.set_font_family_definition(LATIN_FAMILY.into(), get_definition(vec![latin_font]));
@@ -2497,6 +2633,7 @@ mod tests {
             font_ids,
             expected_member_count: 2,
             diagnostics: Default::default(),
+            after_system_fallbacks: 0,
         };
         // Until its fallback font arrives, every layout through the family sets it again.
         let options = LayoutOptions::default();
@@ -2513,6 +2650,11 @@ mod tests {
 
     fn real_font_layouter() -> Layouter {
         let mut layouter = Layouter::new(Settings::default());
+        define_test_fonts(&mut layouter);
+        layouter
+    }
+
+    fn define_test_fonts(layouter: &mut Layouter) {
         let resources =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../widgets/resources");
         for (family_id, font_id, file) in [
@@ -2539,10 +2681,10 @@ mod tests {
                     font_ids: vec![font_id],
                     expected_member_count: 1,
                     diagnostics: Default::default(),
+                    after_system_fallbacks: 0,
                 },
             );
         }
-        layouter
     }
 
     fn get_test_style(family: u64) -> Style {
@@ -2564,6 +2706,76 @@ mod tests {
             style: get_test_style(family),
             options,
         })
+    }
+
+    /// Marks IBM Plex misses (U+1AB0), stacked on one base, are glyphs of one cluster: their
+    /// grapheme is read and forwarded once, not once per mark.
+    #[test]
+    fn a_cluster_of_many_missing_glyphs_is_one_grapheme() {
+        let mut layouter = real_font_layouter();
+        let (stacked, next) = (format!("x{}", "\u{1AB0}".repeat(64)), "y\u{1AB0}");
+        let laidout = layout_text(&mut layouter, LATIN_FAMILY, &[stacked.as_str(), next].concat(), LayoutOptions::default());
+        let row = &laidout.rows[0];
+        assert!(row.glyphs.iter().filter(|glyph| glyph.is_missing()).count() > 64);
+        assert_eq!(row.graphemes_of(|glyph| glyph.is_missing()).collect::<Vec<_>>(), [stacked.as_str(), next]);
+    }
+
+    #[test]
+    fn web_fallback_shaping_preserves_cluster_boundaries_wrapping_selection_and_rtl() {
+        use super::{Cursor, Direction, Selection};
+        use crate::text::web_fallback::{TestHost, WebFallbackTable};
+        use std::{cell::RefCell, collections::HashSet};
+        let host = Rc::new(TestHost { available: true, ..Default::default() });
+        let table = Rc::new(RefCell::new(WebFallbackTable::new_with_host(host.clone())));
+        let mut layouter = Layouter::new_with_web_fallback(Settings::default(), table.clone());
+        define_test_fonts(&mut layouter);
+        layouter.record_glyphs(true);
+        assert!(Rc::ptr_eq(layouter.web_fallback(), &table));
+        let text = "🎈 Balloons 🌩️ ✦ 👨‍👩‍👧‍👦";
+        let layout = layout_text(&mut layouter, LATIN_FAMILY, text, LayoutOptions::default());
+        let row = &layout.rows[0];
+        let fallback: Vec<_> = row.glyphs.iter().filter(|g| g.is_web_fallback()).collect();
+        assert_eq!(fallback.len(), 4);
+        for (glyph, cluster) in fallback.iter().zip(["🎈", "🌩️", "✦", "👨‍👩‍👧‍👦"]) {
+            let start = text.find(cluster).unwrap();
+            let end = start + cluster.len();
+            assert_eq!(glyph.cluster, start);
+            assert_eq!(row.glyphs.iter().filter(|g| (start..end).contains(&g.cluster)).count(), 1);
+            let table = table.as_ref().borrow();
+            let entry = table.get(glyph.web_fallback.unwrap()).unwrap();
+            assert_eq!(&*entry.cluster, cluster);
+            assert_eq!(entry.style.prefer_emoji, cluster != "✦");
+            assert_eq!(glyph.advance_in_ems, if cluster == "✦" { 0.75 } else { 1.25 });
+            let cursor = |index| Cursor { index, prefer_next_row: false };
+            for index in [start, end] {
+                assert_eq!(layout.position_to_cursor(layout.cursor_to_position(cursor(index))).index, index);
+            }
+            let spans = layout.selection_rects(Selection { anchor: cursor(start), cursor: cursor(end) });
+            assert_eq!(spans.len(), 1);
+            assert!((spans[0].rect_in_lpxs.size.width - glyph.advance_in_lpxs()).abs() < 0.001);
+        }
+        assert_eq!(row.width_in_lpxs, row.glyphs.iter().map(|g| g.advance_in_lpxs()).sum::<f32>());
+        assert!(!layout.has_missing_glyph);
+        let width = fallback[0].advance_in_lpxs() * 1.5;
+        let wrapped = layout_text(&mut layouter, LATIN_FAMILY, "🌩️ 👨‍👩‍👧‍👦", wrapping_options(width));
+        assert_eq!(wrapped.rows.len(), 2);
+        for (row, cluster) in wrapped.rows.iter().zip(["🌩️", "👨‍👩‍👧‍👦"]) {
+            assert_eq!(row.text.trim(), cluster);
+            assert_eq!(row.glyphs.iter().filter(|g| g.is_web_fallback()).count(), 1);
+        }
+        let symbols = layout_text(&mut layouter, LATIN_FAMILY, "New things ✦", Default::default());
+        assert_eq!(symbols.rows[0].glyphs.last().unwrap().web_fallback, fallback[2].web_fallback);
+        let rtl_text = "A אב B";
+        let rtl = layout_text(&mut layouter, LATIN_FAMILY, rtl_text, Default::default());
+        let offsets: Vec<_> = rtl.rows[0].glyphs.iter().filter(|g| g.direction == Direction::Rtl && g.is_web_fallback()).map(|g| g.cluster).collect();
+        assert_eq!(offsets, [rtl_text.find('ב').unwrap(), rtl_text.find('א').unwrap()]);
+        assert!(!rtl.has_missing_glyph && !wrapped.has_missing_glyph && !symbols.has_missing_glyph);
+        assert_eq!(layouter.missing_glyphs(), 0);
+        let recorded = layouter.take_recorded_glyphs();
+        assert!(!recorded.is_empty());
+        assert!(recorded.iter().all(|face| !face.glyphs.contains(&0)));
+        let measures = host.measures.borrow();
+        assert_eq!(measures.iter().collect::<HashSet<_>>().len(), measures.len(), "measure once per cluster and style");
     }
 
     fn wrapping_options(max_width: f32) -> LayoutOptions {
@@ -2760,6 +2972,60 @@ mod tests {
         assert!(cut.rows[0].width_in_lpxs <= max_width);
         // What follows a row before the last one can go on the next row.
         assert!(!layout_with_room(2, 15.0).is_truncated);
+    }
+
+    #[test]
+    fn layouter_layout_uncached_does_not_grow_cache_or_shaper_cache() {
+        use super::UncachedLayoutParams;
+        let mut layouter = real_font_layouter();
+        // A miss asks the closure first, so this tells whether the family's shaper kept `text`.
+        let shaper_kept = |layouter: &mut Layouter, text: &str| {
+            let mut missed = false;
+            let family = layouter.get_or_load_font_family(LATIN_FAMILY.into());
+            family.get_or_shape_with(text.into(), |_, _| {
+                missed = true;
+                None
+            });
+            !missed
+        };
+        fn params(text: &str, options: LayoutOptions) -> BorrowedLayoutParams<'_> {
+            BorrowedLayoutParams { text, style: get_test_style(LATIN_FAMILY), options }
+        }
+        let line = "120.0 FPS · 8.3 ms · max 9.1 ms (0)";
+        let narrow = LayoutOptions { max_rows: Some(1), ellipsis: true, ..wrapping_options(60.0) };
+        let direct = layouter.layout_uncached(params(line, LayoutOptions::default()));
+        // How DrawText gets there: through `get_or_layout`, by units, fitted rows and an ellipsis.
+        let wrapped = layouter.get_or_layout(UncachedLayoutParams(params(line, narrow)));
+        assert!(wrapped.is_truncated && ends_with_ellipsis(&wrapped), "the wrapped path ran");
+        let kept = (layouter.cached_results.len(), layouter.cache_lru_order.len(), layouter.cache_bytes());
+        assert_eq!(kept, (0, 0, 0), "no layout was kept");
+        for text in [line, "120.0 ", "…"] {
+            assert!(!shaper_kept(&mut layouter, text), "the family's shaper kept {text:?}");
+        }
+
+        let other = "60.0 FPS";
+        layout_text(&mut layouter, LATIN_FAMILY, other, LayoutOptions::default());
+        assert!(shaper_kept(&mut layouter, other), "the probe sees what a cached layout shapes");
+        let cached = layout_text(&mut layouter, LATIN_FAMILY, line, LayoutOptions::default());
+        let glyphs = |text: &LaidoutText| -> Vec<_> {
+            text.rows.iter().flat_map(|row| row.glyphs.iter().map(|g| (g.font.id(), g.id))).collect()
+        };
+        assert_eq!(glyphs(&direct), glyphs(&cached), "uncached lays out the glyphs the cache would");
+        assert_eq!(direct.size_in_lpxs.width, cached.size_in_lpxs.width);
+        assert_eq!(layouter.cached_results.len(), 2, "the cached path still keeps its layouts");
+
+        // Pre-existing cached entries stay intact and cache bytes do not grow across many uncached calls.
+        let before_bytes = layouter.cache_bytes();
+        let before_lru = layouter.cache_lru_order.len();
+        for i in 0..120 {
+            let unique = format!("99.{i:03} FPS · 10.0 ms · max 12.0 ms ({i})");
+            let laidout = layouter.layout_uncached(params(&unique, LayoutOptions::default()));
+            assert!(!laidout.rows.is_empty());
+            assert!(!shaper_kept(&mut layouter, &unique));
+        }
+        assert_eq!(layouter.cached_results.len(), 2);
+        assert_eq!(layouter.cache_lru_order.len(), before_lru);
+        assert_eq!(layouter.cache_bytes(), before_bytes);
     }
 
     // -----------------------------------------------------------------------
@@ -3005,6 +3271,41 @@ mod tests {
         assert_eq!(get_row_texts(&laidout), [text]);
         let width = measure_width(&mut layouter, LATIN_FAMILY, text);
         assert!((laidout.rows[0].width_in_lpxs - width).abs() < 0.01);
+    }
+
+    #[test]
+    fn aligned_rows_select_and_place_carets_where_they_draw() {
+        use super::{Cursor, CursorPosition, Point, Selection};
+        let mut layouter = real_font_layouter();
+        let text = "aa bbbb cc";
+        let max_width = measure_width(&mut layouter, LATIN_FAMILY, "bbbb ") + 1.0;
+        for align in [0.0, 0.5, 1.0] {
+            let laidout = layout_text(&mut layouter, LATIN_FAMILY, text, LayoutOptions { align, ..wrapping_options(max_width) });
+            assert_eq!(get_row_texts(&laidout), ["aa ", "bbbb ", "cc"]);
+            let shift = |row: usize| laidout.rows[row].origin_in_lpxs.x;
+            assert!(align == 0.0 || (shift(0) > 0.0 && shift(2) > 0.0), "align {align}: short rows shift");
+            // A selection over all three rows: first, middle and last row
+            // each start where their text does.
+            let rects = laidout.selection_rects(Selection {
+                anchor: Cursor { index: 0, prefer_next_row: false },
+                cursor: Cursor { index: text.len(), prefer_next_row: false },
+            });
+            assert_eq!(rects.len(), 3);
+            for (row, rect) in rects.iter().enumerate() {
+                assert!((rect.rect_in_lpxs.origin.x - shift(row)).abs() < 0.01, "align {align}: row {row}'s span starts at its text");
+            }
+            // A caret is where its row draws, and a point there finds it.
+            for index in [0, 3, 8, text.len()] {
+                let position = laidout.cursor_to_position(Cursor { index, prefer_next_row: index != 0 });
+                let row = &laidout.rows[position.row_index];
+                let at = row.origin_in_lpxs.x + row.index_to_x_in_lpxs(index - row.text.start_in_parent());
+                assert!((position.x_in_lpxs - at).abs() < 0.01, "align {align}: caret {index} sits on its text");
+                let back = laidout.point_in_lpxs_to_cursor(Point::new(position.x_in_lpxs, row.origin_in_lpxs.y));
+                assert_eq!(back.index, index, "align {align}: the point at caret {index} finds it");
+                let moved = laidout.position_to_cursor(CursorPosition { row_index: position.row_index, x_in_lpxs: position.x_in_lpxs });
+                assert_eq!(moved.index, index, "align {align}: its position finds it");
+            }
+        }
     }
 
     #[test]

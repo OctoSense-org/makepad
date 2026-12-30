@@ -1,6 +1,7 @@
 //! Dedicated image memory and host-visible buffer memory, ported from Vulkan's native
 //! allocation paths. Arc leases, held by each submission, retire storage after its fence.
 
+use super::blocks::Placement;
 use super::device::{error, lock, Device};
 use crate::session::TextureObj;
 use crate::types::{format, usage};
@@ -8,6 +9,25 @@ use makepad_vulkan::vk;
 use crate::ledger::{Charge, Pool};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Core Vulkan formats `vk::Format` leaves unnamed (values from the Vulkan registry).
+mod vk_core {
+    use makepad_vulkan::vk::Format;
+    pub const R8_SNORM: Format = Format(10);
+    pub const R8_UINT: Format = Format(13);
+    pub const R8_SINT: Format = Format(14);
+    pub const R8G8_SNORM: Format = Format(17);
+    pub const R8G8_UINT: Format = Format(20);
+    pub const R8G8_SINT: Format = Format(21);
+    pub const R8G8B8A8_UINT: Format = Format(41);
+    pub const R8G8B8A8_SINT: Format = Format(42);
+    pub const A2B10G10R10_UINT_PACK32: Format = Format(68);
+    pub const R16_UINT: Format = Format(74);
+    pub const R16_SINT: Format = Format(75);
+    pub const R16G16B16A16_UINT: Format = Format(95);
+    pub const R16G16B16A16_SINT: Format = Format(96);
+    pub const E5B9G9R9_UFLOAT_PACK32: Format = Format(123);
+}
 
 pub fn vk_format(f: u32) -> Option<vk::Format> {
     Some(match f {
@@ -20,6 +40,7 @@ pub fn vk_format(f: u32) -> Option<vk::Format> {
         format::RGBA32F => vk::Format::R32G32B32A32_SFLOAT,
         format::DEPTH32F => vk::Format::D32_SFLOAT,
         format::DEPTH24_STENCIL8 => vk::Format::D24_UNORM_S8_UINT,
+        format::DEPTH32F_STENCIL8 => vk::Format::D32_SFLOAT_S8_UINT,
         format::R32F => vk::Format::R32_SFLOAT,
         format::RG16F => vk::Format::R16G16_SFLOAT,
         format::R16F => vk::Format::R16_SFLOAT,
@@ -27,8 +48,45 @@ pub fn vk_format(f: u32) -> Option<vk::Format> {
         format::BC7 => vk::Format::BC7_UNORM_BLOCK,
         format::BC5 => vk::Format::BC5_UNORM_BLOCK,
         format::ASTC4X4 => vk::Format::ASTC_4X4_UNORM_BLOCK,
+        format::RG32F => vk::Format::R32G32_SFLOAT,
+        format::RGBA8_SNORM => vk::Format::R8G8B8A8_SNORM,
+        format::RGB10A2UNORM => vk::Format::A2B10G10R10_UNORM_PACK32,
+        format::RG11B10F => vk::Format::B10G11R11_UFLOAT_PACK32,
+        format::R32SINT => vk::Format::R32_SINT,
+        format::RGBA32UINT => vk::Format::R32G32B32A32_UINT,
+        format::RGBA32SINT => vk::Format::R32G32B32A32_SINT,
+        format::DEPTH16 => vk::Format::D16_UNORM,
+        format::R8_SNORM => vk_core::R8_SNORM,
+        format::R8_UINT => vk_core::R8_UINT,
+        format::R8_SINT => vk_core::R8_SINT,
+        format::RG8_SNORM => vk_core::R8G8_SNORM,
+        format::RG8_UINT => vk_core::R8G8_UINT,
+        format::RG8_SINT => vk_core::R8G8_SINT,
+        format::R16_UINT => vk_core::R16_UINT,
+        format::R16_SINT => vk_core::R16_SINT,
+        format::RG16_UINT => vk::Format::R16G16_UINT,
+        format::RG16_SINT => vk::Format::R16G16_SINT,
+        format::RGBA8_UINT => vk_core::R8G8B8A8_UINT,
+        format::RGBA8_SINT => vk_core::R8G8B8A8_SINT,
+        format::RGBA16_UINT => vk_core::R16G16B16A16_UINT,
+        format::RGBA16_SINT => vk_core::R16G16B16A16_SINT,
+        format::RG32_UINT => vk::Format::R32G32_UINT,
+        format::RG32_SINT => vk::Format::R32G32_SINT,
+        format::RGB10A2_UINT => vk_core::A2B10G10R10_UINT_PACK32,
+        format::RGB9E5_FLOAT => vk_core::E5B9G9R9_UFLOAT_PACK32,
+        format::BGRA8_SRGB => vk::Format::B8G8R8A8_SRGB,
         _ => return None,
     })
+}
+
+pub(super) fn format_features(dev: &Device, hal_fmt: u32) -> vk::FormatFeatureFlags {
+    if let Some(p) = dev.formats.get(hal_fmt as usize) {
+        p.optimal_tiling_features
+    } else if let Some(vk_fmt) = vk_format(hal_fmt) {
+        unsafe { dev.instance.get_physical_device_format_properties(dev.physical, vk_fmt) }.optimal_tiling_features
+    } else {
+        vk::FormatFeatureFlags::empty()
+    }
 }
 
 /// The fragment density maps of render targets another owner made (an XR runtime's foveated
@@ -70,6 +128,10 @@ pub struct Image {
     array_view: vk::ImageView,
     cube_view: vk::ImageView,
     pub layers: Vec<vk::ImageView>,
+    /// Render-target views of the levels below 0, `((mip, layer), view)`, made on first use.
+    mip_views: Mutex<Vec<((u32, u32), vk::ImageView)>>,
+    /// The views shaders read or write some of the levels through, by kind and (base, count).
+    level_views: Mutex<Vec<((vk::ImageViewType, [u32; 2]), vk::ImageView)>>,
     pub desc: TextureObj,
     pub bytes: u64,
     pub aspect: vk::ImageAspectFlags,
@@ -82,11 +144,13 @@ pub struct Image {
     pub video: super::device::VideoSampler,
     /// The external allocation/handle owner, if any (released after image and memory).
     pub external: Option<Arc<dyn std::any::Any + Send + Sync>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     pub(crate) timeline: Option<Arc<super::share::sync::Timeline>>,
     /// The backend pool an image the backend made for itself is charged to (`in_pool`); a
     /// handle's image is on its session's ledger instead.
     pool: OnceLock<Charge>,
+    /// What a kept descriptor set names it by (`sets::serial`).
+    pub serial: u64,
 }
 
 impl Image {
@@ -97,7 +161,7 @@ impl Image {
     }
 
     /// XRGB external buffers have undefined alpha. Sampling them must still be opaque.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     pub(super) fn sample_alpha_one(&mut self) -> Result<(), String> {
         let info = vk::ImageViewCreateInfo::default().image(self.image)
             .format(vk_format(self.desc.format).ok_or("unknown image format")?)
@@ -118,19 +182,23 @@ impl Image {
     }
     pub fn new(dev: Arc<Device>, desc: TextureObj) -> Result<Arc<Self>, String> {
         let usage = image_usage(&desc);
-        Self::new_with(dev, desc, vk::SampleCountFlags::TYPE_1, usage)
+        Self::new_with(dev, desc, vk::SampleCountFlags::TYPE_1, usage, false)
     }
 
     /// A multisampled render target of `samples` per pixel shaped like `like` (format, size,
     /// layers): an MSAA pass renders into it and resolves into `like`'s image. Only an
     /// attachment, never sampled or copied.
-    pub fn multisampled(dev: Arc<Device>, like: &TextureObj, samples: u32) -> Result<Arc<Self>, String> {
+    /// `transient`: it lives for one render pass (never stored): a transient attachment, in
+    /// lazily allocated memory where the device offers it (tile GPUs; desktop GPUs do not).
+    pub fn multisampled(dev: Arc<Device>, like: &TextureObj, samples: u32, transient: bool) -> Result<Arc<Self>, String> {
         let desc = TextureObj { mips: 1, lent: None, imported: false, ..like.clone() };
         let usage = if format::is_depth(desc.format) { vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT } else { vk::ImageUsageFlags::COLOR_ATTACHMENT };
-        Self::new_with(dev, desc, vk::SampleCountFlags(samples), usage)
+        let usage = if transient { usage | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT } else { usage };
+        Self::new_with(dev, desc, vk::SampleCountFlags(samples), usage, transient)
     }
 
-    fn new_with(dev: Arc<Device>, desc: TextureObj, samples: vk::SampleCountFlags, usage: vk::ImageUsageFlags) -> Result<Arc<Self>, String> {
+    /// `lazy`: in lazily allocated memory where the device has such a type.
+    fn new_with(dev: Arc<Device>, desc: TextureObj, samples: vk::SampleCountFlags, usage: vk::ImageUsageFlags, lazy: bool) -> Result<Arc<Self>, String> {
         let fmt = vk_format(desc.format).ok_or("unknown texture format")?;
         if desc.w == 0 || desc.h == 0 || desc.depth == 0 || desc.mips == 0
             || desc.mips > 32 - desc.w.max(desc.h).leading_zeros()
@@ -138,13 +206,13 @@ impl Image {
             || desc.depth > dev.properties.limits.max_image_array_layers {
             return Err("invalid texture dimensions or mip count".into());
         }
-        let features = dev.formats[desc.format as usize].optimal_tiling_features;
+        let features = format_features(&dev, desc.format);
         let mut needed = if samples == vk::SampleCountFlags::TYPE_1 { vk::FormatFeatureFlags::SAMPLED_IMAGE } else { vk::FormatFeatureFlags::empty() };
         if desc.usage & usage::STORAGE != 0 { needed |= vk::FormatFeatureFlags::STORAGE_IMAGE; }
         if format::is_depth(desc.format) { needed |= vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT; }
         if desc.usage & usage::RENDER_TARGET != 0 {
             if !format::is_depth(desc.format) { needed |= vk::FormatFeatureFlags::COLOR_ATTACHMENT; }
-            if desc.mips > 1 && !format::is_depth(desc.format) { needed |= vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST; }
+            if desc.can_generate_mips() { needed |= vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST; }
         }
         if !features.contains(needed) { return Err(format!("texture format {} lacks device features {needed:?}", desc.format)); }
         let info = vk::ImageCreateInfo::default()
@@ -157,8 +225,12 @@ impl Image {
         let image = unsafe { dev.raw.create_image(&info, None) }.map_err(error)?;
         let req = unsafe { dev.raw.get_image_memory_requirements(image) };
         let memory = (|| {
-            let ty = dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                .or_else(|_| dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::empty()))?;
+            let lazily = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::LAZILY_ALLOCATED;
+            let ty = match dev.memory_type(req.memory_type_bits, lazily) {
+                Ok(ty) if lazy => Ok(ty),
+                _ => dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL),
+            }
+            .or_else(|_| dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::empty()))?;
             unsafe { dev.raw.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None) }.map_err(error)
         })();
         let memory = match memory {
@@ -183,6 +255,7 @@ impl Image {
     /// An image another owner made and keeps (an XR runtime's swapchain image), in `layout`
     /// now: views of it in `desc`'s format (the image must allow that format), never destroyed
     /// here.
+    #[cfg(target_os = "android")]
     pub unsafe fn borrowed(dev: Arc<Device>, desc: TextureObj, image: vk::Image, layout: vk::ImageLayout) -> Result<Arc<Self>, String> {
         Self::adopt(dev, desc, image, vk::DeviceMemory::null(), 0, layout, None, true)
     }
@@ -191,6 +264,7 @@ impl Image {
     /// image, in its depth read-only layout), of a format the HAL has no texture format for
     /// (`format`): `desc` names a depth stand-in (DEPTH32F) for the bookkeeping, its views are
     /// `format`'s. Sampled as a plain 2D array it reads the depth in .r; never destroyed here.
+    #[cfg(target_os = "android")]
     pub unsafe fn borrowed_depth(dev: Arc<Device>, desc: TextureObj, image: vk::Image, format: vk::Format) -> Result<Arc<Self>, String> {
         let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::DEPTH).level_count(1).layer_count(desc.depth);
         let info = vk::ImageViewCreateInfo::default().image(image).format(format).view_type(vk::ImageViewType::TYPE_2D_ARRAY).subresource_range(range);
@@ -199,13 +273,14 @@ impl Image {
             Ok(v) => v,
             Err(e) => { dev.raw.destroy_image_view(array_view, None); return Err(error(e)); }
         };
-        Ok(Arc::new(Self { dev, image, memory: vk::DeviceMemory::null(), view, array_view, cube_view: vk::ImageView::null(), layers: Vec::new(), desc, bytes: 0,
+        Ok(Arc::new(Self { dev, image, memory: vk::DeviceMemory::null(), view, array_view, cube_view: vk::ImageView::null(), layers: Vec::new(), mip_views: Mutex::default(), level_views: Mutex::default(), desc, bytes: 0,
             aspect: vk::ImageAspectFlags::DEPTH, layout: Mutex::new(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL), external_owner: AtomicBool::new(false), borrowed: true,
-            video: Default::default(), external: None, #[cfg(target_os = "linux")] timeline: None, pool: OnceLock::new() }))
+            video: Default::default(), external: None, #[cfg(all(target_os = "linux", not(target_env = "ohos")))] timeline: None, pool: OnceLock::new(), serial: super::sets::serial() }))
     }
 
     /// A bound external-format image (a decoder's picture) sampled through `video`'s Y'CbCr
     /// conversion: its views carry the conversion.
+    #[cfg(target_os = "android")]
     pub unsafe fn external_video(dev: Arc<Device>, desc: TextureObj, image: vk::Image, memory: vk::DeviceMemory, video: super::device::VideoSampler,
         external: Option<Arc<dyn std::any::Any + Send + Sync>>) -> Result<Arc<Self>, String> {
         let mut conversion = vk::SamplerYcbcrConversionInfo::default().conversion(video.conversion);
@@ -213,14 +288,15 @@ impl Image {
         let info = vk::ImageViewCreateInfo::default().next_sampler_ycbcr_conversion_info(&mut conversion).image(image).format(vk::Format::UNDEFINED)
             .view_type(vk::ImageViewType::TYPE_2D).subresource_range(range);
         let view = dev.raw.create_image_view(&info, None).map_err(error)?;
-        Ok(Arc::new(Self { dev, image, memory, view, array_view: vk::ImageView::null(), cube_view: vk::ImageView::null(), layers: Vec::new(), desc, bytes: 0,
+        Ok(Arc::new(Self { dev, image, memory, view, array_view: vk::ImageView::null(), cube_view: vk::ImageView::null(), layers: Vec::new(), mip_views: Mutex::default(), level_views: Mutex::default(), desc, bytes: 0,
             // (the decoder's contents, acquired from the foreign queue in GENERAL: an acquire from
             // UNDEFINED lets the driver drop them; a compressed (UBWC) picture read so was noise)
             aspect: vk::ImageAspectFlags::COLOR, layout: Mutex::new(vk::ImageLayout::GENERAL), external_owner: AtomicBool::new(false), borrowed: false, video, external,
-            #[cfg(target_os = "linux")] timeline: None, pool: OnceLock::new() }))
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))] timeline: None, pool: OnceLock::new(), serial: super::sets::serial() }))
     }
 
     /// The layout the image is in now, as its owner says (an acquired swapchain image).
+    #[cfg(target_os = "android")]
     pub fn set_layout(&self, layout: vk::ImageLayout) {
         *lock(&self.layout) = layout;
     }
@@ -228,11 +304,11 @@ impl Image {
     #[allow(clippy::too_many_arguments)]
     unsafe fn adopt(dev: Arc<Device>, desc: TextureObj, image: vk::Image, memory: vk::DeviceMemory,
         bytes: u64, layout: vk::ImageLayout, external: Option<Arc<dyn std::any::Any + Send + Sync>>, borrowed: bool) -> Result<Arc<Self>, String> {
-        let aspect = if desc.format == format::DEPTH24_STENCIL8 { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL }
+        let aspect = if format::has_stencil(desc.format) { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL }
             else if format::is_depth(desc.format) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
         let mut out = Self { dev, image, memory, view: vk::ImageView::null(), array_view: vk::ImageView::null(), cube_view: vk::ImageView::null(),
-            layers: Vec::new(), desc, bytes, aspect, layout: Mutex::new(layout), external_owner: AtomicBool::new(false), borrowed, video: Default::default(), external,
-            #[cfg(target_os = "linux")] timeline: None, pool: OnceLock::new() };
+            layers: Vec::new(), mip_views: Mutex::default(), level_views: Mutex::default(), desc, bytes, aspect, layout: Mutex::new(layout), external_owner: AtomicBool::new(false), borrowed, video: Default::default(), external,
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))] timeline: None, pool: OnceLock::new(), serial: super::sets::serial() };
         let sampled_aspect = if format::is_depth(out.desc.format) { vk::ImageAspectFlags::DEPTH } else { aspect };
         let info = vk::ImageViewCreateInfo::default().image(image).format(vk_format(out.desc.format).ok_or("unknown image format")?)
             .view_type(vk::ImageViewType::TYPE_2D_ARRAY).subresource_range(vk::ImageSubresourceRange::default()
@@ -281,7 +357,7 @@ impl Image {
     }
 
     pub(super) fn supports_transfer(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         if self.external.as_ref().and_then(|e| e.downcast_ref::<super::NativeHandle>()).is_some_and(|n| n.sample_only) {
             return false;
         }
@@ -292,25 +368,75 @@ impl Image {
         if format::is_depth(self.desc.format) { vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL } else { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL }
     }
 
-    pub(super) fn sample_view(&self, shape: u32) -> Result<vk::ImageView, String> {
+    /// The view a shader samples the image through as `shape` (`SpirvPipeline::textures`), of
+    /// `levels` (base, count), or of every level when the count is zero.
+    pub(super) fn sample_view(&self, shape: u32, levels: [u32; 2]) -> Result<vk::ImageView, String> {
         // A depth target sampled as a plain 2D/array texture reads its depth in .r (what SSAO
         // and soft particles do with the scene depth, as on Metal, D3D11 and GL); only a depth
         // shape (a comparison) needs a depth image.
         let depth = format::is_depth(self.desc.format);
-        if (matches!(shape, 3 | 4) && !depth) || (matches!(shape, 1 | 5 | 6) && depth) || (shape == 5) != (self.desc.format == format::R32UINT)
+        if (matches!(shape, 3 | 4) && !depth) || (matches!(shape, 1 | 5 | 6) && depth) || (shape == 5 && self.desc.format != format::R32UINT)
             || (self.video.conversion != vk::SamplerYcbcrConversion::null() && shape != 6) {
             return Err("sampled image format differs from shader texture type".into());
         }
-        match shape {
-            0 | 3 | 5 | 6 => Ok(self.view),
-            2 | 4 => Ok(self.array_view),
-            1 if self.cube_view != vk::ImageView::null() => Ok(self.cube_view),
-            _ => Err("sampled image has no matching cube/array view".into()),
+        let (kind, whole) = match shape {
+            0 | 3 | 5 | 6 => (vk::ImageViewType::TYPE_2D, self.view),
+            2 | 4 => (vk::ImageViewType::TYPE_2D_ARRAY, self.array_view),
+            1 if self.cube_view != vk::ImageView::null() => (vk::ImageViewType::CUBE, self.cube_view),
+            _ => return Err("sampled image has no matching cube/array view".into()),
+        };
+        if levels[1] == 0 || levels == [0, self.desc.mips] { Ok(whole) } else { self.level_view(kind, levels) }
+    }
+
+    /// The view a shader stores into `level` (layer 0) through.
+    pub(super) fn storage_view(&self, level: u32) -> Result<vk::ImageView, String> {
+        if self.desc.usage & usage::STORAGE == 0 { return Err("image lacks STORAGE".into()); }
+        if self.desc.mips == 1 && level == 0 { Ok(self.view) } else { self.level_view(vk::ImageViewType::TYPE_2D, [level, 1]) }
+    }
+
+    /// The `kind` view of `count` levels from `base` on, made on first use (kept until the image
+    /// goes).
+    fn level_view(&self, kind: vk::ImageViewType, [base, count]: [u32; 2]) -> Result<vk::ImageView, String> {
+        if count == 0 || base.checked_add(count).is_none_or(|end| end > self.desc.mips) {
+            return Err(format!("no view of levels {base}+{count} of {}", self.desc.mips));
         }
+        let mut views = lock(&self.level_views);
+        if let Some(&(_, view)) = views.iter().find(|(at, _)| *at == (kind, [base, count])) { return Ok(view); }
+        let aspect = if format::is_depth(self.desc.format) { vk::ImageAspectFlags::DEPTH } else { self.aspect };
+        let info = vk::ImageViewCreateInfo::default().image(self.image).format(vk_format(self.desc.format).ok_or("unknown image format")?).view_type(kind)
+            .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).base_mip_level(base).level_count(count)
+                .layer_count(if kind == vk::ImageViewType::TYPE_2D { 1 } else { self.desc.depth }));
+        // SAFETY: `image` is this live image and the range lies inside its levels and layers.
+        let view = unsafe { self.dev.raw.create_image_view(&info, None) }.map_err(error)?;
+        views.push(((kind, [base, count]), view));
+        Ok(view)
     }
 
     /// The view of every array layer (one mip): a multiview pass's attachment.
     pub(super) fn array_view(&self) -> vk::ImageView { self.array_view }
+
+    /// The render-target view of `(mip, layer)`: mip 0's are made with the image, a deeper
+    /// level's on first use (kept until the image goes).
+    pub(super) fn target_view(&self, mip: u32, layer: u32) -> Result<vk::ImageView, String> {
+        if mip >= self.desc.mips || layer as usize >= self.layers.len() {
+            return Err(format!("no render-target view of mip {mip} layer {layer} ({} mips, {} layers)", self.desc.mips, self.layers.len()));
+        }
+        if mip == 0 {
+            return Ok(self.layers[layer as usize]);
+        }
+        let mut views = lock(&self.mip_views);
+        if let Some(&(_, view)) = views.iter().find(|(at, _)| *at == (mip, layer)) {
+            return Ok(view);
+        }
+        let format = vk_format(self.desc.format).ok_or("unknown image format")?;
+        let info = vk::ImageViewCreateInfo::default().image(self.image).format(format).view_type(vk::ImageViewType::TYPE_2D)
+            .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(self.aspect)
+                .base_mip_level(mip).level_count(1).base_array_layer(layer).layer_count(1));
+        // SAFETY: `image` is this live image and the range lies inside its levels and layers.
+        let view = unsafe { self.dev.raw.create_image_view(&info, None) }.map_err(error)?;
+        views.push(((mip, layer), view));
+        Ok(view)
+    }
 
     pub(super) fn release_external(&self, cb: vk::CommandBuffer) {
         self.transition(cb, vk::ImageLayout::GENERAL);
@@ -325,7 +451,7 @@ impl Image {
     }
 
     fn foreign_family(&self) -> u32 {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         if self.external.as_ref().and_then(|e| e.downcast_ref::<super::NativeHandle>()).is_some_and(|n| n.opaque.is_some()) {
             return vk::QUEUE_FAMILY_EXTERNAL;
         }
@@ -337,6 +463,8 @@ impl Drop for Image {
     fn drop(&mut self) {
         unsafe {
             for view in self.layers.drain(..) { self.dev.raw.destroy_image_view(view, None); }
+            for (_, view) in lock(&self.mip_views).drain(..) { self.dev.raw.destroy_image_view(view, None); }
+            for (_, view) in lock(&self.level_views).drain(..) { self.dev.raw.destroy_image_view(view, None); }
             if self.view != vk::ImageView::null() { self.dev.raw.destroy_image_view(self.view, None); }
             if self.array_view != vk::ImageView::null() { self.dev.raw.destroy_image_view(self.array_view, None); }
             if self.cube_view != vk::ImageView::null() { self.dev.raw.destroy_image_view(self.cube_view, None); }
@@ -351,13 +479,18 @@ impl Drop for Image {
 pub(crate) struct Buffer {
     pub dev: Arc<Device>,
     pub buffer: vk::Buffer,
-    pub memory: vk::DeviceMemory,
     pub size: u64,
     pub bytes: u64,
-    mapped: usize,
+    /// its memory, mapped for as long as it lives: a range of a block (a retained buffer) or an
+    /// allocation of its own (`scratch`)
+    place: Placement,
     coherent: bool,
+    /// CPU stores to this memory cross the link to a discrete GPU.
+    pub(super) across_link: bool,
     /// a scratch buffer's backend pool (`scratch`); a handle's buffer is on its session's ledger
     _charge: Option<Charge>,
+    /// What a kept descriptor set names it by (`sets::serial`).
+    pub serial: u64,
 }
 
 impl Buffer {
@@ -371,85 +504,49 @@ impl Buffer {
     /// A buffer whose bytes are undefined until [`Self::zero`] or writes of all of them: a
     /// retained buffer its first updates fill whole is not written twice (zeroing a 38 MB
     /// instance buffer took as long as its upload).
-    /// Prefers `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` (ReBAR / heap 0), falling back to
-    /// host-visible memory with a diagnostic log naming the memory type obtained; it is mapped
-    /// only inside [`Self::zero`] and each [`Self::write`].
+    /// Its memory is a range of a block (`blocks`) of `DEVICE_LOCAL | HOST_VISIBLE |
+    /// HOST_COHERENT` memory (ReBAR / heap 0), or of host-visible memory with a diagnostic log
+    /// naming the memory type obtained when the device has none or no room in it.
     pub fn unzeroed(dev: Arc<Device>, size: u64, usage: vk::BufferUsageFlags) -> Result<Self, String> {
-        let logical_size = size;
-        let alloc_size = size.max(16);
-        let buffer = unsafe { dev.raw.create_buffer(&vk::BufferCreateInfo::default().size(alloc_size).usage(usage)
+        let buffer = unsafe { dev.raw.create_buffer(&vk::BufferCreateInfo::default().size(size.max(16)).usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE), None) }.map_err(error)?;
         let req = unsafe { dev.raw.get_buffer_memory_requirements(buffer) };
-        let preferred = vk::MemoryPropertyFlags::DEVICE_LOCAL
-            | vk::MemoryPropertyFlags::HOST_VISIBLE
-            | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let allocate = |ty| {
-            let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-            let mut info = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
-            if usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS) { info = info.next_memory_allocate_flags_info(&mut flags); }
-            unsafe { dev.raw.allocate_memory(&info, None) }
+        let address = usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS);
+        let place = |ty: u32| {
+            let flags = dev.memory.memory_types[ty as usize].property_flags;
+            lock(&dev.blocks).place(&dev, ty, address, flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT), &req).map(|p| (p, flags)).map_err(error)
         };
-        let result = (|| {
-            match dev.memory_type(req.memory_type_bits, preferred) {
-                Ok(ty) => match allocate(ty).map_err(error) {
-                    Ok(memory) => return Ok::<_, String>((memory, ty)),
-                    Err(why) => {
-                        let fb_ty = dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)
-                            .or_else(|_| dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE))?;
-                        let memory = allocate(fb_ty).map_err(error)?;
-                        if !dev.rebar_fallback_logged.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                            let mt = dev.memory.memory_types[fb_ty as usize];
-                            eprintln!(
-                                "[hal-vulkan] Buffer::new ({logical_size} B): DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT alloc failed ({why}); fell back to memory_type={fb_ty} (heap={}, flags={:?}) (further fallbacks on this device suppressed)",
-                                mt.heap_index,
-                                mt.property_flags,
-                            );
-                        }
-                        return Ok((memory, fb_ty));
-                    }
-                },
-                Err(why) => {
-                    let fb_ty = dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)
-                        .or_else(|_| dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE))?;
-                    let memory = allocate(fb_ty).map_err(error)?;
-                    if !dev.rebar_fallback_logged.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                        let mt = dev.memory.memory_types[fb_ty as usize];
-                        eprintln!(
-                            "[hal-vulkan] Buffer::new ({logical_size} B): DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT unavailable ({why}); fell back to memory_type={fb_ty} (heap={}, flags={:?}) (further fallbacks on this device suppressed)",
-                            mt.heap_index,
-                            mt.property_flags,
-                        );
-                    }
-                    return Ok((memory, fb_ty));
-                }
+        let host = |why: String| {
+            let ty = dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)
+                .or_else(|_| dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE))?;
+            let placed = place(ty)?;
+            if !dev.rebar_fallback_logged.swap(true, Ordering::AcqRel) {
+                let mt = dev.memory.memory_types[ty as usize];
+                eprintln!("[hal-vulkan] Buffer::new ({size} B): no DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT memory ({why}); fell back to memory_type={ty} (heap={}, flags={:?}) (further fallbacks on this device suppressed)",
+                    mt.heap_index, mt.property_flags);
             }
-        })();
-        let (memory, ty) = match result { Ok(v) => v, Err(e) => { unsafe { dev.raw.destroy_buffer(buffer, None); } return Err(e); } };
-        let coherent = dev.memory.memory_types[ty as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT);
-        let out = Self { dev, buffer, memory, size: logical_size, bytes: req.size, mapped: 0, coherent, _charge: None };
-        unsafe { out.dev.raw.bind_buffer_memory(buffer, memory, 0).map_err(error)?; }
+            Ok(placed)
+        };
+        let preferred = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let placed = dev.memory_type(req.memory_type_bits, preferred).and_then(place).or_else(host);
+        let (place, flags) = match placed { Ok(v) => v, Err(e) => { unsafe { dev.raw.destroy_buffer(buffer, None); } return Err(e); } };
+        let out = Self::from_placement(dev, buffer, size, req.size, place, flags, None);
+        unsafe { out.dev.raw.bind_buffer_memory(buffer, place.memory, place.offset).map_err(error)?; }
         Ok(out)
     }
 
-    /// Zeroes an unmapped buffer's bytes from `from` on.
+    /// Zeroes the buffer's bytes from `from` on.
     pub fn zero(&self, from: u64) -> Result<(), String> {
         let len = self.size.max(16).saturating_sub(from);
         if len == 0 { return Ok(()); }
-        unsafe {
-            let ptr = self.dev.raw.map_memory(self.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(error)? as *mut u8;
-            std::ptr::write_bytes(ptr.add(from as usize), 0, len as usize);
-            let res = self.flush();
-            self.dev.raw.unmap_memory(self.memory);
-            res
-        }
+        unsafe { std::ptr::write_bytes((self.place.mapped as *mut u8).add(from as usize), 0, len as usize); }
+        self.flush().map(|_| ())
     }
 
     /// A buffer whose bytes are undefined until written: upload arenas and readback staging,
     /// which are read only where they were written (by the CPU or a GPU copy). Charged to `pool`.
     pub fn scratch(dev: Arc<Device>, pool: Pool, size: u64, usage: vk::BufferUsageFlags) -> Result<Arc<Self>, String> {
-        let logical_size = size;
-        let size = size.max(16);
-        let buffer = unsafe { dev.raw.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage)
+        let buffer = unsafe { dev.raw.create_buffer(&vk::BufferCreateInfo::default().size(size.max(16)).usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE), None) }.map_err(error)?;
         let req = unsafe { dev.raw.get_buffer_memory_requirements(buffer) };
         let result = (|| {
@@ -458,124 +555,96 @@ impl Buffer {
             // hundred MB/s, a frame's readback took ~90 ms of the copy-out alone
             let readback = usage.contains(vk::BufferUsageFlags::TRANSFER_DST) && !usage.contains(vk::BufferUsageFlags::TRANSFER_SRC);
             let cached = if readback { dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED).ok() } else { None };
-            let ty = match cached {
+            // An upload arena on a discrete device should accept CPU writes in system memory,
+            // even if the driver's first host-visible coherent type is BAR memory.
+            let host_upload = if pool == Pool::UploadArena && dev.properties.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
+                let host_bits = (0..dev.memory.memory_type_count).fold(req.memory_type_bits, |bits, i| {
+                    if dev.memory.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) { bits & !(1 << i) } else { bits }
+                });
+                dev.memory_type(host_bits, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)
+                    .or_else(|_| dev.memory_type(host_bits, vk::MemoryPropertyFlags::HOST_VISIBLE)).ok()
+            } else { None };
+            let ty = match cached.or(host_upload) {
                 Some(ty) => ty,
                 None => dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)
                     .or_else(|_| dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE))?,
             };
-            let memory = unsafe { dev.raw.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None) }.map_err(error)?;
-            Ok::<_, String>((memory, ty))
+            Ok::<_, String>((super::blocks::own(&dev, ty, false, req.size).map_err(error)?, ty))
         })();
-        let (memory, ty) = match result { Ok(v) => v, Err(e) => { unsafe { dev.raw.destroy_buffer(buffer, None); } return Err(e); } };
+        let (place, ty) = match result { Ok(v) => v, Err(e) => { unsafe { dev.raw.destroy_buffer(buffer, None); } return Err(e); } };
+        let flags = dev.memory.memory_types[ty as usize].property_flags;
         let charge = Some(dev.pools.charge(pool, req.size));
-        let mut out = Self { dev, buffer, memory, size: logical_size, bytes: req.size, mapped: 0,
-            coherent: false, _charge: charge };
-        out.coherent = out.dev.memory.memory_types[ty as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT);
-        unsafe {
-            out.dev.raw.bind_buffer_memory(buffer, memory, 0).map_err(error)?;
-            out.mapped = out.dev.raw.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(error)? as usize;
-        }
+        let out = Self::from_placement(dev, buffer, size, req.size, place, flags, charge);
+        unsafe { out.dev.raw.bind_buffer_memory(buffer, place.memory, 0).map_err(error)?; }
         Ok(Arc::new(out))
     }
 
+    fn from_placement(dev: Arc<Device>, buffer: vk::Buffer, size: u64, bytes: u64, place: Placement, flags: vk::MemoryPropertyFlags, charge: Option<Charge>) -> Self {
+        let across_link = dev.properties.device_type == vk::PhysicalDeviceType::DISCRETE_GPU && flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
+        Self { dev, buffer, size, bytes, place, across_link, coherent: flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT), _charge: charge, serial: super::sets::serial() }
+    }
+
     /// Only the HAL encoder writes, to fresh storage or an unleased retained buffer.
-    pub fn write(&self, offset: u64, data: &[u8]) -> Result<(), String> {
-        if self.mapped != 0 {
-            self.write_unflushed(offset, data)?;
-            return self.flush();
-        }
-        if offset.checked_add(data.len() as u64).is_none_or(|end| end > self.size) { return Err(format!("Vulkan buffer upload offset={offset} bytes={} exceeds mapped buffer size={}", data.len(), self.size)); }
-        if data.is_empty() { return Ok(()); }
-        let ptr = unsafe { self.dev.raw.map_memory(self.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }.map_err(error)? as *mut u8;
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.add(offset as usize), data.len()); }
-        let res = self.flush();
-        unsafe { self.dev.raw.unmap_memory(self.memory); }
-        res
+    pub fn write(&self, offset: u64, data: &[u8]) -> Result<bool, String> {
+        self.write_unflushed(offset, data)?;
+        self.flush()
     }
 
     pub(super) fn write_unflushed(&self, offset: u64, data: &[u8]) -> Result<(), String> {
-        if self.mapped == 0 { return Err("cannot write_unflushed to unmapped buffer".into()); }
         if offset.checked_add(data.len() as u64).is_none_or(|end| end > self.size) { return Err(format!("Vulkan buffer upload offset={offset} bytes={} exceeds mapped buffer size={}", data.len(), self.size)); }
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), (self.mapped as *mut u8).add(offset as usize), data.len()); }
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), (self.place.mapped as *mut u8).add(offset as usize), data.len()); }
         Ok(())
     }
 
-    pub(super) fn flush(&self) -> Result<(), String> {
-        if !self.coherent {
-            unsafe { self.dev.raw.flush_mapped_memory_ranges(&[vk::MappedMemoryRange::default().memory(self.memory).size(vk::WHOLE_SIZE)]) }.map_err(error)?;
-        }
-        Ok(())
+    /// The buffer's range of its memory (whole non-coherent atoms, or up to the allocation's
+    /// end): what a flush or an invalidation names.
+    fn range(&self, offset: u64, len: u64) -> vk::MappedMemoryRange {
+        let atom = self.dev.properties.limits.non_coherent_atom_size.max(1);
+        let start = offset / atom * atom;
+        let end = (offset + len).div_ceil(atom) * atom;
+        vk::MappedMemoryRange::default().memory(self.place.memory).offset(self.place.offset + start).size(end.min(self.place.size) - start)
     }
 
-    /// Reads `length` bytes from the buffer. When `self.mapped == 0` (`Buffer::new`), this
-    /// temporarily maps and unmaps `self.memory`; callers must not invoke `write` or `read`
-    /// concurrently on the same unmapped `Buffer` (all `Buffer::new` callers run on the single
-    /// `&mut Vulkan` backend thread).
+    /// Whether publishing the writes required a driver call.
+    pub(super) fn flush(&self) -> Result<bool, String> {
+        if self.coherent { return Ok(false); }
+        unsafe { self.dev.raw.flush_mapped_memory_ranges(&[self.range(0, self.place.size)]) }.map_err(error)?;
+        Ok(true)
+    }
+
+    /// Reads `length` bytes from the buffer.
     pub fn read(&self, length: usize) -> Result<Vec<u8>, String> {
         if length as u64 > self.size { return Err("read exceeds staging buffer".into()); }
-        if self.mapped != 0 {
-            if !self.coherent {
-                unsafe { self.dev.raw.invalidate_mapped_memory_ranges(&[vk::MappedMemoryRange::default().memory(self.memory).size(vk::WHOLE_SIZE)]) }.map_err(error)?;
-            }
-            return Ok(unsafe { std::slice::from_raw_parts(self.mapped as *const u8, length) }.to_vec());
-        }
-        let ptr = unsafe { self.dev.raw.map_memory(self.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }.map_err(error)? as *const u8;
-        if !self.coherent {
-            if let Err(e) = unsafe { self.dev.raw.invalidate_mapped_memory_ranges(&[vk::MappedMemoryRange::default().memory(self.memory).size(vk::WHOLE_SIZE)]) }.map_err(error) {
-                unsafe { self.dev.raw.unmap_memory(self.memory); }
-                return Err(e);
-            }
-        }
-        let out = unsafe { std::slice::from_raw_parts(ptr, length) }.to_vec();
-        unsafe { self.dev.raw.unmap_memory(self.memory); }
-        Ok(out)
+        self.invalidate_range(0, length as u64)?;
+        Ok(unsafe { std::slice::from_raw_parts(self.place.mapped as *const u8, length) }.to_vec())
     }
 
     pub(super) fn lease_ptr(&self, offset: u64) -> *const u8 {
-        assert!(self.mapped != 0 && offset < self.size);
-        (self.mapped + offset as usize) as *const u8
+        assert!(offset < self.size);
+        (self.place.mapped + offset as usize) as *const u8
     }
 
     pub(super) fn invalidate_range(&self, offset: u64, len: u64) -> Result<(), String> {
         if self.coherent || len == 0 { return Ok(()); }
-        let atom = self.dev.properties.limits.non_coherent_atom_size.max(1);
-        let start = offset / atom * atom;
-        let end = (offset + len).div_ceil(atom) * atom;
-        unsafe { self.dev.raw.invalidate_mapped_memory_ranges(&[
-            vk::MappedMemoryRange::default().memory(self.memory).offset(start).size(end.min(self.bytes) - start)
-        ]) }.map_err(error)
+        unsafe { self.dev.raw.invalidate_mapped_memory_ranges(&[self.range(offset, len)]) }.map_err(error)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     pub(super) fn invalidate(&self) -> Result<(), String> {
-        if self.mapped == 0 {
-            return Err("cannot invalidate unmapped buffer; use Buffer::scratch for persistently mapped readback".into());
-        }
-        if !self.coherent {
-            unsafe { self.dev.raw.invalidate_mapped_memory_ranges(&[vk::MappedMemoryRange::default().memory(self.memory).size(vk::WHOLE_SIZE)]) }.map_err(error)?;
-        }
-        Ok(())
+        self.invalidate_range(0, self.size)
     }
 
     /// Caller holds the completed allocation exclusively against writers for the slice's life.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     pub(super) unsafe fn completed_bytes(&self, length: usize) -> &[u8] {
-        assert!(
-            self.mapped != 0,
-            "[hal-vulkan] completed_bytes called on unmapped Buffer ({} B); use Buffer::scratch for persistently mapped readback",
-            self.size,
-        );
-        std::slice::from_raw_parts(self.mapped as *const u8, length.min(self.size as usize))
+        std::slice::from_raw_parts(self.place.mapped as *const u8, length.min(self.size as usize))
     }
 }
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        unsafe {
-            if self.mapped != 0 { self.dev.raw.unmap_memory(self.memory); }
-            self.dev.raw.destroy_buffer(self.buffer, None);
-            self.dev.raw.free_memory(self.memory, None);
-        }
+        unsafe { self.dev.raw.destroy_buffer(self.buffer, None); }
+        lock(&self.dev.blocks).give(&self.dev, &self.place);
     }
 }
 

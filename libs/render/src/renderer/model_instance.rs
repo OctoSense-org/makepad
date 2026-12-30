@@ -44,15 +44,15 @@ impl From<usize> for ModelTarget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum StateTarget {
     Model(LiveId),
-    Instance(usize),
+    Instance(usize, LiveId),
     Attachment(usize),
 }
 
-impl From<&ModelTarget> for StateTarget {
-    fn from(target: &ModelTarget) -> Self {
+impl StateTarget {
+    pub(super) fn resolve(target: &ModelTarget, model: &str) -> Self {
         match target {
             ModelTarget::Model(id) => StateTarget::Model(LiveId::from_str(id)),
-            ModelTarget::Instance(i) => StateTarget::Instance(*i),
+            ModelTarget::Instance(i) => StateTarget::Instance(*i, LiveId::from_str(model)),
             ModelTarget::Attachment(i) => StateTarget::Attachment(*i),
         }
     }
@@ -94,7 +94,7 @@ impl ModelStates {
             if let Some(name)=&playback.name{let mut sampled=morph.sample_playback(Some(name),playback.time,playback.looping);for(i,value)in sampled.iter_mut().enumerate(){*value=morph.defaults[i]+(*value-morph.defaults[i])*playback.weight;}sampled}else{morph.defaults}
         }else{morph.sample(None,self.idle_time)}
     }
-    pub(super) fn clip(&self,target:&ModelTarget,id:&str)->Option<&ModelClipPlayback>{self.clips.get(&StateTarget::from(target)).or_else(||self.clips.get(&StateTarget::Model(LiveId::from_str(id))))}
+    pub(super) fn clip(&self,target:&ModelTarget,id:&str)->Option<&ModelClipPlayback>{self.clips.get(&StateTarget::resolve(target, id)).or_else(||self.clips.get(&StateTarget::Model(LiveId::from_str(id))))}
     pub(super) fn transform(&self,target:&ModelTarget,id:&str,def:&crate::model::AnimPart)->Mat4f{
         if let (Some(playback),Some(hierarchy))=(self.clip(target,id),def.clip.hierarchy.as_ref()){
             return hierarchy.transform_named_weighted(playback.name.as_deref(),playback.name.as_ref().map(|_|playback.time),playback.looping,playback.weight);
@@ -107,7 +107,7 @@ impl ModelStates {
     /// comparable pace instead of snapping or crawling.
     pub(super) fn set(
         &mut self,
-        target: ModelTarget,
+        target: StateTarget,
         def: &crate::model::AnimPart,
         state: &str,
         blend_secs: f32,
@@ -116,7 +116,7 @@ impl ModelStates {
             return false;
         };
         let goal = def.state_time(index);
-        let key = (StateTarget::from(&target), LiveId::from_str(&def.name));
+        let key = (target, LiveId::from_str(&def.name));
         let now = self
             .map
             .get(&key)
@@ -155,26 +155,26 @@ impl ModelStates {
         }
     }
 
-    /// Drop every clock addressed at `id`, plus the listed placed slots —
-    /// what a model going away means for its doors.
-    pub(super) fn forget_model(&mut self, id: &str, slots: &[usize]) {
-        let id = LiveId::from_str(id);
-        self.clips.retain(|target,_|match target{StateTarget::Model(model)=>*model!=id,StateTarget::Instance(i)=>!slots.contains(i),StateTarget::Attachment(_)=>false});
-        self.map.retain(|(target, _), _| match target {
-            StateTarget::Model(m) => *m != id,
-            StateTarget::Instance(i) => !slots.contains(i),
-            StateTarget::Attachment(_) => false,
-        });
+    pub(super) fn forget_model(&mut self, model: &str, attachments: &[ModelInstance]) {
+        let id = LiveId::from_str(model);
+        let keep = |target: &StateTarget| match target {
+            StateTarget::Model(m) | StateTarget::Instance(_, m) => *m != id,
+            StateTarget::Attachment(i) => attachments.get(*i).is_some_and(|m| m.model != model),
+        };
+        self.clips.retain(|target, _| keep(target));
+        self.map.retain(|(target, _), _| keep(target));
     }
 
-    /// Drop every per-slot clock. Slot numbers only mean anything against one
-    /// placed list, so a scene whose identity changed takes its per-slot
-    /// commands with it; per-MODEL commands (how an imported level addresses
-    /// its own doors) survive.
-    pub(super) fn forget_slots(&mut self) {
-        self.clips.retain(|target,_|matches!(target,StateTarget::Model(_)));
-        self.map
-            .retain(|(target, _), _| matches!(target, StateTarget::Model(_)));
+    /// The static signature deliberately ignores moving copies. Validate only
+    /// addressed slots so a replacement never inherits its predecessor's clock.
+    pub(super) fn retain_slots(&mut self, instances: &[ModelInstance], kept: usize, scene_changed: bool) {
+        let keep = |target: &StateTarget| match target {
+            StateTarget::Instance(i, id) => !scene_changed && (*i < kept ||
+                instances.get(*i).is_some_and(|m| LiveId::from_str(&m.model) == *id)),
+            _ => true,
+        };
+        self.clips.retain(|target, _| keep(target));
+        self.map.retain(|(target, _), _| keep(target));
     }
 
     /// (state index, clip time, target time) for one part. A per-slot command
@@ -188,7 +188,7 @@ impl ModelStates {
     ) -> (usize, f32, f32) {
         let part = LiveId::from_str(&def.name);
         let by_slot = matches!(target, ModelTarget::Instance(_)|ModelTarget::Attachment(_))
-            .then(|| self.map.get(&(StateTarget::from(target), part)))
+            .then(|| self.map.get(&(StateTarget::resolve(target, model_id), part)))
             .flatten();
         let run = by_slot.or_else(|| self.map.get(&(StateTarget::Model(LiveId::from_str(model_id)), part)));
         match run {
@@ -248,6 +248,9 @@ pub struct ModelInstance {
     pub model: String,
     /// Visual-only opt-in; absent or failed custom shader uses the stock lane.
     pub custom_material: Option<CustomMaterialInstance>,
+    /// A named layer uses its entry in place of the whole-instance material.
+    /// Far-impostor cards skip custom programs, even when an entry names their layer.
+    pub layer_materials: Vec<LayerMaterialInstance>,
     pub transform: Mat4f,
     /// Per-copy albedo multiplier. White preserves the authored material.
     pub tint: Vec4f,
@@ -279,6 +282,24 @@ pub struct CustomMaterialInstance {
     pub params: Vec4f,
 }
 
+/// A custom program and its parameters for layers with this glTF material name.
+#[derive(Debug, PartialEq)]
+pub struct LayerMaterialInstance {
+    pub layer: std::sync::Arc<str>,
+    pub material: CustomMaterialInstance,
+}
+
+impl Clone for LayerMaterialInstance {
+    fn clone(&self) -> Self {
+        Self { layer: self.layer.clone(), material: self.material.clone() }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.layer.clone_from(&source.layer);
+        self.material.clone_from(&source.material);
+    }
+}
+
 pub struct ModelPartPose {
     /// shared with the model's driven part ([`DrivenPartInfo::connection_shared`]): posing a part
     /// every frame copies a reference, not the name
@@ -286,15 +307,24 @@ pub struct ModelPartPose {
     pub transform: Mat4f,
 }
 
+/// Reuse each overlapping element as well as the outer vector's allocation.
+pub(super) fn refill_from_slice<T: Clone>(target: &mut Vec<T>, source: &[T]) {
+    target.truncate(source.len());
+    let kept = target.len();
+    target[..].clone_from_slice(&source[..kept]);
+    target.extend_from_slice(&source[kept..]);
+}
+
 // Field-wise `clone_from`: a host that refills last frame's list in place
 // (`Renderer::rebuild_models`) reuses every copy's strings instead of
 // allocating and freeing thousands of them per frame.
 impl Clone for ModelInstance {
     fn clone(&self) -> Self {
-        let ModelInstance { model, custom_material, transform, tint, color_adjust, dynamic, depth_order, part_poses, lamps } = self;
+        let ModelInstance { model, custom_material, layer_materials, transform, tint, color_adjust, dynamic, depth_order, part_poses, lamps } = self;
         ModelInstance {
             model: model.clone(),
             custom_material: custom_material.clone(),
+            layer_materials: layer_materials.clone(),
             transform: *transform,
             tint: *tint,
             color_adjust: *color_adjust,
@@ -305,16 +335,20 @@ impl Clone for ModelInstance {
         }
     }
     fn clone_from(&mut self, source: &Self) {
-        let ModelInstance { model, custom_material, transform, tint, color_adjust, dynamic, depth_order, part_poses, lamps } = source;
+        let ModelInstance { model, custom_material, layer_materials, transform, tint, color_adjust, dynamic, depth_order, part_poses, lamps } = source;
         self.lamps = *lamps;
         self.model.clone_from(model);
-        self.custom_material.clone_from(custom_material);
+        match (&mut self.custom_material, custom_material) {
+            (Some(dst), Some(src)) => dst.clone_from(src),
+            (dst, src) => *dst = src.clone(),
+        }
+        refill_from_slice(&mut self.layer_materials, layer_materials);
         self.transform = *transform;
         self.tint = *tint;
         self.color_adjust = *color_adjust;
         self.dynamic = *dynamic;
         self.depth_order = *depth_order;
-        self.part_poses.clone_from(part_poses);
+        refill_from_slice(&mut self.part_poses, part_poses);
     }
 }
 
@@ -355,25 +389,23 @@ pub struct DrivenPartInfo<'a> {
     pub rest_transform: Mat4f,
 }
 
-/// Stable FNV-1a signature for the subset of a placed-model frame that can
-/// invalidate static derived state. `DefaultHasher` is intentionally not
-/// used: its algorithm is not a persistence/identity contract.
-/// Longest world-space side, in metres, at which a static that owns no AO
-/// layout stops being treated as a shadow caster in the bake.
+/// Maximum world-space span, in metres, for the fallback sun-depth caster
+/// classification of a static without its own AO layout or a host answer.
 ///
-/// A prop casts onto the world around it; a whole IMPORTED LEVEL is the world
-/// around it, so feeding one into the sun-depth passes shadows its own
-/// interior and every room goes black. 40 m is comfortably above any prop
-/// (the biggest kit building measures ~20) and far below a map.
+/// This guards against one-sided map shells shadowing their own interiors
+/// when the host does not know what a model is. Width does not determine
+/// solidity: a host that knows a model contains closed solids answers true
+/// through [`Renderer::set_model_casts_shadow`], regardless of its span.
 pub(super) const CASTER_ONLY_MAX_SPAN: f32 = 40.0;
 
 /// Does a static WITHOUT its own AO layout join the bake's sun-depth passes?
 ///
 /// `explicit` is the caller's own answer for this model id
-/// ([`Renderer::set_model_casts_shadow`]) and always wins — a host that knows
-/// it is loading a world says so, and no heuristic overrules it. Otherwise a
-/// prelit model (its light is already in COLOR_0, so the sun does not reach
-/// it) and anything level-sized stay out.
+/// ([`Renderer::set_model_casts_shadow`]) and always wins. A host that knows
+/// the model contains closed solids answers true, even above the span limit;
+/// one that knows it is a one-sided map shell can answer false. Only when the
+/// host has no answer do prelit models (light already in COLOR_0) and models
+/// wider than [`CASTER_ONLY_MAX_SPAN`] stay out of the sun-depth passes.
 pub(super) fn casts_as_caster_only(explicit: Option<bool>, prelit: bool, min: Vec3f, max: Vec3f) -> bool {
     if let Some(answer) = explicit {
         return answer;
@@ -431,8 +463,8 @@ pub(super) fn world_boxes(m: &Mat4f, boxes: &[(Vec3f, Vec3f)]) -> (Vec<(Vec3f, V
 /// What the packed static slabs are valid for: the static geometry, its
 /// paint, and the light baked into its colours. A repaint (`paint_rev`)
 /// repacks the slabs and nothing else.
-pub(super) fn static_slab_key(world: &World, bake_generation: u64) -> (u64, u64, u64) {
-    (world.render_rev, world.paint_rev, bake_generation)
+pub(super) fn static_slab_key(world: &World, bake_generation: u64) -> (u64, u64, u64, u64) {
+    (world.content_generation, world.render_rev, world.paint_rev, bake_generation)
 }
 
 /// What a GPU lightmap job is valid for: the static geometry — never its
@@ -453,8 +485,13 @@ pub(super) fn lightmap_sun_changed(previous: Option<Vec3f>, dir: Vec3f, mode: cr
     was_up != is_up || (is_up && previous.normalize().dot(dir.normalize()) < 0.03_f32.cos())
 }
 
+#[cfg(test)]
 pub(super) fn placed_scene_signature(instances: &[ModelInstance]) -> u64 {
-    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    extend_placed_signatures((0, 0), 0, instances).0
+}
+
+/// Baked geometry and the paint carried by static instances, including the GI tint.
+pub(super) fn extend_placed_signatures((mut hash, mut paint_hash): (u64, u64), start: usize, instances: &[ModelInstance]) -> (u64, u64) {
     const PRIME: u64 = 0x0000_0100_0000_01b3;
     // Word at a time: this runs over every placed instance on every drawn
     // frame (4 % of kart's frame hashed byte by byte, 2026-09-28).
@@ -474,23 +511,51 @@ pub(super) fn placed_scene_signature(instances: &[ModelInstance]) -> u64 {
         word(hash, u64::from_le_bytes(tail) ^ ((rest.len() as u64) << 59));
     }
 
-    let mut hash = OFFSET;
-    word(&mut hash, instances.len() as u64);
-    for instance in instances {
+    // Remaps, retirement and animation use absolute slots. Tail length and
+    // dynamic model names are not inputs to any static bake.
+    for (offset, instance) in instances.iter().enumerate() {
+        if instance.dynamic { continue; }
+        word(&mut hash, (start + offset) as u64);
         word(&mut hash, instance.model.len() as u64);
         bytes(&mut hash, instance.model.as_bytes());
-        word(&mut hash, u64::from(instance.dynamic));
-        if !instance.dynamic {
-            for pair in instance.transform.v.chunks_exact(2) {
-                word(&mut hash, pair[0].to_bits() as u64 | (pair[1].to_bits() as u64) << 32);
-            }
-            word(&mut hash, instance.depth_order.to_bits() as u64);
+        for pair in instance.transform.v.chunks_exact(2) {
+            word(&mut hash, pair[0].to_bits() as u64 | (pair[1].to_bits() as u64) << 32);
         }
+        word(&mut hash, instance.depth_order.to_bits() as u64);
+        let tint = instance.tint;
+        word(&mut paint_hash, u64::from(tint.x.to_bits()) | (u64::from(tint.y.to_bits()) << 32));
+        word(&mut paint_hash, u64::from(tint.z.to_bits()) | (u64::from(tint.w.to_bits()) << 32));
+        let a = instance.color_adjust;
+        word(&mut paint_hash, u64::from(a.x.to_bits()) | (u64::from(a.y.to_bits()) << 32));
+        word(&mut paint_hash, u64::from(a.z.to_bits()) | (u64::from(a.w.to_bits()) << 32));
     }
-    hash
+    (hash, paint_hash)
 }
 
 impl ModelInstance {
+    /// The program for a layer. An unnamed layer uses the whole-instance material.
+    pub fn material_of(&self, layer_name: &str) -> Option<&CustomMaterialInstance> {
+        if self.layer_materials.is_empty() {
+            return self.custom_material.as_ref();
+        }
+        if !layer_name.is_empty() {
+            if let Some(entry) = self.layer_materials.iter().find(|entry| entry.layer.as_ref() == layer_name) {
+                return Some(&entry.material);
+            }
+        }
+        self.custom_material.as_ref()
+    }
+
+    pub(super) fn has_custom(&self) -> bool {
+        self.custom_material.is_some() || !self.layer_materials.is_empty()
+    }
+
+    pub(super) fn material_names(&self) -> impl Iterator<Item = &str> {
+        self.custom_material.iter().map(|m| m.name.as_str()).chain(
+            self.layer_materials.iter().filter(|e| !e.layer.is_empty()).map(|e| e.material.name.as_str())
+        )
+    }
+
     /// Explicit authored metre-space attachment. Unlike `on_body`, this
     /// never measures/recentres/fits the mesh: `origin` lands on body origin.
     /// +Z front becomes engine -Z and the full rigid frame carries bank/pitch.
@@ -506,7 +571,7 @@ impl ModelInstance {
         Self {
             model, transform: Mat4f::mul(frame, &local),
             tint: vec4(1.0, 1.0, 1.0, 1.0), color_adjust: vec4(0.0, 1.0, 1.0, 0.0),
-            dynamic: true, depth_order: 0.0, part_poses: Vec::new(), custom_material: None,
+            dynamic: true, depth_order: 0.0, part_poses: Vec::new(), custom_material: None, layer_materials: Vec::new(),
             lamps: LampSignals::default(),
         }
     }
@@ -572,7 +637,7 @@ impl ModelInstance {
             color_adjust: vec4(0.0, 1.0, 1.0, 0.0),
             dynamic: true,
             depth_order: 0.0,
-            custom_material: None,
+            custom_material: None, layer_materials: Vec::new(),
             part_poses: Vec::new(),
             lamps: LampSignals::default(),
         }

@@ -206,22 +206,21 @@ mod shape_tests {
     #[test]
     fn culling_choices_match_the_geometry_they_draw() {
         let src = crate::shaders::SHADER_SOURCE;
-        let setting = |shader: &str| -> Option<bool> {
+        let setting = |shader: &str| -> Option<&str> {
             let at = src.find(&format!("mod.draw.{shader} = "))?;
             let tail = &src[at..];
             let end = tail.find("\n    mod.draw.").unwrap_or(tail.len());
             let decl = &tail[..end];
-            // Only the declaration's OWN line decides — scanning to the
-            // block's end made any later identifier containing "true"
-            // (e.g. a `sun_true` field) read as culling enabled.
-            decl.rfind("backface_culling:")
-                .map(|i| decl[i..].lines().next().unwrap_or("").contains("true"))
+            // Read the mode token on the declaration's own property line.
+            decl.lines().rev()
+                .find_map(|line| line.trim_start().strip_prefix("cull_mode:"))?
+                .split_whitespace().next()
         };
 
         // Culls: closed solids whose winding this crate generates and asserts.
-        assert_eq!(setting("DrawSceneCube"), Some(true), "solid slabs must cull");
-        assert_eq!(setting("DrawSceneTerrain"), Some(true), "terrain must cull");
-        assert_eq!(setting("DrawSceneSkinnedGpu"), Some(true), "characters must cull");
+        assert_eq!(setting("DrawSceneCube"), Some("@Back"), "solid slabs must cull");
+        assert_eq!(setting("DrawSceneTerrain"), Some("@Back"), "terrain must cull");
+        assert_eq!(setting("DrawSceneSkinnedGpu"), Some("@Back"), "characters must cull");
 
         // Does not cull, deliberately — each documented at its declaration.
         // The sky is a cube seen from INSIDE, so every visible face is a back
@@ -230,25 +229,25 @@ mod shape_tests {
         // the composite rather than hiding a hidden face.
         assert_eq!(
             setting("DrawSceneSkinned"),
-            Some(false),
+            Some("@None"),
             "imported model sheets and roof undersides are two-sided"
         );
-        assert_eq!(setting("DrawSceneSky"), Some(false), "sky is viewed from inside");
+        assert_eq!(setting("DrawSceneSky"), Some("@None"), "sky is viewed from inside");
         assert_eq!(
             setting("DrawSceneSkyAnalytic"),
-            Some(false),
+            Some("@None"),
             "analytic sky is viewed from inside"
         );
         assert_eq!(
             setting("DrawSceneSkyMap"),
-            Some(false),
+            Some("@None"),
             "classic map sky portals are viewed from their underside"
         );
-        assert_eq!(setting("DrawSceneFoliage"), Some(false), "foliage is two-sided");
-        assert_eq!(setting("DrawSceneAlpha"), Some(false), "alpha is flat/one-sided");
+        assert_eq!(setting("DrawSceneFoliage"), Some("@None"), "foliage is two-sided");
+        assert_eq!(setting("DrawSceneAlpha"), Some("@None"), "alpha is flat/one-sided");
         assert_eq!(
             setting("DrawSceneWater"),
-            Some(false),
+            Some("@None"),
             "a wave trough seen flat-on shows the sheet's underside"
         );
     }
@@ -294,17 +293,96 @@ mod shape_tests {
             "let dp = max(dot(world_normal, normalize(self.light_dir)), 0.0)",
             "self.v_ambient = mix(self.sun_ground, self.sun_sky, hemi)",
             "self.v_direct = self.sun_color * dp",
-            "self.csm_vis(self.v_csm.xyz, self.v_csm_n, self.v_csm.w)",
-            // Baked AO and screen-space AO both gate the AMBIENT fill only;
-            // the direct sun term must never carry the screen-space factor.
-            "self.gi_ambient(self.v_csm.xyz,self.v_csm_n,self.v_ambient) * (ao * sao)",
-            "self.v_direct * (ao_direct * sun_lit)",
+            // Follow the interpolated lighting point, geometric normal and sun cosine
+            // from the imported mesh pixel through the lightmap and cascade helpers.
+            "let lm = self.model_lightmap()",
+            "return self.model_lightmap_at(self.v_csm, self.v_csm_n, self.v_lm_uv, self.v_lmg)",
+            "sun = self.model_cascade_at(light_p_ndl, geo_n)",
+            "return self.csm_vis(light_p_ndl.xyz, geo_n, light_p_ndl.w)",
+            "let sun_lit = self.sun_filled(lm.w, local)",
+            // Baked AO and screen-space AO both gate the AMBIENT fill only
+            // (coloured by the multi-bounce term); the direct sun term never
+            // carries the ambient factor, only the sun's own contact shadow.
+            // The fill is the settled atlas's sky + bounce on its charts, the
+            // GI ambient everywhere else; either takes the ambient factors.
+            "var ambient = lm_ind.xyz",
+            "ambient = self.gi_ambient(self.v_csm.xyz,self.v_csm_n,self.v_ambient)",
+            "let analytic = ambient * self.screen_ao_diffuse(ao_pack, ao, albedo)",
+            "self.v_direct * (ao_direct * sun_lit * self.screen_ao_contact(ao_pack))",
         ] {
             assert!(decl.contains(expression), "model lighting lost `{expression}`");
         }
+        let direct = decl.split("self.v_direct * (").nth(1).and_then(|t| t.split('\n').next()).expect("direct term");
+        assert!(!direct.contains("sao"), "the direct sun term carries the screen ambient factor: {direct}");
         assert!(
             decl.contains("let world_normal = raw_world_normal * face_sign"),
             "two-sided receiver normals must face the visible side"
         );
+    }
+
+    /// Vertex normal face-forwarding must respect orthographic projection and
+    /// `double_sided`: perspective `view_pos.xyz` flips outer wall normals in
+    /// orthographic views, and unconditional flipping inverts smooth silhouette
+    /// normals on back-face-culled closed solids.
+    #[test]
+    fn vertex_normal_flip_is_orthographic_safe_and_gated_by_double_sided() {
+        let src = crate::shaders::SHADER_SOURCE;
+        let at = src
+            .find("mod.draw.DrawSceneSkinned = ")
+            .expect("DrawSceneSkinned");
+        let tail = &src[at..];
+        let end = tail.find("\n    mod.draw.").unwrap_or(tail.len());
+        let decl = &tail[..end];
+        for expression in [
+            "double_sided: uniform(1.0)",
+            "let persp = clamp((self.draw_pass.camera_projection * vec4(0.0, 0.0, -1.0, 0.0)).w, 0.0, 1.0)",
+            "let view_ray = view_pos.xyz * persp + vec3(0.0, 0.0, persp - 1.0)",
+            "if self.double_sided > 0.5 && self.ssao_ctl.x >= 0.0 && dot(raw_view_normal, view_ray) > 0.0 {",
+        ] {
+            assert!(decl.contains(expression), "DrawSceneSkinned lost `{expression}`");
+        }
+        assert!(
+            !decl.contains("dot(raw_view_normal, view_pos.xyz)"),
+            "perspective-only view_pos dot product breaks orthographic views"
+        );
+
+        use makepad_draw::makepad_platform::makepad_script::script_eval;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (mut skinned, mut pbr) = cx.with_vm(|vm| {
+            makepad_draw::script_mod(vm);
+            vm.heap_mut().new_module(id!(prelude));
+            script_eval!(vm, { mod.prelude.widgets_internal = {
+                ..mod.std, ..mod.pod, ..mod.math, ..mod.sdf, ..mod.shader, draw:mod.draw
+            } });
+            vm.heap_mut().new_module(id!(widgets));
+            crate::script_mod(vm);
+            (
+                crate::shaders::DrawSceneSkinned::script_new_with_default(vm),
+                crate::shaders::DrawScenePbr::script_new_with_default(vm),
+            )
+        });
+        skinned.draw_vars.ensure_compiled(&mut cx);
+        pbr.skinned.draw_vars.ensure_compiled(&mut cx);
+        assert_eq!(
+            skinned.uniform_value(&cx, live_id!(double_sided))[0],
+            1.0,
+            "DrawSceneSkinned defaults to two-sided matching cull_mode: @None"
+        );
+        assert_eq!(
+            pbr.skinned.uniform_value(&cx, live_id!(double_sided))[0],
+            0.0,
+            "DrawScenePbr defaults to single-sided matching CullMode::Back"
+        );
+        for (label, vars) in [("DrawSceneSkinned", &skinned.draw_vars), ("DrawScenePbr", &pbr.skinned.draw_vars)] {
+            let id = vars.draw_shader_id.expect("shader compiled");
+            let count = cx.draw_shaders[id.index]
+                .mapping
+                .dyn_uniforms
+                .inputs
+                .iter()
+                .filter(|u| u.id == live_id!(double_sided))
+                .count();
+            assert_eq!(count, 1, "{label} must declare exactly one double_sided uniform");
+        }
     }
 }

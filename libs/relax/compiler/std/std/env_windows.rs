@@ -5,7 +5,7 @@
 
 #![allow(non_snake_case)]
 
-use alloc::string::String;
+use super::VarsOs;
 use alloc::vec::Vec;
 use core::error::Error;
 use core::ffi::{c_char, c_void};
@@ -15,7 +15,6 @@ use crate::ffi::{OsStr, OsString};
 use crate::io;
 use crate::os::windows::ffi::OsStringExt;
 use crate::path::{Path, PathBuf};
-use crate::sys;
 use crate::sys::os::{cvt, fill_utf16_buf, to_wide, BOOL, DWORD, HANDLE};
 use crate::sys::os::{GetLastError, GetModuleFileNameW, GetModuleHandleW};
 
@@ -23,8 +22,6 @@ use crate::sys::os::{GetLastError, GetModuleFileNameW, GetModuleHandleW};
 extern "system" {
     fn GetEnvironmentVariableW(name: *const u16, buf: *mut u16, n: DWORD) -> DWORD;
     fn SetEnvironmentVariableW(name: *const u16, value: *const u16) -> BOOL;
-    fn GetEnvironmentStringsW() -> *mut u16;
-    fn FreeEnvironmentStringsW(env: *mut u16) -> BOOL;
     fn GetCurrentDirectoryW(n: DWORD, buf: *mut u16) -> DWORD;
     fn SetCurrentDirectoryW(path: *const u16) -> BOOL;
     fn GetTempPathW(n: DWORD, buf: *mut u16) -> DWORD;
@@ -42,25 +39,11 @@ fn os2path(s: &[u16]) -> PathBuf {
     PathBuf::from(OsString::from_wide(s))
 }
 
-#[derive(Debug, PartialEq, Eq, Clone)]
-pub enum VarError {
-    NotPresent,
-    NotUnicode(OsString),
-}
-
-impl fmt::Display for VarError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            VarError::NotPresent => f.write_str("environment variable not found"),
-            VarError::NotUnicode(s) => write!(f, "environment variable was not valid unicode: {:?}", s),
-        }
-    }
-}
-
-impl Error for VarError {}
-
 extern "C" {
     fn relax_pm_getenv(key: *const u8, len: usize, out: *mut *const u8, out_len: *mut usize) -> i32;
+    // the program's snapshot and std's host-only plumbing (relax-base progenv.rs)
+    fn __relax_env_snapshot(out: *mut *const u8, out_len: *mut usize);
+    fn __relax_host_getenv_w(name: *const u16, buf: *mut u16, size: u32) -> u32;
 }
 
 pub fn var_os<K: AsRef<OsStr>>(key: K) -> Option<OsString> {
@@ -84,14 +67,11 @@ pub fn var_os<K: AsRef<OsStr>>(key: K) -> Option<OsString> {
     }
 }
 
-pub fn var<K: AsRef<OsStr>>(key: K) -> Result<String, VarError> {
-    match var_os(key) {
-        Some(s) => match s.into_string() {
-            Ok(s) => Ok(s),
-            Err(s) => Err(VarError::NotUnicode(s)),
-        },
-        None => Err(VarError::NotPresent),
-    }
+/// The host's value of `key`, for std's plumbing, apart from the program's own values.
+pub(crate) fn host_var_os(key: &str) -> Option<OsString> {
+    let k = to_wide(OsStr::new(key)).ok()?;
+    let v = fill_utf16_buf(|buf, n| unsafe { __relax_host_getenv_w(k.as_ptr(), buf, n) }).ok()?;
+    Some(OsString::from_wide(&v))
 }
 
 /// Unsafe as real std's: a call needs no unsafe block before edition 2024 (`deprecated_safe_2024`).
@@ -127,190 +107,29 @@ pub unsafe fn remove_var<K: AsRef<OsStr>>(key: K) {
     }
 }
 
-pub struct VarsOs {
-    inner: alloc::vec::IntoIter<(OsString, OsString)>,
-}
-
-pub struct Vars {
-    inner: VarsOs,
-}
-
-/// A snapshot of GetEnvironmentStringsW: `KEY=VALUE\0...\0\0`; the first '=' after position 0
-/// splits (a leading '=' is part of the key, as in `=C:=C:\dir`); entries without one are skipped.
+/// The program's snapshot (relax-base progenv.rs): byte length, `:`, `NAME=value`, as WTF-8.
 pub fn vars_os() -> VarsOs {
-    let mut out = Vec::new();
-    unsafe {
-        let base = GetEnvironmentStringsW();
-        if base.is_null() {
-            panic!("failure getting env string from OS: {}", io::Error::last_os_error());
-        }
-        let mut p = base as *const u16;
-        while *p != 0 {
-            let mut len = 0;
-            while *p.add(len) != 0 {
-                len += 1;
-            }
-            let s = core::slice::from_raw_parts(p, len);
-            p = p.add(len + 1);
-            let mut i = 1;
-            while i < s.len() && s[i] != b'=' as u16 {
-                i += 1;
-            }
-            if i < s.len() {
-                out.push((OsString::from_wide(&s[..i]), OsString::from_wide(&s[i + 1..])));
-            }
-        }
-        FreeEnvironmentStringsW(base);
-    }
-    VarsOs { inner: out.into_iter() }
-}
-
-pub fn vars() -> Vars {
-    Vars { inner: vars_os() }
-}
-
-impl Iterator for VarsOs {
-    type Item = (OsString, OsString);
-    fn next(&mut self) -> Option<(OsString, OsString)> {
-        self.inner.next()
-    }
-}
-
-impl Iterator for Vars {
-    type Item = (String, String);
-    fn next(&mut self) -> Option<(String, String)> {
-        match self.inner.next() {
-            Some((a, b)) => Some((a.into_string().unwrap(), b.into_string().unwrap())),
-            None => None,
-        }
-    }
-}
-
-impl fmt::Debug for VarsOs {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("VarsOs").finish_non_exhaustive()
-    }
-}
-
-impl fmt::Debug for Vars {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("Vars").finish_non_exhaustive()
-    }
-}
-
-// ---- args (UTF-8 C strings recorded by the runtime at boot)
-
-fn c_bytes(p: *const c_char) -> Vec<u8> {
-    let mut n = 0;
-    unsafe {
-        while *p.add(n) != 0 {
-            n += 1;
-        }
-        core::slice::from_raw_parts(p as *const u8, n).to_vec()
-    }
-}
-
-pub struct ArgsOs {
-    inner: alloc::vec::IntoIter<OsString>,
-}
-
-pub struct Args {
-    inner: ArgsOs,
-}
-
-pub fn args_os() -> ArgsOs {
-    let (argc, argv) = sys::os::args();
-    let mut out = Vec::with_capacity(argc);
-    let mut i = 0;
-    while i < argc {
-        unsafe {
-            let p = *argv.add(i);
-            if p.is_null() {
-                break;
-            }
-            out.push(OsString::from_bytes_vec(c_bytes(p)));
-        }
-        i += 1;
-    }
-    ArgsOs { inner: out.into_iter() }
-}
-
-pub fn args() -> Args {
-    Args { inner: args_os() }
-}
-
-impl Iterator for ArgsOs {
-    type Item = OsString;
-    fn next(&mut self) -> Option<OsString> {
-        self.inner.next()
-    }
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl ExactSizeIterator for ArgsOs {}
-
-impl DoubleEndedIterator for ArgsOs {
-    fn next_back(&mut self) -> Option<OsString> {
-        self.inner.next_back()
-    }
-}
-
-impl Iterator for Args {
-    type Item = String;
-    fn next(&mut self) -> Option<String> {
-        match self.inner.next() {
-            Some(s) => Some(s.into_string().unwrap()),
-            None => None,
-        }
-    }
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl ExactSizeIterator for Args {}
-
-impl DoubleEndedIterator for Args {
-    fn next_back(&mut self) -> Option<String> {
-        match self.inner.next_back() {
-            Some(s) => Some(s.into_string().unwrap()),
-            None => None,
-        }
-    }
-}
-
-impl fmt::Debug for ArgsOs {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("ArgsOs").field("args", &self.inner.as_slice()).finish()
-    }
-}
-
-impl fmt::Debug for Args {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("Args").field("args", &self.inner.inner.as_slice()).finish()
-    }
+    let mut p: *const u8 = core::ptr::null();
+    let mut n: usize = 0;
+    unsafe { __relax_env_snapshot(&mut p, &mut n) };
+    let raw = if p.is_null() { &[] } else { unsafe { core::slice::from_raw_parts(p, n) } };
+    super::decode_env_snapshot(raw)
 }
 
 // ---- directories
 
-pub fn current_dir() -> io::Result<PathBuf> {
-    // a git repository run (Relax's VFS): the virtual workspace folder
-    if let Some(d) = crate::fs::vfs::cwd() {
-        return Ok(d);
-    }
+pub(super) fn os_current_dir() -> io::Result<PathBuf> {
     let w = fill_utf16_buf(|buf, n| unsafe { GetCurrentDirectoryW(n, buf) })?;
     Ok(os2path(&w))
 }
 
-pub fn set_current_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
-    let w = to_wide(path.as_ref().as_os_str())?;
+pub(super) fn os_set_current_dir(target: &Path) -> io::Result<()> {
+    let w = to_wide(target.as_os_str())?;
     cvt(unsafe { SetCurrentDirectoryW(w.as_ptr()) })?;
     Ok(())
 }
 
-pub fn current_exe() -> io::Result<PathBuf> {
+pub(super) fn os_current_exe() -> io::Result<PathBuf> {
     let w = fill_utf16_buf(|buf, n| unsafe { GetModuleFileNameW(core::ptr::null_mut(), buf, n) })?;
     Ok(os2path(&w))
 }
@@ -374,6 +193,7 @@ pub fn home_dir() -> Option<PathBuf> {
 
 // ---- PATH-style lists: `;`-separated, a `"..."` region may hold `;` (the quotes are dropped)
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct SplitPaths<'a> {
     rest: &'a [u8],
     must_yield: bool,

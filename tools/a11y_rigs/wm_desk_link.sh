@@ -5,11 +5,11 @@ set -euo pipefail
 mkdir -p target/c10/runtime target/c10/config target/c10/tmp target/c10/home/wm/themes/tokyo-night/backgrounds
 chmod 700 target/c10/runtime
 # An existing repo image prevents the WM's wallpaper bootstrap from fetching anything.
-cp apps/desklink/resources/icon_1024.png target/c10/home/wm/themes/tokyo-night/backgrounds/fixture.png
+cp apps/apps/desklink/resources/icon_1024.png target/c10/home/wm/themes/tokyo-night/backgrounds/fixture.png
 export XDG_RUNTIME_DIR="$PWD/target/c10/runtime" XDG_CONFIG_HOME="$PWD/target/c10/config"
 export TMPDIR="$PWD/target/c10/tmp"
 export MAKEPAD_HOME="$PWD/target/c10/home" GSETTINGS_BACKEND=memory
-export MAKEPAD_HIDE_WINDOWS=1 SANDBOX_MUTE=1 MAKEPAD_HAL_BACKEND=headless MAKEPAD_REMOTE=1
+export MAKEPAD_HIDE_WINDOWS=1 MAKEPAD_MUTE=1 MAKEPAD_HAL_BACKEND=headless MAKEPAD_REMOTE=1
 export MAKEPAD_WM_NO_WARM=1 MAKEPAD_WM_PORTAL=0 MAKEPAD_WM_TEST_APP=counter
 export CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=8
 unset DISPLAY WAYLAND_DISPLAY AT_SPI_BUS_ADDRESS MAKEPAD_WM_SOCKET STUDIO_HOST STUDIO_BUILD

@@ -12,7 +12,6 @@
 //! cache_dir = /home/me/.makepad/weights-chat   # default: the hub's own (~/.makepad/weights)
 //! model = qwen3.8-27b             # the chat model loaded at start and pinned; apps the WM starts use it
 //! context = 32768                 # the chat context per lane at start (the app's panel changes it live)
-//! context_max = 81920
 //! kv = q8_0
 //! pin = kokoro,whisper-large-v3-turbo   # models kept loaded besides the chat model
 //! nice = 10                       # the app's scheduling priority (Unix)
@@ -24,9 +23,9 @@
 //! env MAKEPAD_CUDA_ROOT = /opt/cuda              # any other variable for the app
 //! ```
 //!
-//! Without `env MAKEPAD_CUDA_ROOT` the toolkit installed here is named (`/opt/cuda`,
-//! `/usr/local/cuda`, Windows' `CUDA_PATH`): without it the hub's CUDA kernels are not built
-//! and it serves no GPU model.
+//! Without `env MAKEPAD_CUDA_ROOT` the CUDA root installed here is named (`/opt/cuda`,
+//! `/usr/local/cuda`, Windows' `CUDA_PATH`). The variable is a run-time search root: the hub
+//! looks under it for cuBLAS when it runs, and no build reads it.
 //!
 //! The WM starts the app with `cargo run --release -p makepad-app-aihub --features <features>`
 //! in its checkout, with the cargo environment of every launcher (`makepad-cargo`), in the
@@ -34,10 +33,45 @@
 //! (`makepad-cargo build --features <features> aihub`, same CUDA environment), so the start
 //! compiles nothing. `enabled = off` also records the app's Quit: the tray menu's Quit writes
 //! it, and the WM starts the app again only when the person starts it from the launcher
-//! (which writes `enabled = on`).
+//! (which writes `enabled = on`). A Mac's hub, whose LaunchAgent owns it
+//! (tools/devhub/install-node-mac.sh `--ai-hub`), holds the Quit the same way: its start ends
+//! while the file says off, and launchd starts it again once `enabled = on` is written there.
 
 use crate::activity::ComputeMode;
 use std::path::{Path, PathBuf};
+
+/// Durable worker identity: 32 lowercase hex chars persisted as `node-key`
+/// in the cache dir. Survives restarts and exe swaps; a coordinator keys a
+/// worker on this, while the per-start `node_id` reveals restarts.
+pub fn load_or_create_node_key(cache_dir: &Path) -> String {
+    let path = cache_dir.join("node-key");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let text = text.trim();
+        if text.len() == 32
+            && text
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return text.to_string();
+        }
+    }
+    // Identity, not a secret: hash of boot entropy sources is plenty unique
+    // across a LAN fleet and avoids growing a rand dependency.
+    let seed = format!(
+        "{}-{}-{}",
+        crate::discovery::mint_node_id(),
+        std::process::id(),
+        cache_dir.display()
+    );
+    let key = crate::sha256::sha256_hex(seed.as_bytes())[..32].to_string();
+    if let Err(e) = std::fs::write(&path, format!("{key}\n")) {
+        eprintln!(
+            "node-key: cannot persist {} ({e}) — identity will rotate on restart",
+            path.display()
+        );
+    }
+    key
+}
 
 /// The variable naming another settings file (the WM's, for test desktops).
 pub const CONF_ENV: &str = "MAKEPAD_WM_AI_HUB_CONF";
@@ -53,7 +87,6 @@ pub struct NodeConf {
     pub cache_dir: Option<String>,
     pub model: String,
     pub context: Option<u32>,
-    pub context_max: Option<u32>,
     pub kv: Option<String>,
     pub pin: Vec<String>,
     pub nice: i32,
@@ -76,7 +109,6 @@ impl Default for NodeConf {
             cache_dir: None,
             model: String::new(),
             context: None,
-            context_max: None,
             kv: None,
             pin: Vec::new(),
             nice: 10,
@@ -137,7 +169,6 @@ impl NodeConf {
                 "cache_dir" => { s.cache_dir = Some(value.to_string()).filter(|v| !v.is_empty()); true }
                 "model" => { s.model = value.to_string(); true }
                 "context" => value.parse().map(|c| s.context = Some(c)).is_ok(),
-                "context_max" => value.parse().map(|c| s.context_max = Some(c)).is_ok(),
                 "kv" => { s.kv = Some(value.to_string()).filter(|v| !v.is_empty()); true }
                 "pin" => { s.pin = value.split(',').map(str::trim).filter(|m| !m.is_empty()).map(str::to_string).collect(); true }
                 "nice" => value.parse().map(|n| s.nice = n).is_ok(),
@@ -171,9 +202,6 @@ impl NodeConf {
         out.push_str(&format!("model = {}\n", self.model));
         if let Some(c) = self.context {
             out.push_str(&format!("context = {c}\n"));
-        }
-        if let Some(c) = self.context_max {
-            out.push_str(&format!("context_max = {c}\n"));
         }
         if let Some(kv) = &self.kv {
             out.push_str(&format!("kv = {kv}\n"));
@@ -233,9 +261,6 @@ impl NodeConf {
         if let Some(c) = self.context {
             env.push(("MAKEPAD_ASSET_AI_LLM_CONTEXT".to_string(), c.to_string()));
         }
-        if let Some(c) = self.context_max {
-            env.push(("MAKEPAD_ASSET_AI_LLM_CONTEXT_MAX".to_string(), c.to_string()));
-        }
         if let Some(kv) = &self.kv {
             env.push(("MAKEPAD_ASSET_AI_LLM_KV".to_string(), kv.clone()));
         }
@@ -245,9 +270,9 @@ impl NodeConf {
             }
         }
         env.extend(self.env.iter().cloned());
-        // The hub's GPU models need its CUDA kernels, and makepad-ai-cuda builds them only
-        // when MAKEPAD_CUDA_ROOT names the toolkit. A WM's session environment never has it,
-        // so the toolkit installed on this machine is named unless the settings say otherwise.
+        // The hub's GPU models need cuBLAS, which makepad-ai-cuda loads when the hub runs, and
+        // MAKEPAD_CUDA_ROOT is the first root it looks under. A WM's session environment never
+        // has it, so the root installed on this machine is named unless the settings say otherwise.
         let explicit = env.iter().any(|(k, _)| k == CUDA_ROOT) || std::env::var_os(CUDA_ROOT).is_some();
         if !explicit {
             if let Some(root) = installed_cuda_root(&cuda_root_candidates()) {
@@ -284,10 +309,18 @@ fn cuda_root_candidates() -> Vec<PathBuf> {
     out
 }
 
-/// The first candidate that holds nvcc.
+/// The first candidate that holds cuBLAS, the library the hub loads from it when it runs.
 fn installed_cuda_root(candidates: &[PathBuf]) -> Option<PathBuf> {
-    let nvcc = if cfg!(windows) { "nvcc.exe" } else { "nvcc" };
-    candidates.iter().find(|root| root.join("bin").join(nvcc).is_file()).cloned()
+    let (dirs, prefix): (&[&str], &str) = if cfg!(windows) {
+        (&["lib/x64", "lib"], "cublas.lib")
+    } else {
+        (&["lib64", "targets/x86_64-linux/lib", "lib"], "libcublas.so")
+    };
+    let holds_cublas = |dir: PathBuf| {
+        std::fs::read_dir(dir)
+            .is_ok_and(|entries| entries.flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(prefix)))
+    };
+    candidates.iter().find(|root| dirs.iter().any(|dir| holds_cublas(root.join(dir)))).cloned()
 }
 
 #[cfg(test)]
@@ -295,22 +328,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_installed_cuda_toolkit_is_found_by_its_nvcc() {
+    fn the_installed_cuda_toolkit_is_found_by_its_cublas() {
         let base = std::env::temp_dir().join(format!("node-conf-cuda-{}", std::process::id()));
         let (none, found) = (base.join("none"), base.join("cuda"));
-        let nvcc = if cfg!(windows) { "nvcc.exe" } else { "nvcc" };
-        std::fs::create_dir_all(found.join("bin")).unwrap();
+        let (lib, cublas) = if cfg!(windows) { ("lib/x64", "cublas.lib") } else { ("lib64", "libcublas.so.12") };
+        std::fs::create_dir_all(found.join(lib)).unwrap();
+        // A root with a compiler and no libraries is not a toolkit a build can use.
         std::fs::create_dir_all(none.join("bin")).unwrap();
-        std::fs::write(found.join("bin").join(nvcc), b"").unwrap();
+        std::fs::write(none.join("bin").join("nvcc"), b"").unwrap();
+        std::fs::write(found.join(lib).join(cublas), b"").unwrap();
         assert_eq!(installed_cuda_root(&[none.clone(), found.clone()]), Some(found.clone()));
         assert_eq!(installed_cuda_root(&[none.clone()]), None);
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn settings_read_what_the_node_ran_with_and_write_back_the_same() {
+    fn node_conf_keeps_context_override_and_ignores_legacy_context_max() {
         let text = "port = 8123\nhost = 192.0.2.89\ncache_dir = /home/me/.makepad/weights-chat\nmodel = qwen3.8-27b # the 27B\n\
-                    context = 32768\ncontext_max = 81920\nkv = q8_0\npin = kokoro, whisper-large-v3-turbo\nnice = 10\ncompute = ai-first\n\
+                    context = 65536\ncontext_max = 81920\nkv = q8_0\npin = kokoro, whisper-large-v3-turbo\nnice = 10\ncompute = ai-first\n\
                     features = node,claude-stub\n\
                     models = all\nmodels_licences = none,community,non-commercial\nmodels_mbps = 40\nenv MAKEPAD_CUDA_ROOT = /opt/cuda\nenv MAKEPAD_AI_UI_RESERVE_MB = 1536\nbogus = 1\n";
         let s = NodeConf::parse(text);
@@ -324,7 +359,7 @@ mod tests {
         let get = |k: &str| env.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
         assert_eq!(get("MAKEPAD_AI_MODEL"), Some("qwen3.8-27b"));
         assert_eq!(get("MAKEPAD_AI_PIN_MODELS"), Some("qwen3.8-27b,kokoro,whisper-large-v3-turbo"));
-        assert_eq!((get("MAKEPAD_ASSET_AI_LLM_CONTEXT"), get("MAKEPAD_ASSET_AI_LLM_CONTEXT_MAX"), get("MAKEPAD_ASSET_AI_LLM_KV")), (Some("32768"), Some("81920"), Some("q8_0")));
+        assert_eq!((get("MAKEPAD_ASSET_AI_LLM_CONTEXT"), get("MAKEPAD_ASSET_AI_LLM_CONTEXT_MAX"), get("MAKEPAD_ASSET_AI_LLM_KV")), (Some("65536"), None, Some("q8_0")));
         assert_eq!((get("MAKEPAD_CUDA_ROOT"), get("MAKEPAD_AI_UI_RESERVE_MB")), (Some("/opt/cuda"), Some("1536")));
         assert_eq!((get("MAKEPAD_AI_PREFETCH"), get("MAKEPAD_AI_PREFETCH_LICENCES"), get("MAKEPAD_AI_PREFETCH_MBPS")), (Some("all"), Some("none,community,non-commercial"), Some("40")));
         assert_eq!(NodeConf::parse(&s.render()), s);

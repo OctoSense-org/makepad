@@ -112,8 +112,8 @@ pub struct UnixListener {
     sock: Socket,
 }
 
-// library/std/src/os/unix/net/listener.rs: `#[derive(Debug)]`, it prints the listener it borrows
 #[derive(Debug)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Incoming<'a> {
     listener: &'a UnixListener,
 }
@@ -197,6 +197,12 @@ impl Write for UnixStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.sock.write(buf)
     }
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.sock.write_vectored(bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -204,6 +210,12 @@ impl Write for UnixStream {
 impl Write for &UnixStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.sock.write(buf)
+    }
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.sock.write_vectored(bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        true
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -410,15 +422,16 @@ impl<'a> Iterator for Incoming<'a> {
             Err(e) => Err(e),
         })
     }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         (usize::MAX, None)
     }
 }
 
-// `for conn in &listener` (cap-std's UnixListener forwards its own IntoIterator to this one)
 impl<'a> IntoIterator for &'a UnixListener {
     type Item = io::Result<UnixStream>;
     type IntoIter = Incoming<'a>;
+
     fn into_iter(self) -> Incoming<'a> {
         self.incoming()
     }

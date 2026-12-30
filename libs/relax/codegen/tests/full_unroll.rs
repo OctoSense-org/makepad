@@ -1,5 +1,5 @@
 //! unroll_const_loops on the loop shape of a `for` over a small array with calls in its body
-//! (sandbox reconcile's `for (shape, applied, wanted, solid) in [(..), (..)]`): the counter steps in
+//! (an app's reconcile `for (shape, applied, wanted, solid) in [(..), (..)]`): the counter steps in
 //! the block after the header test, a second test there leaves for the header's exit block (the
 //! loaded Option's tag), the body has a `continue` (two latches) and an invoked call with an unwind
 //! edge. The loop must be fully unrolled, and the RIR before and after must agree on an evaluator
@@ -8,7 +8,8 @@
 //! and the borrowed slot stops escaping, the gain that lets the general rule unroll it. The same loop
 //! over memory behind a pointer, or over a slot of plain values (box3d's scatter_bodies), stays rolled.
 //! The cursor loops of a `[bool; 4]`'s `iter().filter(..).count()` and `iter().enumerate().fold(..)`
-//! (a pointer from the slot's address to its end, tested for equality) unroll too.
+//! (a pointer from the slot's address to its end, tested for equality) unroll too. An inner loop
+//! that an outer loop enters again takes its counters as constants only where every entry sets them.
 use relax_backend::regalloc::reachable;
 use relax_backend::rir::*;
 
@@ -47,6 +48,7 @@ fn eval(f: &Func, args: &[u64]) -> (Vec<u64>, Vec<u64>) {
                 Inst::IBinI(IOp::Or, _, d, a, k) => r[d.0 as usize] = r[a.0 as usize] | k as u64,
                 Inst::IBin(IOp::Shl, _, d, a, c) => r[d.0 as usize] = r[a.0 as usize] << (r[c.0 as usize] & 63),
                 Inst::IBin(IOp::Or, _, d, a, c) => r[d.0 as usize] = r[a.0 as usize] | r[c.0 as usize],
+                Inst::ICmp(Cond::Lt, false, d, a, c) => r[d.0 as usize] = (r[a.0 as usize] < r[c.0 as usize]) as u64,
                 Inst::ICmp(Cond::Eq, _, d, a, c) => r[d.0 as usize] = (r[a.0 as usize] == r[c.0 as usize]) as u64,
                 Inst::ICmpI(Cond::Eq, _, d, a, k) => r[d.0 as usize] = (r[a.0 as usize] == k as u64) as u64,
                 Inst::ICmpI(Cond::Ne, _, d, a, k) => r[d.0 as usize] = (r[a.0 as usize] != k as u64) as u64,
@@ -217,7 +219,7 @@ fn the_gain_check_after_an_earlier_unrolled_loop_in_the_same_pass() {
 /// b6: acc = acc + 1; stop2 = acc == 5 -> b4 (latch 2) : b1
 /// b4: ret acc + 1000;  b5: ret acc
 /// Unrolled (the counter indexes the array: the copies read it at constant offsets), and the result
-/// agrees; with MAKEPAD_RUN_OPT=-unrollearly it stays rolled.
+/// agrees; with RELAX_OPT=-unrollearly it stays rolled.
 fn slab_loop() -> Func {
     let mut f = Func::new("slab".into(), 0);
     let seed = f.vreg(Cls::I);
@@ -423,5 +425,212 @@ fn cursor_loops_over_a_pointer_agree() {
         let want = (vec![seed.count_ones() as u64, seed], vec![]);
         assert_eq!(eval(&f, &[seed, 0x5000]), want, "seed {}", seed);
         assert_eq!(eval(&g, &[seed, 0x5000]), want, "seed {} unrolled", seed);
+    }
+}
+
+#[test]
+fn two_iteration_conditional_keeps_arm_and_tail() {
+    for early_exit in [false, true] {
+        let mut f = Func::new("conditional".into(), 0);
+        let [iv, mask, acc, bit, cond, tmp] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params.extend([iv, mask, acc]);
+        f.rets.extend([Cls::I, Cls::I]);
+        for _ in 0..5 { f.block(); }
+        f.blocks[0].term = Term::Jump(1);
+        push(&mut f, 1, Inst::IBin(IOp::Add, U64, bit, iv, mask));
+        push(&mut f, 1, Inst::IBinI(IOp::And, U64, bit, bit, 1));
+        f.blocks[1].term = Term::Branch(bit, if early_exit { 4 } else { 2 }, 3);
+        push(&mut f, 2, Inst::IBinI(IOp::Mul, U64, acc, acc, 7));
+        f.blocks[2].term = Term::Jump(3);
+        push(&mut f, 3, Inst::IBin(IOp::Add, U64, acc, acc, iv));
+        push(&mut f, 3, Inst::IBinI(IOp::Add, U64, tmp, iv, 1));
+        push(&mut f, 3, Inst::Mov(iv, tmp));
+        push(&mut f, 3, Inst::ICmpI(Cond::Lt, false, cond, iv, 11));
+        f.blocks[3].term = Term::Branch(cond, 1, 4);
+        f.blocks[4].term = Term::Ret(vec![iv, acc]);
+        let original = f.clone();
+        assert!(relax_codegen::loops::unroll_loops(&Default::default(), &mut f));
+        f.verify().unwrap();
+        for start in [0, 1, 7, 10, 11, 12, u64::MAX] {
+            for mask in [0, 1] {
+                let args = [start, mask, 3];
+                assert_eq!(eval(&f, &args), eval(&original, &args), "start {start}, mask {mask}, break {early_exit}");
+            }
+        }
+    }
+}
+
+#[test]
+fn unroll_lockstep_zip_array_8_eliminates_slot_via_sroa() {
+    let mut f = Func::new("zip_state".into(), 0);
+    let [state, seed, words, end, cursor, index, done, other_done, old, scale, addr, word,
+         sum, value, next_index] = std::array::from_fn(|_| f.vreg(Cls::I));
+    let [wrapped, byte, next_wrapped] = std::array::from_fn(|_| f.vreg(Cls::I));
+    f.params.extend([state, seed]);
+    f.rets.push(Cls::I);
+    let slot = f.slot(88, 8);
+    for _ in 0..6 { f.block(); }
+    push(&mut f, 0, Inst::SlotAddr(words, slot));
+    for n in 0..8 {
+        push(&mut f, 0, Inst::IBinI(IOp::Add, U64, value, seed, n));
+        push(&mut f, 0, Inst::Store(Mem::Int(4, false), words, 16 + 4*n as i32, value));
+    }
+    push(&mut f, 0, Inst::Mov(cursor, state));
+    push(&mut f, 0, Inst::IBinI(IOp::Add, U64, end, state, 32));
+    push(&mut f, 0, Inst::Iconst(index, 0));
+    push(&mut f, 0, Inst::Iconst(sum, 0));
+    push(&mut f, 0, Inst::Iconst(wrapped, 255));
+    f.blocks[0].term = Term::Jump(1);
+    push(&mut f, 1, Inst::ICmp(Cond::Eq, false, done, cursor, end));
+    f.blocks[1].term = Term::Branch(done, 4, 2);
+    push(&mut f, 2, Inst::Mov(old, cursor));
+    push(&mut f, 2, Inst::IBinI(IOp::Add, U64, cursor, cursor, 4));
+    push(&mut f, 2, Inst::ICmpI(Cond::Eq, false, other_done, index, 8));
+    f.blocks[2].term = Term::Branch(other_done, 5, 3);
+    push(&mut f, 3, Inst::IBinI(IOp::Shl, U64, scale, index, 2));
+    push(&mut f, 3, Inst::IBin(IOp::Add, U64, addr, words, scale));
+    push(&mut f, 3, Inst::Load(Mem::Int(4, false), word, addr, 16));
+    push(&mut f, 3, Inst::IBinI(IOp::Add, U64, next_index, index, 1));
+    push(&mut f, 3, Inst::Mov(index, next_index));
+    push(&mut f, 3, Inst::Store(Mem::Int(4, false), old, 0, word));
+    push(&mut f, 3, Inst::IBinI(IOp::Mul, U64, sum, sum, 31));
+    push(&mut f, 3, Inst::IBin(IOp::Add, U64, sum, sum, word));
+    // This looks like a second +1 recurrence, but the add reads only the low byte.
+    push(&mut f, 3, Inst::Conv(Conv::IntToInt(IntTy { bits: 8, signed: false }), byte, wrapped));
+    push(&mut f, 3, Inst::IBinI(IOp::Add, U64, next_wrapped, byte, 1));
+    push(&mut f, 3, Inst::Mov(wrapped, next_wrapped));
+    push(&mut f, 3, Inst::IBin(IOp::Add, U64, sum, sum, wrapped));
+    f.blocks[3].term = Term::Jump(1);
+    f.blocks[4].term = Term::Ret(vec![sum]);
+    f.blocks[5].term = Term::Ret(vec![seed]);
+    f.verify().unwrap();
+    let o = relax_session::Options::default();
+    let mut g = f.clone();
+    assert!(relax_codegen::loops::unroll_const_loops(&o, &mut g), "zip unrolls");
+    relax_backend::passes::simplify(&o, &mut g, None, true, true);
+    assert_eq!(loops_left(&g), 0);
+    relax_codegen::loops::clear_unreachable(&mut g);
+    relax_backend::passes::sroa(&mut g);
+    relax_backend::passes::simplify(&o, &mut g, None, true, true);
+    g.verify().unwrap();
+    assert!(g.blocks.iter().zip(reachable(&g)).filter(|(_, r)| *r).flat_map(|(b, _)| &b.insts)
+        .all(|i| !matches!(i, Inst::SlotAddr(..) | Inst::LoadX(..) | Inst::Load(..))), "{}", g.dump());
+    relax_codegen::opt::compact_slots(&mut g);
+    assert!(g.slots.is_empty(), "the 88-byte iterator slot occupies no frame space");
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    for body in [&f, &g] {
+        use relax_backend::standalone::{emit, Alloc};
+        let code = emit(&o, body, Alloc::Thorough, &|_| None).unwrap();
+        let run: relax_backend::host_fn_ptr!(fn(*mut u32, u64) -> u64) =
+            unsafe { std::mem::transmute(code.code.ptr()) };
+        for seed in [0u64, 0x1234, u64::MAX] {
+            let words: [u32; 8] = std::array::from_fn(|i| seed.wrapping_add(i as u64) as u32);
+            let want = words.iter().zip([256u64, 1, 2, 3, 4, 5, 6, 7]).fold(0u64,
+                |a, (&w, n)| a.wrapping_mul(31).wrapping_add(u64::from(w)).wrapping_add(n));
+            let mut state = [42; 8];
+            assert_eq!(unsafe { run(state.as_mut_ptr(), seed) }, want);
+            assert_eq!(state, words, "every output word, seed {seed}");
+        }
+    }
+    let mut off = o;
+    off.opt.push("-unrolllockstep".into());
+    assert!(!relax_codegen::loops::unroll_const_loops(&off, &mut f));
+}
+
+/// An inner counted loop that an outer loop over `n` enters again, with its deciding counter `c`
+/// and a second counter `j` stepped beside it, each set in front of the outer loop (b0) or on every
+/// outer iteration (b1); `via` puts a block between b1 and the inner loop:
+/// b0: [c = 0]; [j = 0]; acc = 0; o = 0 -> b1
+/// b1 (outer header): [c = 0]; [j = 0] -> b2 (via: -> b6 -> b2)
+/// b2 (inner header): x = j * 100; acc = acc + x; acc = acc + c -> b3
+/// b3 (inner latch): j = j + 1; c = c + 1; again = c < 4 -> b2 : b4
+/// b4 (outer latch): o = o + 1; more = o < n -> b1 : b5
+/// b5: ret acc
+/// A counter set in front of the outer loop resumes where the last entry left it.
+fn nested_loops(c_before_outer: bool, j_before_outer: bool, via: bool) -> Func {
+    let mut f = Func::new("nested".into(), 0);
+    let n = f.vreg(Cls::I);
+    f.params.push(n);
+    f.rets.push(Cls::I);
+    for _ in 0..6 + via as usize {
+        f.block();
+    }
+    let [c, j, acc, o, x, again, more] = std::array::from_fn(|_| f.vreg(Cls::I));
+    push(&mut f, if c_before_outer { 0 } else { 1 }, Inst::Iconst(c, 0));
+    push(&mut f, if j_before_outer { 0 } else { 1 }, Inst::Iconst(j, 0));
+    push(&mut f, 0, Inst::Iconst(acc, 0));
+    push(&mut f, 0, Inst::Iconst(o, 0));
+    f.blocks[0].term = Term::Jump(1);
+    f.blocks[1].term = Term::Jump(if via { 6 } else { 2 });
+    if via {
+        f.blocks[6].term = Term::Jump(2);
+    }
+    push(&mut f, 2, Inst::IBinI(IOp::Mul, U64, x, j, 100));
+    push(&mut f, 2, Inst::IBin(IOp::Add, U64, acc, acc, x));
+    push(&mut f, 2, Inst::IBin(IOp::Add, U64, acc, acc, c));
+    f.blocks[2].term = Term::Jump(3);
+    push(&mut f, 3, Inst::IBinI(IOp::Add, U64, j, j, 1));
+    push(&mut f, 3, Inst::IBinI(IOp::Add, U64, c, c, 1));
+    push(&mut f, 3, Inst::ICmpI(Cond::Lt, false, again, c, 4));
+    f.blocks[3].term = Term::Branch(again, 2, 4);
+    push(&mut f, 4, Inst::IBinI(IOp::Add, U64, o, o, 1));
+    push(&mut f, 4, Inst::ICmp(Cond::Lt, false, more, o, n));
+    f.blocks[4].term = Term::Branch(more, 1, 5);
+    f.blocks[5].term = Term::Ret(vec![acc]);
+    f
+}
+
+#[test]
+fn an_inner_loop_whose_counter_an_outer_loop_carries_stays_rolled() {
+    let f = nested_loops(true, false, false);
+    f.verify().unwrap();
+    let mut g = f.clone();
+    assert!(!relax_codegen::loops::unroll_const_loops(&relax_session::Options::default(), &mut g), "unrolled:\n{}", g.dump());
+    for n in 0..6u64 {
+        assert_eq!(eval(&f, &[n]), eval(&g, &[n]), "n {}", n);
+    }
+    // the second entry runs the body once, with c = 4
+    assert_eq!(eval(&f, &[2]).0, vec![610]);
+}
+
+#[test]
+fn a_lockstep_counter_an_outer_loop_carries_steps_in_every_copy() {
+    let f = nested_loops(false, true, false);
+    f.verify().unwrap();
+    let o = relax_session::Options::default();
+    let mut g = f.clone();
+    assert!(relax_codegen::loops::unroll_const_loops(&o, &mut g), "not unrolled:\n{}", f.dump());
+    g.verify().unwrap();
+    for n in 0..6u64 {
+        assert_eq!(eval(&f, &[n]), eval(&g, &[n]), "n {}", n);
+    }
+    relax_backend::passes::simplify(&o, &mut g, None, true, true);
+    g.verify().unwrap();
+    for n in 0..6u64 {
+        assert_eq!(eval(&f, &[n]), eval(&g, &[n]), "n {} after simplify", n);
+    }
+    // j runs on across the outer iterations: 0..4, then 4..8
+    assert_eq!(eval(&f, &[2]).0, vec![2812]);
+}
+
+#[test]
+fn an_inner_loop_set_up_on_every_outer_iteration_unrolls() {
+    for via in [false, true] {
+        let f = nested_loops(false, false, via);
+        f.verify().unwrap();
+        let o = relax_session::Options::default();
+        let mut g = f.clone();
+        assert!(relax_codegen::loops::unroll_const_loops(&o, &mut g), "not unrolled (via {}):\n{}", via, f.dump());
+        g.verify().unwrap();
+        for n in 0..6u64 {
+            assert_eq!(eval(&f, &[n]), eval(&g, &[n]), "n {} via {}", n, via);
+        }
+        // folded, the inner loop is gone and the outer one is left
+        relax_backend::passes::simplify(&o, &mut g, None, true, true);
+        g.verify().unwrap();
+        assert_eq!(loops_left(&g), 1, "via {}:\n{}", via, g.dump());
+        for n in 0..6u64 {
+            assert_eq!(eval(&f, &[n]), eval(&g, &[n]), "n {} via {} after simplify", n, via);
+        }
     }
 }

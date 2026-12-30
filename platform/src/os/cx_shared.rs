@@ -3,7 +3,7 @@ use {
         area::Area,
         cx::Cx,
         cx_api::CxOsApi,
-        draw_pass::{CxDrawPassParent, DrawPassId},
+        draw_pass::{CxDrawPassParent, DrawPassId, TimeFpsClock, TimeFpsFrames},
         event::{
             DrawEvent, Event, KeyFocusEvent, NextFrameEvent, TextClipboardEvent,
             TimerEvent, TriggerEvent,
@@ -16,7 +16,7 @@ use {
         hub_protocol::FrameCodec, AppToStudio, EventSample, RunViewFrameData, RunViewFrameRequest,
         RunViewKeyFocusRect, ScreenshotResponse, StudioToApp,
     },
-    std::cell::{Cell, RefCell},
+    std::cell::Cell,
     std::collections::{HashMap, HashSet},
     std::rc::Rc,
 };
@@ -46,6 +46,28 @@ static SCREENSHOT_FILE_NEXT_ID: std::sync::atomic::AtomicU64 =
 
 fn screenshot_file_sinks() -> &'static std::sync::Mutex<HashMap<u64, std::path::PathBuf>> {
     SCREENSHOT_FILE_SINKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Memory sinks for in-app frame captures (`Cx::capture_next_frame`), static for the same reason
+/// as the file sinks: the PNG is made off the main thread. A request cancelled after its frame was
+/// drained keeps its entry, so the delivery still finds it (and drops the bytes) instead of
+/// taking it for a studio request.
+static SCREENSHOT_MEMORY_SINKS: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<u64, crate::screen_capture::FrameCapture>>,
+> = std::sync::OnceLock::new();
+
+fn screenshot_memory_sinks() -> &'static std::sync::Mutex<HashMap<u64, crate::screen_capture::FrameCapture>> {
+    SCREENSHOT_MEMORY_SINKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Half the time between presents, so a `time_fps` frame takes the present nearest its due, or 0
+/// when there are no presents to go by and it waits for the moment it's due.
+fn time_fps_tolerance(frame_interval: f64) -> f64 {
+    if frame_interval > 0.0 && frame_interval.is_finite() {
+        frame_interval * 0.5
+    } else {
+        0.0
+    }
 }
 
 impl Cx {
@@ -80,6 +102,31 @@ impl Cx {
             }
         }
         false
+    }
+
+    /// When the soonest `time_fps` frame is due, in the clock the backend gives
+    /// `compute_pass_repaint_order`, for a loop that paints as soon as it wakes.
+    pub(crate) fn time_repaint_at(&self) -> Option<f64> {
+        self.time_fps_clock.next_due.filter(|at| at.is_finite())
+    }
+
+    /// When a loop that paints on display ticks should ask for the tick the next `time_fps` frame lands on.
+    /// That's the tick before the one nearest its due, on the grid `interval` apart through `last_tick`.
+    #[cfg(any(target_arch = "wasm32", target_os = "android", target_env = "ohos"))]
+    pub(crate) fn time_repaint_tick_wake(&self, last_tick: f64, interval: f64) -> Option<f64> {
+        let due = self.time_repaint_at()?;
+        if !(interval > 0.0 && interval.is_finite()) {
+            return Some(due);
+        }
+        let ticks = ((due - time_fps_tolerance(interval) - last_tick) / interval).ceil().max(1.0);
+        Some(last_tick + (ticks - 1.0) * interval)
+    }
+
+    /// When a loop that waits for its backend to start a frame should ask for the next `time_fps` frame: the
+    /// first moment it may paint, which puts it on the present nearest its due.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn time_repaint_request_at(&self, frame_interval: f64) -> Option<f64> {
+        self.time_repaint_at().map(|due| due - time_fps_tolerance(frame_interval))
     }
 
     /// The window a pass ultimately presents into (through any chain of
@@ -152,7 +199,14 @@ impl Cx {
         self.draw_lists[list_id].redraw_id >= reference
     }
 
-    pub(crate) fn compute_pass_repaint_order(&mut self, passes_todo: &mut Vec<DrawPassId>) {
+    /// `frame_time` is the flip, tick or moment this repaint is for, in the clock the backend runs `time_fps`
+    /// frames on, and `frame_interval` the display's refresh when the backend knows it, else 0.
+    pub(crate) fn compute_pass_repaint_order(
+        &mut self,
+        passes_todo: &mut Vec<DrawPassId>,
+        frame_time: f64,
+        frame_interval: f64,
+    ) {
         passes_todo.clear();
 
         // A pass whose last handle was dropped lets go of its attachments
@@ -162,16 +216,25 @@ impl Cx {
         for draw_pass_id in self.passes.id_iter() {
             if self.passes.0.is_free(draw_pass_id.0) {
                 let pass = &mut self.passes[draw_pass_id];
-                if !pass.color_textures.is_empty() || pass.depth_texture.is_some() {
+                if !pass.color_textures.is_empty()
+                    || pass.depth_texture.is_some()
+                    || !pass.readers.is_empty()
+                {
                     pass.color_textures.clear();
                     pass.depth_texture = None;
                     pass.main_draw_list_id = None;
                     pass.parent = crate::draw_pass::CxDrawPassParent::None;
                     pass.attached_by = None;
+                    pass.readers.clear();
                     pass.paint_dirty = false;
                     pass.incomplete = false;
+                    pass.left_out = false;
                     pass.kept_recording = false;
                 }
+            } else if !self.passes[draw_pass_id].readers.is_empty() {
+                let mut readers = std::mem::take(&mut self.passes[draw_pass_id].readers);
+                readers.retain(|reader| !self.pass_reader_is_stale(reader));
+                self.passes[draw_pass_id].readers = readers;
             }
         }
 
@@ -211,23 +274,30 @@ impl Cx {
         // its behalf. The one exception is an explicit `repaint_pass`, which
         // paints it this once.
         let mut time_owed = false;
+        // A `time_fps` pass holds the pass clock between its frames, and once a frame's due the pass
+        // is just dirty, so a paint the backend skips keeps it dirty like any other.
+        let tolerance = time_fps_tolerance(frame_interval);
+        let mut time_held = false;
+        let mut next_due: Option<f64> = None;
         for draw_pass_id in self.passes.id_iter() {
             let requested = self.passes[draw_pass_id].repaint_requested;
             if !requested && live[draw_pass_id.0] != Some(true) {
                 self.passes[draw_pass_id].paint_dirty = false;
                 // an orphan's picture is final as it stands: nothing it was drawing waits on it
                 self.passes[draw_pass_id].incomplete = false;
+                self.passes[draw_pass_id].left_out = false;
             }
             let repaint_next = std::mem::take(&mut self.passes[draw_pass_id].repaint_next);
             let pass = &self.passes[draw_pass_id];
-            if !(repaint_next || pass.time_owed) {
+            let (was_dirty, frames) = (pass.paint_dirty, pass.time_fps_frames);
+            if !(repaint_next || pass.time_owed || frames.due.is_some()) {
                 continue;
             }
             let live_for_time = live[draw_pass_id.0] == Some(true)
                 && self.pass_live_for_time_repaint(draw_pass_id);
             // A pass that per-window pacing skipped is still dirty, so it keeps owing its frame,
             // but one that can't paint anymore (closed window, stale child) owes nothing.
-            if !pass.paint_dirty || !live_for_time {
+            if !was_dirty || !live_for_time {
                 self.passes[draw_pass_id].time_owed = false;
             }
             if repaint_next && live_for_time {
@@ -235,6 +305,21 @@ impl Cx {
                 self.passes[draw_pass_id].time_owed = true;
             }
             time_owed |= self.passes[draw_pass_id].time_owed;
+            let Some(due) = frames.due else {
+                continue;
+            };
+            // Queued and painted since its `time_fps` shaders last asked, so they're gone.
+            let is_gone = !frames.asked && !was_dirty;
+            if is_gone || !live_for_time || self.passes.0.is_free(draw_pass_id.0) {
+                self.passes[draw_pass_id].time_fps_frames = TimeFpsFrames::default();
+                continue;
+            }
+            time_held = true;
+            if frame_time >= due - tolerance {
+                self.passes[draw_pass_id].paint_dirty = true;
+            } else {
+                next_due = Some(next_due.map_or(due, |next_due| next_due.min(due)));
+            }
         }
 
         // we need this because we don't mark the entire deptree of passes dirty every small paint
@@ -253,6 +338,14 @@ impl Cx {
                     if let Some(other) = other {
                         if !self.passes[other].paint_dirty {
                             self.passes[other].paint_dirty = true;
+                            altered = true;
+                        }
+                    }
+                    // A dirty producer dirties its live readers, as it dirties its parent.
+                    for i in 0..self.passes[draw_pass_id].readers.len() {
+                        let reader = self.passes[draw_pass_id].readers[i].pass;
+                        if live[reader.0] == Some(true) && !self.passes[reader].paint_dirty {
+                            self.passes[reader].paint_dirty = true;
                             altered = true;
                         }
                     }
@@ -280,23 +373,6 @@ impl Cx {
             }
         }
 
-        // EXECUTION ORDER IS THE DEPENDENCY TREE, deepest first. A pass's
-        // parent is its CONSUMER — the pass that samples the texture it
-        // renders — so every dirty pass must execute before its parent.
-        // Distance-to-root gives exactly that: sort deepest first; the
-        // stable sort keeps pool-id order between passes at equal depth
-        // (siblings), which is the order this function always produced for
-        // them. The old scan inserted a child directly before its parent
-        // only when the parent was ALREADY in the list, so with three or
-        // more levels of texture passes and adverse (recycled) pool ids a
-        // grandchild could land AFTER the pass that consumes its output,
-        // which then read a stale texture (the VJ's post/sim pass chains
-        // hit exactly this). Parentless passes keep their old "run first"
-        // contract via the depth bias.
-        const ROOT_NONE_BIAS: u64 = 1 << 32;
-        // An offscreen XR pass (`info_flags::XR_OFFSCREEN`) produces textures the app hands on
-        // (packs, mirrors them): it runs before everything else, its own producers before it.
-        let xr_offscreen = self.xr_offscreen();
         // a window pass asked to paint explicitly (a remote grab, `repaint_pass`)
         let mut window_requested = false;
         for draw_pass_id in self.passes.id_iter() {
@@ -304,6 +380,8 @@ impl Cx {
             if self.passes[draw_pass_id].paint_dirty
                 && (live[draw_pass_id.0] == Some(true) || requested)
             {
+                self.passes[draw_pass_id].time_fps_frames.asked = false;
+                self.passes[draw_pass_id].reads_time = false;
                 passes_todo.push(draw_pass_id);
                 window_requested |= requested && self.pass_root_window(draw_pass_id).is_some();
             }
@@ -334,29 +412,72 @@ impl Cx {
         if passes_todo.iter().any(|id| self.pass_root_window(*id).is_some()) {
             self.window_paints += 1;
         }
-        let depth_of = |start: DrawPassId| -> u64 {
-            let mut depth = 0u64;
-            let mut walk = start;
-            loop {
-                match self.passes[walk].parent {
-                    CxDrawPassParent::DrawPass(parent_id) => {
-                        depth += 1;
-                        walk = parent_id;
-                        if depth as usize > slot_cap {
-                            // A cycle in stale parent links (recycled pass
-                            // slots): stop counting rather than hang.
-                            return depth;
-                        }
+        // EXECUTION ORDER IS THE DEPENDENCY TREE, deepest first. A pass's
+        // parent is its CONSUMER — the pass that samples the texture it
+        // renders — so every dirty pass must execute before its parent.
+        // Distance-to-root gives exactly that: sort deepest first; the
+        // stable sort keeps pool-id order between passes at equal depth
+        // (siblings), which is the order this function always produced for
+        // them. The old scan inserted a child directly before its parent
+        // only when the parent was ALREADY in the list, so with three or
+        // more levels of texture passes and adverse (recycled) pool ids a
+        // grandchild could land AFTER the pass that consumes its output,
+        // which then read a stale texture (the VJ's post/sim pass chains
+        // hit exactly this). A pass's other consumers (`Cx::add_pass_reader`)
+        // count like its parent: it goes deeper than every live reader, so a
+        // producer two sibling passes sample paints before both, whatever
+        // their pool ids. Parentless passes keep their old "run first"
+        // contract via the depth bias. Background passes (`DrawPass::set_background`) go
+        // after all others, in the same order among themselves: no window frame waits for them.
+        const ROOT_NONE_BIAS: u64 = 1 << 32;
+        fn depth_of(
+            cx: &Cx,
+            id: DrawPassId,
+            live: &[Option<bool>],
+            xr_offscreen: bool,
+            memo: &mut [Option<Option<u64>>],
+        ) -> Option<u64> {
+            if let Some(depth) = memo[id.0] {
+                return depth;
+            }
+            // The outer option marks a visited slot. The inner depth exists
+            // only for a path to a root. A visit in progress contributes none.
+            memo[id.0] = Some(None);
+            let pass = &cx.passes[id];
+            let mut depth = match pass.parent {
+                CxDrawPassParent::DrawPass(parent) => {
+                    depth_of(cx, parent, live, xr_offscreen, memo).map(|d| d + 1)
+                }
+                CxDrawPassParent::None => Some(ROOT_NONE_BIAS),
+                CxDrawPassParent::Xr if xr_offscreen => Some(2 * ROOT_NONE_BIAS),
+                _ => Some(0),
+            };
+            for reader in &pass.readers {
+                if live[reader.pass.0] == Some(true) {
+                    if let Some(d) = depth_of(cx, reader.pass, live, xr_offscreen, memo) {
+                        depth = depth.max(Some(d + 1));
                     }
-                    CxDrawPassParent::None => return depth + ROOT_NONE_BIAS,
-                    CxDrawPassParent::Xr if xr_offscreen => return depth + 2 * ROOT_NONE_BIAS,
-                    _ => return depth,
                 }
             }
-        };
-        passes_todo.sort_by_key(|id| std::cmp::Reverse(depth_of(*id)));
-        self.pass_time_rebase = !time_owed;
+            memo[id.0] = Some(depth);
+            depth
+        }
+        if passes_todo.len() > 1 {
+            let mut depths = vec![None; slot_cap];
+            // An offscreen XR pass (`info_flags::XR_OFFSCREEN`) produces textures the app hands on
+            // (packs, mirrors them): it runs before everything else, its own producers before it.
+            let xr_offscreen = self.xr_offscreen();
+            passes_todo.sort_by_cached_key(|id| {
+                // An explicitly requested pass in a parent cycle has no root. The
+                // old parent walk stopped at slot_cap + 1 for every such pass.
+                let depth = depth_of(self, *id, &live, xr_offscreen, &mut depths)
+                    .unwrap_or(slot_cap as u64 + 1);
+                (self.passes[*id].background, std::cmp::Reverse(depth))
+            });
+        }
+        self.pass_time_rebase = !(time_owed || time_held);
         self.demo_time_repaint = false;
+        self.time_fps_clock = TimeFpsClock { frame_time, tolerance, next_due };
     }
 
     /// Whether a pass's own list was recorded by the current drawing (any of
@@ -584,7 +705,29 @@ impl Cx {
         request_id
     }
 
-    /// Forget a pending [`capture_next_frame_to_file`]. The GPU readback
+    /// Capture the next presented frame of the main window as PNG bytes in memory: the same
+    /// request as [`capture_next_frame_to_file`](Self::capture_next_frame_to_file), delivered to
+    /// the returned [`FrameCapture`](crate::screen_capture::FrameCapture) instead of a file, so
+    /// its caller polls it with no file system access. Cancel it with
+    /// [`cancel_frame_capture`](Self::cancel_frame_capture) and its `request_id`.
+    pub fn capture_next_frame(&mut self) -> crate::screen_capture::FrameCapture {
+        let request_id = SCREENSHOT_FILE_NEXT_ID
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let capture = crate::screen_capture::FrameCapture {
+            request_id,
+            result: Default::default(),
+        };
+        screenshot_memory_sinks().lock().unwrap_or_else(|e| e.into_inner()).insert(request_id, capture.clone());
+        self.screenshot_requests
+            .push(makepad_studio_protocol::ScreenshotRequest {
+                request_id,
+                kind_id: 0,
+            });
+        self.redraw_all();
+        capture
+    }
+
+    /// Forget a pending [`capture_next_frame_to_file`] or [`capture_next_frame`]. The GPU readback
     /// cannot be recalled once its frame presents, so a request that has
     /// already been drained keeps its sink entry but with an EMPTY path —
     /// the writer discards those bytes instead of writing a file the
@@ -596,9 +739,15 @@ impl Cx {
             .screenshot_requests
             .iter()
             .any(|request| request.request_id == request_id);
-        let mut sinks = screenshot_file_sinks().lock().unwrap();
         if queued {
             self.screenshot_requests.retain(|request| request.request_id != request_id);
+            screenshot_memory_sinks().lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id);
+        } else if let Some(capture) = screenshot_memory_sinks().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&request_id) {
+            // Drained: the delivery still comes, into a slot nobody holds any more.
+            capture.result = Default::default();
+        }
+        let mut sinks = screenshot_file_sinks().lock().unwrap();
+        if queued {
             sinks.remove(&request_id);
         } else if sinks.contains_key(&request_id) {
             sinks.insert(request_id, std::path::PathBuf::new());
@@ -632,6 +781,21 @@ impl Cx {
         request_ids
     }
 
+    /// The frames of these screenshot requests could not be read back or encoded: an in-memory
+    /// capture among them learns why (the others: `--remote` grabs are failed by the caller,
+    /// file captures and studio requests get nothing, as before). Called by the HAL's readback,
+    /// like the delivery below.
+    #[allow(dead_code)]
+    pub(crate) fn fail_frame_captures(request_ids: &[u64], why: &str) {
+        let failed: Vec<_> = {
+            let mut memory = screenshot_memory_sinks().lock().unwrap_or_else(|e| e.into_inner());
+            request_ids.iter().filter_map(|id| memory.remove(id)).collect()
+        };
+        for capture in failed {
+            capture.put(Err(why.to_string()));
+        }
+    }
+
     #[allow(dead_code)]
     pub(crate) fn send_studio_screenshot_response(
         request_ids: Vec<u64>,
@@ -652,30 +816,43 @@ impl Cx {
         if request_ids.is_empty() {
             return;
         }
-        // Ids registered by capture_next_frame_to_file get written to disk;
-        // the rest (if any) still go to studio.
+        // Ids registered by capture_next_frame get the PNG in memory, those of
+        // capture_next_frame_to_file get it written to disk; the rest (if any)
+        // still go to studio. The sinks' locks are held only to take the entries:
+        // the files are written after, so a UI thread that registers or cancels a
+        // capture never waits on this thread's I/O.
         let mut studio_ids = Vec::new();
+        let mut captures = Vec::new();
+        let mut files = Vec::new();
         {
-            let mut sinks = screenshot_file_sinks().lock().unwrap();
+            let mut memory = screenshot_memory_sinks().lock().unwrap_or_else(|e| e.into_inner());
+            let mut sinks = screenshot_file_sinks().lock().unwrap_or_else(|e| e.into_inner());
             for id in request_ids {
-                if let Some(path) = sinks.remove(&id) {
-                    if path.as_os_str().is_empty() {
-                        // Cancelled after its frame was drained: discard.
-                        continue;
-                    }
-                    if let Some(parent) = path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    if let Err(err) = std::fs::write(&path, &png) {
-                        crate::error!(
-                            "capture_next_frame_to_file: write {} failed: {}",
-                            path.display(),
-                            err
-                        );
+                if let Some(capture) = memory.remove(&id) {
+                    captures.push(capture);
+                } else if let Some(path) = sinks.remove(&id) {
+                    // An empty path: cancelled after its frame was drained; discard.
+                    if !path.as_os_str().is_empty() {
+                        files.push(path);
                     }
                 } else {
                     studio_ids.push(id);
                 }
+            }
+        }
+        for capture in captures {
+            capture.put(Ok(png.clone()));
+        }
+        for path in files {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(err) = std::fs::write(&path, &png) {
+                crate::error!(
+                    "capture_next_frame_to_file: write {} failed: {}",
+                    path.display(),
+                    err
+                );
             }
         }
         if studio_ids.is_empty() {
@@ -902,7 +1079,7 @@ impl Cx {
         let event = Event::TouchUpdate(e);
         self.call_event_handler(&event);
         if let Event::TouchUpdate(e) = event {
-            self.fingers.process_touch_update_end(&e.touches);
+            self.end_touch_update(&e.touches);
         }
     }
 
@@ -937,7 +1114,7 @@ impl Cx {
             self.drag_drop.cycle_drag();
         }
         if let Event::TouchUpdate(e) = event {
-            self.fingers.process_touch_update_end(&e.touches);
+            self.end_touch_update(&e.touches);
         }
     }
 
@@ -985,23 +1162,55 @@ impl Cx {
         self.fingers.cycle_hover_area(live_id!(mouse).into());
     }
 
+    /// The copy or cut chord the host sends: the focused widget's answer goes to the host's
+    /// clipboard. A copy or cut of nothing leaves that clipboard as it is.
+    fn hosted_clipboard_chord(&mut self, copy: bool) {
+        let e = TextClipboardEvent::default();
+        self.call_event_handler(&if copy { Event::TextCopy(e.clone()) } else { Event::TextCut(e.clone()) });
+        if let Some(write) = e.written() {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(sender) = self.injected_by() {
+                *self.injected_clipboard(sender) = write;
+                return;
+            }
+            Cx::send_hosted_clipboard(write);
+        }
+    }
+
     pub fn dispatch_studio_msg(
         &mut self,
         msg: StudioToApp,
         window_id: crate::window::WindowId,
         pos: crate::makepad_math::DVec2,
     ) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _origin = if msg.is_forwarded_input() { self.hosted_input_scope() } else { None };
+        let lock_delta = match &msg {
+            StudioToApp::MouseMoveRelative { dx, dy, .. } => crate::makepad_math::dvec2(*dx, *dy),
+            _ => Default::default(),
+        };
         match msg {
+            StudioToApp::InputOrigin { by } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                { self.remote_activity.hosted_input_by = by; }
+                #[cfg(target_arch = "wasm32")]
+                let _ = by;
+            }
             StudioToApp::WindowFocus { window_id, focused } => {
                 let window = self.windows.id_iter().find(|w| w.id() == window_id && self.windows[*w].is_created);
                 if let Some(window) = window {
                     #[cfg(not(target_arch = "wasm32"))]
-                    if focused { self.hal.focused = Some(window); }
+                    if focused {
+                        self.hal.focused = Some(window);
+                    } else {
+                        self.hal_cancel_internal_drag();
+                    }
                     self.call_event_handler(&if focused {
                         Event::WindowGotFocus(window)
                     } else {
                         Event::WindowLostFocus(window)
                     });
+                    self.app_activity_focus(window, focused);
                 }
             }
             StudioToApp::MouseDown(e) => {
@@ -1022,9 +1231,9 @@ impl Cx {
                 self.call_event_handler(&Event::MouseDown(event));
                 self.update_pointer_capture_pacing();
             }
-            StudioToApp::MouseMove(e) => {
+            StudioToApp::MouseMove(e) | StudioToApp::MouseMoveRelative { motion: e, .. } => {
                 self.call_event_handler(&Event::MouseMove(crate::event::MouseMoveEvent {
-                lock_delta: Default::default(),
+                    lock_delta,
                     abs: self.stdin_pointer_abs(crate::makepad_math::dvec2(e.x, e.y), pos, window_id),
                     window_id,
                     modifiers: e.modifiers.into_key_modifiers(),
@@ -1035,6 +1244,10 @@ impl Cx {
                 self.fingers.switch_captures();
             }
             StudioToApp::MouseCancel(e) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if crate::event::MouseButton::from_bits_retain(e.button_raw_bits).is_primary() {
+                    self.hal_cancel_internal_drag();
+                }
                 self.dispatch_hosted_mouse_cancel(&e, window_id, pos);
                 self.update_pointer_capture_pacing();
                 self.send_studio_key_focus_rect_response();
@@ -1103,6 +1316,7 @@ impl Cx {
                         .collect::<Vec<_>>(),
                 );
                 self.call_event_handler(&Event::Drag(crate::event::DragEvent {
+                    window_id,
                     modifiers,
                     handled: std::sync::Arc::new(std::sync::Mutex::new(false)),
                     abs,
@@ -1110,6 +1324,7 @@ impl Cx {
                     response: std::sync::Arc::new(std::sync::Mutex::new(crate::event::DragResponse::None)),
                 }));
                 self.call_event_handler(&Event::Drop(crate::event::DropEvent {
+                    window_id,
                     modifiers,
                     handled: std::sync::Arc::new(std::sync::Mutex::new(false)),
                     abs,
@@ -1117,28 +1332,8 @@ impl Cx {
                 }));
                 self.call_event_handler(&Event::DragEnd);
             }
-            StudioToApp::TextCopy => {
-                let response = Rc::new(RefCell::new(None));
-                self.call_event_handler(&Event::TextCopy(TextClipboardEvent {
-                    response: response.clone(),
-                }));
-                let text = response.borrow().clone();
-                // a copy or cut of nothing leaves the host's clipboard as it is
-                if let Some(text) = text.filter(|t| !t.is_empty()) {
-                    Cx::send_studio_message(AppToStudio::SetClipboard(text));
-                }
-            }
-            StudioToApp::TextCut => {
-                let response = Rc::new(RefCell::new(None));
-                self.call_event_handler(&Event::TextCut(TextClipboardEvent {
-                    response: response.clone(),
-                }));
-                let text = response.borrow().clone();
-                // a copy or cut of nothing leaves the host's clipboard as it is
-                if let Some(text) = text.filter(|t| !t.is_empty()) {
-                    Cx::send_studio_message(AppToStudio::SetClipboard(text));
-                }
-            }
+            StudioToApp::TextCopy => self.hosted_clipboard_chord(true),
+            StudioToApp::TextCut => self.hosted_clipboard_chord(false),
             StudioToApp::Screenshot(request) => {
                 self.screenshot_requests.push(request);
                 self.redraw_all();
@@ -1169,22 +1364,36 @@ impl Cx {
                 #[cfg(target_arch = "wasm32")]
                 let _ = (req, window, present);
             }
-            StudioToApp::A11yAction { bytes } => {
+            StudioToApp::A11yLookup { req, query } => {
+                if self.a11y.request_lookup(crate::a11y::LookupSource::Host(req), &query) {
+                    self.redraw_all();
+                } else {
+                    Self::send_studio_message(AppToStudio::A11yLookupDone { req });
+                }
+            }
+            StudioToApp::A11yAction { bytes, flags } => {
                 match makepad_a11y::wire::decode_action(&bytes) {
                     Ok(action) => {
                         let target = self.a11y.node_window(action.node).unwrap_or(window_id);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let _origin = (flags & makepad_hal::input::MOD_INJECTED != 0).then(|| crate::remote::remote_input_scope(self));
+                        #[cfg(target_arch = "wasm32")]
+                        let _ = flags;
                         self.dispatch_a11y_action(target, action);
                     }
                     Err(error) => crate::error!("{error}"),
                 }
             }
-            StudioToApp::A11yType { text } => self.a11y_type_fallback(text),
+            StudioToApp::A11yType { req, text } => self.a11y_type_hosted(req, text),
             StudioToApp::Kill => {
                 self.call_event_handler(&Event::Shutdown);
                 return true;
             }
             StudioToApp::Custom(data) => {
-                if crate::ime::HostedBack::parse(&data).is_some_and(|back| back.handled.is_none()) {
+                // a read's flavours, ahead of its answer (handle_host_relay)
+                if let Some(flavours) = crate::window_controls::HostedClipboard::parse(&data) {
+                    self.clipboard.hosted_flavours = Some(flavours);
+                } else if crate::ime::HostedBack::parse(&data).is_some_and(|back| back.handled.is_none()) {
                     let event = Event::BackPressed { handled: std::cell::Cell::new(false) };
                     self.call_event_handler(&event);
                     let Event::BackPressed { handled } = event else { unreachable!() };
@@ -1214,9 +1423,9 @@ impl Cx {
                     }
                     #[cfg(target_arch = "wasm32")]
                     let _ = dropdown;
-                } else if let Some(window) = crate::ime::HostedWindow::parse(&data) {
+                } else if let Some(window) = crate::window_controls::HostedWindow::parse(&data) {
                     #[cfg(not(target_arch = "wasm32"))]
-                    if window.op == crate::ime::hosted_window_op::CLOSE_REQUEST {
+                    if window.op == crate::window_controls::hosted_window_op::CLOSE_REQUEST {
                         self.hal_hosted_close_request(window.window_id);
                     }
                     #[cfg(target_arch = "wasm32")]
@@ -1322,21 +1531,26 @@ impl Cx {
             return;
         }
         // a design (script_mod!) is evaluated once, from its `script_mod` fn: when a patch
-        // changed that code, the patched files' designs run again from it. Any other edit
-        // only redraws (a handle_event edit in an app's main.rs re-ran the whole app's design:
-        // 330 ms from patch to frame, 1.3 s the first time)
+        // changed that code, the patched files' designs run again from it; when it changed what
+        // they build but not their text, they run again keeping what code set (design_rerun).
+        // A body-only edit only redraws (a handle_event edit in an app's main.rs re-ran the
+        // whole app's design: 330 ms from patch to frame, 1.3 s the first time)
         let mut seen = SEEN.load(Ordering::Relaxed);
         let patched = std::relax::patched(&mut seen);
         if !woke && seen == SEEN.load(Ordering::Relaxed) {
             return;
         }
-        if patched.items.as_ref().is_none_or(|items| items.iter().any(|i| i == "script_mod")) {
-            for file in &patched.files {
-                self.live_code_patched(file);
-            }
+        self.take_live_patch(&patched);
+        if seen != SEEN.load(Ordering::Relaxed) {
+            self.first_draw.note_patch();
         }
         SEEN.store(seen, Ordering::Relaxed);
         self.live_patches = seen;
+        // files the app read that the save changed: after its code and designs are in, so a
+        // file that needs the save's new code is taken in by it
+        if !patched.resources.is_empty() {
+            self.call_event_handler(&Event::ResourcesChanged(crate::event::ResourcesChangedEvent { paths: patched.resources }));
+        }
         self.redraw_all();
         // the wake may be a restart request (std::relax::restart_requested)
         crate::restart::poll_requested();
@@ -1366,7 +1580,7 @@ impl Cx {
         let window_id = CxWindowPool::id_zero();
         let pos = dvec2(0.0, 0.0);
         for msg in msgs {
-            self.dispatch_studio_msg(msg, window_id, pos);
+            self.dispatch_studio_msg(msg.unbatched(), window_id, pos);
         }
     }
 
@@ -1389,7 +1603,10 @@ impl Cx {
         //    re-broadcast in the LiveEdit handler propagates immediately
         //    via the same-tick `ScriptReapply` follow-up — file changes
         //    are a live-coding scenario where the user wants to see the
-        //    update right away.
+        //    update right away. `LiveEditTrigger::CodePatch` is the same
+        //    pass applied with `Apply::Rebake`: a compiler patch changed
+        //    what the designs build (a layout, an item) but not their
+        //    text, so what code set at run time stays.
         //
         // 2. `LiveEditTrigger::Manual` — `cx.request_live_edit()` was
         //    called (canonical case: safe-area insets changed on iOS
@@ -1412,12 +1629,21 @@ impl Cx {
         //    `Apply::ScriptReapply` — no script_mod re-run, runtime
         //    overrides preserved, imperative-setter fields early-return.
         use crate::live_reload::LiveEditTrigger;
+        let had_reload = self.has_pending_live_edit_reload();
+        if had_reload {
+            self.script_data.live_reload.live_edit_active = true;
+        }
         match self.handle_live_edit() {
-            LiveEditTrigger::FileChange => {
+            trigger @ (LiveEditTrigger::FileChange | LiveEditTrigger::CodePatch) => {
                 let t0 = Cx::time_now();
                 self.draw_shaders.reset_for_design_rerun();
                 self.pending_script_reapply = false;
-                self.live_edit_apply = crate::makepad_script::Apply::Reload;
+                // a code patch that left every design's text as it was keeps what code set
+                self.live_edit_apply = if trigger == LiveEditTrigger::CodePatch {
+                    crate::makepad_script::Apply::Rebake
+                } else {
+                    crate::makepad_script::Apply::Reload
+                };
                 self.call_event_handler(&Event::LiveEdit);
                 self.redraw_all();
                 crate::trace!("design", "live edit event {:.1} ms; {} shader(s), {} to compile", (Cx::time_now() - t0) * 1e3, self.draw_shaders.shaders.len(), self.draw_shaders.compile_set.len());
@@ -1456,6 +1682,19 @@ impl Cx {
                 }
             }
         }
+        if had_reload {
+            self.script_data.live_reload.live_edit_active = false;
+            self.script_data.live_reload.live_edit_seq += 1;
+            crate::remote::resolve_reload_waiters(self);
+        }
+    }
+
+    /// Process a pending file/override reload from the event loop or a test.
+    /// Call outside event handlers. Returns true if a file/override reload pass ran.
+    pub fn process_live_edit(&mut self) -> bool {
+        let before = self.live_edit_seq();
+        self.run_live_edit_if_needed("manual");
+        self.live_edit_seq() != before
     }
 
     #[allow(dead_code)]
@@ -1597,7 +1836,7 @@ impl Cx {
     /// and a timer it started (a caret blink) landed a frame apart from run
     /// to run.
     #[cfg(not(target_arch = "wasm32"))]
-    #[cfg_attr(target_os = "android", allow(dead_code))] // only the remote bridge settles events, and Android has none
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))] // only the remote bridge settles events, and Android has none
     pub(crate) fn settle_deferred_events(&mut self) {
         self.handle_action_receiver();
         self.handle_triggers();
@@ -1610,6 +1849,10 @@ impl Cx {
     pub(crate) fn inner_key_focus_change(&mut self) {
         if let Some((prev, focus)) = self.keyboard.cycle_key_focus_changed() {
             self.inner_call_event_handler(&Event::KeyFocus(KeyFocusEvent { prev, focus }));
+        }
+        // A text input that lost the key focus may have asked for a hide after the one that took it cancelled it.
+        if std::mem::take(&mut self.keyboard.is_text_ime_hide_cancelled) {
+            self.keyboard.is_text_ime_hide_deferred = false;
         }
     }
 
@@ -1669,6 +1912,38 @@ impl Cx {
         }
     }
 
+    /// How many queued synthetic events one dispatch turn sends out; the rest go next frame.
+    const MAX_SYNTHETIC_EVENTS_PER_TURN: usize = 32;
+
+    /// Dispatches the events queued with `Cx::push_synthetic_event`, as the platform dispatches
+    /// its own: a key goes into `keys_down`, a `VirtualKeyboard` event sets the keyboard's height,
+    /// and the key focus settles after each. Events the dispatched ones queue go out too, while
+    /// `budget` lasts; the rest wait for the next frame, never dropped.
+    pub(crate) fn handle_pending_synthetic_events(&mut self, budget: &mut usize) {
+        while *budget > 0 {
+            let Some(event) = self.pending_synthetic_events.pop_front() else {
+                return;
+            };
+            *budget -= 1;
+            match &event {
+                Event::VirtualKeyboard(e) => self.keyboard.note_virtual_keyboard_event(e),
+                Event::KeyDown(e) => self.keyboard.process_key_down(*e),
+                Event::KeyUp(e) => self.keyboard.process_key_up(*e),
+                _ => {}
+            }
+            self.inner_call_event_handler(&event);
+            self.inner_key_focus_change();
+        }
+        if !self.pending_synthetic_events.is_empty() {
+            crate::log!(
+                "{} synthetic events left after {} in one dispatch turn: the rest go out next frame",
+                self.pending_synthetic_events.len(),
+                Self::MAX_SYNTHETIC_EVENTS_PER_TURN
+            );
+            self.new_next_frame();
+        }
+    }
+
     /// Clears all widgets' hover/pressed visuals by dispatching one
     /// `Event::ClearHover` once the current event and its actions finish,
     /// for when an overlay kept the normal hover-outs from arriving.
@@ -1685,11 +1960,8 @@ impl Cx {
     }
 
     pub(crate) fn call_event_handler(&mut self, event: &Event) {
-        // One dispatch for every backend, including remote input. Hover and plain
-        // pointer motion leave startup warm-up alone; an actual gesture ends it.
-        if crate::thread::ends_warmup(event) {
-            makepad_cpu_budget::end_warmup();
-        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.first_draw.note_event(event);
         #[cfg(not(target_arch = "wasm32"))]
         if matches!(event, Event::Shutdown) {
             self.splash_trace_exit();
@@ -1697,7 +1969,7 @@ impl Cx {
         // Under `makepad run` with an agent watching (makepad inspect), the dispatch is a retry
         // boundary: a panic in it parks for the agent, and when the agent resumes it with
         // `retry` (after a hot patch) the event is dispatched again with the patched code.
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
         if let Some(r) = relax_retry::hooks() {
             let name = event.name();
             loop {
@@ -1717,10 +1989,27 @@ impl Cx {
         self.call_event_handler_once(event)
     }
 
+    /// The signal hooks (`Cx::signal_hooks`): before the app hears an `Event::Signal`, and on a
+    /// beat whose wake was a hook's own signal (`SignalToUI::set_for_hooks`) alone.
+    pub(crate) fn run_signal_hooks(&mut self) {
+        for hook in self.signal_hooks.clone() {
+            hook(self);
+        }
+    }
+
     fn call_event_handler_once(&mut self, event: &Event) {
         let _phase = crate::thread::ui_event_phase(event);
         if self.event_dispatch_is_reentrant(event) {
             return;
+        }
+        if let Event::VirtualKeyboard(keyboard_event) = event {
+            self.keyboard.note_virtual_keyboard_event(keyboard_event);
+        }
+        match event {
+            Event::MousePointerLockChanged(locked) => self.mouse_pointer_locked = *locked,
+            // A window that loses the focus loses the lock with it.
+            Event::WindowLostFocus(_) => self.mouse_pointer_locked = false,
+            _ => {}
         }
         crate::remote::note_user_event(self, event);
         match event {
@@ -1729,9 +2018,10 @@ impl Cx {
             _ => {}
         }
         if let Event::Signal = event {
-            for hook in self.signal_hooks.clone() {
-                hook(self);
-            }
+            self.run_signal_hooks();
+        }
+        for i in 0..self.event_hooks.len() {
+            (self.event_hooks[i])(self, event);
         }
         if let Event::Shutdown = event {
             // every quit path ends here (a window close, a lost session): the shutdown starts
@@ -1740,12 +2030,18 @@ impl Cx {
             crate::remote::finish_capture_on_shutdown(self);
         }
         if let Some(drag) = self.drag_drop.internal_drag_event(event) {
-            // The pointer event goes out first and the drag one is appended, the
-            // way every other backend orders it: a widget that ends its gesture on
-            // FingerUp never sees one otherwise, and stays stuck mid-drag.
-            self.drag_drop.suspend_internal_drag();
-            self.call_event_handler(event);
-            self.drag_drop.resume_internal_drag();
+            if let crate::event::InternalDragEvent::End = drag {
+                // The Escape that calls a drag off belongs to the drag, as in an OS drag: the app
+                // never hears it, so its release has no cancel scope to close.
+                self.cancel_scopes.handle_event(event, false, true, None);
+            } else {
+                // The pointer event goes out first and the drag one is appended, the
+                // way every other backend orders it: a widget that ends its gesture on
+                // FingerUp never sees one otherwise, and stays stuck mid-drag.
+                self.drag_drop.suspend_internal_drag();
+                self.call_event_handler(event);
+                self.drag_drop.resume_internal_drag();
+            }
             match drag {
                 crate::event::InternalDragEvent::Drag(event) => {
                     self.call_event_handler(&Event::Drag(event));
@@ -1765,6 +2061,16 @@ impl Cx {
             return;
         }
         if matches!(event, Event::Startup) {
+            // what other threads posted so far (`Cx::post_action`) reaches the app after this
+            self.started = true;
+            crate::thread::SignalToUI::set_action_signal();
+            // Tries the in-app soft keyboard on a desktop: it becomes the input path and, as on a
+            // phone, shows for every text field (the desktop's keyboard counts as none).
+            #[cfg(not(target_arch = "wasm32"))]
+            if std::env::var("MAKEPAD_VIRTUAL_KEYBOARD").as_deref() == Ok("1") {
+                self.keyboard.use_renderstack_keyboard = true;
+                self.keyboard.set_physical_keyboard_state(false);
+            }
             self.initialize_memory_budget();
             // The workers boot now, before the app exists, so the first job
             // never waits for a thread (a Web Worker takes hundreds of ms).
@@ -1795,12 +2101,13 @@ impl Cx {
         // the tweaker's pick — works on the exploded app. (After the pin
         // hook: leaving mid-drag must never strand a hidden cursor.)
         let intercepted = self.sploded_intercept(event);
+        let starts_scroll_gesture = matches!(event, Event::Scroll(e) if self.fingers.scroll_latch.starts_finger_gesture(e));
         // Settle ownership before widget dispatch, including presses consumed by a
         // platform overlay so their release cannot cancel a second thing underneath.
-        let widget_owner = self.cancel_scopes.resolve_widget_owner(event, intercepted, |lookup| {
-            self.cancel_scope_resolver.and_then(|resolve| resolve(self, lookup))
+        let widget_owner = self.cancel_scopes.resolve_widget_owner(event, starts_scroll_gesture, intercepted, |swipe_window, lookup| {
+            self.cancel_scope_resolver.and_then(|resolve| resolve(self, swipe_window, lookup))
         });
-        self.cancel_scopes.handle_event(event, intercepted, widget_owner);
+        self.cancel_scopes.handle_event(event, starts_scroll_gesture, intercepted, widget_owner);
         if intercepted {
             return;
         }
@@ -1842,6 +2149,9 @@ impl Cx {
         if let Event::Scroll(e) = event {
             self.fingers.scroll_latch.end_event(e);
         }
+        // One budget for the whole turn, both drains below.
+        let mut synthetic_budget = Self::MAX_SYNTHETIC_EVENTS_PER_TURN;
+        self.handle_pending_synthetic_events(&mut synthetic_budget);
         // Dispatch any synthetic geom changes queued during the original
         // handler (e.g. runtime dpi_override updates) before triggers and
         // actions, so layout-dependent reactions see the new geometry.
@@ -1852,6 +2162,8 @@ impl Cx {
         // Drain script task queues after each event dispatch cycle so
         // widget->script calls run immediately instead of waiting for tick/timer paths.
         self.handle_script_tasks();
+        // Action handlers and script callbacks can queue synthetic events too.
+        self.handle_pending_synthetic_events(&mut synthetic_budget);
         // Script callbacks can enqueue actions/triggers; flush them in the same cycle.
         self.handle_pending_window_geom_changes();
         self.inner_key_focus_change();
@@ -1861,7 +2173,7 @@ impl Cx {
         if matches!(event, Event::Shutdown) {
             crate::thread::service_scheduler(self, event);
             #[cfg(any(
-                target_os = "android",
+                target_os = "android", target_env = "ohos",
                 target_os = "linux",
                 target_os = "macos",
                 target_os = "ios",
@@ -1927,12 +2239,19 @@ impl Cx {
         let mut draw_event = DrawEvent::default();
         std::mem::swap(&mut draw_event, &mut self.new_draw_event);
         draw_event.time = time;
-        if self.a11y.on { self.a11y.begin_frame(); }
+        if self.a11y.on { self.a11y_begin_frame(draw_event.redraw_all); }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.a11y_answer_drawn = self.a11y_take_answer_frame();
+        }
         // one drawing, however many draw contexts the handler makes
         self.drawing_id += 1;
         self.drawing_start = self.redraw_id;
         self.in_draw_redraws.clear();
         self.in_draw_event = true;
+        self.drawing_xr_frame = std::mem::take(&mut self.xr_frame_due);
+        // A draw that unwound (e.g., a panic the platform caught) can't leave a KeyboardView's scope behind.
+        self.ime_scope = 0;
         crate::frame_trace::note_drawn();
         // The flag comes down whether the draw returned or unwound: a
         // platform that catches the panic and goes on must not have every
@@ -1943,6 +2262,7 @@ impl Cx {
         }));
         self.pass_load.draw_end();
         self.in_draw_event = false;
+        self.drawing_xr_frame = false;
         if let Err(payload) = drawn {
             std::panic::resume_unwind(payload);
         }
@@ -1963,15 +2283,18 @@ impl Cx {
         // now, except those a live draw call still names (see
         // `CxGeometryPool`); the scan runs only when something was dropped.
         if self.geometries.has_unreleased() {
-            let referenced = self.draw_lists.referenced_geometries();
-            self.geometries.release_unreferenced(&referenced);
+            self.draw_lists.referenced_geometries_into(&mut self.referenced_geometries);
+            self.geometries.release_unreferenced(&self.referenced_geometries);
         }
 
         if Cx::has_studio_web_socket() {
         }
     }
 
-    pub(crate) fn call_next_frame_event(&mut self, time: f64) {
+    /// One beat's NextFrame dispatch, as the event loop makes it (public for the widget
+    /// crates' tests, which drive a bare `Cx` the way the loop does).
+    #[doc(hidden)]
+    pub fn call_next_frame_event(&mut self, time: f64) {
         #[cfg(target_arch = "wasm32")]
         self.dispatch_clipboard_reads();
         // Under the virtual clock a NextFrame is a frame of `/step`, never
@@ -1982,10 +2305,26 @@ impl Cx {
         let time = crate::remote::app_clock::now().unwrap_or(time);
         let mut set = HashSet::default();
         std::mem::swap(&mut set, &mut self.new_next_frames);
+        // Frames for some widgets alone go down their branches only while no frame for every
+        // widget is pending; with one, they all go out with it. The buffer is the last
+        // dispatch's, so a steady stream of them allocates nothing.
+        let targeted = self.next_frame_route.take_requests(&mut self.new_next_frames_targeted);
+        let targets_alone = set.is_empty() && !targeted.is_empty();
+        set.extend(targeted.iter().map(|(_, frame)| *frame));
 
         self.performance_stats.process_frame_data(time);
 
-        self.call_event_handler(&Event::NextFrame(NextFrameEvent {
+        if set.contains(&self.textures.1.readbacks.legacy_retry) {
+            self.textures.1.readbacks.legacy_retry = Default::default();
+            let waiting = self.textures.1.readbacks.legacy_waiting.clone();
+            for texture in waiting {
+                self.request_render_texture_capture(&texture);
+                // The context is still full: later captures keep their place.
+                if self.textures.1.readbacks.legacy_waiting.contains(&texture) { break; }
+            }
+        }
+
+        let event = Event::NextFrame(NextFrameEvent {
             set,
             time: time,
             frame: if crate::remote::app_clock::enabled() {
@@ -1993,7 +2332,23 @@ impl Cx {
             } else {
                 self.repaint_id
             },
-        }));
+        });
+        match &event {
+            Event::NextFrame(frame) if targets_alone => {
+                let guard = self.next_frame_route.begin(frame, targeted);
+                self.call_event_handler(&event);
+                drop(guard);
+                // A target the widgets didn't hand its frame gets it with every widget next.
+                let pending = &mut self.new_next_frames;
+                self.next_frame_route.finish(|frame| {
+                    pending.insert(frame);
+                });
+            }
+            _ => {
+                self.next_frame_route.recycle(targeted);
+                self.call_event_handler(&event);
+            }
+        }
     }
 }
 
@@ -2016,8 +2371,74 @@ pub(crate) fn samples_incomplete_target(
     textures: &crate::texture::CxTexturePool,
     texture: crate::texture::TextureId,
     consumer: DrawPassId,
+    repaint: u64,
 ) -> bool {
-    sampled_picture(passes, textures, texture, consumer).to_paint
+    sampled_picture(passes, textures, texture, consumer, repaint).to_paint
+}
+
+/// Completeness of one pass paint on backends without a separate FrameBuilder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct PassPaintOutcome {
+    pub(crate) whole: bool,
+    pub(crate) drew_all: bool,
+}
+
+impl Default for PassPaintOutcome {
+    fn default() -> Self {
+        Self { whole: true, drew_all: true }
+    }
+}
+
+impl PassPaintOutcome {
+    #[allow(dead_code)]
+    pub(crate) fn left_out(&mut self) {
+        self.whole = false;
+        self.drew_all = false;
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn sampled(&mut self, picture: SampledPicture, has_allocation: bool) {
+        if picture.unfinished || (picture.to_paint && !has_allocation) {
+            self.whole = false;
+        }
+    }
+}
+
+impl Cx {
+    /// Record the outcome of painting `pass_id` at submission `serial`.
+    #[allow(dead_code)]
+    pub(crate) fn finish_pass_paint(
+        &mut self,
+        pass_id: DrawPassId,
+        outcome: PassPaintOutcome,
+        serial: u64,
+    ) {
+        let before = self.passes[pass_id].painted_serial;
+        self.passes[pass_id].painted(outcome.whole, outcome.drew_all, self.repaint_id);
+        if outcome.whole {
+            self.passes[pass_id].painted_whole_in(serial, before);
+        }
+    }
+
+    /// Re-dirty live passes whose last paint was incomplete (e.g. draws dropped
+    /// while WebGL programs compiled, or sampled an incomplete producer).
+    /// `compute_pass_repaint_order` propagates dirtiness to parents and live readers.
+    #[allow(dead_code)]
+    pub(crate) fn repaint_incomplete_passes(&mut self) -> usize {
+        let mut dirtied = 0;
+        for id in self.passes.id_iter() {
+            if self.passes.0.is_free(id.0) {
+                continue;
+            }
+            let pass = &mut self.passes[id];
+            if pass.main_draw_list_id.is_some() && pass.incomplete {
+                pass.paint_dirty = true;
+                dirtied += 1;
+            }
+        }
+        dirtied
+    }
 }
 
 /// The picture a pass samples from other passes' colour target.
@@ -2025,38 +2446,86 @@ pub(crate) fn samples_incomplete_target(
 #[allow(dead_code)]
 pub(crate) struct SampledPicture {
     /// A producer still has to paint it ([`samples_incomplete_target`]): the
-    /// consumer paints again after it.
+    /// consumer paints again after it. Not a producer the consumer feeds (a
+    /// feedback read: a probe field's relight reads the field its own chain
+    /// paints after it): counted, a settled loop re-dirtied itself at every
+    /// paint and repainted every pass it feeds each frame, so a scene that
+    /// stood still never stopped painting.
     pub(crate) to_paint: bool,
     /// A producer's picture is unfinished (`CxDrawPass::incomplete`: painted
     /// with a draw left out, or keeping an older picture, while a pipeline
-    /// compiles), dirty or not: the consumer's paint is not whole. Nothing is
-    /// owed a repaint for it (the pipeline's answer repaints every pass).
+    /// compiles): the consumer's paint is not whole. Nothing is owed a
+    /// repaint for it (the pipeline's answer repaints every pass). Of a
+    /// producer still to paint, only what it left out itself counts
+    /// (`CxDrawPass::left_out`): what it sampled is judged again when it
+    /// paints. Counted as well, a feedback loop (a probe field whose next
+    /// rays read its last frame) never painted whole after one draw left
+    /// out: each pass sampled the unfinished picture of the one before, and
+    /// the window drawn from it was never grabbed (11-11).
     pub(crate) unfinished: bool,
 }
 
-/// What `consumer` samples in `texture`, in one look over the passes.
+/// What `consumer` samples in `texture` while repaint `repaint` (`Cx::repaint_id`) is built, in
+/// one look over the passes. A target several passes of one recording write (a ping-pong:
+/// one pass writes it, the next reads it, a third writes it again) holds, for a pass painted
+/// after one of its writers in this repaint, that writer's picture: the writers still to paint
+/// overwrite it only after the consumer read it, so they owe it nothing. Counted as owed, the
+/// pass between the writers was dirty after every repaint and its chain never painted whole.
+/// A consumer painted before every writer of the repaint reads the last picture painted
+/// before it, owed a paint after each writer still to come, as before.
 #[allow(dead_code)]
 pub(crate) fn sampled_picture(
     passes: &crate::draw_pass::CxDrawPassPool,
     textures: &crate::texture::CxTexturePool,
     texture: crate::texture::TextureId,
     consumer: DrawPassId,
+    repaint: u64,
 ) -> SampledPicture {
     let mut picture = SampledPicture::default();
     if !textures[texture].format.is_render() {
         return picture;
     }
+    // Some(unfinished) once a writer painted in this repaint
+    let mut fresh: Option<bool> = None;
     for producer in passes.id_iter() {
         let pass = &passes[producer];
-        if producer == consumer || !(pass.paint_dirty || pass.incomplete) {
+        // A writer that painted in this repaint, before the consumer, holds the picture the
+        // consumer reads: one still to paint overwrites the target after the consumer.
+        let painted_now = repaint != 0 && pass.painted_repaint == repaint && !pass.paint_dirty;
+        if producer == consumer || !(pass.paint_dirty || pass.incomplete || painted_now) {
             continue;
         }
-        if pass.color_textures.iter().any(|attachment| attachment.texture.texture_id() == texture) {
-            picture.to_paint |= pass.paint_dirty;
-            picture.unfinished |= pass.incomplete;
+        if !pass.color_textures.iter().any(|attachment| attachment.texture.texture_id() == texture) {
+            continue;
+        }
+        if painted_now {
+            fresh = Some(fresh.unwrap_or(false) | pass.incomplete);
+        } else {
+            // A producer the consumer feeds (its consumer, painted after it by construction) is a
+            // feedback read: the consumer reads its last picture by design and owes it no paint.
+            picture.to_paint |= pass.paint_dirty && !feeds(passes, consumer, producer);
+            picture.unfinished |= if pass.paint_dirty { pass.left_out } else { pass.incomplete };
         }
     }
-    picture
+    match fresh {
+        Some(unfinished) => SampledPicture { to_paint: false, unfinished },
+        None => picture,
+    }
+}
+
+/// Whether `pass` paints into `consumer` through its chain of parents: `consumer` samples its
+/// output, so it paints after `pass`.
+fn feeds(passes: &crate::draw_pass::CxDrawPassPool, pass: DrawPassId, consumer: DrawPassId) -> bool {
+    let mut id = pass;
+    // a cycle in stale parent links (recycled pass slots) ends the walk
+    for _ in 0..passes.0.pool.len() {
+        match passes[id].parent {
+            CxDrawPassParent::DrawPass(parent) if parent == consumer => return true,
+            CxDrawPassParent::DrawPass(parent) => id = parent,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// A drawing kept for a frame drawn again (`Cx::keep_unrepeated_recordings`):
@@ -2086,6 +2555,163 @@ mod tests {
     use std::{cell::Cell, rc::Rc};
 
     #[test]
+    fn a_frame_for_some_widgets_alone_goes_to_them_and_one_they_miss_goes_to_all_next() {
+        type Seen = Rc<std::cell::RefCell<Vec<(Option<Vec<u64>>, Vec<u64>)>>>;
+        let seen: Seen = Default::default();
+        let reach = Rc::new(Cell::new(0u64));
+        let (log, reach_in) = (seen.clone(), reach.clone());
+        let mut cx = Cx::new(Box::new(move |cx, event| {
+            if let Event::NextFrame(ne) = event {
+                let mut ids: Vec<u64> = ne.set.iter().map(|frame| frame.0).collect();
+                ids.sort();
+                log.borrow_mut().push((cx.next_frame_targets(ne).map(<[u64]>::to_vec), ids));
+                if reach_in.get() != 0 {
+                    cx.note_next_frame_reached(reach_in.get());
+                }
+            }
+        }));
+        let frame = |cx: &mut Cx| {
+            seen.borrow_mut().clear();
+            cx.call_next_frame_event(0.0);
+            seen.borrow().clone()
+        };
+
+        let a = cx.new_next_frame_for(7);
+        assert!(cx.has_pending_next_frames() && cx.next_frame_is_pending(a), "a targeted request wakes the loop");
+        reach.set(7);
+        assert_eq!(frame(&mut cx), [(Some(vec![7]), vec![a.0])], "it goes to its target alone");
+        assert!(!cx.has_pending_next_frames(), "reached, it is done");
+
+        let b = cx.new_next_frame_for(9);
+        reach.set(0);
+        assert_eq!(frame(&mut cx), [(Some(vec![9]), vec![b.0])]);
+        assert!(cx.next_frame_is_pending(b), "missed, it is asked for again");
+        assert_eq!(frame(&mut cx), [(None, vec![b.0])], "and goes to every widget");
+
+        let app = cx.new_next_frame_app();
+        assert_eq!(frame(&mut cx), [(Some(vec![]), vec![app.0])], "a frame for the app alone has no widget to reach");
+        assert!(!cx.has_pending_next_frames());
+
+        let all = cx.new_next_frame();
+        let c = cx.new_next_frame_for(9);
+        assert_eq!(frame(&mut cx), [(None, vec![all.0, c.0])], "with a frame for every widget pending, all go out together");
+        assert!(!cx.has_pending_next_frames());
+
+        let event = Event::NextFrame(NextFrameEvent { set: [c].into_iter().collect(), time: 0.0, frame: 1 });
+        cx.call_event_handler(&event);
+        assert_eq!(seen.borrow().last(), Some(&(None, vec![c.0])), "a frame event not sent by the route goes everywhere");
+    }
+
+    #[test]
+    fn the_pointer_lock_follows_the_platform() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        assert!(!cx.is_mouse_pointer_locked());
+        cx.call_event_handler(&Event::MousePointerLockChanged(true));
+        assert!(cx.is_mouse_pointer_locked(), "the browser granted it");
+        cx.call_event_handler(&Event::WindowLostFocus(crate::window::CxWindowPool::id_zero()));
+        assert!(!cx.is_mouse_pointer_locked(), "a window that loses the focus loses the lock");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hosted_child_sends_the_refusal_with_its_action_completion() {
+        use crate::web_socket::TEST_ACTION_REPLIES;
+        use makepad_a11y::{ActionRequest, ActionResult, Actions, Node, NodeId, Role};
+
+        let mut cx = Cx::new(Box::new(|cx, event| {
+            if let Event::A11yAction(action) = event {
+                cx.refuse_injected_input("declined");
+                cx.a11y.record_action(action.req, ActionResult::Handled);
+            }
+        }));
+        let window = crate::window::CxWindowPool::id_zero();
+        let pos = crate::makepad_math::dvec2(0.0, 0.0);
+        cx.dispatch_studio_msg(StudioToApp::A11yState { consumers: makepad_a11y::consumer::HOST }, window, pos);
+        cx.a11y.begin_frame();
+        let root = cx.a11y.begin_node(1, None);
+        cx.a11y.begin_window(window);
+        cx.a11y.end_window();
+        cx.a11y.end_node(root, Node { role: Role::Button, actions: Actions::PRESS, ..Default::default() }, Area::Empty);
+        cx.a11y_finish_frame();
+
+        TEST_ACTION_REPLIES.with(|sent| sent.replace(Some(Vec::new())));
+        for (req, flags) in [(1, 0), (2, makepad_hal::input::MOD_INJECTED)] {
+            let mut bytes = Vec::new();
+            makepad_a11y::wire::encode_action(&ActionRequest {
+                req, node: NodeId::widget(1), action: Actions::PRESS, arg: Default::default(),
+            }, &mut bytes);
+            cx.dispatch_studio_msg(StudioToApp::A11yAction { bytes, flags }, window, pos);
+        }
+        assert!(cx.hal_handle_platform_ops());
+        let replies = TEST_ACTION_REPLIES.with(|sent| sent.take()).unwrap();
+        assert!(matches!(replies.as_slice(), [
+            AppToStudio::A11yActionDone { req: 1, result: local },
+            AppToStudio::InputRefused { req: 2, reason },
+            AppToStudio::A11yActionDone { req: 2, result: injected },
+        ] if *local == ActionResult::Handled as u8 && reason == "declined" && *injected == *local), "{replies:?}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hosted_child_answers_each_type_after_dispatch() {
+        use crate::web_socket::TEST_ACTION_REPLIES;
+
+        let typed = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = typed.clone();
+        let mut cx = Cx::new(Box::new(move |cx, event| {
+            if let Event::TextInput(event) = event {
+                assert!(cx.injected_by().is_some(), "hosted typing must be injected");
+                seen.borrow_mut().push(event.input.clone());
+                if event.input == "blocked" { cx.refuse_injected_input("declined"); }
+            }
+        }));
+        let window = crate::window::CxWindowPool::id_zero();
+        let pos = crate::makepad_math::dvec2(0.0, 0.0);
+        cx.dispatch_studio_msg(StudioToApp::A11yState { consumers: makepad_a11y::consumer::HOST }, window, pos);
+        TEST_ACTION_REPLIES.with(|sent| sent.replace(Some(Vec::new())));
+        for (req, text) in [(1, "blocked"), (2, "accepted")] {
+            cx.dispatch_studio_msg(StudioToApp::A11yType { req, text: text.into() }, window, pos);
+        }
+        assert!(cx.hal_handle_platform_ops());
+        let replies = TEST_ACTION_REPLIES.with(|sent| sent.take()).unwrap();
+        assert_eq!(typed.borrow().as_slice(), ["blocked", "accepted"]);
+        assert!(matches!(replies.as_slice(), [
+            AppToStudio::InputRefused { req: 1, reason },
+            AppToStudio::A11yTypeDone { req: 1 },
+            AppToStudio::A11yTypeDone { req: 2 },
+        ] if reason == "declined"), "{replies:?}");
+    }
+
+    #[test]
+    fn a_frame_capture_in_memory_gets_its_frame_or_why_not_and_a_cancelled_one_nothing() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        // Drained as a presenting pass drains it, then answered as the readback answers.
+        let drain = |cx: &mut Cx, id: u64| cx.screenshot_requests.retain(|r| r.request_id != id);
+        let shot = cx.capture_next_frame();
+        assert!(shot.take().is_none(), "nothing before its frame");
+        drain(&mut cx, shot.request_id());
+        Cx::send_studio_screenshot_response(vec![shot.request_id()], 2, 2, b"png".to_vec());
+        assert_eq!(shot.take(), Some(Ok(b"png".to_vec())), "the frame's PNG once it is delivered");
+        assert!(shot.take().is_none(), "the PNG is taken once");
+
+        let failed = cx.capture_next_frame();
+        drain(&mut cx, failed.request_id());
+        Cx::fail_frame_captures(&[failed.request_id()], "the window readback failed");
+        assert_eq!(failed.take(), Some(Err("the window readback failed".into())), "why its frame could not be read back");
+
+        // Cancelled after its frame was drained: the delivery still comes, and goes nowhere.
+        let cancelled = cx.capture_next_frame();
+        drain(&mut cx, cancelled.request_id());
+        cx.cancel_frame_capture(cancelled.request_id());
+        Cx::send_studio_screenshot_response(vec![cancelled.request_id()], 2, 2, b"png".to_vec());
+        assert!(cancelled.take().is_none(), "a capture cancelled after its drain gets nothing");
+
+        let queued = cx.capture_next_frame();
+        cx.cancel_frame_capture(queued.request_id());
+        assert!(!cx.screenshot_requests.iter().any(|r| r.request_id == queued.request_id()), "a queued capture's request is dropped");
+    }
+
+    #[test]
     fn a_pass_sampling_a_target_still_to_paint_is_incomplete() {
         use crate::draw_pass::DrawPassClearColor;
         use crate::makepad_math::vec4;
@@ -2110,18 +2736,18 @@ mod tests {
         let sampled = producer_target.texture_id();
 
         cx.passes[p].paint_dirty = true;
-        assert!(samples_incomplete_target(&cx.passes, &cx.textures, sampled, c));
+        assert!(samples_incomplete_target(&cx.passes, &cx.textures, sampled, c, cx.repaint_id));
         // painted: the sample is final
         cx.passes[p].paint_dirty = false;
-        assert!(!samples_incomplete_target(&cx.passes, &cx.textures, sampled, c));
+        assert!(!samples_incomplete_target(&cx.passes, &cx.textures, sampled, c, cx.repaint_id));
         // a pass reading its own target (ping-pong) is not waiting on itself
         cx.passes[c].paint_dirty = true;
-        assert!(!samples_incomplete_target(&cx.passes, &cx.textures, consumer_target.texture_id(), c));
+        assert!(!samples_incomplete_target(&cx.passes, &cx.textures, consumer_target.texture_id(), c, cx.repaint_id));
         // only render targets have a producer
         let image = Texture::new_with_format(&mut cx, TextureFormat::VecBGRAu8_32 {
             width: 1, height: 1, data: Some(vec![0]), updated: crate::texture::TextureUpdated::Full,
         });
-        assert!(!samples_incomplete_target(&cx.passes, &cx.textures, image.texture_id(), c));
+        assert!(!samples_incomplete_target(&cx.passes, &cx.textures, image.texture_id(), c, cx.repaint_id));
     }
 
     #[test]
@@ -2141,22 +2767,22 @@ mod tests {
         });
         producer.add_color_texture(&mut cx, &target, DrawPassClearColor::ClearWith(vec4(0.0, 0.0, 0.0, 0.0)));
         let (c, p) = (consumer.draw_pass_id(), producer.draw_pass_id());
-        let sampled = |cx: &Cx, by| sampled_picture(&cx.passes, &cx.textures, target.texture_id(), by);
+        let sampled = |cx: &Cx, by| sampled_picture(&cx.passes, &cx.textures, target.texture_id(), by, cx.repaint_id);
         let picture = |to_paint, unfinished| SampledPicture { to_paint, unfinished };
         cx.passes[p].hold_picture();
         assert_eq!(sampled(&cx, c), picture(false, true));
-        assert!(!samples_incomplete_target(&cx.passes, &cx.textures, target.texture_id(), c), "nothing to repaint for it");
+        assert!(!samples_incomplete_target(&cx.passes, &cx.textures, target.texture_id(), c, cx.repaint_id), "nothing to repaint for it");
         assert_eq!(sampled(&cx, p), picture(false, false), "not waiting on itself");
         // dirty as well (to paint after the consumer, or held for a queued
         // shader): the consumer paints again and is not whole either
         cx.passes[p].paint_dirty = true;
         assert_eq!(sampled(&cx, c), picture(true, true));
         // painted whole: the sample is final
-        cx.passes[p].painted(true, 3);
+        cx.passes[p].painted(true, true, 3);
         cx.passes[p].paint_dirty = false;
         assert_eq!(sampled(&cx, c), picture(false, false));
         // withdrawn after a partial paint: nothing draws from it until it records again
-        cx.passes[p].painted(false, 4);
+        cx.passes[p].painted(false, false, 4);
         assert_eq!(sampled(&cx, c), picture(false, true));
         producer.withdraw(&mut cx);
         assert_eq!(sampled(&cx, c), picture(false, false));
@@ -2166,12 +2792,115 @@ mod tests {
         let uniforms_gen = cx.next_uniform_gen();
         cx.draw_lists[list.id()].clear_draw_items(1, recording_gen, uniforms_gen);
         cx.attach_child_pass(p, c, Some(list.id()));
-        cx.passes[p].painted(false, 5);
+        cx.passes[p].painted(false, false, 5);
         let recording_gen = cx.next_uniform_gen();
         let uniforms_gen = cx.next_uniform_gen();
         cx.draw_lists[list.id()].clear_draw_items(2, recording_gen, uniforms_gen);
-        cx.compute_pass_repaint_order(&mut Vec::new());
+        cx.compute_pass_repaint_order(&mut Vec::new(), 0.0, 0.0);
         assert_eq!(sampled(&cx, c), picture(false, false));
+    }
+
+    /// A feedback loop (a probe field whose next rays read its last frame: relight reads the
+    /// field, the field is drawn from relight's output) paints whole the frame after its last
+    /// draw left out; a pass that keeps leaving its own draw out stays unfinished. Counted as
+    /// the producer's whole paint, the one draw left out at its start latched the loop: each
+    /// pass sampled the unfinished picture of the one before, and the window drawn from it was
+    /// never grabbed (probe GI, 11-11).
+    #[test]
+    fn a_feedback_loop_paints_whole_once_no_draw_is_left_out() {
+        use crate::draw_pass::DrawPassClearColor;
+        use crate::makepad_math::vec4;
+        use crate::texture::{Texture, TextureFormat, TextureSize};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let target = |cx: &mut Cx| Texture::new_with_format(cx, TextureFormat::RenderBGRAu8 {
+            size: TextureSize::Fixed { width: 4, height: 4 },
+            initial: true,
+        });
+        let (pass_a, pass_b) = (DrawPass::new(&mut cx), DrawPass::new(&mut cx));
+        let (ta, tb) = (target(&mut cx), target(&mut cx));
+        pass_a.add_color_texture(&mut cx, &ta, DrawPassClearColor::ClearWith(vec4(0.0, 0.0, 0.0, 0.0)));
+        pass_b.add_color_texture(&mut cx, &tb, DrawPassClearColor::ClearWith(vec4(0.0, 0.0, 0.0, 0.0)));
+        let (a, b) = (pass_a.draw_pass_id(), pass_b.draw_pass_id());
+        // one frame: `a` reads the picture `b` painted last, then `b` paints from `a`'s; each is
+        // whole when it drew all its draws (`drew`) from whole pictures, as the frame build judges
+        let frame = |cx: &mut Cx, n: u64, drew: [bool; 2]| {
+            cx.passes[a].paint_dirty = true;
+            cx.passes[b].paint_dirty = true;
+            for (i, (pass, reads)) in [(a, tb.texture_id()), (b, ta.texture_id())].into_iter().enumerate() {
+                let picture = sampled_picture(&cx.passes, &cx.textures, reads, pass, n);
+                cx.passes[pass].painted(drew[i] && !picture.unfinished, drew[i], n);
+                cx.passes[pass].paint_dirty = false;
+            }
+            (cx.passes[a].incomplete, cx.passes[b].incomplete)
+        };
+        assert_eq!(frame(&mut cx, 1, [false, true]), (true, true), "frame 0: a draw of `a` left out, and `b` drew from it");
+        assert_eq!(frame(&mut cx, 2, [true, true]), (false, false), "frame 1: nothing left out, the loop is whole");
+        assert_eq!(cx.passes[b].painted_serial, 2, "and its paint counts");
+        for n in 3..6 {
+            assert_eq!(frame(&mut cx, n, [false, true]), (true, true), "frame {n}: `a` leaves its own draw out again");
+        }
+        // `b` still to paint is owed a paint by an unrelated reader of its picture, not by one
+        // that paints into it (`a` under `b`: `b` samples it, so `a` paints first and reads
+        // `b`'s last picture by design). Counted, a loop that stood still dirtied itself at
+        // every paint and repainted every pass it feeds each frame (fast GI under a held
+        // scene, 11-22).
+        cx.passes[b].paint_dirty = true;
+        let unrelated = sampled_picture(&cx.passes, &cx.textures, tb.texture_id(), a, 6);
+        assert!(unrelated.to_paint, "an unrelated reader is owed `b`'s paint");
+        cx.passes[a].parent = CxDrawPassParent::DrawPass(b);
+        let feedback = sampled_picture(&cx.passes, &cx.textures, tb.texture_id(), a, 6);
+        assert!(!feedback.to_paint, "a feedback read is owed nothing");
+        assert_eq!(feedback.unfinished, unrelated.unfinished, "and sees the same picture of `b`");
+    }
+
+    /// A target two passes of one recording write: `a` writes `t`, `b` reads it into `u`, `c`
+    /// writes `t` again from `u` (a denoiser's wavelet passes, two targets for four passes). `b`
+    /// reads the picture `a` painted in the same repaint; `c`, still to paint then, owes it
+    /// nothing. Counted as owed, `b` stayed dirty after every repaint, the chain never painted
+    /// whole, and whatever waited on its whole paint (the next step's recording) never came.
+    #[test]
+    fn a_target_two_passes_write_paints_whole_in_one_repaint() {
+        use crate::draw_pass::DrawPassClearColor;
+        use crate::makepad_math::vec4;
+        use crate::texture::{Texture, TextureFormat, TextureId, TextureSize};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let target = |cx: &mut Cx| Texture::new_with_format(cx, TextureFormat::RenderBGRAu8 {
+            size: TextureSize::Fixed { width: 4, height: 4 },
+            initial: true,
+        });
+        let (pass_a, pass_b, pass_c) = (DrawPass::new(&mut cx), DrawPass::new(&mut cx), DrawPass::new(&mut cx));
+        let (t, u) = (target(&mut cx), target(&mut cx));
+        let clear = DrawPassClearColor::ClearWith(vec4(0.0, 0.0, 0.0, 0.0));
+        pass_a.add_color_texture(&mut cx, &t, clear.clone());
+        pass_b.add_color_texture(&mut cx, &u, clear.clone());
+        pass_c.add_color_texture(&mut cx, &t, clear);
+        let (a, b, c) = (pass_a.draw_pass_id(), pass_b.draw_pass_id(), pass_c.draw_pass_id());
+        // One repaint in the frame build's order: a pass's dirty flag clears as it paints, its
+        // read is judged as a draw call's is, a read owed a paint leaves it dirty again.
+        let repaint = |cx: &mut Cx, n: u64, order: &[(DrawPassId, Option<TextureId>)]| {
+            for &(pass, reads) in order {
+                cx.passes[pass].paint_dirty = false;
+                let picture = reads.map_or(SampledPicture::default(), |reads| sampled_picture(&cx.passes, &cx.textures, reads, pass, n));
+                cx.passes[pass].paint_dirty |= picture.to_paint;
+                cx.passes[pass].painted(!picture.unfinished, true, n);
+            }
+        };
+        let chain = [(a, None), (b, Some(t.texture_id())), (c, Some(u.texture_id()))];
+        for n in 1..3 {
+            for pass in [a, b, c] {
+                cx.passes[pass].paint_dirty = true;
+            }
+            repaint(&mut cx, n, &chain);
+            assert_eq!([a, b, c].map(|pass| cx.passes[pass].paint_dirty), [false; 3], "repaint {n}: no pass is owed another paint");
+            assert_eq!([a, b, c].map(|pass| cx.passes[pass].painted_serial), [n; 3], "repaint {n}: the chain painted whole");
+        }
+        // `a` left a draw out (a pipeline compiling): `b` read its unfinished picture
+        cx.passes[a].paint_dirty = true;
+        cx.passes[b].paint_dirty = true;
+        cx.passes[a].painted(false, false, 3);
+        cx.passes[a].paint_dirty = false;
+        let picture = sampled_picture(&cx.passes, &cx.textures, t.texture_id(), b, 3);
+        assert_eq!(picture, SampledPicture { to_paint: false, unfinished: true }, "the reader of an unfinished picture is not whole");
     }
 
     #[test]
@@ -2217,11 +2946,11 @@ mod tests {
         let pass = DrawPass::new(&mut cx);
         let p = pass.draw_pass_id();
         // a draw left out: the serial stays, the picture is unfinished
-        cx.passes[p].painted(false, 7);
+        cx.passes[p].painted(false, false, 7);
         assert_eq!(cx.passes[p].painted_serial, 0);
         assert!(cx.passes[p].incomplete);
         // whole: the serial moves and the picture is final
-        cx.passes[p].painted(true, 8);
+        cx.passes[p].painted(true, true, 8);
         assert_eq!(cx.passes[p].painted_serial, 8);
         assert!(!cx.passes[p].incomplete);
         // kept its older picture for a compiling pipeline: nothing to paint
@@ -2231,6 +2960,171 @@ mod tests {
         assert!(!cx.passes[p].paint_dirty);
         assert!(cx.passes[p].incomplete);
         assert_eq!(cx.passes[p].painted_serial, 8);
+    }
+
+    #[test]
+    fn incomplete_pass_paint_waits_for_shader_completion_then_lands_whole_paint() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (child, parent, cached) = (DrawPass::new(&mut cx), DrawPass::new(&mut cx), DrawPass::new(&mut cx));
+        let (c, p, k) = (child.draw_pass_id(), parent.draw_pass_id(), cached.draw_pass_id());
+        let lists = [DrawList::new(&mut cx), DrawList::new(&mut cx), DrawList::new(&mut cx)];
+        for (pass, list) in [c, p, k].into_iter().zip(&lists) {
+            cx.passes[pass].main_draw_list_id = Some(list.id());
+            cx.passes[pass].paint_dirty = false;
+        }
+        cx.passes[c].parent = CxDrawPassParent::DrawPass(p);
+        let target = paint_test_target(&mut cx, &child);
+        let id = target.texture_id();
+        cx.textures[id].alloc_render(1, 1);
+        let sampled = |cx: &Cx| sampled_picture(&cx.passes, &cx.textures, id, p, cx.repaint_id);
+        let serials = cx.textures.1.serials.clone();
+
+        cx.repaint_id = 1;
+        let cached_frame = serials.submit();
+        cx.finish_pass_paint(k, PassPaintOutcome::default(), cached_frame);
+        serials.complete(cached_frame);
+
+        cx.repaint_id = 2;
+        let mut outcome = PassPaintOutcome::default();
+        outcome.left_out();
+        cx.finish_pass_paint(c, outcome, serials.submit());
+        let picture = sampled(&cx);
+        assert!(picture.unfinished);
+        let mut outcome = PassPaintOutcome::default();
+        outcome.sampled(picture, cx.textures[id].alloc.is_some());
+        assert!(!outcome.whole && outcome.drew_all);
+        let partial_parent = serials.submit();
+        cx.finish_pass_paint(p, outcome, partial_parent);
+        serials.complete(partial_parent);
+        assert!(!c.painted_whole_once_since(&cx, 2) && !p.painted_whole_once_since(&cx, 2));
+        assert!(cx.passes[c].incomplete && cx.passes[c].left_out);
+        assert!(cx.passes[p].incomplete && !cx.passes[p].left_out);
+        assert_eq!(cx.repaint_incomplete_passes(), 2);
+        assert!(cx.passes[c].paint_dirty && cx.passes[p].paint_dirty);
+        assert!(!cx.passes[k].incomplete && !cx.passes[k].paint_dirty);
+        assert!(k.holds_whole_paint_since(&cx, 1, cached_frame));
+
+        cx.repaint_id = 3;
+        cx.passes[c].paint_dirty = false;
+        let whole_child = serials.submit();
+        cx.finish_pass_paint(c, PassPaintOutcome::default(), whole_child);
+        cx.passes[p].paint_dirty = false;
+        let picture = sampled(&cx);
+        assert!(!picture.unfinished && !picture.to_paint);
+        let mut outcome = PassPaintOutcome::default();
+        outcome.sampled(picture, cx.textures[id].alloc.is_some());
+        let whole_parent = serials.submit();
+        cx.finish_pass_paint(p, outcome, whole_parent);
+
+        assert!(!c.painted_whole_once_since(&cx, 2), "submission alone cannot publish the picture");
+        serials.complete(whole_child);
+        assert!(c.painted_whole_once_since(&cx, 2));
+        assert!(!cx.passes[c].incomplete && !cx.passes[c].left_out);
+        assert!(!p.painted_whole_once_since(&cx, 2), "the parent waits for its own submission");
+        serials.complete(whole_parent);
+        assert!(p.painted_whole_once_since(&cx, 2) && c.holds_whole_paint_since(&cx, 2, whole_child));
+        assert_eq!(cx.repaint_incomplete_passes(), 0);
+    }
+
+    fn paint_test_target(cx: &mut Cx, pass: &DrawPass) -> crate::texture::Texture {
+        use crate::draw_pass::DrawPassClearColor;
+        use crate::texture::{Texture, TextureFormat, TextureSize};
+        let target = Texture::new_with_format(cx, TextureFormat::RenderBGRAu8 {
+            size: TextureSize::Fixed { width: 1, height: 1 }, initial: true,
+        });
+        pass.add_color_texture(cx, &target, DrawPassClearColor::ClearWith(Default::default()));
+        target
+    }
+
+    #[test]
+    fn sampled_unallocated_target_still_to_paint_is_not_whole_until_producer_paints() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (producer, consumer) = (DrawPass::new(&mut cx), DrawPass::new(&mut cx));
+        let (p, c) = (producer.draw_pass_id(), consumer.draw_pass_id());
+        let target = paint_test_target(&mut cx, &producer);
+        let id = target.texture_id();
+        let serials = cx.textures.1.serials.clone();
+        cx.repaint_id = 1;
+        cx.passes[p].paint_dirty = true;
+        let picture = sampled_picture(&cx.passes, &cx.textures, id, c, cx.repaint_id);
+        assert!(picture.to_paint && !picture.unfinished && cx.textures[id].alloc.is_none());
+        let mut outcome = PassPaintOutcome::default();
+        outcome.sampled(picture, cx.textures[id].alloc.is_some());
+        assert!(!outcome.whole && outcome.drew_all);
+        cx.finish_pass_paint(c, outcome, serials.submit());
+        assert_eq!(cx.passes[c].painted_serial, 0);
+        assert_eq!(cx.passes[c].whole_paints, [(0, 0); 4]);
+
+        cx.repaint_id = 2;
+        cx.passes[p].paint_dirty = false;
+        cx.textures[id].alloc_render(1, 1);
+        cx.finish_pass_paint(p, PassPaintOutcome::default(), serials.submit());
+        let picture = sampled_picture(&cx.passes, &cx.textures, id, c, cx.repaint_id);
+        let mut outcome = PassPaintOutcome::default();
+        outcome.sampled(picture, cx.textures[id].alloc.is_some());
+        let frame = serials.submit();
+        cx.finish_pass_paint(c, outcome, frame);
+        serials.complete(frame);
+        assert!(c.painted_whole_once_since(&cx, 1), "the new sample lands after its producer paints");
+    }
+
+    #[test]
+    fn failed_shader_compile_terminates_incomplete_state_in_one_repaint() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let pass = DrawPass::new(&mut cx);
+        let p = pass.draw_pass_id();
+        let list = DrawList::new(&mut cx);
+        cx.passes[p].main_draw_list_id = Some(list.id());
+        let serials = cx.textures.1.serials.clone();
+        cx.repaint_id = 1;
+        let mut pending = PassPaintOutcome::default();
+        pending.left_out();
+        cx.finish_pass_paint(p, pending, serials.submit());
+        assert_eq!(cx.repaint_incomplete_passes(), 1);
+        assert!(cx.passes[p].paint_dirty);
+
+        // The failed program left the compile queue. Its draw is skipped permanently.
+        cx.repaint_id = 2;
+        cx.passes[p].paint_dirty = false;
+        cx.finish_pass_paint(p, PassPaintOutcome::default(), serials.submit());
+        assert!(!cx.passes[p].incomplete && !cx.passes[p].left_out);
+        assert_eq!(cx.repaint_incomplete_passes(), 0);
+        assert!(!cx.passes[p].paint_dirty);
+    }
+
+    #[test]
+    fn a_recording_painted_again_every_frame_lands_with_its_first_whole_paint() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let pass = DrawPass::new(&mut cx);
+        let p = pass.draw_pass_id();
+        let serials = cx.textures.1.serials.clone();
+        // a whole paint goes to the GPU, and every pass is marked to paint again next frame
+        let paint = |cx: &mut Cx, repaint: u64| {
+            let frame = serials.submit();
+            let before = cx.passes[p].painted_serial;
+            cx.passes[p].painted(true, true, repaint);
+            cx.passes[p].painted_whole_in(frame, before);
+            cx.passes[p].paint_dirty = true;
+            frame
+        };
+        // recorded at repaint 5, painted again every frame, the GPU a frame behind
+        let mut on_gpu = paint(&mut cx, 5);
+        assert!(!pass.painted_whole_once_since(&cx, 5), "its first paint is still on the GPU");
+        for repaint in 6..12 {
+            let frame = paint(&mut cx, repaint);
+            serials.complete(on_gpu);
+            on_gpu = frame;
+            assert!(pass.painted_whole_once_since(&cx, 5), "a whole paint of it completed (repaint {repaint})");
+        }
+        assert!(!pass.painted_whole_once_since(&cx, 12), "a later recording waits for a paint of its own");
+        // a frame the backend completed with draws left out takes its paint back
+        let frame = paint(&mut cx, 12);
+        cx.passes[p].frame_left_out(frame);
+        serials.complete(frame);
+        assert!(!pass.painted_whole_once_since(&cx, 12), "a paint with draws left out does not land it");
+        let frame = paint(&mut cx, 13);
+        serials.complete(frame);
+        assert!(pass.painted_whole_once_since(&cx, 12), "the next whole paint does");
     }
 
     #[test]
@@ -2273,6 +3167,72 @@ mod tests {
         let (recording_gen, uniforms_gen) = (cx.next_uniform_gen(), cx.next_uniform_gen());
         let redraw = cx.redraw_id;
         cx.draw_lists[list].clear_draw_items(redraw, recording_gen, uniforms_gen);
+    }
+
+    #[test]
+    fn a_list_marked_while_hidden_records_when_reached() {
+        let (mut cx, _) = drawing_cx();
+        let (pass, window) = pass_with_current_list(&mut cx);
+        let [kept, page, inner] = std::array::from_fn(|_| DrawList::new(&mut cx));
+        let inner_id = inner.id();
+        for list in [&window, &kept, &page, &inner] {
+            cx.draw_lists[list.id()].draw_pass_id = Some(pass.draw_pass_id());
+        }
+        for (parent, child) in [(&window, &kept), (&kept, &page), (&page, &inner)] {
+            cx.draw_lists[child.id()].codeflow_parent_id = Some(parent.id());
+            cx.draw_lists[parent.id()].append_sub_list(1, child.id());
+        }
+        record_list(&mut cx, kept.id()); // The page is now detached.
+        cx.record_list_when_reached(inner_id);
+        assert!(!cx.new_draw_event.will_redraw(), "the mark asks for no frame");
+        assert!(cx.draw_lists[inner_id].record_when_reached, "the requested list is marked");
+        assert!(cx.draw_lists[page.id()].record_when_reached, "its detached page is marked");
+        assert!(!cx.draw_lists[kept.id()].record_when_reached, "the attached parent is left alone");
+        assert!(!cx.draw_lists[window.id()].record_when_reached, "the window is left alone");
+
+        cx.call_draw_event(0.0);
+        cx.call_draw_event(0.0);
+        let event = DrawEvent::default();
+        assert!(event.draw_list_will_redraw(&cx, inner_id), "the inner list still needs to record");
+        assert!(event.draw_list_will_redraw(&cx, page.id()), "the page still needs to record");
+        assert!(!event.draw_list_will_redraw(&cx, kept.id()), "the attached parent can be kept");
+        record_list(&mut cx, page.id());
+        assert!(!event.draw_list_will_redraw(&cx, page.id()), "recording the page clears its mark");
+        assert!(event.draw_list_will_redraw(&cx, inner_id), "recording the page leaves the inner mark");
+
+        let other_pass = DrawPass::new(&mut cx);
+        cx.draw_lists[inner_id].draw_pass_id = Some(other_pass.draw_pass_id());
+        cx.record_list_when_reached(inner_id);
+        assert!(!cx.draw_lists[page.id()].record_when_reached, "the detached ancestor in another pass is left alone");
+
+        drop(inner);
+        let reused = DrawList::new(&mut cx);
+        assert_eq!(reused.id().index(), inner_id.index(), "the marked slot was reused");
+        cx.record_list_when_reached(inner_id);
+        assert!(!event.draw_list_will_redraw(&cx, reused.id()), "the new owner starts unmarked and ignores the old id");
+    }
+
+    #[test]
+    fn a_subtree_redraw_reaches_every_retained_ancestor() {
+        let (mut cx, draw) = drawing_cx();
+        let lists = std::array::from_fn::<_, 4, _>(|_| DrawList::new(&mut cx));
+        let [parent, child, grandchild, sibling] = lists.each_ref().map(|list| list.id());
+        cx.draw_lists[child].codeflow_parent_id = Some(parent);
+        cx.draw_lists[grandchild].codeflow_parent_id = Some(child);
+        cx.draw_lists[sibling].codeflow_parent_id = Some(parent);
+        for (with_children, during_draw) in [(false, false), (true, false), (true, true)] {
+            let request = move |cx: &mut Cx| {
+                if with_children { cx.redraw_list_and_children(grandchild); } else { cx.redraw_list(grandchild); }
+            };
+            if !during_draw { request(&mut cx); }
+            *draw.borrow_mut() = Box::new(move |cx, de| {
+                if during_draw { request(cx); }
+                let affected = [parent, child, grandchild, sibling].map(|list| de.draw_list_will_redraw(cx, list));
+                assert_eq!(affected, [true, true, true, false], "with_children={with_children}, during_draw={during_draw}");
+                record_list(cx, grandchild);
+            });
+            cx.call_draw_event(0.);
+        }
     }
 
     #[test]
@@ -2448,7 +3408,7 @@ mod tests {
         assert!(cx.pass_attachment_is_stale(ring_id), "the later drawing dropped the tile");
         cx.frame_drawn_again();
         cx.call_draw_event(0.0);
-        cx.compute_pass_repaint_order(&mut todo);
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
         assert!(todo.contains(&ring_id), "the tile the first drawing recorded paints");
         assert!(todo.contains(&history_id));
         assert!(cx.pass_attachment_is_stale(ring_id), "kept, its attachment stamp as it was recorded");
@@ -2457,17 +3417,17 @@ mod tests {
         // kept through the next frame, which records no tile either.
         cx.release_painted_recordings();
         cx.call_draw_event(0.0);
-        cx.compute_pass_repaint_order(&mut todo);
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
         assert!(todo.contains(&ring_id), "kept until it paints whole");
         // Painted whole: an orphan again, as any pass a frame does not record.
         cx.repaint_id += 1;
         let repaint = cx.repaint_id;
-        cx.passes[ring_id].painted(true, repaint);
+        cx.passes[ring_id].painted(true, true, repaint);
         cx.passes[ring_id].paint_dirty = false;
         cx.release_painted_recordings();
         cx.call_draw_event(0.0);
         cx.passes[ring_id].paint_dirty = true;
-        cx.compute_pass_repaint_order(&mut todo);
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
         assert!(!todo.contains(&ring_id));
         assert!(!cx.passes[ring_id].kept_recording);
 
@@ -2593,9 +3553,15 @@ mod tests {
         cx.attach_child_pass(child_id, parent_id, Some(list.id()));
         cx.passes[child_id].live_with_parent = true;
         cx.passes[parent_id].paint_dirty = true;
-        cx.compute_pass_repaint_order(&mut todo);
-        assert!(todo.contains(&child_id));
-        assert!(todo.contains(&parent_id));
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
+        assert_eq!(todo, [child_id, parent_id], "a producer paints before its consumer");
+        // A background producer paints after it: its consumer reads its last picture.
+        child.set_background(&mut cx, true);
+        cx.passes[child_id].paint_dirty = true;
+        cx.passes[parent_id].paint_dirty = true;
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
+        assert_eq!(todo, [parent_id, child_id], "a background pass paints after the others");
+        child.set_background(&mut cx, false);
 
         // Recorded again at redraw 2 without the child: orphaned. Neither the
         // parent's repaint nor a direct dirty flag paints it, and the flag is
@@ -2605,30 +3571,137 @@ mod tests {
         cx.draw_lists[list.id()].clear_draw_items(2, recording_gen, uniforms_gen);
         cx.passes[parent_id].paint_dirty = true;
         cx.passes[child_id].paint_dirty = true;
-        cx.compute_pass_repaint_order(&mut todo);
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
         assert!(!todo.contains(&child_id));
         assert!(todo.contains(&parent_id));
         assert!(!cx.passes[child_id].paint_dirty);
 
         // An explicit request paints an orphan this once.
         cx.repaint_pass(child_id);
-        cx.compute_pass_repaint_order(&mut todo);
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
         assert!(todo.contains(&child_id));
         cx.passes[child_id].paint_dirty = true;
-        cx.compute_pass_repaint_order(&mut todo);
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
         assert!(!todo.contains(&child_id));
 
         // Re-attached by the current recording: live again.
         cx.attach_child_pass(child_id, parent_id, Some(list.id()));
         cx.passes[child_id].paint_dirty = true;
-        cx.compute_pass_repaint_order(&mut todo);
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
         assert!(todo.contains(&child_id));
 
         // A freed attaching list orphans too.
         drop(list);
         cx.passes[child_id].paint_dirty = true;
-        cx.compute_pass_repaint_order(&mut todo);
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
         assert!(!todo.contains(&child_id));
+    }
+
+    #[test]
+    fn a_producer_paints_before_its_readers_at_either_pool_id() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let root = DrawPass::new(&mut cx);
+        let (early, early_list) = pass_with_current_list(&mut cx);
+        let (child, child_list) = pass_with_current_list(&mut cx);
+        let (late, late_list) = pass_with_current_list(&mut cx);
+        let (root, early, child, late) =
+            (root.draw_pass_id(), early.draw_pass_id(), child.draw_pass_id(), late.draw_pass_id());
+        cx.set_pass_parent(early, root);
+        cx.set_pass_parent(late, root);
+        cx.set_pass_parent(child, early);
+        cx.passes[child].paint_dirty = true;
+        cx.passes[late].paint_dirty = true;
+        let mut todo = Vec::new();
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
+        assert_eq!(todo, [child, early, late, root], "siblings without reads keep pool-id order");
+
+        cx.add_pass_reader(late, early, Some(early_list.id()));
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
+        assert_eq!(todo, [child, late, early, root], "the later sibling paints before its reader");
+
+        cx.add_pass_reader(late, child, Some(child_list.id()));
+        cx.passes[child].paint_dirty = false;
+        cx.passes[early].paint_dirty = false;
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
+        assert_eq!(todo, [late, child, early, root], "a dirty producer repaints both readers, deepest reader first");
+
+        let input = DrawPass::new(&mut cx);
+        let input = input.draw_pass_id();
+        cx.set_pass_parent(input, late);
+        cx.passes[input].paint_dirty = true;
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
+        assert_eq!(todo, [input, late, child, early, root], "a producer's children inherit its reader-adjusted depth");
+        cx.passes[input].paint_dirty = false;
+
+        cx.begin_draw_context();
+        record_list(&mut cx, early_list.id());
+        record_list(&mut cx, child_list.id());
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
+        assert_eq!(todo, [child, early, late, root], "recording again without the reads restores pool-id order");
+
+        cx.add_pass_reader(early, late, Some(late_list.id()));
+        cx.passes[child].paint_dirty = false;
+        cx.passes[late].paint_dirty = false;
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
+        assert_eq!(todo, [early, late, root], "the earlier sibling repaints its higher-id reader");
+    }
+
+    #[test]
+    fn a_read_follows_its_recording_and_reader_lifetime() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (root, root_list) = pass_with_current_list(&mut cx);
+        let (reader, reader_list) = pass_with_current_list(&mut cx);
+        let producer = DrawPass::new(&mut cx);
+        let (root, reader_id, producer) =
+            (root.draw_pass_id(), reader.draw_pass_id(), producer.draw_pass_id());
+        cx.attach_child_pass(reader_id, root, Some(root_list.id()));
+        cx.set_pass_parent(producer, root);
+        cx.add_pass_reader(producer, reader_id, Some(reader_list.id()));
+        cx.begin_draw_context();
+        record_list(&mut cx, root_list.id());
+        cx.passes[producer].paint_dirty = true;
+        let mut todo = Vec::new();
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
+        assert_eq!(todo, [producer, root], "a read cannot revive an orphaned reader");
+        cx.passes[reader_id].kept_recording = true;
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
+        assert_eq!(todo, [producer, reader_id, root], "a kept reader still samples the producer");
+
+        let sublist = DrawList::new(&mut cx);
+        cx.add_pass_reader(producer, reader_id, Some(sublist.id()));
+        drop(sublist);
+        cx.passes[reader_id].paint_dirty = false;
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
+        assert_eq!(todo, [producer, root], "freeing the latest declaring list ends the read");
+
+        cx.add_pass_reader(producer, reader_id, None);
+        drop(reader);
+        let replacement = DrawPass::new(&mut cx);
+        assert_eq!(replacement.draw_pass_id(), reader_id, "the new pass exercises the recycled reader slot");
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
+        assert_eq!(todo, [producer, root], "a replacement pass does not inherit a read");
+    }
+
+    #[test]
+    fn cyclic_pass_dependencies_terminate() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let first = DrawPass::new(&mut cx);
+        let second = DrawPass::new(&mut cx);
+        let (a, b) = (first.draw_pass_id(), second.draw_pass_id());
+        cx.set_pass_parent(a, b);
+        cx.set_pass_parent(b, a);
+        cx.repaint_pass(b);
+        cx.repaint_pass(a);
+        let mut todo = Vec::new();
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
+        assert_eq!(todo, [a, b], "requested passes in a parent cycle retain their pool-id order");
+
+        second.detach(&mut cx);
+        cx.add_pass_reader(b, a, None);
+        cx.passes[a].paint_dirty = false;
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
+        todo.sort_by_key(|id| id.0);
+        assert_eq!(todo, [a, b], "a cycle through a reader queues each dirty pass once");
     }
 
     fn pass_with_current_list(cx: &mut Cx) -> (DrawPass, DrawList) {
@@ -2646,6 +3719,7 @@ mod tests {
     /// window (the desktop does not render continuously for the headset), while every other
     /// cause of the window (input, data, an animation, a popover) paints it at once, and a
     /// screenshot or remote grab (and an explicit repaint) paints it too.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_headset_frame_paints_no_window_but_the_window_stays_live() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
@@ -2664,27 +3738,41 @@ mod tests {
         cx.note_window_redraw();
         cx.in_xr_update = false;
         cx.passes[pass].paint_dirty = true;
-        cx.compute_pass_repaint_order(&mut todo);
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
         assert!(!todo.contains(&pass), "a headset frame alone paints no window");
         assert!(!cx.any_passes_dirty(), "and asks for no frame");
         // the window's own cause: painted at once
         cx.note_window_redraw();
         assert!(cx.any_passes_dirty(), "the window's own change asks for a frame");
-        cx.compute_pass_repaint_order(&mut todo);
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
         assert!(todo.contains(&pass), "the window's own change paints it");
         // a grab: painted at once
         cx.passes[pass].paint_dirty = true;
         cx.screenshot_requests.push(makepad_studio_protocol::ScreenshotRequest { request_id: 7, kind_id: 0 });
         assert!(cx.any_passes_dirty(), "a grab wakes the loop");
-        cx.compute_pass_repaint_order(&mut todo);
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
         assert!(todo.contains(&pass), "a grab paints the window");
         cx.screenshot_requests.clear();
         // a remote present request (repaint_pass) likewise
-        cx.compute_pass_repaint_order(&mut todo);
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
         assert!(!todo.contains(&pass));
         cx.request_remote_window_present(window);
-        cx.compute_pass_repaint_order(&mut todo);
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
         assert!(todo.contains(&pass), "an explicit repaint paints the window");
+        // and only the window: a child pass that already painted its list keeps its picture
+        // (painted again, a pass that reads its own last picture stepped on, and two grabs of a
+        // still window differed)
+        let (child, _child_list) = pass_with_current_list(&mut cx);
+        let child = child.draw_pass_id();
+        cx.passes[child].parent = CxDrawPassParent::DrawPass(pass);
+        cx.repaint_pass_and_child_passes(pass);
+        cx.note_window_redraw();
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
+        assert!(todo.contains(&child), "the child paints with its window");
+        cx.passes[child].paint_dirty = false;
+        cx.request_remote_window_present(window);
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
+        assert!(todo.contains(&pass) && !todo.contains(&child), "a remote present repaints the window alone: {todo:?}");
     }
 
     #[test]
@@ -2692,19 +3780,38 @@ mod tests {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let (animated, _animated_list) = pass_with_current_list(&mut cx);
         let (idle, _idle_list) = pass_with_current_list(&mut cx);
-        let (animated, idle) = (animated.draw_pass_id(), idle.draw_pass_id());
+        let (animated, idle_id) = (animated.draw_pass_id(), idle.draw_pass_id());
         let mut todo = Vec::new();
 
         cx.passes[animated].repaint_next = true;
         cx.demo_time_repaint = true;
-        cx.compute_pass_repaint_order(&mut todo);
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
         assert_eq!(todo, vec![animated]);
-        assert!(!cx.passes[idle].paint_dirty);
+        assert!(!cx.passes[idle_id].paint_dirty);
 
         // The flag is used up: without another request nothing repaints.
         cx.passes[animated].paint_dirty = false;
-        cx.compute_pass_repaint_order(&mut todo);
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
         assert!(todo.is_empty());
+
+        // A picture that never read the clock does not change with it.
+        idle.set_own_time(&mut cx, Some(2.0));
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
+        assert!(todo.is_empty(), "an owner time alone repaints nothing that ignores it");
+        assert!(!cx.passes[idle_id].request_time_repaint(0.0, &mut cx.time_fps_clock), "its paint now reads the clock");
+        for time in [3.0, 4.0] {
+            idle.set_own_time(&mut cx, Some(time));
+            cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
+            assert_eq!(todo, [idle_id], "a changed owner clock repaints the recording");
+            cx.passes[idle_id].paint_dirty = false;
+            for fps in [0.0, 12.0] {
+                assert!(!cx.passes[idle_id].request_time_repaint(fps, &mut cx.time_fps_clock));
+            }
+            assert!(cx.time_fps_clock.next_due.is_none(), "an owner clock schedules no wake");
+            idle.set_own_time(&mut cx, Some(time));
+            cx.compute_pass_repaint_order(&mut todo, 1.0, 0.0);
+            assert!(todo.is_empty(), "holding the owner's time leaves the recording clean");
+        }
     }
 
     #[test]
@@ -2712,6 +3819,9 @@ mod tests {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         let (pass, _list) = pass_with_current_list(&mut cx);
         let pass = pass.draw_pass_id();
+        let (owned, _owned_list) = pass_with_current_list(&mut cx);
+        let owned_id = owned.draw_pass_id();
+        owned.set_own_time(&mut cx, Some(42.0));
         let mut todo = Vec::new();
 
         assert_eq!(cx.pass_time(100.0), 0.0);
@@ -2719,23 +3829,36 @@ mod tests {
 
         // An animating pass holds the origin, even on a beat that skips painting it.
         cx.passes[pass].repaint_next = true;
-        cx.compute_pass_repaint_order(&mut todo);
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
         assert_eq!(cx.pass_time(101.0), 1.0);
-        cx.compute_pass_repaint_order(&mut todo);
-        assert_eq!(cx.pass_time(101.5), 1.5);
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
+        let stamp = cx.pass_time(101.5);
+        assert_eq!(stamp, 1.5);
+        let uniforms_gen = cx.next_uniform_gen();
+        cx.passes[owned_id].set_time(stamp, uniforms_gen);
+        assert_eq!(cx.passes[owned_id].pass_uniforms.time, 42.0);
+        cx.passes[owned_id].paint_dirty = false;
 
         // Once it painted without asking again, the next repaint starts the clock over.
         cx.passes[pass].paint_dirty = false;
-        cx.compute_pass_repaint_order(&mut todo);
-        assert_eq!(cx.pass_time(200.0), 0.0);
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
+        let stamp = cx.pass_time(200.0);
+        assert_eq!(stamp, 0.0);
+        let uniforms_gen = cx.next_uniform_gen();
+        cx.passes[owned_id].set_time(stamp, uniforms_gen);
+        assert_eq!(cx.passes[owned_id].pass_uniforms.time, 42.0, "a frame-clock rebase preserves owner time");
+        owned.set_own_time(&mut cx, None);
+        let uniforms_gen = cx.next_uniform_gen();
+        cx.passes[owned_id].set_time(stamp, uniforms_gen);
+        assert_eq!(cx.passes[owned_id].pass_uniforms.time, stamp, "None restores frame stamps");
         assert_eq!(cx.pass_time(200.25), 0.25);
 
         // A pass that still owes a frame but was left behind by a redraw can't paint, so it owes nothing.
         cx.passes[pass].repaint_next = true;
-        cx.compute_pass_repaint_order(&mut todo);
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
         assert_eq!(cx.pass_time(201.0), 1.0);
         cx.redraw_id += 1;
-        cx.compute_pass_repaint_order(&mut todo);
+        cx.compute_pass_repaint_order(&mut todo, 0.0, 0.0);
         assert_eq!(cx.pass_time(300.0), 0.0);
     }
 
@@ -2890,9 +4013,14 @@ impl Cx {
         self.hosted_hidden && !crate::remote::needs_ticks()
     }
 
+    /// A held draw keeps its dirty passes and NextFrame callbacks until it can build a frame.
+    pub(crate) fn frames_held(&self) -> bool {
+        self.hosted_frames_held()
+    }
+
     /// At most one frame request until the host answers with a Tick, none while frames are held.
     pub(crate) fn stdin_request_frame(&self) {
-        if !self.hosted_frames_held() {
+        if !self.frames_held() {
             hosted_demand::request_frame();
         }
     }
@@ -2902,8 +4030,8 @@ impl Cx {
     /// the earliest timer says in how long. Nothing pending says nothing.
     pub(crate) fn stdin_announce_demand(&self, timers: &crate::os::shared_framebuf::PollTimers) {
         // As in call_next_frame_event, a virtual clock advances callbacks only on /step.
-        let next_frames_due = !self.new_next_frames.is_empty() && !crate::remote::app_clock::enabled();
-        if !self.hosted_frames_held() && (next_frames_due || self.need_redrawing()) {
+        let next_frames_due = self.has_pending_next_frames() && !crate::remote::app_clock::enabled();
+        if !self.frames_held() && (next_frames_due || self.need_redrawing()) {
             self.stdin_request_frame();
         } else if let Some(delay) = timers.next_due_in() {
             Self::send_studio_message(AppToStudio::WakeIn(delay));
@@ -3002,7 +4130,7 @@ impl Cx {
                     }
                 }
                 Some(WebSocketMessage::String(text)) => match StudioToApp::deserialize_json(&text) {
-                    Ok(msg) => into.push(msg),
+                    Ok(msg) => into.push(msg.unbatched()),
                     Err(_) => {
                         if !text.trim().is_empty() {
                             crate::warning!(
@@ -3026,7 +4154,7 @@ impl Cx {
 
 /// makepad inspect's retry boundary hooks (dlsym'd once; absent in a rustc build): set while an
 /// agent watches the app.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
 mod relax_retry {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::OnceLock;
@@ -3065,5 +4193,213 @@ mod relax_retry {
         })
         .as_ref()
         .filter(|h| h.on.load(Ordering::Relaxed))
+    }
+}
+
+#[cfg(test)]
+mod renderstack_keyboard_tests {
+    use super::*;
+    use crate::{
+        area::RectArea,
+        draw_list::DrawList,
+        event::{
+            CharOffset, KeyCode, KeyEvent, PhysicalKeyboardEvent, TextInputEvent, TouchPoint,
+            TouchState, VirtualKeyboardEvent,
+        },
+        ime::{ImeVocabulary, InputMode, ReturnKeyType, SoftKeyboardConfig, TextInputConfig},
+        makepad_math::{dvec2, Rect},
+    };
+    use std::{cell::RefCell, rc::Rc};
+
+    fn field(cx: &mut Cx, rect_id: usize) -> Area {
+        let list = DrawList::new(cx);
+        Area::Rect(RectArea { draw_list_id: list.id(), rect_id, redraw_id: 0 })
+    }
+
+    fn text(input: &str) -> Event {
+        Event::TextInput(TextInputEvent { input: input.into(), ..Default::default() })
+    }
+
+    fn key(key_code: KeyCode) -> KeyEvent {
+        KeyEvent { key_code, ..Default::default() }
+    }
+
+    #[test]
+    fn ime_state_mirror_tracks_config_text_and_dismissal() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (a, b) = (field(&mut cx, 0), field(&mut cx, 1));
+        let caret = Rect { pos: dvec2(12.0, 3.0), size: dvec2(1.0, 18.0) };
+        let config = TextInputConfig {
+            soft_keyboard: SoftKeyboardConfig { return_key_type: ReturnKeyType::Send, ..Default::default() },
+            is_multiline: true,
+            ..Default::default()
+        };
+        assert!(!cx.keyboard.ime_visible(), "nothing asked for the keyboard yet");
+        cx.show_text_ime_with_config(a, caret, config);
+        assert!(cx.keyboard.ime_visible(), "an editable field shows it");
+        assert_eq!((cx.keyboard.ime_config(), cx.keyboard.ime_cursor_rect()), (config, caret), "its config and caret are kept");
+        let read_only = TextInputConfig { is_read_only: true, ..config };
+        cx.show_text_ime_with_config(a, caret, read_only);
+        assert!(!cx.keyboard.ime_visible(), "a read-only field shows the caret only");
+        let no_keyboard = TextInputConfig { soft_keyboard: SoftKeyboardConfig { input_mode: InputMode::None, ..Default::default() }, ..config };
+        cx.show_text_ime_with_config(a, caret, no_keyboard);
+        assert!(!cx.keyboard.ime_visible(), "InputMode::None asks for no keyboard");
+        cx.show_text_ime_with_config(a, caret, config);
+
+        let at = |n| CharOffset(n);
+        cx.sync_ime_state("hi".into(), at(2)..at(2), None);
+        let state = cx.keyboard.ime_text_state().clone();
+        assert_eq!((state.text.as_str(), state.selection.clone(), state.composition.clone(), state.revision), ("hi", at(2)..at(2), None, 1));
+        assert_eq!(cx.keyboard.ime_text_synced_area(), a, "the state belongs to the field that showed the IME");
+        cx.sync_ime_state("hi".into(), at(2)..at(2), None);
+        assert_eq!(cx.keyboard.ime_text_state().revision, 1, "a redraw's identical sync moves no revision");
+        cx.sync_ime_state("hi".into(), at(0)..at(2), Some(at(0)..at(2)));
+        assert_eq!(cx.keyboard.ime_text_state().revision, 2, "a new selection and composition do");
+        cx.show_text_ime_with_config(b, caret, config);
+        cx.sync_ime_state("hi".into(), at(0)..at(2), Some(at(0)..at(2)));
+        assert_eq!((cx.keyboard.ime_text_state().revision, cx.keyboard.ime_text_synced_area()), (3, b), "the same text from another field does too");
+
+        cx.hide_text_ime();
+        assert!(!cx.keyboard.ime_visible(), "a hide with no finger down goes out at once");
+        cx.show_text_ime_with_config(b, caret, config);
+        assert!(cx.keyboard.ime_visible());
+        cx.text_ime_was_dismissed();
+        assert!(!cx.keyboard.ime_visible(), "the user dismissed it");
+        cx.show_text_ime_with_config(b, caret, config);
+        assert!(!cx.keyboard.ime_visible(), "the focused field's next draw does not raise it again");
+
+        let words = ImeVocabulary { mentions: vec!["ada".into()], ..Default::default() };
+        cx.set_ime_vocabulary(words.clone());
+        cx.set_ime_vocabulary(words.clone());
+        assert_eq!(cx.keyboard.ime_vocabulary(), (&words, 1), "setting the same words again moves no revision");
+        let more = ImeVocabulary { channels: vec!["general".into()], ..words };
+        cx.set_ime_vocabulary(more.clone());
+        assert_eq!(cx.keyboard.ime_vocabulary(), (&more, 2));
+
+        // A field's redraw moves its area; the mirror stays the field's.
+        assert!(cx.is_ime_text_synced() && cx.ime_area() == b, "b showed the IME and synced its text");
+        let Area::Rect(rect) = b else { unreachable!() };
+        let b_redrawn = Area::Rect(RectArea { redraw_id: rect.redraw_id + 1, ..rect });
+        cx.update_area_refs(b, b_redrawn);
+        assert_eq!(cx.keyboard.ime_text_synced_area(), b_redrawn, "a redraw carries the synced area along with the IME area");
+        assert!(cx.is_ime_text_synced(), "so the field still owns the mirror");
+        cx.sync_ime_state("hi".into(), at(0)..at(2), Some(at(0)..at(2)));
+        assert_eq!(cx.keyboard.ime_text_state().revision, 3, "and its next identical sync moves no revision");
+
+        // A tap focuses a field and syncs it before its draw shows the IME.
+        cx.keyboard.set_key_focus(a);
+        cx.keyboard.cycle_key_focus_changed();
+        cx.sync_ime_state(String::new(), at(0)..at(0), None);
+        assert_eq!(
+            (cx.keyboard.ime_text_synced_area(), cx.keyboard.ime_text_state().revision),
+            (a, 4),
+            "the focus hit's sync is the newly focused field's, also for empty text"
+        );
+        assert!(!cx.is_ime_text_synced(), "until that field's draw shows the IME, the mirror is not the IME area's");
+        cx.show_text_ime_with_config(a, caret, config);
+        assert!(cx.is_ime_text_synced(), "its first draw makes it synced, before any edit");
+    }
+
+    #[test]
+    fn synthetic_event_queue_dispatches_and_updates_virtual_keyboard_height() {
+        let seen = Rc::new(RefCell::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let mut cx = Cx::new(Box::new(move |cx, event| {
+            let mut log = log.borrow_mut();
+            match event {
+                Event::TextInput(e) if e.input == "go" => {
+                    log.push("go".into());
+                    cx.push_synthetic_event(Event::VirtualKeyboard(VirtualKeyboardEvent::DidShow { time: 0.0, height: 280.0 }));
+                    cx.push_synthetic_event(Event::KeyDown(key(KeyCode::Backspace)));
+                    cx.push_synthetic_event(Event::KeyUp(key(KeyCode::Backspace)));
+                    cx.push_synthetic_event(text("a"));
+                }
+                Event::TextInput(e) if e.input == "a" => {
+                    log.push("a".into());
+                    // a synthetic event's handler can queue more: they go out in the same turn
+                    cx.push_synthetic_event(text("b"));
+                }
+                Event::TextInput(e) if e.input == "flood" => {
+                    for i in 0..40 {
+                        cx.push_synthetic_event(text(&format!("f{i}")));
+                    }
+                }
+                Event::TextInput(e) => log.push(e.input.clone()),
+                Event::VirtualKeyboard(_) => log.push(format!("height {}", cx.keyboard.virtual_keyboard_height())),
+                Event::KeyDown(e) => log.push(format!("down {:?} held {}", e.key_code, cx.keyboard.is_key_down(e.key_code))),
+                Event::KeyUp(e) => log.push(format!("up {:?} held {}", e.key_code, cx.keyboard.is_key_down(e.key_code))),
+                _ => {}
+            }
+        }));
+        cx.call_event_handler(&text("go"));
+        assert_eq!(
+            *seen.borrow(),
+            ["go", "height 280", "down Backspace held true", "up Backspace held false", "a", "b"],
+            "queued events go out in order right after the one that queued them, each seen as the platform's"
+        );
+        assert_eq!(cx.keyboard.virtual_keyboard_height(), 280.0, "a VirtualKeyboard event sets the height KeyboardView follows");
+        assert!(cx.pending_synthetic_events.is_empty());
+
+        seen.borrow_mut().clear();
+        cx.new_next_frames.clear();
+        cx.call_event_handler(&text("flood"));
+        assert_eq!(seen.borrow().len(), Cx::MAX_SYNTHETIC_EVENTS_PER_TURN, "one turn sends out its budget");
+        assert_eq!(cx.pending_synthetic_events.len(), 40 - Cx::MAX_SYNTHETIC_EVENTS_PER_TURN, "the rest wait, none dropped");
+        assert!(!cx.new_next_frames.is_empty(), "and a next frame is asked for to send them");
+        cx.call_event_handler(&Event::Signal);
+        assert_eq!(seen.borrow().len(), 40, "the next turn sends the rest");
+        assert_eq!(seen.borrow().last().map(String::as_str), Some("f39"), "in order");
+    }
+
+    #[test]
+    fn renderstack_keyboard_policy_respects_override_and_physical_keyboard() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let a = field(&mut cx, 0);
+        let caret = Rect::default();
+        cx.keyboard.set_physical_keyboard_state(true);
+        cx.show_text_ime_with_config(a, caret, TextInputConfig::default());
+        assert!(!cx.keyboard.uses_renderstack_keyboard() && !cx.keyboard.should_show_renderstack_keyboard(), "a desktop types on its OS path");
+        cx.set_virtual_keyboard_override(Some(true));
+        assert!(cx.keyboard.uses_renderstack_keyboard());
+        assert!(!cx.keyboard.should_show_renderstack_keyboard(), "a hardware keyboard keeps the soft one down");
+
+        // a touch browser: ToWasmInit says so and starts without a hardware keyboard
+        cx.set_virtual_keyboard_override(None);
+        cx.keyboard.use_renderstack_keyboard = true;
+        cx.keyboard.set_physical_keyboard_state(false);
+        assert!(cx.keyboard.should_show_renderstack_keyboard(), "a focused field raises it");
+        cx.set_virtual_keyboard_override(Some(false));
+        assert!(!cx.keyboard.should_show_renderstack_keyboard(), "the override beats the platform");
+        cx.set_virtual_keyboard_override(None);
+        cx.take_platform_ops();
+        cx.show_text_ime_with_config(a, caret, TextInputConfig::default());
+        let shows = cx.take_platform_ops().iter().filter(|op| matches!(op, crate::cx_api::CxOsOp::ShowTextIME(..))).count();
+        assert_eq!(shows, if cfg!(target_arch = "wasm32") { 0 } else { 1 }, "only the web drops the OS show: the browser's keyboard never opens");
+
+        cx.update_physical_keyboard_state(true);
+        assert!(!cx.keyboard.should_show_renderstack_keyboard(), "the first hardware key takes the soft keyboard down");
+        cx.set_key_focus_from_user(a);
+        assert!(cx.keyboard.has_physical_keyboard(), "a focus by key or code keeps the hardware keyboard");
+        assert!(cx.pending_synthetic_events.is_empty());
+
+        let finger = TouchPoint {
+            state: TouchState::Start, abs: dvec2(5.0, 5.0), time: 0.0, uid: 1, rotation_angle: 0.0, force: 0.0,
+            radius: dvec2(0.0, 0.0), handled: Default::default(), sweep_lock: Default::default(),
+        };
+        cx.fingers.process_touch_update_start(0.0, std::slice::from_ref(&finger));
+        cx.fingers.capture_digit(crate::makepad_live_id::live_id_num!(touch, 1).into(), a, Area::Empty, 0.0, finger.abs);
+        cx.set_key_focus_from_user(a);
+        assert!(!cx.keyboard.has_physical_keyboard(), "a finger's tap on a field brings the soft keyboard back");
+        assert!(cx.keyboard.should_show_renderstack_keyboard());
+        assert!(
+            matches!(cx.pending_synthetic_events.front(), Some(Event::PhysicalKeyboard(PhysicalKeyboardEvent { connected: false }))),
+            "and the app hears that the hardware keyboard is gone"
+        );
+
+        cx.text_ime_was_dismissed();
+        assert!(!cx.keyboard.should_show_renderstack_keyboard(), "dismissed by the user");
+        cx.set_key_focus_from_user(a);
+        cx.show_text_ime_with_config(a, caret, TextInputConfig::default());
+        assert!(cx.keyboard.should_show_renderstack_keyboard(), "a new user focus raises it again");
     }
 }

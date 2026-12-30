@@ -385,6 +385,14 @@ impl RadioButton {
     pub fn set_active(&mut self, cx: &mut Cx, value: bool, animate: Animate) {
         self.animator_toggle(cx, value, animate, ids!(active.on), ids!(active.off));
     }
+
+    pub fn draw_text_area(&self) -> Area {
+        self.draw_text.area()
+    }
+
+    pub fn draw_icon_area(&self) -> Area {
+        self.draw_icon.area()
+    }
 }
 
 impl Widget for RadioButton {
@@ -508,7 +516,7 @@ impl Widget for RadioButton {
                 if fe.is_over {
                     // Taking focus here rather than on the press means a press dragged
                     // off the button leaves no focus ring behind.
-                    self.set_key_focus(cx);
+                    cx.set_key_focus_from_user(self.area());
                     if self.animator_in_state(cx, ids!(active.off)) {
                         self.animator_play(cx, ids!(active.on));
                         cx.widget_action_with_data(&self.action_data, uid, RadioButtonAction::Clicked);

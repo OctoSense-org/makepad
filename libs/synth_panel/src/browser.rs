@@ -27,8 +27,9 @@
 
 use crate::host as synth;
 use makepad_score_live::browse::{self, Entry, Facets, Index, Thumb};
-use makepad_value_pickers::panel::control::{DrawPanelShape, R_CONTROL, R_GROUP};
+use makepad_value_pickers::panel::control::{fit_text, DrawPanelShape, R_CONTROL, R_GROUP};
 use makepad_widgets::badge::advance;
+use makepad_widgets::makepad_platform::{a11y::semantic_rect, a11y_tree};
 use makepad_widgets::*;
 use std::collections::HashMap;
 
@@ -110,12 +111,47 @@ enum Hit {
     Similar(usize),
     Pad(usize, Name),
     Audition(usize),
-    /// A library's Download: its licence shown to accept.
-    Library(String),
-    /// The licence accepted: the download starts.
-    LibraryAccept(String),
-    LibraryCancel,
-    LibraryStop(String),
+    Library(LibraryHit),
+}
+
+const PART_KIND: u64 = 0xffff_0000_0000_0000;
+const CARD_PART: u64 = 0x6272_0000_0000_0000;
+const BUTTON_PART: u64 = 0x6273_0000_0000_0000;
+
+struct LibraryCard {
+    engine: String,
+    rect: Rect,
+    text: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum LibraryHit {
+    Download(String),
+    Accept(String),
+    Cancel,
+    Stop(String),
+}
+
+impl LibraryHit {
+    fn part(&self) -> (u64, &'static str) {
+        let (engine, tag, name) = match self {
+            Self::Download(engine) => (engine, 0, "Download"),
+            Self::Accept(engine) => (engine, 1, "Accept licence and download"),
+            Self::Stop(engine) => (engine, 2, "Stop"),
+            Self::Cancel => return (BUTTON_PART | 3, "Cancel"),
+        };
+        let hash = (LiveId::from_str(engine).0 << 2) & !PART_KIND;
+        (BUTTON_PART | hash | tag, name)
+    }
+
+    fn for_card(lib: &browse::Library, status: Option<&synth::LibraryStatus>) -> Option<Self> {
+        match status {
+            Some(s) if s.stoppable => Some(Self::Stop(lib.engine.clone())),
+            Some(s) if s.busy => None,
+            None if lib.installed => None,
+            _ => Some(Self::Download(lib.engine.clone())),
+        }
+    }
 }
 
 /// The preset index once built (a type of its own for the derive).
@@ -202,6 +238,8 @@ pub struct Browser {
     #[rust]
     mouse: Option<DVec2>,
     #[rust]
+    pressed_pad: Option<(usize, Name)>,
+    #[rust]
     hits: Vec<(Rect, Hit)>,
     #[rust]
     rect: Rect,
@@ -235,10 +273,13 @@ pub struct Browser {
     /// The library whose licence is shown to accept before its download.
     #[rust]
     licence_for: Option<String>,
-    /// The library cards drawn (their rect and what they say), for the
-    /// semantic tree.
+    /// The drawn library cards, identified by engine in the semantic tree.
     #[rust]
-    cards: Vec<(Rect, String)>,
+    cards: Vec<LibraryCard>,
+    /// Under the search's caret, as last drawn: where the keyboard's text
+    /// input is raised.
+    #[rust]
+    caret: DVec2,
 }
 
 impl Browser {
@@ -271,6 +312,8 @@ impl Browser {
         self.voice = title.map(str::to_lowercase).and_then(|t| t.split(|c: char| !c.is_alphanumeric()).find_map(|w| makepad_score_player::presets::drum(w).map(|(slot, _)| slot as u8)));
         self.open = true;
         if !same {
+            self.hits.clear();
+            self.cards.clear();
             self.opened = synth::ctor(node);
             self.before = None;
             self.query.clear();
@@ -306,6 +349,7 @@ impl Browser {
             self.stop_preview();
         }
         self.open = false;
+        self.pressed_pad = None;
     }
 
     /// The score changed: what the node is now, the score's own entries.
@@ -704,16 +748,11 @@ impl Browser {
                     Some(Hit::Pad(i, drum)) => {
                         if let Some(e) = self.entry(i).cloned() {
                             let current = self.current.as_deref() == Some(e.choice.key().as_str());
+                            self.pressed_pad = Some((i, drum));
                             synth::pad(&self.node, if current { None } else { Some(&e.choice) }, drum);
                         }
                     }
-                    Some(Hit::Library(engine)) => self.licence_for = Some(engine),
-                    Some(Hit::LibraryAccept(engine)) => {
-                        self.licence_for = None;
-                        synth::get_library(&engine);
-                    }
-                    Some(Hit::LibraryCancel) => self.licence_for = None,
-                    Some(Hit::LibraryStop(engine)) => synth::stop_library(&engine),
+                    Some(Hit::Library(hit)) => { self.run_library(hit); }
                     Some(Hit::Audition(i)) => {
                         if let Some(e) = self.entry(i).cloned() {
                             synth::preview(&self.node, Some(&e.choice));
@@ -724,8 +763,8 @@ impl Browser {
                 }
             }
             Event::MouseMove(e) => {
-                self.mouse = Some(e.abs);
                 if self.rect.contains(e.abs) {
+                    self.mouse = Some(e.abs);
                     out.consumed = true;
                     let over = self.hits.iter().rev().find(|(r, _)| r.contains(e.abs) && self.list.contains(e.abs)).and_then(|(_, h)| match h {
                         Hit::Row(at) => self.view.get(*at).copied(),
@@ -742,8 +781,8 @@ impl Browser {
                         cx.set_cursor(MouseCursor::Hand);
                     }
                     out.redraw = true;
-                } else if self.hover.is_some() {
-                    self.stop_preview();
+                } else if self.mouse.take().is_some() {
+                    if self.hover.is_some() { self.stop_preview(); }
                     out.redraw = true;
                 }
             }
@@ -757,43 +796,99 @@ impl Browser {
                 out.consumed = true;
                 out.redraw = true;
             }
-            Event::MouseUp(e) if self.rect.contains(e.abs) => out.consumed = true,
+            Event::MouseUp(e) => {
+                out.redraw = self.pressed_pad.take().is_some();
+                out.consumed = out.redraw || self.rect.contains(e.abs);
+            }
             _ => {}
         }
         out
     }
 
-    /// The library cards and their buttons as semantic parts of the widget
-    /// that draws the browser (keys 1 and up: the holder's own parts use
-    /// other keys).
-    pub fn semantics_parts(&self, out: &mut Vec<(u64, Option<u64>, makepad_widgets::makepad_platform::a11y_tree::Node)>) {
-        use makepad_widgets::makepad_platform::{a11y::semantic_rect, a11y_tree};
+    /// A prompt or install can change between the draw and the press.
+    fn run_library(&mut self, hit: LibraryHit) -> bool {
+        match &hit {
+            LibraryHit::Download(engine) | LibraryHit::Stop(engine) => {
+                let current = self.libraries.iter().find(|lib| lib.engine == *engine)
+                    .and_then(|lib| LibraryHit::for_card(lib, synth::library_status(engine).as_ref()));
+                if !synth::installs_libraries() || current.as_ref() != Some(&hit) {
+                    return false;
+                }
+            }
+            LibraryHit::Accept(engine) if self.licence_for.as_ref() != Some(engine) => return false,
+            LibraryHit::Cancel if self.licence_for.is_none() => return false,
+            _ => {}
+        }
+        match hit {
+            LibraryHit::Download(engine) => self.licence_for = Some(engine),
+            LibraryHit::Accept(engine) => {
+                self.licence_for = None;
+                synth::get_library(&engine);
+            }
+            LibraryHit::Cancel => self.licence_for = None,
+            LibraryHit::Stop(engine) => synth::stop_library(&engine),
+        }
+        true
+    }
+
+    /// The library cards and their buttons as semantic parts of the host.
+    pub fn semantics_parts(&self, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
         if !self.open {
             return;
         }
-        const BASE: u64 = 0x6272_6f77_7365_0000;
-        for (i, (rect, text)) in self.cards.iter().enumerate() {
-            out.push((BASE + i as u64, None, a11y_tree::Node { role: a11y_tree::Role::StaticText, class: "BrowserLibrary".into(), bounds: semantic_rect(*rect), name: text.clone(), ..Default::default() }));
+        for card in &self.cards {
+            let key = CARD_PART | (LiveId::from_str(&card.engine).0 & !PART_KIND);
+            out.push((key, None, a11y_tree::Node { role: a11y_tree::Role::StaticText, class: "BrowserLibrary".into(), bounds: semantic_rect(card.rect), name: card.text.clone(), ..Default::default() }));
         }
-        for (i, (rect, hit)) in self.hits.iter().enumerate() {
-            let name = match hit {
-                Hit::Library(_) => "Download",
-                Hit::LibraryAccept(_) => "Accept licence and download",
-                Hit::LibraryCancel => "Cancel",
-                Hit::LibraryStop(_) => "Stop",
-                _ => continue,
-            };
-            out.push((BASE + 0x100 + i as u64, None, a11y_tree::Node { role: a11y_tree::Role::Button, class: "BrowserLibraryButton".into(), bounds: semantic_rect(*rect), name: name.into(), ..Default::default() }));
+        for (rect, hit) in &self.hits {
+            let Hit::Library(hit) = hit else { continue };
+            let (key, name) = hit.part();
+            out.push((key, None, a11y_tree::Node { role: a11y_tree::Role::Button, class: "BrowserLibraryButton".into(), bounds: semantic_rect(*rect), name: name.into(), actions: a11y_tree::Actions::PRESS, ..Default::default() }));
+        }
+    }
+
+    /// Resolve a host's part against the controls this browser last drew.
+    pub fn a11y_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest) -> Option<a11y_tree::ActionResult> {
+        use a11y_tree::{ActionResult, Actions};
+        let key = cx.a11y.action_part_key(request.node)?;
+        match key & PART_KIND {
+            CARD_PART => return Some(ActionResult::Unsupported),
+            BUTTON_PART => {}
+            _ => return None,
+        }
+        if self.open && request.action == Actions::PRESS {
+            let hit = self.hits.iter().find_map(|(_, hit)| match hit {
+                Hit::Library(hit) if hit.part().0 == key => Some(hit.clone()),
+                _ => None,
+            });
+            if hit.is_some_and(|hit| self.run_library(hit)) {
+                return Some(ActionResult::Handled);
+            }
+        }
+        Some(ActionResult::Unsupported)
+    }
+
+    /// Raise the keyboard's text input (the IME) at the search's caret, while
+    /// the browser is open and `keys`, the holder's area its keys go through,
+    /// has the key focus. The holder calls it each draw, once `keys` and the
+    /// browser are drawn, and drops it ([`Cx::hide_text_ime`]) when the
+    /// browser closes or `keys` loses the focus. A key brings typed text
+    /// only while a field has raised it (on macOS a press is a bare key
+    /// until then): without it no letter reaches the search.
+    pub fn raise_text_input(&self, cx: &mut Cx2d, keys: Area) {
+        if self.open && !keys.is_empty() && cx.has_key_focus(keys) {
+            let origin = keys.clipped_rect(cx).pos;
+            cx.show_text_ime(keys, self.caret - origin);
         }
     }
 
     /// Where an anchored browser goes for an anchor at `at` within `clip`.
     pub fn place(at: DVec2, clip: Rect) -> Rect {
-        let w = (clip.size.x - 16.0).clamp(420.0, 900.0);
-        let h = (clip.size.y - 12.0).clamp(240.0, 480.0);
+        let w = (clip.size.x - 16.0).clamp(0.0, 900.0);
+        let h = (clip.size.y - 12.0).clamp(0.0, 480.0);
         let x = at.x.min(clip.pos.x + clip.size.x - w - 8.0).max(clip.pos.x + 8.0);
         let below = at.y + h <= clip.pos.y + clip.size.y - 6.0;
-        let y = if below { at.y } else { (at.y - h - 24.0).max(clip.pos.y + 6.0) };
+        let y = (if below { at.y } else { at.y - h - 24.0 }).max(clip.pos.y + 6.0);
         Rect { pos: dvec2(x, y), size: dvec2(w, h) }
     }
 
@@ -836,6 +931,8 @@ impl Browser {
         self.rect = rect;
         self.hits.clear();
         self.cards.clear();
+        self.left_rect = Rect::default();
+        self.list = Rect::default();
         if !self.popped && !self.inline {
             // A shadow, then the panel.
             self.draw_shape.fill_round(cx, Rect { pos: rect.pos + dvec2(0.0, 3.0), size: rect.size }, color(0, 0.35), R_GROUP + 2.0);
@@ -845,20 +942,6 @@ impl Browser {
         // tools.
         let x0 = rect.pos.x + 12.0;
         let hy = rect.pos.y + 8.0;
-        // Narrow (a panel's column, a small window): the search on a row of
-        // its own.
-        let narrow = rect.size.x < 520.0;
-        self.draw_bold.color = color(p.text_bright, 1.0);
-        let title = self.title.clone().unwrap_or_else(|| self.node.clone());
-        self.draw_bold.draw_abs(cx, dvec2(x0, hy + 2.0), &title);
-        let mut x = x0 + advance(&self.draw_bold, cx, &title) + 12.0;
-        let now = self.current.as_ref().and_then(|k| self.by_key.get(k)).and_then(|i| self.entry(*i)).map(|e| format!("{} · {}", e.choice.label, engine_name(e.engine)));
-        if let (Some(now), false) = (now, narrow) {
-            self.draw_small.color = color(p.secondary, 1.0);
-            let (now, _) = makepad_value_pickers::panel::control::fit_text(&self.draw_small, cx, &now, 160.0);
-            self.draw_small.draw_abs(cx, dvec2(x, hy + 4.0), &now);
-            x += advance(&self.draw_small, cx, &now) + 12.0;
-        }
         // The tools at the right.
         let mut rx = rect.pos.x + rect.size.x - 10.0;
         let pop = if self.popped { "Dock" } else { "Pop out" };
@@ -878,21 +961,47 @@ impl Browser {
             self.button(cx, &p, dvec2(rx, hy), text, on, enabled, hit);
             rx -= 4.0;
         }
+        // Reserve the tools before fitting even a long node name. Move
+        // search down a row when there is too little space beside them.
+        let room = rx - x0 - 4.0;
+        let narrow = room < 300.0;
+        let title_room = if narrow { room } else { (room - 140.0) * 0.5 };
+        let mut x = x0;
+        if title_room >= 12.0 {
+            self.draw_bold.color = color(p.text_bright, 1.0);
+            let (title, _) = fit_text(&self.draw_bold, cx, self.title.as_deref().unwrap_or(&self.node), title_room);
+            self.draw_bold.draw_abs(cx, dvec2(x0, hy + 3.5), &title);
+            x += advance(&self.draw_bold, cx, &title) + 12.0;
+        }
+        let preset_room = rx - x - 160.0;
+        if !narrow && preset_room >= 50.0 {
+            let current = self.current.as_ref().and_then(|k| self.by_key.get(k)).and_then(|i| self.entry(*i));
+            if let Some(e) = current {
+                let now = format!("{} · {}", e.choice.label, engine_name(e.engine));
+                self.draw_small.color = color(p.secondary, 1.0);
+                let (now, _) = fit_text(&self.draw_small, cx, &now, preset_room.min(160.0));
+                self.draw_small.draw_abs(cx, dvec2(x, hy + 4.0), &now);
+                x += advance(&self.draw_small, cx, &now) + 12.0;
+            }
+        }
         // The search field: beside the name, or its own row when narrow.
         let search = if narrow {
             Rect { pos: dvec2(x0, hy + 26.0), size: dvec2(rect.size.x - 24.0, 20.0) }
         } else {
-            Rect { pos: dvec2(x, hy), size: dvec2((rx - 8.0 - x).max(80.0), 20.0) }
+            Rect { pos: dvec2(x, hy), size: dvec2(rx - 8.0 - x, 20.0) }
         };
         let head = if narrow { HEAD + 26.0 } else { HEAD };
         self.draw_shape.edged_round(cx, search, color(p.well, 1.0), color(if self.query.is_empty() { p.line } else { p.accent }, 1.0), 1.0, R_CONTROL);
-        let (text, ink) = if self.query.is_empty() { ("Type to search · arrows hear · Enter uses · Esc cancels".to_string(), p.dim) } else { (self.query.clone(), p.text_bright) };
+        let hint = if search.size.x < 208.0 { "Search presets" } else { "Search  ·  ↑↓ listen  ·  Enter to use" };
+        let (text, ink) = if self.query.is_empty() { (hint, p.secondary) } else { (self.query.as_str(), p.text_bright) };
         self.draw_text.color = color(ink, 1.0);
-        let (shown, _) = makepad_value_pickers::panel::control::fit_text(&self.draw_text, cx, &text, search.size.x - 18.0);
+        let (shown, _) = fit_text(&self.draw_text, cx, text, search.size.x - 18.0);
         self.draw_text.draw_abs(cx, dvec2(search.pos.x + 8.0, search.pos.y + 3.5), &shown);
+        self.caret = dvec2(search.pos.x + 8.0, search.pos.y + 16.0);
         if !self.query.is_empty() {
             let tw = advance(&self.draw_text, cx, &shown);
             self.draw_shape.fill_round(cx, Rect { pos: dvec2(search.pos.x + 9.0 + tw, search.pos.y + 4.0), size: dvec2(1.0, 12.0) }, color(p.accent, 1.0), 0.0);
+            self.caret.x += 1.0 + tw;
         }
         let body_y = rect.pos.y + head;
         self.draw_shape.fill_round(cx, Rect { pos: dvec2(rect.pos.x + 1.0, body_y - 1.0), size: dvec2(rect.size.x - 2.0, 1.0) }, color(p.line, 1.0), 0.0);
@@ -924,6 +1033,7 @@ impl Browser {
         self.draw_shape.fill_round(cx, Rect { pos: dvec2(r.pos.x + r.size.x - 1.0, r.pos.y), size: dvec2(1.0, r.size.y) }, color(p.line_faint, 1.0), 0.0);
         cx.begin_turtle(Walk::abs_rect(r), Layout::default().with_clip(true, true));
         self.left_rect = r;
+        let first_hit = self.hits.len();
         let mut y = r.pos.y + 8.0 - self.left_scroll;
         let y0 = y;
         let x = r.pos.x + 8.0;
@@ -934,14 +1044,17 @@ impl Browser {
             if on || under {
                 this.draw_shape.fill_round(cx, rr, color(if on { p.accent_wash } else { p.control_hover }, 1.0), R_CONTROL);
             }
-            this.draw_text.color = color(if on { p.accent } else { p.text }, 1.0);
-            this.draw_text.draw_abs(cx, dvec2(x + 4.0, y + 3.0), text);
+            let mut room = w - 8.0;
             if let Some(n) = count {
                 let t = n.to_string();
                 this.draw_small.color = color(p.muted, 1.0);
                 let tw = advance(&this.draw_small, cx, &t);
                 this.draw_small.draw_abs(cx, dvec2(x + w - tw - 2.0, y + 4.0), &t);
+                room -= tw + 6.0;
             }
+            let (text, _) = fit_text(&this.draw_text, cx, text, room);
+            this.draw_text.color = color(if on { p.accent_soft } else { p.text }, 1.0);
+            this.draw_text.draw_abs(cx, dvec2(x + 4.0, y + 3.0), &text);
             this.hit(rr, hit);
         };
         // A library not installed yet, plainly, before anything else.
@@ -958,7 +1071,6 @@ impl Browser {
         }
         if let Some(Source::Similar(key)) = self.source.clone() {
             let label = self.by_key.get(&key).and_then(|i| self.entry(*i)).map_or_else(String::new, |e| format!("≈ {}", e.choice.label));
-            let (label, _) = makepad_value_pickers::panel::control::fit_text(&self.draw_text, cx, &label, w - 8.0);
             row(self, cx, y, &label, None, true, Hit::Source(Source::Similar(key)));
             y += SIDE_ROW;
         }
@@ -993,16 +1105,21 @@ impl Browser {
             self.draw_caps.color = color(p.muted, 1.0);
             self.draw_caps.draw_abs(cx, dvec2(x + 4.0, y), "PACKS");
             y += 14.0;
-            for (pack, n) in self.packs.clone() {
+            let packs = std::mem::take(&mut self.packs);
+            for (pack, n) in &packs {
                 let on = self.facets.pack.as_deref() == Some(pack.as_str());
-                let (label, _) = makepad_value_pickers::panel::control::fit_text(&self.draw_text, cx, &pack, w - 30.0);
-                row(self, cx, y, &label, Some(n), on, Hit::Pack(Some(pack)));
+                row(self, cx, y, pack, Some(*n), on, Hit::Pack(Some(pack.clone())));
                 y += SIDE_ROW;
             }
+            self.packs = packs;
         }
         // As far as it scrolls: its end at the bottom.
         let content = y - y0 + 8.0;
         self.left_scroll = self.left_scroll.min((content - r.size.y).max(0.0));
+        // A scrolled row must never intercept the header above its clip.
+        for (hit, _) in &mut self.hits[first_hit..] {
+            hit.clip_y_between(r.pos.y, r.pos.y + r.size.y);
+        }
         cx.end_turtle();
     }
 
@@ -1033,12 +1150,17 @@ impl Browser {
         } else {
             self.tags.iter().map(|(t, _)| (t.replace('_', " "), self.facets.tags.contains(t), Hit::Tag(t.clone()))).collect()
         };
+        let count = self.view.len().to_string();
+        let cw = advance(&self.draw_small, cx, &count);
+        let filtered = !self.query.is_empty() || self.facets != Facets::default() || self.source.is_some();
+        let tools = cw + if filtered { 56.0 } else { 14.0 };
         let mut x = x0;
         let ty = r.pos.y + 7.0;
         let mut cy = ty;
         for (label, on, hit) in chips {
             let w = advance(&self.draw_small, cx, &label) + 12.0;
-            if x + w > r.pos.x + r.size.x - 70.0 {
+            let right = r.pos.x + r.size.x - if cy == ty { tools } else { 10.0 };
+            if x + w > right {
                 if !cards {
                     break;
                 }
@@ -1053,11 +1175,8 @@ impl Browser {
             self.hit(rr, hit);
             x += w + 4.0;
         }
-        let count = format!("{}", self.view.len());
-        self.draw_small.color = color(p.muted, 1.0);
-        let cw = advance(&self.draw_small, cx, &count);
+        self.draw_small.color = color(p.secondary, 1.0);
         self.draw_small.draw_abs(cx, dvec2(r.pos.x + r.size.x - cw - 10.0, ty + 3.0), &count);
-        let filtered = !self.query.is_empty() || self.facets != Facets::default() || self.source.is_some();
         if filtered {
             let cr = Rect { pos: dvec2(r.pos.x + r.size.x - cw - 56.0, ty), size: dvec2(40.0, 17.0) };
             self.draw_small.color = color(p.link, 1.0);
@@ -1110,17 +1229,18 @@ impl Browser {
             let thumb = Rect { pos: dvec2(row.pos.x + 10.0, y + 4.0), size: dvec2(40.0, ROW - 10.0) };
             self.draw_thumb(cx, p, &e, thumb);
             self.draw_text.color = color(if current { p.accent } else if selected { p.text_bright } else { p.text }, 1.0);
+            let name_x = thumb.pos.x + thumb.size.x + 10.0;
+            let room = row.pos.x + row.size.x - 28.0 - name_x;
             let name_w = (w * 0.42).max(120.0);
-            let (name, _) = makepad_value_pickers::panel::control::fit_text(&self.draw_text, cx, &e.choice.label, name_w);
-            self.draw_text.draw_abs(cx, dvec2(thumb.pos.x + thumb.size.x + 10.0, y + 5.5), &name);
-            let meta = format!("{} · {}", category_name(e.category), engine_name(e.engine));
-            let mx = thumb.pos.x + thumb.size.x + 20.0 + name_w;
-            self.draw_small.color = color(p.muted, 1.0);
-            // Too little room to read it: the name alone.
-            let meta_w = row.pos.x + row.size.x - 30.0 - mx;
-            let meta = if meta_w < 70.0 { String::new() } else { meta };
-            let (meta, _) = makepad_value_pickers::panel::control::fit_text(&self.draw_small, cx, &meta, (row.pos.x + row.size.x - 30.0 - mx).max(0.0));
-            self.draw_small.draw_abs(cx, dvec2(mx, y + 7.0), &meta);
+            let show_meta = room - name_w >= 80.0;
+            let (name, _) = fit_text(&self.draw_text, cx, &e.choice.label, if show_meta { name_w } else { room });
+            self.draw_text.draw_abs(cx, dvec2(name_x, y + 5.5), &name);
+            if show_meta {
+                let meta = format!("{} · {}", category_name(e.category), engine_name(e.engine));
+                let (meta, _) = fit_text(&self.draw_small, cx, &meta, room - name_w - 10.0);
+                self.draw_small.color = color(p.secondary, 1.0);
+                self.draw_small.draw_abs(cx, dvec2(name_x + name_w + 10.0, y + 7.0), &meta);
+            }
             // The star.
             let fav = self.favourites.contains(&key);
             let sr = Rect { pos: dvec2(row.pos.x + row.size.x - 22.0, y + 3.0), size: dvec2(18.0, ROW - 8.0) };
@@ -1128,8 +1248,9 @@ impl Browser {
                 self.draw_small.color = color(if fav { p.amber } else { p.dim }, 1.0);
                 self.draw_small.draw_abs(cx, dvec2(sr.pos.x + 4.0, y + 6.0), if fav { "★" } else { "☆" });
             }
-            self.hit(row, Hit::Row(at));
-            self.hit(sr, Hit::Star(i));
+            let clip = (list.pos, list.pos + list.size);
+            self.hit(row.clip(clip), Hit::Row(at));
+            self.hit(sr.clip(clip), Hit::Star(i));
         }
         cx.end_turtle();
         // The scroll's place.
@@ -1156,12 +1277,12 @@ impl Browser {
         self.draw_thumb(cx, p, &e, Rect { pos: big.pos + dvec2(6.0, 6.0), size: big.size - dvec2(12.0, 12.0) });
         y += 62.0;
         self.draw_title.color = color(p.text_bright, 1.0);
-        let (name, _) = makepad_value_pickers::panel::control::fit_text(&self.draw_title, cx, &e.choice.label, w);
+        let (name, _) = fit_text(&self.draw_title, cx, &e.choice.label, w);
         self.draw_title.draw_abs(cx, dvec2(x, y), &name);
         y += 18.0;
         self.draw_small.color = color(p.secondary, 1.0);
         let meta = format!("{} · {} · {}", category_name(e.category), engine_name(e.engine), e.pack);
-        let (meta, _) = makepad_value_pickers::panel::control::fit_text(&self.draw_small, cx, &meta, w);
+        let (meta, _) = fit_text(&self.draw_small, cx, &meta, w);
         self.draw_small.draw_abs(cx, dvec2(x, y), &meta);
         y += 16.0;
         // What it is, wrapped.
@@ -1183,7 +1304,7 @@ impl Browser {
         // A kit's voices: a pad each, played on a click.
         if let Thumb::Kit { slots } = e.thumb {
             self.draw_caps.color = color(p.muted, 1.0);
-            self.draw_caps.draw_abs(cx, dvec2(x, y), "VOICES (a click plays one)");
+            self.draw_caps.draw_abs(cx, dvec2(x, y), "PADS  ·  CLICK TO PLAY");
             y += 12.0;
             let cols = 4.0;
             let pw = (w - 3.0 * (cols - 1.0)) / cols;
@@ -1192,9 +1313,14 @@ impl Browser {
                 let pad = Rect { pos: dvec2(x + c * (pw + 3.0), y + rr * 21.0), size: dvec2(pw, 18.0) };
                 let filled = slots & (1 << s) != 0;
                 let under = self.mouse.is_some_and(|m| pad.contains(m));
-                self.draw_shape.edged_round(cx, pad, color(if under && filled { p.control_hover } else if filled { p.raised } else { p.well }, 1.0), color(if self.voice == Some(s as u8) && filled { p.accent } else { p.line_faint }, 1.0), 1.0, 3.0);
-                self.draw_caps.color = color(if self.voice == Some(s as u8) && filled { p.accent } else if filled { p.text } else { p.dim }, 1.0);
-                let label = name.replace('_', " ").to_uppercase();
+                let on = self.voice == Some(s as u8) && filled;
+                let down = self.pressed_pad == Some((i, *name));
+                let face = p.pick(on, under && filled, if filled { p.control } else { p.well });
+                let fill = if down { p.live_fill } else { face.fill };
+                let edge = if under && filled { p.teal } else { face.edge };
+                self.draw_shape.edged_round(cx, pad, color(fill, 1.0), color(edge, 1.0), 1.0, R_CONTROL);
+                self.draw_caps.color = color(if down { p.on_live } else if filled { face.ink } else { p.dim }, 1.0);
+                let (label, _) = fit_text(&self.draw_caps, cx, &name.replace('_', " ").to_uppercase(), pw - 3.0);
                 let tw = advance(&self.draw_caps, cx, &label);
                 self.draw_caps.draw_abs(cx, dvec2(pad.pos.x + (pad.size.x - tw) * 0.5, pad.pos.y + 5.0), &label);
                 if filled {
@@ -1241,15 +1367,18 @@ impl Browser {
             if lib.installed && status.is_none() {
                 continue;
             }
-            let busy = status.as_ref().is_some_and(|s| s.busy);
             // Short of height: a line, so the kinds of sound stay in view.
             if self.rect.size.y < 480.0 && status.is_none() {
                 let on = self.licence_for.as_deref() == Some(lib.engine.as_str());
-                let r = self.button(cx, p, dvec2(x, y), "Get", on, true, Hit::Library(lib.engine.clone()));
+                let r = self.button(cx, p, dvec2(x, y), "Get", on, true, Hit::Library(LibraryHit::Download(lib.engine.clone())));
                 self.draw_small.color = color(p.secondary, 1.0);
-                let (title, _) = makepad_value_pickers::panel::control::fit_text(&self.draw_small, cx, &lib.title, w - r.size.x - 6.0);
+                let (title, _) = fit_text(&self.draw_small, cx, &lib.title, w - r.size.x - 6.0);
                 self.draw_small.draw_abs(cx, dvec2(x + r.size.x + 6.0, y + 4.0), &title);
-                self.cards.push((Rect { pos: dvec2(x, y), size: dvec2(w, r.size.y) }, format!("{} not installed", lib.title)));
+                self.cards.push(LibraryCard {
+                    engine: lib.engine,
+                    rect: Rect { pos: dvec2(x, y), size: dvec2(w, r.size.y) },
+                    text: format!("{} not installed", lib.title),
+                });
                 y += r.size.y + 8.0;
                 continue;
             }
@@ -1260,7 +1389,6 @@ impl Browser {
             let card = Rect { pos: dvec2(x - 2.0, y), size: dvec2(w + 4.0, h) };
             self.draw_shape.edged_round(cx, card, color(p.accent_wash, 0.6), color(p.accent, 0.6), 1.0, R_CONTROL);
             let said = [title.join(" "), size.join(" "), note.join(" ")].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ");
-            self.cards.push((card, said));
             y += 6.0;
             self.draw_caps.color = color(p.muted, 1.0);
             self.draw_caps.draw_abs(cx, dvec2(x + 6.0, y), &lib.title.to_uppercase());
@@ -1277,22 +1405,21 @@ impl Browser {
             }
             y += 4.0;
             if !note.is_empty() {
-                self.draw_small.color = color(if busy { p.info } else { p.amber }, 1.0);
+                self.draw_small.color = color(if status.as_ref().is_some_and(|s| s.busy) { p.info } else { p.amber }, 1.0);
                 for line in note {
                     self.draw_small.draw_abs(cx, dvec2(x + 6.0, y), &line);
                     y += 12.0;
                 }
                 y += 4.0;
             }
-            if status.as_ref().is_some_and(|s| s.stoppable) {
-                self.button(cx, p, dvec2(x + 6.0, y), "Stop", false, true, Hit::LibraryStop(lib.engine.clone()));
-            } else if busy {
+            if let Some(hit) = LibraryHit::for_card(&lib, status.as_ref()) {
+                let on = matches!(&hit, LibraryHit::Download(engine) if self.licence_for.as_ref() == Some(engine));
+                self.button(cx, p, dvec2(x + 6.0, y), hit.part().1, on, true, Hit::Library(hit));
+            } else {
                 self.draw_small.color = color(p.muted, 1.0);
                 self.draw_small.draw_abs(cx, dvec2(x + 6.0, y + 4.0), "it fills in here when done");
-            } else {
-                let on = self.licence_for.as_deref() == Some(lib.engine.as_str());
-                self.button(cx, p, dvec2(x + 6.0, y), "Download", on, true, Hit::Library(lib.engine.clone()));
             }
+            self.cards.push(LibraryCard { engine: lib.engine, rect: card, text: said });
             y += 28.0 + 8.0;
         }
         y
@@ -1323,8 +1450,8 @@ impl Browser {
             y += 13.0;
         }
         y += 10.0;
-        let a = self.button(cx, p, dvec2(x, y), "Accept licence and download", true, true, Hit::LibraryAccept(lib.engine.clone()));
-        self.button(cx, p, dvec2(a.pos.x + a.size.x + 6.0, y), "Cancel", false, true, Hit::LibraryCancel);
+        let a = self.button(cx, p, dvec2(x, y), "Accept licence and download", true, true, Hit::Library(LibraryHit::Accept(lib.engine.clone())));
+        self.button(cx, p, dvec2(a.pos.x + a.size.x + 6.0, y), "Cancel", false, true, Hit::Library(LibraryHit::Cancel));
         cx.end_turtle();
     }
 
@@ -1505,8 +1632,21 @@ impl InstrumentBrowser {
 }
 
 impl Widget for InstrumentBrowser {
-    fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, makepad_widgets::makepad_platform::a11y_tree::Node)>) {
+    fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
         self.browser.semantics_parts(out);
+    }
+
+    fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
+        use a11y_tree::{ActionResult, Actions, NodeId};
+        if request.node == NodeId::widget(self.uid.0)
+            || !matches!(request.action, Actions::PRESS | Actions::SELECT | Actions::TOGGLE)
+        {
+            return ActionResult::Unhandled;
+        }
+        self.browser.a11y_action(cx, request).unwrap_or_else(|| {
+            log!("InstrumentBrowser: no browser part for {:?}", request.node);
+            ActionResult::Unsupported
+        })
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
@@ -1521,10 +1661,13 @@ impl Widget for InstrumentBrowser {
         if keys && !self.modal && !cx.has_key_focus(self.draw_bg.area()) {
             return;
         }
-        if let (Event::MouseDown(e), false) = (event, self.modal) {
+        if let Event::MouseDown(e) = event {
             if self.browser.rect.contains(e.abs) {
-                cx.set_key_focus(self.draw_bg.area());
-            } else {
+                // The press is the browser's: held here, so the window
+                // around it does not take the keys away with it.
+                let _ = event.hits(cx, self.draw_bg.area());
+                cx.set_key_focus_from_user(self.draw_bg.area());
+            } else if !self.modal {
                 return;
             }
         }
@@ -1532,6 +1675,10 @@ impl Widget for InstrumentBrowser {
         if out.redraw {
             self.redraw(cx);
             self.next_frame = cx.new_next_frame();
+        }
+        // Closed or popping: its text input goes with it.
+        if (out.close || out.pop.is_some()) && cx.has_key_focus(self.draw_bg.area()) {
+            cx.hide_text_ime();
         }
         if out.close {
             cx.widget_action(self.uid, InstrumentBrowserAction::Close);
@@ -1553,6 +1700,234 @@ impl Widget for InstrumentBrowser {
         if self.browser.draw(cx, rect) {
             self.next_frame = cx.new_next_frame();
         }
+        // A modal takes the keys from its modal (which gives them to its
+        // content as it opens), so typing reaches the search; until it has
+        // them it looks again next frame.
+        let keys = self.draw_bg.area();
+        if self.modal && self.browser.is_open() && !cx.has_key_focus(keys) {
+            cx.set_key_focus(keys);
+            self.next_frame = cx.new_next_frame();
+        }
+        self.browser.raise_text_input(cx, keys);
         DrawStep::done()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+    use makepad_widgets::makepad_script::script;
+    use makepad_widgets::test_cx;
+
+    const SIZE: Vec2d = Vec2d { x: 1000.0, y: 560.0 };
+    // A new index generation refreshes every browser's library list on its next draw.
+    static INDEX_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The widgets, the palette and the panel controls the browser draws with.
+    fn register(vm: &mut ScriptVm) {
+        makepad_widgets::script_mod(vm);
+        makepad_look::palette::script_mod(vm);
+        makepad_value_pickers::script_mod(vm);
+        crate::script_mod(vm);
+    }
+
+    fn draw(cx: &mut Cx, pass: &DrawPass, list: &mut DrawList2d, root: &WidgetRef) {
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(cx, &event);
+        let mut cx2d = Cx2d::new(&mut draw);
+        cx2d.begin_pass(pass, None);
+        list.begin_always(&mut cx2d);
+        cx2d.begin_root_turtle(SIZE, Layout::flow_down());
+        root.draw_all(&mut cx2d, &mut Scope::empty());
+        cx2d.end_pass_sized_turtle();
+        list.end(&mut cx2d);
+        cx2d.end_pass(pass);
+    }
+
+    /// The key focus asked for changes hands, as the platform does once an
+    /// event's actions drain.
+    fn settle(cx: &mut Cx, root: &WidgetRef) {
+        let prev = cx.key_focus();
+        cx.action(());
+        cx.handle_actions();
+        let focus = cx.key_focus();
+        if focus != prev {
+            root.handle_event(cx, &Event::KeyFocus(KeyFocusEvent { prev, focus }), &mut Scope::empty());
+        }
+    }
+
+    /// Keys as a keyboard gives them: the press, its character as typed
+    /// text only while the widget with the key focus has raised the text
+    /// input (macOS: until then a press is a bare key), the release.
+    fn type_keys(cx: &mut Cx, root: &WidgetRef, text: &str) {
+        for c in text.chars() {
+            let name = if c == ' ' { "Space".to_string() } else { format!("Key{}", c.to_ascii_uppercase()) };
+            let key = KeyEvent { key_code: KeyCode::from_name(&name).unwrap(), ..Default::default() };
+            root.handle_event(cx, &Event::KeyDown(key.clone()), &mut Scope::empty());
+            if cx.text_input_has_focus() {
+                let typed = TextInputEvent { input: c.to_string(), ..Default::default() };
+                root.handle_event(cx, &Event::TextInput(typed), &mut Scope::empty());
+            }
+            root.handle_event(cx, &Event::KeyUp(key), &mut Scope::empty());
+        }
+    }
+
+    #[test]
+    fn instrument_browser_library_press_follows_its_key() {
+        use a11y_tree::{mirror::Tree, ActionArg, ActionRequest, ActionResult, Actions, Node, NodeId, Role};
+        use makepad_widgets::makepad_platform::a11y::snapshot_rect;
+
+        let mut cx = Cx::new(Box::new(|cx, event| {
+            if let Some(root) = cx.get_global_ref::<WidgetRef>().cloned() {
+                root.handle_event(cx, event, &mut Scope::empty());
+            }
+        }));
+        cx.init_cx_os();
+        cx.with_vm(register);
+        let root = cx.with_vm(|vm| {
+            let value = vm.eval(script! { use mod.widgets.* InstrumentBrowser{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        cx.set_global(root.clone());
+        let owner = NodeId::widget(root.widget_uid().0);
+        let window = WindowHandle::new(&mut cx);
+        let window_id = window.window_id();
+        let window_uid = WidgetUid::new();
+        let pass = DrawPass::new(&mut cx);
+        pass.set_size(&mut cx, SIZE);
+        let mut list = DrawList2d::new(&mut cx);
+        let mut tree = Tree::new();
+        cx.a11y.set_consumers(a11y_tree::consumer::TEST);
+        let mut publish = |cx: &mut Cx| {
+            cx.a11y.begin_frame();
+            let token = cx.a11y.begin_node(window_uid.0, None);
+            cx.a11y.begin_window(window_id);
+            draw(cx, &pass, &mut list, &root);
+            cx.a11y.end_window();
+            cx.a11y.end_node(token, Node { role: Role::Window, ..Default::default() }, Area::Empty);
+            let mut a11y = std::mem::take(&mut cx.a11y);
+            a11y.finish_frame(Area::Empty, |_| None, |area| snapshot_rect(&area, cx).map(semantic_rect),
+                |_| None, |_, bytes| { tree.apply(a11y_tree::wire::decode_update(&bytes).unwrap()); });
+            cx.a11y = a11y;
+            // The mirror reparents parts when their host has no semantic role.
+            tree.nodes.values().filter(|n| n.id != owner && cx.a11y.action_owner(n.id) == owner).map(|node| {
+                let actions = if node.role == Role::Button { Actions::PRESS } else { Actions::empty() };
+                assert_eq!(node.actions, actions, "only a library button offers PRESS: {}", node.name);
+                (node.name.clone(), node.id)
+            }).collect::<HashMap<_, _>>()
+        };
+        let act = |cx: &mut Cx, node, action| {
+            cx.dispatch_a11y_action(window_id, ActionRequest { req: 1, node, action, arg: ActionArg::None });
+            cx.take_platform_ops().into_iter().find_map(|op| match op {
+                CxOsOp::A11yActionDone { req: 1, result, .. } => Some(ActionResult::from_u8(result)),
+                _ => None,
+            }).expect("the browser part request completed")
+        };
+        let prompt = || root.borrow::<InstrumentBrowser>().unwrap().browser.licence_for.clone();
+
+        // Installed fixtures stay in the browser until their last status is cleared.
+        let _index = INDEX_UPDATE.lock().unwrap_or_else(|error| error.into_inner());
+        synth::set_installs_libraries(true);
+        synth::set_library_status("Tandem", Some(Default::default()));
+        synth::set_library_status("Sampler", Some(synth::LibraryStatus { busy: true, ..Default::default() }));
+        let patch_title = {
+            static EMPTY: Index = Index { entries: Vec::new() };
+            let mut widget = root.borrow_mut::<InstrumentBrowser>().unwrap();
+            widget.browser.open("lead");
+            widget.browser.index = Some(&EMPTY);
+            let mut patches = widget.browser.libraries.iter().find(|lib| lib.engine == "Tandem").unwrap().clone();
+            patches.installed = true;
+            let title = patches.title.clone();
+            let kits = browse::Library { engine: "Sampler".into(), title: "Kits".into(), ..patches.clone() };
+            widget.browser.libraries = vec![patches, kits];
+            title
+        };
+        let card_id = |parts: &HashMap<String, NodeId>, title: &str| {
+            parts.iter().find(|(name, _)| name.starts_with(title) && name.contains("not installed"))
+                .map(|(_, id)| *id).unwrap_or_else(|| panic!("missing library card for {title}"))
+        };
+        let parts = publish(&mut cx);
+        let download = *parts.get("Download").expect("the idle library publishes Download");
+        let patches = card_id(&parts, &patch_title);
+        let kits = card_id(&parts, "Kits");
+        assert_ne!(patches, kits, "different engines publish distinct card IDs");
+        assert_eq!(act(&mut cx, patches, Actions::PRESS), ActionResult::Unsupported, "a card refuses PRESS");
+
+        root.borrow_mut::<InstrumentBrowser>().unwrap().browser.libraries.reverse();
+        let parts = publish(&mut cx);
+        assert_eq!(card_id(&parts, &patch_title), patches, "the patch card keeps its ID when moved second");
+        assert_eq!(card_id(&parts, "Kits"), kits, "the kit card keeps its ID when moved first");
+
+        synth::set_library_status("Sampler", None);
+        let parts = publish(&mut cx);
+        assert_eq!(card_id(&parts, &patch_title), patches, "filtering the first library preserves its neighbour's ID");
+        assert!(!parts.values().any(|id| *id == kits), "the installed library's card leaves the tree");
+        assert_eq!(act(&mut cx, kits, Actions::PRESS), ActionResult::NoSuchNode, "the removed card cannot be pressed");
+        for verb in [Actions::SELECT, Actions::TOGGLE] {
+            assert_eq!(act(&mut cx, download, verb), ActionResult::Unsupported, "Download refuses {verb:?}");
+        }
+        assert!(prompt().is_none(), "a card press and unsupported verbs leave the licence closed");
+        root.borrow_mut::<InstrumentBrowser>().unwrap().browser.hits.reverse();
+        assert_eq!(act(&mut cx, download, Actions::PRESS), ActionResult::Handled, "Download follows its key after hits move");
+        assert_eq!(prompt().as_deref(), Some("Tandem"), "Download opens the licence for the keyed engine");
+
+        let parts = publish(&mut cx);
+        let cancel = *parts.get("Cancel").expect("the prompt publishes Cancel");
+        assert!(parts.contains_key("Accept licence and download"), "the open prompt publishes Accept");
+        assert_eq!(act(&mut cx, cancel, Actions::PRESS), ActionResult::Handled, "Cancel handles PRESS");
+        assert!(prompt().is_none(), "Cancel closes the licence");
+        assert_eq!(act(&mut cx, cancel, Actions::PRESS), ActionResult::Unsupported, "the dismissed prompt refuses its old Cancel before redraw");
+
+        synth::set_library_status("Tandem", Some(synth::LibraryStatus { busy: true, stoppable: true, ..Default::default() }));
+        assert_eq!(act(&mut cx, download, Actions::PRESS), ActionResult::Unsupported, "an old Download cannot act on a busy library before redraw");
+        assert!(prompt().is_none(), "a stale Download leaves the licence closed");
+        let parts = publish(&mut cx);
+        let stop = parts.get("Stop").expect("a stoppable install publishes Stop");
+        assert_ne!(*stop, download, "different operations on the same engine have different identities");
+        assert!(!parts.contains_key("Download"), "a busy library withdraws Download");
+        synth::set_library_status("Tandem", None);
+        synth::set_installs_libraries(false);
+    }
+
+    /// Typing in the open browser (a track's, over the window) searches as
+    /// it is typed: it takes the keys and raises the text input, so the
+    /// letters arrive, and the list narrows to what they name, the name
+    /// itself first.
+    #[test]
+    fn typing_searches_the_instruments() {
+        test_cx::on_test_cx(|| {
+            let mut pool = test_cx::checkout_test_cx(register);
+            let cx: &mut Cx = &mut pool;
+            {
+                let _index = INDEX_UPDATE.lock().unwrap_or_else(|error| error.into_inner());
+                browse::index_or_build();
+            }
+            let root = cx.with_vm(|vm| {
+                let value = vm.eval(script! {
+                    use mod.widgets.*
+                    InstrumentBrowser{modal: true}
+                });
+                WidgetRef::script_from_value(vm, value)
+            });
+            let pass = DrawPass::new(cx);
+            pass.set_size(cx, SIZE);
+            let mut list = DrawList2d::new(cx);
+            root.borrow_mut::<InstrumentBrowser>().unwrap().browser.open_on("", Some("keys"), None);
+            draw(cx, &pass, &mut list, &root);
+            settle(cx, &root);
+            draw(cx, &pass, &mut list, &root);
+            assert!(cx.text_input_has_focus(), "the open browser holds the keys and raised the text input");
+            let all = root.borrow::<InstrumentBrowser>().unwrap().browser.view.len();
+            type_keys(cx, &root, "fm bass");
+            draw(cx, &pass, &mut list, &root);
+            let w = root.borrow::<InstrumentBrowser>().unwrap();
+            let b = &w.browser;
+            assert_eq!(b.query, "fm bass", "the typed text is the search");
+            assert!(!b.view.is_empty() && b.view.len() < all, "the list narrowed: {} of {all}", b.view.len());
+            let words = ["fm".to_string(), "bass".to_string()];
+            assert!(b.view.iter().all(|i| b.entry(*i).is_some_and(|e| e.matches(&words))), "every row names both words");
+            assert_eq!(b.entry(b.view[0]).map(|e| e.choice.label.as_str()), Some("fm bass"), "the name typed comes first");
+        });
     }
 }

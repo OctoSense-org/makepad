@@ -10,19 +10,25 @@
 //! drawables and presents them. What differs per OS (how work reaches the main thread, how its
 //! loop is woken, the native view of a window) is each shell's `native` module.
 
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 
 #[cfg(target_os = "macos")]
 use super::appkit::native;
 #[cfg(any(target_os = "ios", target_os = "tvos"))]
 use super::uikit::native;
 
+/// Whether work for an existing window can be dispatched without starting the shell.
+#[relax_api]
+pub(super) fn main_loop_ready() -> bool {
+    lock(&Shared::global().run).ready
+}
+
 /// Runs `f` once on the main thread, in every run-loop mode (also inside the OS's nested loops),
 /// for the media module's native objects (location, views) that must live on it. False, and `f`
 /// dropped, when the window system is not running: a backend without windows (offscreen) has no
 /// main thread work to offer.
 pub fn on_main(f: impl FnOnce() + Send + 'static) -> bool {
-    if !lock(&Shared::global().run).ready {
+    if !main_loop_ready() {
         return false;
     }
     let f = Mutex::new(Some(f));
@@ -156,14 +162,16 @@ use crate::buffers::EventQueue;
 use crate::types::Id;
 use makepad_apple_sys::*;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 /// `MAKEPAD_HAL_LOG=1`: the shell says what it does (windows made, the first frame on screen).
 pub(crate) fn log_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("MAKEPAD_HAL_LOG").is_some())
+    *ON.get_or_init(|| relax_api::env::var_os("MAKEPAD_HAL_LOG").is_some())
 }
 
 pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -178,7 +186,11 @@ pub enum Op {
     /// taken from the shell when it sent the command (see [`Shared::push`]): a command that
     /// answers an older state of the OS object than the shell knows of is stale (the text
     /// field's state while newer typing is still on its way to the app).
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     Cmd(u32, OsCmd, u64),
+    /// A validated command of a session. AppKit has no stale-command check.
+    #[cfg(target_os = "macos")]
+    Cmd(u32, OsCmd),
     /// The session is gone: its windows close without telling anyone.
     CloseSession(u32),
     /// Change the borrower of a host window; its physical identity and layer stay fixed.
@@ -202,9 +214,18 @@ pub struct Shared {
     /// events by session, written by the main thread, drained by `Hal::pump`
     pub(super) inbox: Mutex<HashMap<u32, EventQueue>>,
     /// events pushed so far (the number of the newest one), under the inbox lock
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     pub(super) pushed: AtomicU64,
     /// per session: the number of the newest event its pump has taken, under the inbox lock
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     pub(super) taken: Mutex<HashMap<u32, u64>>,
+    /// lifecycle events the OS will not wait for (background, destroyed) that a session has not
+    /// handled yet: (session, number of the event, lifecycle kind)
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    held: Mutex<Vec<(u32, u64, u32)>>,
+    /// notified when `held` empties
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    held_cv: Condvar,
     pub(super) ops: Mutex<Vec<Op>>,
     /// a main-queue drain is pending
     pub(super) scheduled: AtomicBool,
@@ -225,14 +246,22 @@ pub struct Shared {
     pub(super) host: AtomicBool,
     pub(super) logged_present: AtomicBool,
     pub(super) screens: Mutex<Vec<crate::ScreenInfo>>,
+    /// the app went to the background (UIKit) since the Metal backend last gave back what it can
+    pub(super) backgrounded: AtomicBool,
 }
 
 impl Shared {
     fn new() -> Shared {
         Shared {
             inbox: Mutex::new(HashMap::new()),
+            #[cfg(any(target_os = "ios", target_os = "tvos"))]
             pushed: AtomicU64::new(0),
+            #[cfg(any(target_os = "ios", target_os = "tvos"))]
             taken: Mutex::new(HashMap::new()),
+            #[cfg(any(target_os = "ios", target_os = "tvos"))]
+            held: Mutex::new(Vec::new()),
+            #[cfg(any(target_os = "ios", target_os = "tvos"))]
+            held_cv: Condvar::new(),
             ops: Mutex::new(Vec::new()),
             scheduled: AtomicBool::new(false),
             layers: Mutex::new(HashMap::new()),
@@ -246,6 +275,7 @@ impl Shared {
             host: AtomicBool::new(false),
             logged_present: AtomicBool::new(false),
             screens: Mutex::new(Vec::new()),
+            backgrounded: AtomicBool::new(false),
         }
     }
 
@@ -298,14 +328,23 @@ impl Shared {
 
     /// Hands a command to the main thread.
     pub fn command(&self, sid: u32, cmd: OsCmd) {
-        let taken = lock(&self.taken).get(&sid).copied().unwrap_or(0);
-        self.post(Op::Cmd(sid, cmd, taken));
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
+        {
+            let taken = lock(&self.taken).get(&sid).copied().unwrap_or(0);
+            self.post(Op::Cmd(sid, cmd, taken));
+        }
+        #[cfg(target_os = "macos")]
+        self.post(Op::Cmd(sid, cmd));
     }
 
     /// The session's windows close (silently) and its events are dropped.
     pub fn session_closed(&self, sid: u32) {
         lock(&self.inbox).remove(&sid);
-        lock(&self.taken).remove(&sid);
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
+        {
+            lock(&self.taken).remove(&sid);
+            self.release(|&(s, ..)| s == sid);
+        }
         lock(&self.layers).retain(|k, _| k.0 != sid);
         self.post(Op::CloseSession(sid));
     }
@@ -336,6 +375,22 @@ impl Shared {
         native::presented();
     }
 
+    /// The backend draws with another device: the windows made from now on and every window's
+    /// layer draw with it. Called on the backend's thread, which makes the layers' drawables,
+    /// so the change is its own transaction (as a native layer's configuration is).
+    pub fn device_replaced(&self, device: ObjcId) {
+        self.device.store(device as usize, Ordering::Release);
+        let layers = lock(&self.layers);
+        unsafe {
+            let () = msg_send![class!(CATransaction), begin];
+            let () = msg_send![class!(CATransaction), setDisableActions: YES];
+            for (_, layer) in layers.values() {
+                let () = msg_send![layer.as_id(), setDevice: device];
+            }
+            let () = msg_send![class!(CATransaction), commit];
+        }
+    }
+
     /// The window's layer (retained for the caller), if the main thread has made it.
     pub fn layer(&self, sid: u32, id: Id) -> Option<RcObjcId> {
         lock(&self.layers).get(&(sid, id.index)).filter(|(gen, _)| *gen == id.gen).map(|(_, l)| l.clone())
@@ -343,20 +398,61 @@ impl Shared {
 
     /// Moves what the main thread queued for the session into its event queue.
     pub fn drain_events(&self, sid: u32, world: &mut crate::session::World) {
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
+        self.release_handled(sid, world);
         let mut inbox = lock(&self.inbox);
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         let pushed = self.pushed.load(Ordering::Acquire);
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         let mut taken = lock(&self.taken);
         if sid == crate::session::HOST {
             // The owner keeps pumping when a borrower is parked before its first
             // frame. Its visible run-state view must still receive native input.
             for (&recipient, q) in inbox.iter_mut() {
                 q.drain_with(|event, payload| world.window_event(recipient, event, payload));
+                #[cfg(any(target_os = "ios", target_os = "tvos"))]
                 taken.insert(recipient, pushed);
             }
         } else if let Some(q) = inbox.get_mut(&sid) {
             q.drain_with(|event, payload| world.window_event(sid, event, payload));
+            #[cfg(any(target_os = "ios", target_os = "tvos"))]
             taken.insert(sid, pushed);
         }
+    }
+
+    /// Releases the session's held events its pump has taken and its handlers have run: the
+    /// events are no longer in the session's queue.
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    fn release_handled(&self, sid: u32, world: &crate::session::World) {
+        if !lock(&self.held).iter().any(|&(s, ..)| s == sid) {
+            return;
+        }
+        let taken = lock(&self.taken).get(&sid).copied().unwrap_or(0);
+        let session = world.session(sid);
+        let queued = |kind| session.is_some_and(|s| s.events.lifecycle_queued(kind) || crate::session::lock_queue(&s.published).lifecycle_queued(kind));
+        self.release(|&(s, number, kind)| s == sid && number <= taken && !queued(kind));
+    }
+
+    /// Drops the held events `handled` accepts; when that empties the list, wakes the waiter and
+    /// lets the main thread end its background task.
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    fn release(&self, handled: impl Fn(&(u32, u64, u32)) -> bool) {
+        let mut held = lock(&self.held);
+        let before = held.len();
+        held.retain(|h| !handled(h));
+        let done = before != 0 && held.is_empty();
+        drop(held);
+        if done {
+            self.held_cv.notify_all();
+            native::lifecycle_handled();
+        }
+    }
+
+    /// Gives up on every held event (the OS took the background time back).
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    pub(super) fn abandon_held(&self) {
+        lock(&self.held).clear();
+        self.held_cv.notify_all();
     }
 
     // ---- the main thread's side
@@ -373,21 +469,49 @@ impl Shared {
         std::mem::take(&mut *lock(&self.ops))
     }
 
-    /// An event for the session's pumping thread (from the main thread). Returns the event's
-    /// number (see [`Op::Cmd`]).
+    /// An event for the session's pumping thread (from the main thread). Returns the event
+    /// number for UIKit's stale-command check (see [`Op::Cmd`]), or zero on macOS.
     pub(super) fn push(&self, sid: u32, f: impl FnOnce(&mut EventQueue)) -> u64 {
         let number = {
             let mut inbox = lock(&self.inbox);
             let q = inbox.entry(sid).or_default();
             q.set_time(crate::clock_ns());
             f(q);
-            self.pushed.fetch_add(1, Ordering::AcqRel) + 1
+            #[cfg(any(target_os = "ios", target_os = "tvos"))]
+            { self.pushed.fetch_add(1, Ordering::AcqRel) + 1 }
+            #[cfg(target_os = "macos")]
+            { 0 }
         };
         let wake = lock(&self.wake).clone();
         if let Some(wake) = wake {
             wake();
         }
         number
+    }
+
+    /// Pushes a lifecycle event the OS will not wait for, and holds it until its session has
+    /// handled it.
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    pub(super) fn push_held(&self, sid: u32, kind: u32) {
+        self.push(sid, |q| {
+            q.lifecycle(kind);
+            // `pushed` only changes under the inbox lock this closure runs in: the number
+            // `push` gives this event is the next one
+            lock(&self.held).push((sid, self.pushed.load(Ordering::Acquire) + 1, kind));
+        });
+    }
+
+    /// Some session has not handled a held event yet.
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    pub(super) fn holding(&self) -> bool {
+        !lock(&self.held).is_empty()
+    }
+
+    /// Waits until every held event is handled, at most `timeout`.
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    pub(super) fn wait_handled(&self, timeout: Duration) {
+        let held = lock(&self.held);
+        drop(self.held_cv.wait_timeout_while(held, timeout, |held| !held.is_empty()).unwrap_or_else(|e| e.into_inner()));
     }
 
     pub(super) fn register_layer(&self, sid: u32, id: Id, layer: RcObjcId) {

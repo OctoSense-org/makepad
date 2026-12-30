@@ -18,16 +18,18 @@ script_mod! {
     // Deliberately a SIBLING of DrawSceneSkinned rather than a flag inside it
     // (the DrawSceneFoliage pattern): props draw with that shader and have no
     // joints, and this one costs up to 12 vertex texture fetches that the
-    // static world must never pay. Lighting/fog match DrawSceneSkinned minus
-    // the AO path — a deforming mesh cannot carry a baked occlusion atlas.
+    // static world must never pay. Lighting/fog match DrawSceneSkinned; the
+    // occlusion is the rig's rest-pose atlas times the screen-space pack.
     // Under an environment the surface path takes the same IBL lookups the
     // PBR lane takes through Builtin::Ibl, under the same control (ibl_ctl
     // below).
     mod.draw.DrawSceneSkinnedGpu = mod.std.set_type_default() do #(DrawSceneSkinnedGpu::script_shader(vm)){
         ..mod.draw.SceneFurSurface,
+        ..mod.draw.SceneMsdfText,
         ..mod.draw.SceneColorAdjust,
+        ..mod.draw.SceneWeathering,
         alpha_blend: false
-        backface_culling: true
+        cull_mode: @Back
         vertex_pos: vertex_position(vec4f)
         fb0: fragment_output(0, vec4f)
         draw_call: uniform_buffer(draw.DrawCallUniforms)
@@ -57,6 +59,10 @@ script_mod! {
         top_map: texture_2d(float)
         lm_rect: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         lm_world: uniform(vec4(0.0, 0.0, 1.0, 1.0))
+        // x = 1: the atlas holds the settled sky + bounce encoding
+        // (gpu_lightmap.rs), which this lane does not read: no baked sun or
+        // lamps then, its ambient comes from the settled GI field.
+        lm_settled: uniform(vec4(0.0, 4.0, 1.0, 1.0))
         // Decode for top_map: absolute blocked height = x + byte * y.
         lm_top_decode: uniform(vec4(0.0, 8.0, 0.0, 0.0))
         // ---- per-call and per-part values, off the vertex stream ----
@@ -234,7 +240,7 @@ script_mod! {
         vertex: fn() {
             var rest = vec4(self.geom.px, self.geom.py, self.geom.pz, 1.0)
             var rn = self.oct_decode(unpack2f16(self.geom.nrm))
-            if self.morph_ctl.w>0.5{rest=vec4(rest.xyz+self.morph_delta(self.geom.source_vertex,0.0),1.0);rn=normalize(rn+self.morph_delta(self.geom.source_vertex,1.0))}
+            if self.morph_ctl.w > 0.5 && self.geom.source_vertex >= 0.0 { rest=vec4(rest.xyz+self.morph_delta(self.geom.source_vertex,0.0),1.0);rn=normalize(rn+self.morph_delta(self.geom.source_vertex,1.0))}
             self.v_fur_root = vec3(self.geom.px, self.geom.py, self.geom.pz)
             self.v_fur_normal = self.oct_decode(unpack2f16(self.geom.nrm))
             rest = vec4(rest.xyz + rn * (self.fur.x * self.fur_layer.x), 1.0)
@@ -327,8 +333,14 @@ script_mod! {
 
         orm_map: texture_2d(float)
         normal_map: texture_2d(float)
-        occlusion_map: texture_2d(float)
-        emissive_map: texture_2d(float)
+        // The occlusion rides the ORM's red (texture_pack.rs), so this slot
+        // holds the light cookie atlas (cookies.rs).
+        cookie_atlas: texture_2d(float)
+        emissive_map: texture_2d(float),
+        ..mod.draw.SceneCookies,
+        sun_cookie: mod.draw.SceneCookies.cookie_sun
+        cluster_cookie: mod.draw.SceneCookies.cookie_lamp
+        caustic_lift: mod.draw.SceneCookies.cookie_lift
         // The environment's IBL atlas (renderer/ibl.rs builds it,
         // renderer/skinned.rs binds it by name) and the render-material
         // lookups that read it. ibl_ctl.x = 1 while a world names an
@@ -343,19 +355,34 @@ script_mod! {
         // morph_map stays the last texture.
         detail_map: texture_2d(float)
         ibl_ctl: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        // The scene's screen-space occlusion pack (renderer/skinned.rs binds
+        // it as the model lanes do): ambient visibility, bent normal and the
+        // sun's contact visibility. A character is the thing a crease and a
+        // contact shadow ground first. Strength 0 (`ssao_ctl.x`) reads nothing.
+        ssao_map: texture_2d(float)
+        ssao_ctl: uniform(vec4(0.0, 0.0, 0.0, 0.0)),
+        ..mod.draw.SceneScreenAo,
+        ..mod.draw.SceneBrdf,
         mat_ibl_meta: mod.draw.mat_ibl_meta
         mat_ibl_dir: mod.draw.mat_ibl_dir
         mat_ibl_level: mod.draw.mat_ibl_level
+        mat_ibl_lookup: mod.draw.mat_ibl_lookup
         mat_ibl_sky_env: mod.draw.mat_ibl_sky_env
         mat_ibl_ambient: mod.draw.mat_ibl_ambient
-        mat_ibl_lane_sky_env: mod.draw.mat_ibl_lane_sky_env
+        mat_ibl_lane_sky_env_lit: mod.draw.mat_ibl_lane_sky_env_lit
+        mat_local_probe_texel: mod.draw.mat_local_probe_texel
+        mat_local_probe_level: mod.draw.mat_local_probe_level
+        mat_local_probe_sample: mod.draw.mat_local_probe_sample
+        mat_local_probe_lookup: mod.draw.mat_local_probe_lookup
+        mat_ibl_lane_sky_env_local: mod.draw.mat_ibl_lane_sky_env_local
+        ibl_active_probes: uniform(vec4(-1.0, -1.0, -1.0, -1.0))
         mat_ibl_lane_ambient: mod.draw.mat_ibl_lane_ambient
 
         // Toy gloss on a character (fur_layer.y packs rim * 255 * 65536 +
         // clearcoat * 255 * 256 + flake * 255, the PBR lane's layout): a
         // clear lacquer that reflects the sky gradient with a tight sun
         // glint, and the soft studio rim that separates a silhouette.
-        toy_coat: fn(base: vec3, n: vec3, v: vec3, l: vec3, sun: vec3, amb_occ: float) -> vec3 {
+        toy_coat: fn(base: vec3, n: vec3, v: vec3, l: vec3, sun: vec3, amb_occ: float, spec_occ: float, sun_vis: float) -> vec3 {
             let packed = floor(self.fur_layer.y + 0.5)
             let rim = floor(packed / 65536.0)
             let coat = floor((packed - rim * 65536.0) / 256.0) / 255.0
@@ -364,7 +391,7 @@ script_mod! {
             let fc = (0.04 + 0.96 * pow(1.0 - ndv, 5.0)) * coat
             var env = mix(self.sun_ground, self.sun_sky * 1.6, smoothstep(-0.2, 0.4, r.y))
             // Under an environment the lacquer reflects it, as the PBR lane's coat does through sky_env.
-            if self.ibl_ctl.x > 0.5 { env = self.mat_ibl_lane_sky_env(normalize(r), 0.03) }
+            if self.ibl_ctl.x > 0.5 { env = self.mat_ibl_lane_sky_env_lit(normalize(r), 0.03, sun_vis) }
             let h = normalize(l + v)
             let ndh = max(dot(n, h), 0.0)
             let den = ndh * ndh * (0.0016 - 1.0) + 1.0
@@ -372,7 +399,7 @@ script_mod! {
             let e = 1.0 - ndv
             let back = 0.35 + 0.65 * max(0.0 - dot(l, v), 0.0)
             let edge = (self.sun_color * (back * mix(1.0, 3.14159265, self.lin_ctl.x) * 0.45) + self.sun_sky * 0.8) * (e * e * e * amb_occ * rim / 255.0)
-            return base * (1.0 - fc) + env * (fc * amb_occ) + sun * (glint * fc) + edge
+            return base * (1.0 - fc) + env * (fc * amb_occ * spec_occ) + sun * (glint * fc) * self.key_lobe_gain(0.03) + edge
         }
         // Every discard of this shader goes through here, as in
         // DrawSceneSkinned: a pipeline that can discard costs a tile GPU its
@@ -382,10 +409,21 @@ script_mod! {
         clip: fn() { discard() }
         pixel: fn() {
             if self.fur_mask() < 0.5 { self.clip() }
-            let tex = self.tex.sample_repeat(self.v_uv)
+            var tex = vec4(1.0, 1.0, 1.0, 1.0)
+            var tint_color = self.v_color.xyz
+            if self.msdf_ctl.y > 0.0 {
+                tex = self.msdf_texel(self.v_uv, self.v_color.xyz, self.color_adjust_ctl.w, step(0.000001, self.msdf_plate_cells.y))
+                tint_color = vec3(1.0, 1.0, 1.0)
+            } else { tex = self.tex.sample_repeat(self.v_uv) }
             let alpha=tex.w*self.v_color.w*self.material_alpha
-            if self.surface_on>0.5 && self.alpha_mode>0.5 && self.alpha_mode<1.5 && alpha<self.alpha_cutoff{self.clip()}
-            let albedo = self.color_adjust(self.to_lin(tex.xyz)*self.to_lin(self.v_color.xyz), self.tint, self.color_adjust_ctl)
+            var text_coverage = 1.0
+            if self.msdf_ctl.y > 0.0 && self.alpha_mode>0.5 && self.alpha_mode<1.5 && self.draw_pass.msaa_samples > 1.5 {
+                text_coverage = clamp((alpha - self.alpha_cutoff) / max(abs(dFdx(alpha)) + abs(dFdy(alpha)), 0.0001) + 0.5, 0.0, 1.0)
+                if text_coverage <= 0.0 { self.clip() }
+            } else {
+                if self.surface_on>0.5 && self.alpha_mode>0.5 && self.alpha_mode<1.5 && alpha<self.alpha_cutoff{self.clip()}
+            }
+            let albedo = self.color_adjust(self.to_lin(tex.xyz)*self.to_lin(tint_color), self.tint, self.color_adjust_ctl)
             // Same occlusion idiom as DrawSceneSkinned: per-fragment atlas
             // sample, world-anchored hash dither against 8-bit banding,
             // ambient scaled fully and direct partially — a crease should
@@ -400,6 +438,10 @@ script_mod! {
             // the HDR lane keeps less of that stylisation — its real shadows
             // and fill already carry the contrast.
             let ao_direct = mix(1.0, ao, mix(0.75, 0.35, self.lin_ctl.x))
+            let screen = self.draw_pass.camera_projection * (self.draw_pass.camera_view * self.world)
+            let sp = screen.xy / max(screen.w, 0.000001)
+            let ao_pack = self.screen_ao_pack(vec2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5))
+            let sao = self.screen_ao_ambient(ao_pack)
             // OnChange: baked sun shadow off the ground field gates the
             // DIRECT term only; A channel only — lamps come from v_dl,
             // never from the field's RGB (that would double-light under
@@ -410,30 +452,14 @@ script_mod! {
             let top_g = self.lm_top_decode.x
                 + self.top_map.sample(self.v_lmg.xy).x * self.lm_top_decode.y
             let occ_g = 1.0 - smoothstep(top_g - 0.15, top_g + 0.15, self.v_lmg.w)
-            // Realtime: the per-frame cascades replace the ground path
-            // entirely — characters receive (and cast) through the same
-            // maps as every other surface.
-            let sun_vis = mix(
-                mix(1.0, smoothstep(0.2, 0.8, lmg.w), self.v_lmg.z * occ_g),
-                self.csm_vis(self.v_csm.xyz, self.v_csm_n, self.v_csm.w),
-                self.csm_p.x
-            )
-            // A character standing in a lamp pool inside a building's shadow
-            // gets the same fill the ground under its feet does, or it would
-            // read as the one thing in the pool the lamp failed to light —
-            // lightmap::lamp_shadow_fill.
-            var local = self.v_dl
-            if self.cluster_on > 0.5 { local = self.cluster_sum(self.v_csm.xyz, self.v_csm_n) }
-            let lit = albedo * (
-                self.gi_ambient(self.v_csm.xyz,self.v_csm_n,self.v_ambient) * ao
-                    + (self.v_direct * self.sun_filled(sun_vis, local) + local)
-                        * ao_direct
-            )
+            let field = mix(1.0, smoothstep(0.2, 0.8, lmg.w), self.v_lmg.z * occ_g * (1.0 - step(0.5, self.lm_settled.x)))
+            let sun_vis = self.csm_ground_vis(field, self.csm_vis(self.v_csm.xyz, self.v_csm_n, self.v_csm.w)) * self.screen_ao_contact(ao_pack)
             if self.surface_on>0.5 {
-                let base=self.color_adjust(srgb_to_linear(tex.xyz)*self.v_color.xyz,self.tint,self.color_adjust_ctl)
+                let dry=self.color_adjust(srgb_to_linear(tex.xyz)*tint_color,self.tint,self.color_adjust_ctl)
                 var n=normalize(self.v_csm_n)
                 let view=normalize(self.eye-self.v_csm.xyz)
                 if self.double_sided>0.5 && dot(n,view)<0.0{n=n*(-1.0)}
+                let geo_n=n
                 let dp1=dFdx(self.v_csm.xyz)
                 let dp2=dFdy(self.v_csm.xyz)
                 let du1=dFdx(self.v_uv)
@@ -449,8 +475,19 @@ script_mod! {
                     n=normalize(tangent*(mapped.x*self.normal_scale)+bitangent*(mapped.y*self.normal_scale)+n*mapped.z)
                 }
                 let orm=self.orm_map.sample_repeat(self.v_uv)
-                let rough=clamp(self.roughness*orm.y,0.045,1.0)
-                let metal=clamp(self.metallic*orm.z,0.0,1.0)
+                // The weather it wears (shaders/weathering.rs); dry is the identity.
+                let wx=self.weather_at(self.v_csm.xyz,geo_n)
+                let dry_rough=clamp(self.roughness*orm.y,0.045,1.0)
+                let dry_metal=clamp(self.metallic*orm.z,0.0,1.0)
+                let porosity=self.weather_porosity(dry_rough,dry_metal)
+                let base=self.weather_albedo(dry,wx,porosity)
+                let rough=max(self.weather_rough(dry_rough,wx,porosity),0.045)
+                let metal=self.weather_metal(dry_metal,wx)
+                n=self.weather_normal(n,geo_n,wx,porosity)
+                // The sun through its cookie, and the caustics under water (cookies.rs).
+                let sun_tint=self.sun_cookie(self.v_csm.xyz,n)
+                // The lobes' roughness, widened where the normal turns faster than a pixel.
+                let r_spec=self.brdf_aa_roughness(n,rough)
                 let light=normalize(self.light_dir)
                 let halfdir=normalize(light+view)
                 let ndv=max(dot(n,view),0.0001)
@@ -459,18 +496,23 @@ script_mod! {
                 let vdh=max(dot(view,halfdir),0.0)
                 let f0=mix(vec3(0.04,0.04,0.04),base,metal)
                 let f=f0+(vec3(1.0,1.0,1.0)-f0)*pow(1.0-vdh,5.0)
-                let a2=rough*rough*rough*rough
+                let a2=r_spec*r_spec*r_spec*r_spec
                 let denominator=ndh*ndh*(a2-1.0)+1.0
                 let distribution=a2/max(3.14159265*denominator*denominator,0.000001)
-                let k=(rough+1.0)*(rough+1.0)*0.125
-                let geometry=(ndv/max(ndv*(1.0-k)+k,0.0001))*(ndl/max(ndl*(1.0-k)+k,0.0001))
-                let spec=f*(distribution*geometry/max(4.0*ndv*ndl,0.0001))
+                // Height-correlated Smith visibility and the multi-scattering share (SceneBrdf).
+                let visibility=self.brdf_v_smith_ggx(ndv,max(ndl,0.0001),r_spec*r_spec)
+                let dfg=self.brdf_env_dfg(r_spec,ndv)
+                let ms=self.brdf_multiscatter(f0,dfg)
+                let spec=f*ms*(distribution*visibility)*self.key_lobe_gain(r_spec)
                 let diffuse=(vec3(1.0,1.0,1.0)-f)*base*((1.0-metal)/3.14159265)
                 // Sun and fill arrive as irradiance/pi units: the HDR lane
                 // restores the pi the 1/pi BRDF divides out.
-                let direct=(diffuse+spec)*self.sun_color*(ndl*sun_vis*ao_direct*mix(1.0,3.14159265,self.lin_ctl.x))
+                let direct=(diffuse+spec)*self.sun_color*sun_tint*(ndl*sun_vis*ao_direct*mix(1.0,3.14159265,self.lin_ctl.x))
+                    + base*self.sun_color*self.caustic_lift(self.v_csm.xyz,n)*(ao_direct*(1.0-metal))
                 let reflection=n*(2.0*ndv)-view
-                let hemi_n=mix(self.sun_ground,self.sun_sky,clamp(n.y*0.5+0.5,0.0,1.0))
+                // The fill along the bent normal (the open sky's direction where measured).
+                let n_amb=self.screen_ao_bent(ao_pack,n)
+                let hemi_n=mix(self.sun_ground,self.sun_sky,clamp(n_amb.y*0.5+0.5,0.0,1.0))
                 var environment=mix(self.sun_ground,self.sun_sky,clamp(reflection.y*0.5+0.5,0.0,1.0))
                 var fill=hemi_n
                 // An environment (ibl_ctl.x, bound by the renderer) replaces the
@@ -482,21 +524,46 @@ script_mod! {
                 // authors it (ibl_ctl.z 0). Off, the two values above are the
                 // lane's old expressions, unchanged.
                 if self.ibl_ctl.x>0.5 {
-                    environment=self.mat_ibl_lane_sky_env(normalize(reflection),rough)
-                    fill=self.mat_ibl_lane_ambient(n,fill)
+                    environment=self.mat_ibl_lane_sky_env_local(self.v_csm.xyz,normalize(reflection),r_spec,sun_vis)
+                    fill=self.mat_ibl_lane_ambient(n_amb,fill)
                 }
                 // GI occludes that fill and adds its bounce.
-                fill=self.gi_ambient(self.v_csm.xyz,n,fill)
-                let fresnel=f0+(max(vec3(1.0-rough,1.0-rough,1.0-rough),f0)-f0)*pow(1.0-ndv,5.0)
-                let ambient=(base*(1.0-metal)*fill+environment*fresnel)*ao
-                let occlusion=mix(1.0,self.occlusion_map.sample_repeat(self.v_uv).x,self.occlusion_strength)
+                let gi_fill=self.gi_ambient(self.v_csm.xyz,n,fill)
+                let spec_occ=self.gi_specular_occlusion(gi_fill,fill)
+                // Split-sum environment reflectance with its multi-scattering
+                // share; what it reflects never reaches the diffuse (1 - F).
+                // Occlusion keeps a crease's bounce colour on the fill and
+                // takes the sky out of its reflection (Lagarde + horizon).
+                let fresnel=f0*dfg.x+vec3(dfg.y,dfg.y,dfg.y)
+                let kd_env=vec3(1.0,1.0,1.0)-clamp(fresnel*ms,vec3(0.0,0.0,0.0),vec3(1.0,1.0,1.0))
+                let spec_vis=self.brdf_spec_occlusion(ndv,ao*sao,r_spec,normalize(reflection),n_amb,1.0)
+                let ambient=base*(1.0-metal)*gi_fill*kd_env*self.screen_ao_diffuse(ao_pack,ao,base)+environment*fresnel*ms*(spec_occ*spec_vis)
+                // glTF occlusion: the ORM's red (0 strength without an occlusion map).
+                let occlusion=mix(1.0,orm.x,self.occlusion_strength)
                 let emission=srgb_to_linear(self.emissive_map.sample_repeat(self.v_uv).xyz)*self.emissive
                 let punctual=self.cluster_pbr(self.v_csm.xyz,n,self.eye,base,rough,metal)
                 var result=self.fur_shade(direct+ambient*occlusion+punctual*ao_direct,n,self.eye-self.v_csm.xyz)+emission
-                if self.fur_layer.y>0.5{result=self.toy_coat(result,n,view,light,self.sun_color*(ndl*sun_vis*ao_direct*mix(1.0,3.14159265,self.lin_ctl.x)),ao)}
-                let coverage=mix(1.0,alpha,step(1.5,self.alpha_mode))
-                return self.csm_debug_view(self.gi_display(vec4(self.scene_fogged(mix(linear_to_srgb(result),result,self.lin_ctl.x),self.v_fog,self.v_csm.xyz,self.fog_density)*coverage,coverage),self.v_csm.xyz,n),self.v_csm.xyz,n)
+                if self.fur_layer.y>0.5{result=self.toy_coat(result,n,view,light,self.sun_color*(ndl*sun_vis*ao_direct*mix(1.0,3.14159265,self.lin_ctl.x)),ao*sao,spec_occ,sun_vis)}
+                let coverage=mix(1.0,alpha,step(1.5,self.alpha_mode)) * text_coverage
+                var colour_coverage = coverage
+                if self.msdf_ctl.y > 0.0 && self.alpha_mode < 1.5 { colour_coverage = 1.0 }
+                return self.csm_debug_view(self.gi_display(vec4(self.scene_fogged(mix(linear_to_srgb(result),result,self.lin_ctl.x),self.v_fog,self.v_csm.xyz,self.fog_density)*colour_coverage,coverage),self.v_csm.xyz,n),self.v_csm.xyz,n)
             }
+            // The rest is the path for a rig with no materials. Its GI gather
+            // and lamp walk stay below the surface branch: computed above it,
+            // every material pixel paid for a second gather and walk it never
+            // used.
+            // A character standing in a lamp pool inside a building's shadow
+            // gets the same fill the ground under its feet does, or it would
+            // read as the one thing in the pool the lamp failed to light —
+            // lightmap::lamp_shadow_fill.
+            var local = self.v_dl
+            if self.cluster_on > 0.5 { local = self.cluster_sum(self.v_csm.xyz, self.v_csm_n) }
+            let lit = albedo * (
+                self.gi_ambient(self.v_csm.xyz,self.v_csm_n,self.v_ambient) * self.screen_ao_diffuse(ao_pack, ao, albedo)
+                    + (self.v_direct * self.sun_filled(sun_vis, local) + local)
+                        * ao_direct
+            )
             return self.csm_debug_view(self.gi_display(vec4(self.scene_fogged(lit, self.v_fog, self.v_csm.xyz, self.fog_density), 1.0),self.v_csm.xyz,self.v_csm_n),self.v_csm.xyz,self.v_csm_n)
         }
 
@@ -504,17 +571,11 @@ script_mod! {
             self.fb0 = depth_clip(self.world, self.pixel(), self.depth_clip)
         }
         morph_map: texture_2d(float)
-        // The weight of morph target k (0..31): morph_weights0..7, four each.
+        // The weight of morph target k (0..31): four per texel, packed after
+        // the character's joints (`morph_base`, Renderer::pack_skin_palettes).
         morph_weight: fn(k: float) -> float {
             let i = floor(k / 4.0)
-            var w = self.morph_weights0
-            if i > 0.5 { w = self.morph_weights1 }
-            if i > 1.5 { w = self.morph_weights2 }
-            if i > 2.5 { w = self.morph_weights3 }
-            if i > 3.5 { w = self.morph_weights4 }
-            if i > 4.5 { w = self.morph_weights5 }
-            if i > 5.5 { w = self.morph_weights6 }
-            if i > 6.5 { w = self.morph_weights7 }
+            let w = self.jrow(self.morph_base + i)
             let c = k - i * 4.0
             if c < 0.5 { return w.x }
             if c < 1.5 { return w.y }

@@ -1,10 +1,12 @@
 // ported from N:rustc_middle/src/dep_graph/graph.rs @8d1a764
 use super::{QueryError, QueryId};
+use crate::CachePadded;
 use crate::fxhash::{FxHasher, HashMap, HashSet};
 use crate::sip::Sip128;
 use std::hash::{Hash, Hasher};
 use std::cell::{Cell, RefCell};
 use std::ops::{Index, IndexMut, Range};
+use std::sync::atomic::{AtomicPtr, Ordering};
 use relax_session::sync::Mutex;
 
 /// Stable encodings must use fixed widths, explicit endianness and length prefixes.
@@ -86,39 +88,239 @@ impl<T> IndexMut<usize> for Chunks<T> {
     fn index_mut(&mut self, index: usize) -> &mut T { &mut self.chunks[index / CHUNK][index % CHUNK] }
 }
 
-fn hash(value: &impl Hash) -> u64 {
+pub(super) fn hash(value: &impl Hash) -> u64 {
     let mut h = FxHasher::default();
     value.hash(&mut h);
     h.finish()
 }
 
+pub(super) const ANON_SHARDS: usize = 64;
+const ANON_BUCKETS_PER_SHARD: usize = 128;
+
+#[derive(Clone, PartialEq, Eq)]
+enum AnonReads {
+    Inline { len: u8, data: [u32; 4] },
+    Spill(Box<[u32]>),
+}
+
+impl AnonReads {
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline { len, data } => &data[..*len as usize],
+            Self::Spill(reads) => reads,
+        }
+    }
+
+    fn from_slice(reads: &[u32]) -> Self {
+        if reads.len() <= 4 {
+            let mut data = [0; 4];
+            data[..reads.len()].copy_from_slice(reads);
+            Self::Inline { len: reads.len() as u8, data }
+        } else {
+            Self::Spill(reads.into())
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Inline { .. } => 0,
+            Self::Spill(reads) => std::mem::size_of_val(&**reads),
+        }
+    }
+}
+
+struct AnonNode {
+    key: Fingerprint,
+    key_hash: u64,
+    index: DepNodeIndex,
+    reads: AnonReads,
+    next: *mut AnonNode,
+}
+
+#[derive(Default)]
+struct AnonSlab {
+    chunks: Vec<Vec<AnonNode>>,
+    len: usize,
+    spill_bytes: usize,
+}
+
+impl AnonSlab {
+    const CHUNK: usize = 32;
+
+    fn alloc(&mut self, node: AnonNode) -> *mut AnonNode {
+        if self.len % Self::CHUNK == 0 {
+            self.chunks.push(Vec::with_capacity(Self::CHUNK));
+        }
+        self.spill_bytes += node.reads.heap_bytes();
+        let chunk = self.chunks.last_mut().unwrap();
+        let len = chunk.len();
+        debug_assert!(len < chunk.capacity());
+        // SAFETY: Each chunk has space for CHUNK nodes and never reallocates. Write
+        // only its unused slot: a mutable slice of the prefix would alias readers.
+        let ptr = unsafe {
+            let ptr = chunk.as_mut_ptr().add(len);
+            ptr.write(node);
+            chunk.set_len(len + 1);
+            ptr
+        };
+        self.len += 1;
+        ptr
+    }
+
+    fn clear(&mut self) {
+        self.chunks.clear();
+        self.len = 0;
+        self.spill_bytes = 0;
+    }
+
+    fn bytes(&self) -> usize {
+        self.chunks.capacity() * std::mem::size_of::<Vec<AnonNode>>()
+            + self.chunks.len() * Self::CHUNK * std::mem::size_of::<AnonNode>()
+            + self.spill_bytes
+    }
+}
+
+struct AnonShard {
+    buckets: [AtomicPtr<AnonNode>; ANON_BUCKETS_PER_SHARD],
+    slab: Mutex<AnonSlab>,
+}
+
+// SAFETY: Every link points into this shard's slab. Moving the shard leaves its
+// chunks in place. Writers hold the slab lock and publish fully initialized,
+// immutable chains with Release. Reclaiming a chain requires exclusive access.
+unsafe impl Send for AnonShard {}
+unsafe impl Sync for AnonShard {}
+
+pub(super) struct AnonIndex {
+    shards: Box<[CachePadded<AnonShard>]>,
+}
+
+#[inline]
+pub(super) fn anon_fingerprint(key_revision: u64, reads: &[u32]) -> (Fingerprint, u64) {
+    let mut h = Sip128::new();
+    h.write(&key_revision.to_le_bytes());
+    for read in reads {
+        h.write(&read.to_le_bytes());
+    }
+    let key = Fingerprint(h.finish128());
+    (key, hash(&key))
+}
+
+impl AnonIndex {
+    pub(super) fn new() -> Self {
+        let shards = (0..ANON_SHARDS).map(|_| CachePadded::new(AnonShard {
+            buckets: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
+            slab: Mutex::new(AnonSlab::default()),
+        })).collect();
+        Self { shards }
+    }
+
+    #[inline]
+    pub(super) fn shard_and_bucket(key_hash: u64) -> (usize, usize) {
+        let shard = ((key_hash >> 48) as usize) & (ANON_SHARDS - 1);
+        let bucket = ((key_hash >> 32) as usize) & (ANON_BUCKETS_PER_SHARD - 1);
+        (shard, bucket)
+    }
+
+    #[inline]
+    fn find_in_chain(mut ptr: *mut AnonNode, key_hash: u64, key: Fingerprint, reads: &[u32]) -> Option<DepNodeIndex> {
+        while !ptr.is_null() {
+            // SAFETY: The caller acquired the bucket head or its writer lock.
+            // All reachable nodes stay immutable and live throughout the lookup.
+            let node = unsafe { &*ptr };
+            if node.key_hash == key_hash && node.key == key && node.reads.as_slice() == reads {
+                return Some(node.index);
+            }
+            ptr = node.next;
+        }
+        None
+    }
+
+    pub(super) fn intern(
+        &self,
+        revision: u64,
+        reads: &[u32],
+        alloc_node: impl FnOnce(Fingerprint) -> DepNodeIndex,
+    ) -> DepNodeIndex {
+        debug_assert!(reads.len() >= 2);
+        let (key, key_hash) = anon_fingerprint(revision, reads);
+        let (s, b) = Self::shard_and_bucket(key_hash);
+        let shard = &self.shards[s];
+        let bucket = &shard.buckets[b];
+        if let Some(index) = Self::find_in_chain(bucket.load(Ordering::Acquire), key_hash, key, reads) {
+            return index;
+        }
+
+        crate::solver_work::count(crate::solver_work::ANON_LOCKS);
+        let mut slab = shard.slab.lock().unwrap_or_else(|e| e.into_inner());
+        let head = bucket.load(Ordering::Relaxed);
+        if let Some(index) = Self::find_in_chain(head, key_hash, key, reads) {
+            return index;
+        }
+        let index = alloc_node(key);
+        let ptr = slab.alloc(AnonNode { key, key_hash, index, reads: AnonReads::from_slice(reads), next: head });
+        bucket.store(ptr, Ordering::Release);
+        index
+    }
+
+    pub(super) fn clear_for_new_revision(&mut self) {
+        for shard in self.shards.iter_mut() {
+            for bucket in &mut shard.buckets {
+                *bucket.get_mut() = std::ptr::null_mut();
+            }
+            shard.slab.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
+    pub(super) fn mem_stats(&self) -> (usize, usize) {
+        let mut nodes = 0;
+        let mut bytes = std::mem::size_of_val(&*self.shards);
+        for shard in self.shards.iter() {
+            let slab = shard.slab.lock().unwrap_or_else(|e| e.into_inner());
+            nodes += slab.len;
+            bytes += slab.bytes();
+        }
+        (nodes, bytes)
+    }
+
+    #[cfg(test)]
+    pub(super) fn shard_alignment(&self) -> usize {
+        std::mem::align_of_val(&self.shards[0])
+    }
+}
+
 // Buckets contain only indices. The authoritative key is in the indexed store,
 // so growing a table never copies identities or fingerprints.
 #[derive(Default)]
-struct IndexTable {
+pub(super) struct IndexTable {
     buckets: Vec<u32>,
     len: usize,
 }
 const NONE: u32 = u32::MAX;
 
 impl IndexTable {
-    fn get(&self, hash: u64, equal: impl Fn(u32) -> bool) -> Option<u32> {
-        if self.buckets.is_empty() { return None; }
+    /// Return the stored index or the vacant bucket to fill on a miss.
+    pub(super) fn probe(&self, hash: u64, equal: impl Fn(u32) -> bool) -> Result<u32, usize> {
+        if self.buckets.is_empty() { return Err(0); }
         let mut slot = hash as usize & (self.buckets.len() - 1);
         loop {
             let index = self.buckets[slot];
-            if index == NONE { return None; }
-            if equal(index) { return Some(index); }
+            if index == NONE { return Err(slot); }
+            if equal(index) { return Ok(index); }
             slot = (slot + 1) & (self.buckets.len() - 1);
         }
     }
-    fn insert(&mut self, index: u32, hash: u64, rehash: impl Fn(u32) -> u64) {
+    pub(super) fn insert(&mut self, slot: usize, index: u32, hash: u64, rehash: impl Fn(u32) -> u64) {
         if (self.len + 1) * 4 > self.buckets.len() * 3 {
             let size = (self.buckets.len() * 2).max(16);
             let old = std::mem::replace(&mut self.buckets, vec![NONE; size]);
             for index in old.into_iter().filter(|&i| i != NONE) { self.place(index, rehash(index)); }
+            self.place(index, hash);
+        } else {
+            debug_assert_eq!(self.buckets[slot], NONE);
+            self.buckets[slot] = index;
         }
-        self.place(index, hash);
         self.len += 1;
     }
     fn place(&mut self, index: u32, hash: u64) {
@@ -126,7 +328,7 @@ impl IndexTable {
         while self.buckets[slot] != NONE { slot = (slot + 1) & (self.buckets.len() - 1); }
         self.buckets[slot] = index;
     }
-    fn bytes(&self) -> usize { self.buckets.capacity() * 4 }
+    pub(super) fn bytes(&self) -> usize { self.buckets.capacity() * 4 }
 }
 
 #[derive(Default)]
@@ -137,11 +339,14 @@ struct Fingerprints {
 impl Fingerprints {
     fn intern(&mut self, value: Fingerprint) -> u32 {
         let h = hash(&value);
-        if let Some(index) = self.index.get(h, |i| self.values[i as usize] == value) { return index; }
+        let slot = match self.index.probe(h, |i| self.values[i as usize] == value) {
+            Ok(index) => return index,
+            Err(slot) => slot,
+        };
         let index = u32::try_from(self.values.len()).expect("query fingerprint index overflow");
         assert_ne!(index, NONE, "query fingerprint index overflow");
         self.values.push(value);
-        self.index.insert(index, h, |i| hash(&self.values[i as usize]));
+        self.index.insert(slot, index, h, |i| hash(&self.values[i as usize]));
         index
     }
 }
@@ -235,8 +440,7 @@ pub(super) struct DepGraph {
     fingerprints: Fingerprints,
     live_edges: usize,
     last_edges: Range<usize>,
-    anon_node_to_index: IndexTable,
-    pub errors: HashMap<DepNodeIndex, (u64, QueryError)>,
+    pub errors: HashMap<QueryId, (u64, QueryError)>,
     wide_revisions: HashMap<DepNodeIndex, [u64; 2]>,
     wide_edges: HashMap<DepNodeIndex, Range<usize>>,
 }
@@ -336,40 +540,23 @@ impl DepGraph {
             return Ok(index);
         }
         let h = hash(&identity);
-        if self.identities.get(h, |i| self.identity(DepNodeIndex(i)) == identity).is_some() {
+        let Err(slot) = self.identities.probe(h, |i| self.identity(DepNodeIndex(i)) == identity) else {
             return Err(QueryError::IdentityConflict(query));
-        }
+        };
         let index = self.push(Some(query), key, eval_always);
         let nodes = &self.nodes;
         let fingerprints = &self.fingerprints;
-        self.identities.insert(index.0, h, |i| {
+        self.identities.insert(slot, index.0, h, |i| {
             let n = &nodes[i as usize];
             hash(&DepNode { kind: DepKind(nodes.query(DepNodeIndex(i)).unwrap().kind), key_fingerprint: fingerprints.values[n.key_fingerprint as usize] })
         });
         Ok(index)
     }
 
-    /// One read reuses that node; ordered multi-read sets are interned per revision.
-    /// The index compares the packed edges themselves instead of keeping a second Vec.
-    pub fn intern_anon(&mut self, revision: u64, reads: &[u32]) -> DepNodeIndex {
-        if reads.len() == 1 { return DepNodeIndex(reads[0]); }
-        let key_revision = if reads.is_empty() { 0 } else { revision };
-        let mut h = Sip128::new();
-        h.write(&key_revision.to_le_bytes());
-        for read in reads { h.write(&read.to_le_bytes()); }
-        let key = Fingerprint(h.finish128());
-        let key_hash = hash(&key);
-        if let Some(index) = self.anon_node_to_index.get(key_hash, |i| {
-            let index = DepNodeIndex(i);
-            self.identity(index).key_fingerprint == key
-                && (reads.is_empty() || self.revision(index, true) == key_revision)
-                && self.reads(index) == reads
-        }) { return DepNodeIndex(index); }
+    /// The engine owns deduplication. Retain the graph node for later green validation.
+    pub fn push_anon(&mut self, revision: u64, key: Fingerprint, reads: &[u32]) -> DepNodeIndex {
         let index = self.push(None, key, false);
         self.complete(index, revision, Fingerprint(0), reads);
-        self.anon_node_to_index.insert(index.0, key_hash, |i| {
-            hash(&self.fingerprints.values[self.nodes[i as usize].key_fingerprint as usize])
-        });
         index
     }
 
@@ -448,7 +635,6 @@ impl DepGraph {
             (format!("query graph indices ({})", self.indices.len()), map_bytes(&self.indices)),
             (format!("query graph identities ({})", self.identities.len), self.identities.bytes() as u64),
             (format!("query graph fingerprints ({})", self.fingerprints.values.len()), (self.fingerprints.values.bytes() + self.fingerprints.index.bytes()) as u64),
-            (format!("query graph anon ({})", self.anon_node_to_index.len), self.anon_node_to_index.bytes() as u64),
         ];
         lines.push((format!("query graph errors ({})", self.errors.len()), map_bytes(&self.errors)));
         lines.push((format!("query graph wide revisions ({})", self.wide_revisions.len()), map_bytes(&self.wide_revisions)));
@@ -468,7 +654,7 @@ pub(super) fn map_bytes<K, V>(map: &HashMap<K, V>) -> u64 {
 #[derive(Default)]
 pub(super) struct TaskDeps {
     engine: u64,
-    job: Option<DepNodeIndex>,
+    job: Option<QueryId>,
     recording: bool,
     inline: [u32; 16],
     len: usize,
@@ -483,7 +669,7 @@ pub(super) struct TaskReads {
 }
 
 impl TaskDeps {
-    pub fn new(engine: u64, job: Option<DepNodeIndex>, recording: bool) -> RefCell<Self> {
+    pub fn new(engine: u64, job: Option<QueryId>, recording: bool) -> RefCell<Self> {
         RefCell::new(Self { engine, job, recording, ..Self::default() })
     }
 
@@ -541,7 +727,7 @@ pub(super) fn in_context(engine: u64) -> bool {
     with_context(|frame| frame.is_some_and(|frame| frame.borrow().engine == engine))
 }
 
-pub(super) fn current_job(engine: u64) -> Option<DepNodeIndex> {
+pub(super) fn current_job(engine: u64) -> Option<QueryId> {
     with_context(|frame| {
         let task = frame?.borrow();
         assert_eq!(task.engine, engine, "queries cannot read another engine");

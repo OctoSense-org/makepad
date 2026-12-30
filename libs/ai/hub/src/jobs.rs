@@ -1,7 +1,5 @@
-//! Async job model: generations take seconds to minutes, one GPU runs one
-//! job at a time. `JobStore` is the pure state machine (unit-testable without
-//! threads); `SharedJobs` wraps it in Mutex+Condvar for the single worker
-//! thread the server spawns.
+//! Priority queues and independent worker slots. `JobStore` owns the
+//! admission state and `SharedJobs` wakes the service workers.
 
 use crate::backend::{CancelToken, GenerateParams, LiveParams};
 use crate::error::AssetAiError;
@@ -11,12 +9,8 @@ use crate::protocol::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-/// Default cap on jobs WAITING in the FIFO (the running job is not counted).
-/// A durable node must refuse unbounded backlog explicitly rather than accept
-/// hours of queued GPU work; override per box with `MAKEPAD_ASSET_AI_MAX_QUEUE`.
-pub const DEFAULT_QUEUE_LIMIT: usize = 32;
 /// Finished (done/error/cancelled) job records retained for late pollers.
 /// Beyond this the oldest-finished records are evicted together with their
 /// artifact files, bounding a long-lived node's memory and disk.
@@ -27,16 +21,11 @@ const LOG_CAP: usize = 64;
 /// Same-phase ticks are logged at most this often; phase CHANGES always log.
 const LOG_MIN_INTERVAL_MS: u64 = 5000;
 
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
+pub use crate::protocol::now_ms;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum QueuePolicy {
-    /// Wait behind earlier jobs (default).
+    /// Wait for a worker (default).
     #[default]
     Queue,
     /// Fail with `AssetAiError::Busy` when any job is queued or running.
@@ -85,6 +74,9 @@ pub enum JobState {
 pub enum JobParams {
     Generate(GenerateParams),
     Live(LiveParams),
+    /// One `stt_stream` utterance; its audio arrives on the job's socket.
+    #[cfg(feature = "stt")]
+    Stt { model: String },
 }
 
 impl JobParams {
@@ -92,6 +84,8 @@ impl JobParams {
         match self {
             JobParams::Generate(params) => &params.model,
             JobParams::Live(params) => &params.model,
+            #[cfg(feature = "stt")]
+            JobParams::Stt { model } => model,
         }
     }
 
@@ -144,6 +138,8 @@ pub struct JobRecord {
     /// Chat serving facts (warmth, think/visible split), surfaced as
     /// `JobStatusJson.serving`. Set by the backend as the turn runs.
     pub serving: Option<crate::protocol::ServingStatusJson>,
+    /// Another hub runs this job for this hub's client ([`JobStore::insert_routed`]).
+    routed: bool,
     /// Bounded stage-transition log, oldest first (see [`LOG_CAP`]).
     log: Vec<String>,
     /// Non-numeric prefix of the last logged stage (throttling key).
@@ -183,26 +179,28 @@ pub struct EvictedJob {
     pub artifact_ids: Vec<String>,
 }
 
-/// Which admission class a job belongs to.
+/// The worker that can execute a job.
 ///
-/// The box has one GPU and two very different kinds of work on it. A heavy
-/// generation owns the device for tens of seconds; a chat turn is a handful of
-/// milliseconds per token against a model that is already resident and that
-/// serves several conversations from one copy of its weights.
-///
-/// Running them under one "one GPU, one job" rule makes the second kind wait
-/// for the first, which on a shared box means a chat turn can sit behind a
-/// video generation — and it means the lane machinery underneath chat can
-/// never see more than one conversation, so the lanes do nothing at all.
-///
-/// The class is decided by the CALLER, from the registry, because the store
-/// has no registry and should not grow one.
+/// Admission slots are independent. GPU sharing during execution is
+/// coordinated separately at the model's safe pause points.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobClass {
+    /// Speech recognition and streaming synthesis.
+    SpeechRealtime,
     /// Served by the lane worker: many turns share one resident model.
     Chat,
-    /// Everything else. One at a time, as before.
+    /// Independent, ephemeral Codex app-server processes.
+    Codex,
+    /// One heavy generation or live session at a time.
     Heavy,
+}
+
+/// FIFO within each priority, highest priority dispatched first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum QueueClass {
+    Batch,
+    Interactive,
+    Realtime,
 }
 
 pub struct JobStore {
@@ -210,17 +208,23 @@ pub struct JobStore {
     next_id: u64,
     jobs: HashMap<String, JobRecord>,
     queue: VecDeque<String>,
+    /// Lengths of the two priority bands at the front of the queue.
+    realtime_queued: usize,
+    interactive_queued: usize,
     class: HashMap<String, JobClass>,
-    /// The one heavy job that owns the device.
+    pub(crate) preempt_gate: Arc<crate::gpu_qos::PreemptGate>,
+    running_speech: Vec<String>,
+    speech_slots: usize,
     running_heavy: Option<String>,
     /// Chat turns in flight, bounded by [`Self::chat_slots`].
     running_chat: Vec<String>,
     /// Chat turns admitted at once. **1 is exactly today's behaviour** for the
     /// chat class itself; the lane count is what makes it worth raising.
     chat_slots: usize,
+    running_codex: Vec<String>,
+    codex_slots: usize,
     /// Finished job ids in finish order (retention ring).
     finished: VecDeque<String>,
-    queue_limit: usize,
 }
 
 impl Default for JobStore {
@@ -230,12 +234,18 @@ impl Default for JobStore {
             next_id: 0,
             jobs: HashMap::new(),
             queue: VecDeque::new(),
+            realtime_queued: 0,
+            interactive_queued: 0,
             class: HashMap::new(),
+            preempt_gate: Arc::default(),
+            running_speech: Vec::new(),
+            speech_slots: 1,
             running_heavy: None,
             running_chat: Vec::new(),
             chat_slots: 1,
+            running_codex: Vec::new(),
+            codex_slots: 1,
             finished: VecDeque::new(),
-            queue_limit: DEFAULT_QUEUE_LIMIT,
         }
     }
 }
@@ -262,17 +272,6 @@ impl JobStore {
         }
     }
 
-    /// Replaces the queued-job bound (`MAKEPAD_ASSET_AI_MAX_QUEUE` on the service).
-    /// A zero limit is refused into 1 — a queue that can hold nothing would
-    /// make every submit fail.
-    pub fn set_queue_limit(&mut self, limit: usize) {
-        self.queue_limit = limit.max(1);
-    }
-
-    pub fn queue_limit(&self) -> usize {
-        self.queue_limit
-    }
-
     /// Chat turns that may run at once. Set from the box's lane count, so the
     /// store admits exactly as many conversations as the session can decode in
     /// one batch — no more, because a turn with no lane to sit in would queue
@@ -288,16 +287,27 @@ impl JobStore {
         self.chat_slots
     }
 
+    pub fn speech_slots(&self) -> usize {
+        self.speech_slots
+    }
+
+    pub(crate) fn set_codex_slots(&mut self, slots: usize) {
+        self.codex_slots = slots.max(1);
+    }
+
+    fn running_ids(&self) -> impl Iterator<Item = &String> {
+        self.running_heavy.iter().chain(&self.running_chat).chain(&self.running_codex).chain(&self.running_speech)
+    }
+
     pub fn is_busy(&self) -> bool {
-        self.running_heavy.is_some() || !self.running_chat.is_empty() || !self.queue.is_empty()
+        self.running_ids().next().is_some() || !self.queue.is_empty()
     }
 
     /// Jobs queued plus the running ones — the `/health` `jobs_pending` value
     /// fleet schedulers use as an affinity tiebreak.
     pub fn pending_count(&self) -> u64 {
-        self.queue.len() as u64
-            + self.running_heavy.is_some() as u64
-            + self.running_chat.len() as u64
+        let (running, queued) = self.counts();
+        (running + queued) as u64
     }
 
     pub fn submit(
@@ -319,30 +329,61 @@ impl JobStore {
         policy: QueuePolicy,
         class: JobClass,
     ) -> Result<String, AssetAiError> {
+        self.enqueue(params, policy, class, QueueClass::Batch)
+    }
+
+    /// Keep the queue in dispatch order so status reports count the jobs ahead.
+    pub(crate) fn enqueue(
+        &mut self,
+        params: JobParams,
+        policy: QueuePolicy,
+        class: JobClass,
+        queue_class: QueueClass,
+    ) -> Result<String, AssetAiError> {
         if let Some(reason) = self.activity.as_ref().and_then(|gate|gate.refusal()) {
             return Err(AssetAiError::Unavailable(reason));
         }
         if policy == QueuePolicy::Reject && self.is_busy() {
             return Err(AssetAiError::Busy);
         }
-        if self.queue.len() >= self.queue_limit {
-            return Err(AssetAiError::QueueFull(self.queue_limit));
+        let model = params.model().to_string();
+        let cancel = match class {
+            JobClass::Heavy | JobClass::Chat => CancelToken::with_preempt_gate(self.preempt_gate.clone()),
+            JobClass::SpeechRealtime | JobClass::Codex => CancelToken::new(),
+        };
+        let id = self.insert_record(model, Some(params), JobState::Queued, false, cancel);
+        self.class.insert(id.clone(), class);
+        let priority = if class == JobClass::SpeechRealtime { QueueClass::Realtime } else { queue_class };
+        match priority {
+            QueueClass::Realtime => {
+                self.queue.insert(self.realtime_queued, id.clone());
+                self.realtime_queued += 1;
+            }
+            QueueClass::Interactive => {
+                self.queue.insert(self.realtime_queued + self.interactive_queued, id.clone());
+                self.interactive_queued += 1;
+            }
+            QueueClass::Batch => self.queue.push_back(id.clone()),
         }
+        Ok(id)
+    }
+
+    fn insert_record(&mut self, model: String, params: Option<JobParams>, state: JobState, routed: bool, cancel: CancelToken) -> String {
         self.next_id += 1;
         let id = format!("job-{}", self.next_id);
-        let model = params.model().to_string();
+        let now = now_ms();
         self.jobs.insert(
             id.clone(),
             JobRecord {
                 id: id.clone(),
                 model,
-                params: Some(params),
-                state: JobState::Queued,
-                cancel: CancelToken::new(),
+                params,
+                state,
+                cancel,
                 free_on_cancel: false,
                 interruption: None,
-                queued_ms: now_ms(),
-                started_ms: None,
+                queued_ms: now,
+                started_ms: routed.then_some(now),
                 finished_ms: None,
                 partial_text: None,
                 partial_artifacts: Vec::new(),
@@ -351,24 +392,41 @@ impl JobStore {
                 log: Vec::new(),
                 log_phase: String::new(),
                 log_at_ms: 0,
+                routed,
             },
         );
-        self.class.insert(id.clone(), class);
-        self.queue.push_back(id.clone());
-        Ok(id)
+        id
     }
 
-    /// Models with a job RUNNING on them right now, in either class.
-    ///
-    /// Eviction reads this and refuses. With one admission class it could not
-    /// happen — the only running job was the one asking to load. With two, a
-    /// heavy job admitting itself can otherwise tear down the model a chat
-    /// turn is decoding through, and the turn dies with "llm worker dropped
-    /// the reply" for a reason that has nothing to do with it.
+    /// The record of a job another hub runs for this hub's client (a routed `/generate`), its
+    /// forwarder mirroring that job into it. It is running from the start (stage `routing`) and
+    /// takes no queue place and no class slot: it does no work here, so it is not counted in
+    /// `jobs_pending` or [`Self::is_busy`], is not refused or interrupted by local use (its
+    /// cancel token is not bound to the activity gate), and never holds a model here.
+    pub fn insert_routed(&mut self, model: &str) -> String {
+        let state = JobState::Running { stage: "routing".to_string(), progress: 0.0 };
+        self.insert_record(model.to_string(), None, state, true, CancelToken::new())
+    }
+
+    fn remove_queued(&mut self, at: usize) -> Option<String> {
+        let id = self.queue.remove(at)?;
+        if at < self.realtime_queued {
+            self.realtime_queued -= 1;
+        } else if at < self.realtime_queued + self.interactive_queued {
+            self.interactive_queued -= 1;
+        }
+        Some(id)
+    }
+
+    /// Eviction must leave every model serving a running job intact.
     pub fn running_models(&self) -> Vec<String> {
-        self.running_heavy
-            .iter()
-            .chain(self.running_chat.iter())
+        self.running_models_except(None)
+    }
+
+    /// A control job borrows a model's ID without using its weights.
+    pub(crate) fn running_models_except(&self, except: Option<&str>) -> Vec<String> {
+        self.running_ids()
+            .filter(|id| Some(id.as_str()) != except)
             .filter_map(|id| self.jobs.get(id).map(|job| job.model.clone()))
             .collect()
     }
@@ -387,12 +445,13 @@ impl JobStore {
 
     /// Pops the next queued job of `class` and marks it running.
     ///
-    /// Each class holds its own device budget, so a chat turn is never behind
-    /// a running video generation and a video generation is never behind a
-    /// chat turn. FIFO is preserved WITHIN a class; across classes there is no
-    /// single order to preserve, because they are no longer competing for one
-    /// slot.
+    /// Each class takes its highest-priority ready job. Streaming and
+    /// offline synthesis may share one mutable model, so serialize just that
+    /// model across the speech and heavy workers.
     pub fn take_next_of(&mut self, class: JobClass) -> Option<String> {
+        // Progress updates also wake the speech worker. With no realtime
+        // requests it has no reason to scan the queue or finished records.
+        if class == JobClass::SpeechRealtime && self.realtime_queued == 0 { return None; }
         self.interrupt_for_activity();
         if self.activity.as_ref().is_some_and(|gate| !gate.allows_work()) { return None; }
         match class {
@@ -401,17 +460,22 @@ impl JobStore {
                     return None;
                 }
             }
-            JobClass::Chat => {
-                if self.running_chat.len() >= self.chat_slots {
-                    return None;
-                }
-            }
+            JobClass::SpeechRealtime if self.running_speech.len() >= self.speech_slots => return None,
+            JobClass::Chat if self.running_chat.len() >= self.chat_slots => return None,
+            JobClass::Codex if self.running_codex.len() >= self.codex_slots => return None,
+            JobClass::Chat | JobClass::Codex | JobClass::SpeechRealtime => {}
         }
-        let at = self
-            .queue
-            .iter()
-            .position(|id| self.class_of(id) == class)?;
-        let id = self.queue.remove(at)?;
+        let end = if class == JobClass::SpeechRealtime { self.realtime_queued } else { self.queue.len() };
+        let at = self.queue.iter().take(end).position(|id| {
+            if self.class_of(id) != class { return false; }
+            let same_model = |running: &String| self.jobs[running].model == self.jobs[id].model;
+            match class {
+                JobClass::SpeechRealtime => !self.running_heavy.iter().chain(&self.running_speech).any(same_model),
+                JobClass::Heavy => !self.running_speech.iter().any(same_model),
+                JobClass::Chat | JobClass::Codex => true,
+            }
+        })?;
+        let id = self.remove_queued(at)?;
         if let Some(job) = self.jobs.get_mut(&id) {
             if let Some(gate) = &self.activity { job.cancel.bind_activity(gate.clone()); }
             let is_live = job.params.as_ref().map(JobParams::is_live).unwrap_or(false);
@@ -431,8 +495,10 @@ impl JobStore {
             job.started_ms = Some(now_ms());
         }
         match class {
+            JobClass::SpeechRealtime => self.running_speech.push(id.clone()),
             JobClass::Heavy => self.running_heavy = Some(id.clone()),
             JobClass::Chat => self.running_chat.push(id.clone()),
+            JobClass::Codex => self.running_codex.push(id.clone()),
         }
         Some(id)
     }
@@ -443,7 +509,9 @@ impl JobStore {
         if self.running_heavy.as_deref() == Some(id) {
             self.running_heavy = None;
         }
+        self.running_speech.retain(|running| running != id);
         self.running_chat.retain(|running| running != id);
+        self.running_codex.retain(|running| running != id);
     }
 
     /// Moves the potentially large/sensitive request into the worker. A job
@@ -465,12 +533,25 @@ impl JobStore {
             .unwrap_or(false)
     }
 
+    /// Whether job `id` is over (done, error or cancelled). False for an unknown id.
+    pub fn is_finished(&self, id: &str) -> bool {
+        self.jobs.get(id).is_some_and(|job| {
+            matches!(job.state, JobState::Done { .. } | JobState::Error { .. } | JobState::Cancelled)
+        })
+    }
+
     /// The model ONE job runs on. `running_models` answers for the whole box
     /// and so mixes the admission classes together; a worker that needs to
     /// know what IT is about to run — to remember whose device caches it will
     /// be filling — must ask about its own job and nothing else.
     pub fn model_of(&self, id: &str) -> Option<String> {
         self.jobs.get(id).map(|job| job.model.clone())
+    }
+
+    /// How long a started job waited in its queue, in ms.
+    pub fn waited_ms(&self, id: &str) -> Option<u64> {
+        let job = self.jobs.get(id)?;
+        Some(job.started_ms?.saturating_sub(job.queued_ms))
     }
 
     /// Cancels a job. Queued: dropped from the FIFO immediately. Running:
@@ -480,7 +561,7 @@ impl JobStore {
     /// Finished jobs keep their result (NotCancellable).
     pub fn cancel(&mut self, id: &str) -> CancelOutcome {
         if let Some(at) = self.queue.iter().position(|q| q == id) {
-            self.queue.remove(at);
+            let _ = self.remove_queued(at);
             if let Some(job) = self.jobs.get_mut(id) {
                 job.state = JobState::Cancelled;
                 job.finished_ms = Some(now_ms());
@@ -515,8 +596,13 @@ impl JobStore {
         let job = self.jobs.get(id).filter(|job| job.free_on_cancel)?;
         let model = job.model.clone();
         let wanted = self.queue.iter().any(|q| self.jobs.get(q).is_some_and(|j| j.model == model))
-            || self.jobs.iter().any(|(other, j)| other != id && j.model == model && matches!(j.state, JobState::Running { .. } | JobState::Live { .. }));
+            || self.jobs.iter().any(|(other, j)| other != id && !j.routed && j.model == model && matches!(j.state, JobState::Running { .. } | JobState::Live { .. }));
         (!wanted).then_some(model)
+    }
+
+    /// Whether job `id`'s cancel asked for the model's memory back.
+    pub fn frees_on_cancel(&self, id: &str) -> bool {
+        self.jobs.get(id).is_some_and(|job| job.free_on_cancel)
     }
 
     /// The running job's shared cancel flag (for the worker to pass into the
@@ -582,6 +668,7 @@ impl JobStore {
                     think_tokens: None,
                     visible_tokens: None,
                     gen_tokens: None,
+                    measure: None,
                 },
             );
             update(&mut serving);
@@ -645,6 +732,22 @@ impl JobStore {
         self.release(id);
     }
 
+    /// Forget a finished job now, the caller having what it made: its record goes and the
+    /// server deletes its artifacts. None: no such job, or it has not finished.
+    pub fn discard_finished(&mut self, id: &str) -> Option<EvictedJob> {
+        let done = self.jobs.get(id).is_some_and(|job| matches!(job.state, JobState::Done { .. } | JobState::Error { .. }));
+        if !done {
+            return None;
+        }
+        self.finished.retain(|f| f != id);
+        let job = self.jobs.remove(id)?;
+        let artifact_ids = match job.state {
+            JobState::Done { artifacts } => artifacts.into_iter().map(|artifact| artifact.id).collect(),
+            _ => Vec::new(),
+        };
+        Some(EvictedJob { job_id: id.to_string(), artifact_ids })
+    }
+
     /// Retention: keeps the newest [`FINISHED_RETAIN`] finished records and
     /// evicts the rest oldest-first, returning what was dropped so the
     /// server can also delete the artifacts from its map and disk. Late
@@ -689,10 +792,7 @@ impl JobStore {
             .take_while(|q| *q != id)
             .filter(|q| self.class_of(q) == class)
             .count();
-        let busy = self
-            .running_heavy
-            .iter()
-            .chain(self.running_chat.iter())
+        let busy = self.running_ids()
             .find_map(|r| {
                 self.jobs.get(r).and_then(|job| match &job.state {
                     JobState::Running { stage, progress } => {
@@ -718,15 +818,13 @@ impl JobStore {
 
     /// (running, queued) job counts.
     pub fn counts(&self) -> (usize, usize) {
-        (self.running_heavy.is_some() as usize + self.running_chat.len(), self.queue.len())
+        (self.running_ids().count(), self.queue.len())
     }
 
-    /// Running jobs first, then the queue in FIFO order — the live picture
+    /// Running jobs first, then the queue in dispatch order — the live picture
     /// `GET /jobs` serves (finished jobs stay reachable by id only).
     pub fn active_status_json(&self) -> Vec<JobStatusJson> {
-        self.running_heavy
-            .iter()
-            .chain(self.running_chat.iter())
+        self.running_ids()
             .chain(self.queue.iter())
             .filter_map(|id| self.status_json(id))
             .collect()
@@ -990,6 +1088,7 @@ pub(crate) mod tests {
             output_encoding: crate::backend::OutputEncoding::Raw,
             max_fps: 0.0,
             idle_timeout_s: 30,
+            media_kind: crate::backend::LiveMediaKind::Video,
         })
     }
 
@@ -1018,8 +1117,11 @@ pub(crate) mod tests {
             flow_map: false,
             target_domain: "image".to_string(),
             chat_session: String::new(),
+            prefix_id: String::new(),
+            reasoning_effort: None,
             chat_system: String::new(),
             chat_messages: Vec::new(),
+            claude_model: String::new(),
             chat_images: Vec::new(),
             identity_anchor: String::new(),
             style: String::new(),
@@ -1029,15 +1131,18 @@ pub(crate) mod tests {
             text: String::new(),
             voice: String::new(),
             stream: false,
+            memory_only: false,
             language: String::new(),
             request_domain: String::new(),
             speed: 1.0,
             emotion: None,
             seconds: None,
+            requested_seconds: None,
             lyrics: String::new(),
             score: String::new(),
             score_mode: String::new(),
             score_only: false,
+            accompaniment: None,
             remesh_resolution: None,
             texture: None,
             decimation_target: None,
@@ -1054,6 +1159,48 @@ pub(crate) mod tests {
     }
 
     /// The whole point of the split: a chat turn is not stuck behind a video.
+    #[test]
+    fn speech_realtime_admits_while_heavy_job_running() {
+        let mut store = JobStore::new();
+        let heavy = store.submit(params("flux"), QueuePolicy::Queue).unwrap();
+        let chat = store.submit_as(params("chat"), QueuePolicy::Queue, JobClass::Chat).unwrap();
+        assert_eq!(store.take_next(), Some(heavy.clone()));
+        assert_eq!(store.take_next_of(JobClass::Chat), Some(chat.clone()));
+        let speech = JobClass::SpeechRealtime;
+        let stt = store.submit_as(params("whisper"), QueuePolicy::Queue, speech).unwrap();
+        let tts = store.submit_as(params("kokoro"), QueuePolicy::Queue, speech).unwrap();
+        assert_eq!(store.take_next_of(speech), Some(stt.clone()));
+        assert_eq!(store.take_next_of(speech), None);
+        assert_eq!(store.counts(), (3, 1));
+        assert_eq!(store.pending_count(), 4);
+        assert!(store.running_models().iter().any(|m| m == "whisper"));
+        store.finish(&stt, vec![]);
+        assert_eq!(store.take_next_of(speech), Some(tts.clone()));
+        store.cancelled(&tts);
+        store.finish(&heavy, vec![]);
+        store.finish(&chat, vec![]);
+        assert!(!store.is_busy());
+    }
+
+    #[test]
+    fn realtime_precedes_interactive_then_batch_and_preserves_fifo() {
+        use QueueClass::*;
+        let mut store = JobStore::new();
+        let mut enqueue = |priority| store.enqueue(params("image"), QueuePolicy::Queue, JobClass::Heavy, priority).unwrap();
+        let batch = enqueue(Batch);
+        let interactive = enqueue(Interactive);
+        let removed = enqueue(Realtime);
+        let first = enqueue(Realtime);
+        let second = enqueue(Realtime);
+        assert_eq!(store.cancel(&removed), CancelOutcome::Cancelled);
+        let last = store.enqueue(params("image"), QueuePolicy::Queue, JobClass::Heavy, Interactive).unwrap();
+        for id in [first, second, interactive, last, batch] {
+            assert_eq!(store.take_next().as_ref(), Some(&id));
+            store.finish(&id, vec![]);
+        }
+        assert!(!store.is_busy());
+    }
+
     #[test]
     fn a_chat_turn_does_not_wait_for_a_running_heavy_job() {
         let mut store = JobStore::new();
@@ -1324,35 +1471,45 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn bounded_queue_refuses_overflow_explicitly() {
+    fn forty_jobs_wait_for_the_heavy_slot_and_run_in_order() {
         let mut store = JobStore::new();
-        store.set_queue_limit(2);
-        assert_eq!(store.queue_limit(), 2);
-        let a = store.submit(params("m"), QueuePolicy::Queue).unwrap();
-        let _b = store.submit(params("m"), QueuePolicy::Queue).unwrap();
-        // Third queued submit hits the bound with the explicit error.
-        assert_eq!(
-            store.submit(params("m"), QueuePolicy::Queue),
-            Err(AssetAiError::QueueFull(2))
-        );
-        // The RUNNING job does not consume queue capacity: once `a` starts,
-        // a slot frees up.
-        assert_eq!(store.take_next(), Some(a));
-        assert!(store.submit(params("m"), QueuePolicy::Queue).is_ok());
-        assert_eq!(
-            store.submit(params("m"), QueuePolicy::Queue),
-            Err(AssetAiError::QueueFull(2))
-        );
-        // Zero is refused into a 1-slot queue, never a dead one.
-        store.set_queue_limit(0);
-        assert_eq!(store.queue_limit(), 1);
+        let running = store.submit(params("m"), QueuePolicy::Queue).unwrap();
+        assert_eq!(store.take_next().as_ref(), Some(&running));
+        let waiting: Vec<_> = (0..40)
+            .map(|_| store.submit(params("m"), QueuePolicy::Queue).unwrap())
+            .collect();
+        assert_eq!(store.counts(), (1, 40));
+        assert!(store.take_next().is_none());
+        store.finish(&running, Vec::new());
+        for id in waiting {
+            assert_eq!(store.take_next().as_ref(), Some(&id));
+            store.finish(&id, Vec::new());
+        }
+        assert_eq!(store.counts(), (0, 0));
+    }
+
+    #[test]
+    fn a_discarded_job_is_forgotten_with_its_artifacts_at_once() {
+        use crate::protocol::ArtifactRefJson;
+        let mut store = JobStore::new();
+        let running = store.submit(params("m"), QueuePolicy::Queue).unwrap();
+        assert_eq!(store.take_next().as_ref(), Some(&running));
+        // a job that has not finished is not discarded
+        assert!(store.discard_finished(&running).is_none());
+        let artifact = ArtifactRefJson { id: format!("{running}-0"), url: format!("/artifact/{running}-0"), content_type: "application/json".to_string(), sha256: None, byte_len: None };
+        store.finish(&running, vec![artifact]);
+        let gone = store.discard_finished(&running).expect("a finished job is discarded");
+        assert_eq!((gone.job_id.as_str(), gone.artifact_ids.clone()), (running.as_str(), vec![format!("{running}-0")]));
+        assert!(store.status_json(&running).is_none(), "gone is gone");
+        assert!(store.discard_finished(&running).is_none());
+        // and it no longer counts against the retention ring
+        assert!(store.evict_expired_finished().is_empty());
     }
 
     #[test]
     fn finished_retention_evicts_oldest_with_artifact_ids() {
         use crate::protocol::ArtifactRefJson;
         let mut store = JobStore::new();
-        store.set_queue_limit(FINISHED_RETAIN + 8);
         let mut ids = Vec::new();
         for _ in 0..FINISHED_RETAIN + 3 {
             let id = store.submit(params("m"), QueuePolicy::Queue).unwrap();

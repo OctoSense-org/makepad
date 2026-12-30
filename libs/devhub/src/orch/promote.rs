@@ -12,12 +12,12 @@
 
 use super::group::{normal, Groups};
 use super::{git, is_ancestor};
+use crate::lease::client::PROMOTE_PREP_BRANCH as PREP_BRANCH;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const EXCLUDE_FILE: &str = "tools/devhub/promote_exclude.txt";
-const PREP_BRANCH: &str = "promote-prep";
 const CLEAN_BUILD: &str = "tools/devhub/promote_clean_build.sh";
 /// Paths that are never meant for main: agent state, editor and packaging leftovers.
 const STRAY_PREFIXES: [&str; 2] = ["local/", ".claude/"];
@@ -95,7 +95,8 @@ fn plan(repo: &Path) -> Result<Plan, String> {
     if !is_ancestor(repo, &base, &tip) {
         blockers.push("origin/main has commits work doesn't: merge main into work first".to_string());
     }
-    let groups = Groups::between(repo, &base, &tip)?;
+    let mut groups = Groups::between(repo, &base, &tip)?;
+    groups.credit(repo, &base)?;
     let mut notes = vec![format!("{} binary files changed", groups.binaries)];
 
     // the tree itself: names that must not be there
@@ -196,6 +197,9 @@ fn print_plan(plan: &Plan, set: &[(usize, String)]) {
         let stat = &plan.groups.stats[*at];
         let ready = plan.ready.values().filter(|r| **r <= *at).count();
         println!("{:2} {:.10} {} [{} files, +{} -{}, {ready}/{} crates]", n + 1, sha, plan.groups.blocks[*at].title, stat.files.len(), stat.added, stat.removed, plan.ready.len());
+        if let Some(c) = plan.groups.contributors.get(*at).filter(|c| !c.is_empty()) {
+            println!("   {c}");
+        }
     }
     plan.notes.iter().for_each(|n| println!("note: {n}"));
     plan.blockers.iter().for_each(|b| println!("BLOCKER: {b}"));
@@ -213,14 +217,30 @@ fn devhub(args: &[&str]) -> Result<String, String> {
     }
 }
 
+fn parse_job_id(output: &str) -> Option<&str> {
+    output.lines().rev().find_map(|line| {
+        let token = line.split_whitespace().next()?;
+        (token.starts_with('J') && token.len() > 1 && token[1..].bytes().all(|b| b.is_ascii_digit()))
+            .then_some(token)
+    })
+}
+
+fn job_passed(answer: &str, id: &str) -> bool {
+    answer.lines().any(|line| {
+        let line = line.strip_prefix("devhub job: ").unwrap_or(line).trim_start();
+        line.strip_prefix(id).is_some_and(|rest| rest.starts_with(" ok "))
+    })
+}
+
 /// Submits the jobs and waits for them: Err(the ones that didn't pass).
-fn run_jobs(legs: &[(String, Vec<String>)]) -> Result<(), String> {
+fn run_jobs(legs: &[(String, Vec<String>)], flags: &[&str]) -> Result<(), String> {
     let mut ids: Vec<(String, String)> = Vec::new();
     for (label, args) in legs {
-        let mut submit = vec!["job", "submit", "--kind", "test", "--lane", "promote"];
+        let mut submit = vec!["job", "submit", "--kind", "test", "--lane", "promote", "--tree"];
+        submit.extend_from_slice(flags);
         submit.extend(args.iter().map(String::as_str));
         let line = devhub(&submit)?;
-        let id = line.split_whitespace().next().ok_or("job submit: no id")?.to_string();
+        let id = parse_job_id(&line).ok_or_else(|| format!("job submit: no id in `{}`", line.trim()))?.to_string();
         ids.push((id, label.clone()));
     }
     let mut wait = vec!["job", "wait"];
@@ -228,7 +248,7 @@ fn run_jobs(legs: &[(String, Vec<String>)]) -> Result<(), String> {
     let answer = devhub(&wait).unwrap_or_else(|e| e);
     let failed: Vec<String> = ids
         .iter()
-        .filter(|(id, _)| !answer.lines().any(|l| l.starts_with(id.as_str()) && l.contains(" ok ")))
+        .filter(|(id, _)| !job_passed(&answer, id))
         .map(|(id, label)| format!("{label} ({id})"))
         .collect();
     if failed.is_empty() { Ok(()) } else { Err(format!("not passed: {}", failed.join(", "))) }
@@ -242,7 +262,7 @@ fn check_leg(label: String, needs: &str, rev: &str, cmd: &[&str]) -> (String, Ve
 
 fn private_check(tip: &str) -> Result<(), String> {
     let rev = format!("{PREP_BRANCH}@{tip}");
-    run_jobs(&[check_leg("private check".into(), "os=linux", &rev, &["sh", "tools/private_check/scan.sh", "tree"])])
+    run_jobs(&[check_leg("private check".into(), "os=linux", &rev, &["sh", "tools/private_check/scan.sh", "tree"])], &[])
 }
 
 fn validate(set: &[(usize, String)], plan: &Plan) -> Result<(), String> {
@@ -255,8 +275,10 @@ fn validate(set: &[(usize, String)], plan: &Plan) -> Result<(), String> {
     }
     let tip = &set.last().ok_or("no commits")?.1;
     let rev = format!("{PREP_BRANCH}@{tip}");
-    legs.push(check_leg("clean build".into(), "os=linux", &rev, &["bash", CLEAN_BUILD, tip]));
-    run_jobs(&legs)
+    let mut clean_args = vec!["--cost".to_string(), "large".to_string(), "--ram-gb".to_string(), "14".to_string()];
+    clean_args.extend(check_leg("clean build".into(), "os=linux", &rev, &["bash", CLEAN_BUILD, tip]).1);
+    legs.push(("clean build".into(), clean_args));
+    run_jobs(&legs, &["--native", "promote validates public workspace with cargo"])
 }
 
 /// The cut: push main, keep the old chain, move work with the working tree as it is, push work.
@@ -337,6 +359,25 @@ pub fn main(words: &[&str]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_job_id_skips_devhub_notice_lines() {
+        assert_eq!(parse_job_id("J23042 queued test@102\n"), Some("J23042"));
+        assert_eq!(
+            parse_job_id("devhub, for main (just now): ...\ndevhub: something\nJ23042 queued\n"),
+            Some("J23042")
+        );
+        assert_eq!(parse_job_id("devhub: error"), None);
+    }
+
+    #[test]
+    fn job_passed_handles_devhub_error_prefix_and_exact_id() {
+        let answer = "devhub job: J23077 ok exit=0 3s test@102\nJ23078 ok exit=0 4s\nJ23108 failed 414s\n";
+        assert!(job_passed(answer, "J23077"));
+        assert!(job_passed(answer, "J23078"));
+        assert!(!job_passed(answer, "J23108"));
+        assert!(!job_passed(answer, "J2307"));
+    }
 
     /// What `plan` checks origin/main against: a commit only main has blocks the promote, the merge
     /// that takes main as an ancestor ends that without moving the tree, and the next one blocks again.

@@ -16,12 +16,40 @@
 use crate::buffers::{pack_strs, unpack_forward, DomainInfo, EventQueue};
 use crate::codec::ArenaSink;
 use crate::ledger::{Kind, Ledger, LedgerEntry};
+use crate::table::DENSE_MAX;
 use crate::types::*;
 use crate::FastMap;
 use std::collections::BTreeMap;
 
 /// Session 0: the host.
 pub const HOST: u32 = 0;
+
+/// A windowless parent. Child windows render to private textures and never
+/// acquire the desktop's display or device input.
+#[cfg(not(relax))]
+pub struct HiddenSession<'a> {
+    hal: &'a crate::Hal,
+    id: u32,
+}
+
+#[cfg(not(relax))]
+impl<'a> HiddenSession<'a> {
+    pub fn new(hal: &'a crate::Hal) -> Self {
+        let id = hal.with_world(|world| world.open_session(0, HOST, false, 1.0));
+        Self { hal, id }
+    }
+
+    pub fn id(&self) -> u32 { self.id }
+}
+
+#[cfg(not(relax))]
+impl Drop for HiddenSession<'_> {
+    fn drop(&mut self) { self.hal.close(self.id); }
+}
+
+/// Who asked for a lent window's next display beat (`WindowObj::beat_asked`).
+pub const BEAT_HOST: u8 = 1;
+pub const BEAT_BORROWER: u8 = 2;
 
 /// A table slot.
 #[derive(Debug)]
@@ -34,17 +62,44 @@ pub struct Entry<T> {
     pub val: T,
 }
 
-/// Objects of one kind, keyed by (session, index).
+#[derive(Debug)]
+struct Slot<T> {
+    live: Option<Entry<T>>,
+    /// Last destroyed generation. Zero is a valid generation.
+    retired: Option<u32>,
+}
+
+impl<T> Default for Slot<T> {
+    fn default() -> Self {
+        Self { live: None, retired: None }
+    }
+}
+
+impl<T> Slot<T> {
+    fn can_insert(&self, gen: u32) -> bool {
+        !self.retired.is_some_and(|g| gen <= g) && !self.live.as_ref().is_some_and(|e| gen < e.gen)
+    }
+}
+
+/// Objects of one kind in one session, indexed by handle.
 #[derive(Debug)]
 pub struct Table<T> {
-    map: FastMap<(u32, u32), Entry<T>>,
-    /// last destroyed generation per slot: a create or use with an older one is stale
-    retired: FastMap<(u32, u32), u32>,
+    dense: Vec<Slot<T>>,
+    overflow: FastMap<u32, Slot<T>>,
+    len: usize,
+    #[cfg(debug_assertions)]
+    session: Option<u32>,
 }
 
 impl<T> Default for Table<T> {
     fn default() -> Self {
-        Table { map: FastMap::default(), retired: FastMap::default() }
+        Self {
+            dense: Vec::new(),
+            overflow: FastMap::default(),
+            len: 0,
+            #[cfg(debug_assertions)]
+            session: None,
+        }
     }
 }
 
@@ -56,70 +111,163 @@ pub enum Miss {
 }
 
 impl<T> Table<T> {
-    pub(crate) fn can_insert(&self, session: u32, id: Id) -> bool {
-        let key = (session, id.index);
-        !self.retired.get(&key).is_some_and(|g| id.gen <= *g)
-            && !self.map.get(&key).is_some_and(|e| id.gen < e.gen)
+    #[inline]
+    fn check_session(&self, _session: u32) {
+        #[cfg(debug_assertions)]
+        debug_assert!(self.session.is_none_or(|s| s == _session));
     }
 
-    /// Inserts under `id`. A live older generation in the slot is replaced (returned); a create
-    /// with a generation not newer than the slot's last is stale.
+    #[inline]
+    fn slot(&self, index: u32) -> Option<&Slot<T>> {
+        if index < DENSE_MAX {
+            self.dense.get(index as usize)
+        } else {
+            self.overflow.get(&index)
+        }
+    }
+
+    #[inline]
+    fn slot_mut(&mut self, index: u32) -> Option<&mut Slot<T>> {
+        if index < DENSE_MAX {
+            self.dense.get_mut(index as usize)
+        } else {
+            self.overflow.get_mut(&index)
+        }
+    }
+
+    pub(crate) fn can_insert(&self, session: u32, id: Id) -> bool {
+        self.check_session(session);
+        self.slot(id.index).is_none_or(|slot| slot.can_insert(id.gen))
+    }
+
+    /// Replaces a live entry of the same or an older generation and returns its value.
+    /// A create must be newer than the slot's last destroyed generation.
     pub fn insert(&mut self, session: u32, id: Id, owner_session: u32, val: T) -> Result<Option<T>, Miss> {
-        let key = (session, id.index);
-        if !self.can_insert(session, id) {
+        self.check_session(session);
+        let slot = if id.index < DENSE_MAX {
+            let i = id.index as usize;
+            if i >= self.dense.len() {
+                self.dense.resize_with(i + 1, Slot::default);
+            }
+            &mut self.dense[i]
+        } else {
+            self.overflow.entry(id.index).or_default()
+        };
+        if !slot.can_insert(id.gen) {
             return Err(Miss::Stale);
         }
-        let old = self.map.insert(key, Entry { gen: id.gen, owner_session, lent_to: 0, val });
+        let old = slot.live.replace(Entry { gen: id.gen, owner_session, lent_to: 0, val });
+        if old.is_none() {
+            self.len += 1;
+        }
+        #[cfg(debug_assertions)]
+        {
+            self.session = Some(session);
+        }
         Ok(old.map(|e| e.val))
     }
 
+    #[inline]
     pub fn get(&self, session: u32, id: Id) -> Result<&Entry<T>, Miss> {
-        match self.map.get(&(session, id.index)) {
-            Some(e) if e.gen == id.gen => Ok(e),
-            _ => Err(Miss::Stale),
-        }
+        self.check_session(session);
+        self.slot(id.index)
+            .and_then(|slot| slot.live.as_ref())
+            .filter(|e| e.gen == id.gen)
+            .ok_or(Miss::Stale)
     }
 
+    #[inline]
     pub fn get_mut(&mut self, session: u32, id: Id) -> Result<&mut Entry<T>, Miss> {
-        match self.map.get_mut(&(session, id.index)) {
-            Some(e) if e.gen == id.gen => Ok(e),
-            _ => Err(Miss::Stale),
-        }
+        self.check_session(session);
+        self.slot_mut(id.index)
+            .and_then(|slot| slot.live.as_mut())
+            .filter(|e| e.gen == id.gen)
+            .ok_or(Miss::Stale)
     }
 
     pub fn remove(&mut self, session: u32, id: Id) -> Result<Entry<T>, Miss> {
-        self.get(session, id)?;
-        self.retired.insert((session, id.index), id.gen);
-        Ok(self.map.remove(&(session, id.index)).expect("checked live"))
+        self.check_session(session);
+        let slot = self.slot_mut(id.index).ok_or(Miss::Stale)?;
+        let entry = slot.live.take_if(|e| e.gen == id.gen).ok_or(Miss::Stale)?;
+        slot.retired = Some(id.gen);
+        self.len -= 1;
+        Ok(entry)
     }
 
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.len == 0
     }
 
-    /// (index, generation) of the session's entries.
     /// Whether any live entry of the session matches.
     pub fn any_of(&self, session: u32, f: impl Fn(&T) -> bool) -> bool {
-        self.map.iter().any(|((s, _), e)| *s == session && f(&e.val))
+        self.iter_of(session).any(|(_, e)| f(&e.val))
     }
 
+    /// Live ids in ascending index order.
     pub fn keys_of(&self, session: u32) -> Vec<Id> {
-        let mut v: Vec<Id> = self.map.iter().filter(|((s, _), _)| *s == session).map(|((_, i), e)| Id::new(*i, e.gen)).collect();
-        v.sort_by_key(|i| i.index);
-        v
+        let mut ids = Vec::with_capacity(self.len);
+        ids.extend(self.iter_of(session).map(|(id, _)| id));
+        ids.sort_unstable_by_key(|id| id.index);
+        ids
+    }
+
+    /// Unordered, allocation-free form of `keys_of` for scanning a session's entries.
+    pub fn iter_of(&self, session: u32) -> impl Iterator<Item = (Id, &Entry<T>)> + '_ {
+        self.check_session(session);
+        self.dense.iter().enumerate().map(|(i, slot)| (i as u32, slot))
+            .chain(self.overflow.iter().map(|(&index, slot)| (index, slot)))
+            .filter_map(|(index, slot)| slot.live.as_ref().map(|e| (Id::new(index, e.gen), e)))
     }
 
     /// Frees everything of the session; returns the entries (aliases included) for the caller to
     /// give lent objects back.
     pub fn take_session(&mut self, session: u32) -> Vec<(Id, Entry<T>)> {
-        let ids = self.keys_of(session);
-        self.retired.retain(|(s, _), _| *s != session);
-        ids.into_iter().filter_map(|id| self.map.remove(&(session, id.index)).map(|e| (id, e))).collect()
+        self.check_session(session);
+        let table = std::mem::take(self);
+        let mut entries = Vec::with_capacity(table.len);
+        entries.extend(table.dense.into_iter().enumerate().map(|(i, slot)| (i as u32, slot))
+            .chain(table.overflow)
+            .filter_map(|(index, slot)| slot.live.map(|e| (Id::new(index, e.gen), e))));
+        entries.sort_unstable_by_key(|(id, _)| id.index);
+        entries
     }
+}
+
+#[cfg(test)]
+#[test]
+fn table_generation_retirement_dense_and_lent() {
+    let mut table = Table::default();
+    let sid = 5;
+    assert!(table.take_session(sid).is_empty());
+    for index in [42, LENT_BASE + 7] {
+        for gen in [0, 1] {
+            let id = Id::new(index, gen);
+            assert_eq!(table.get(sid, id).err(), Some(Miss::Stale));
+            assert_eq!(table.insert(sid, id, sid, gen), Ok(None));
+            assert_eq!(table.remove(sid, id).unwrap().val, gen);
+            assert!(!table.can_insert(sid, id));
+            assert_eq!(table.insert(sid, id, sid, gen), Err(Miss::Stale));
+        }
+        let two = Id::new(index, 2);
+        let three = Id::new(index, 3);
+        assert_eq!(table.insert(sid, two, sid, 20), Ok(None));
+        assert_eq!(table.get(sid, Id::new(index, 1)).err(), Some(Miss::Stale));
+        assert_eq!(table.insert(sid, three, sid, 30), Ok(Some(20)));
+        assert_eq!(table.get(sid, two).err(), Some(Miss::Stale));
+        assert_eq!(table.remove(sid, two).err(), Some(Miss::Stale));
+        assert_eq!(table.insert(sid, three, sid, 31), Ok(Some(30)));
+        assert_eq!(table.get(sid, three).unwrap().val, 31);
+    }
+    assert_eq!((table.dense.len(), table.overflow.len(), table.len()), (43, 1, 2));
+    let ids = [Id::new(42, 3), Id::new(LENT_BASE + 7, 3)];
+    assert_eq!(table.keys_of(sid), ids);
+    assert_eq!(table.take_session(sid).into_iter().map(|(id, _)| id).collect::<Vec<_>>(), ids);
+    assert!(table.is_empty());
+    assert_eq!(table.insert(sid + 1, Id::new(42, 0), sid + 1, 0), Ok(None));
 }
 
 // ------------------------------------------------------------------ objects
@@ -141,10 +289,33 @@ pub struct TextureObj {
 }
 
 impl TextureObj {
+    pub fn is_volume(&self) -> bool { self.usage & usage::VOLUME != 0 }
+
+    /// The width and height of level `mip`.
+    pub fn mip_size(&self, mip: u32) -> [u32; 2] {
+        [self.w.checked_shr(mip).unwrap_or(0).max(1), self.h.checked_shr(mip).unwrap_or(0).max(1)]
+    }
+
+    /// The slices of level `mip`: a volume's z slices shrink with the level, layers don't.
+    pub fn mip_slices(&self, mip: u32) -> u32 {
+        if self.is_volume() { self.depth.checked_shr(mip).unwrap_or(0).max(1) } else { self.depth.max(1) }
+    }
+
+    /// The levels below 0 can be generated from it: a mip chain of filterable colour.
+    pub fn can_generate_mips(&self) -> bool {
+        self.mips > 1 && !format::is_depth(self.format) && !format::is_block(self.format) && !format::is_integer(self.format)
+    }
+
+    /// A pass into level 0 rebuilds the other levels, unless the texture keeps them
+    /// ([`usage::NO_AUTO_MIPS`]).
+    pub fn auto_mips(&self) -> bool {
+        self.can_generate_mips() && self.usage & usage::NO_AUTO_MIPS == 0
+    }
+
     /// Six square colour layers are a cube, unless the texture was created as an array
     /// ([`usage::ARRAY`]); every other layered texture is a 2D array.
     pub fn is_cube(&self) -> bool {
-        self.depth == 6 && self.w == self.h && !format::is_depth(self.format) && self.usage & usage::ARRAY == 0
+        self.depth == 6 && self.w == self.h && !format::is_depth(self.format) && self.usage & (usage::ARRAY | usage::VOLUME) == 0
     }
 }
 
@@ -158,19 +329,82 @@ pub struct LentRef {
     pub window: Id,
 }
 
-/// The render target behind an embedded window.
+/// How the backend wants the render targets of children's embedded windows made
+/// ([`crate::backend::Backend::embedded_surfaces`], [`World::surfaces`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurfaceSpec {
+    /// Render targets per window, 1 to [`EMBEDDED_SLOTS_MAX`]. One: the parent samples the
+    /// target the child draws into. Two or three: a ring, each frame drawn into a slot the parent
+    /// does not sample, which it samples from that frame's completion on. Either way a target
+    /// that leaves the window (a resize's old size, a closed window) is named by
+    /// [`World::take_retired_surfaces`] once nothing samples it, for the backend to free.
+    pub slots: u32,
+    /// The targets' [`format`]: the colour layout the backend composes fastest.
+    pub format: u32,
+}
+
+impl Default for SurfaceSpec {
+    fn default() -> Self {
+        SurfaceSpec { slots: 1, format: format::RGBA8 }
+    }
+}
+
+/// The most render targets an embedded window's ring holds ([`SurfaceSpec::slots`]).
+pub const EMBEDDED_SLOTS_MAX: usize = 3;
+
+/// Table indices an embedded window's render targets take in its session's table: the ring's
+/// and a front of an older size the parent still samples.
+const SURFACE_INDICES: u32 = EMBEDDED_SLOTS_MAX as u32 + 1;
+
+/// The table index of render target `k` of embedded window `win`: counted down from the top of
+/// the lent range (below [`Id::NONE`]'s index), while [`World::alloc_lent`] counts up from its
+/// bottom. The same table holds the session's lent aliases (the font atlases), and an insert
+/// replaces a live entry of its generation: a render target there would take an alias's place,
+/// and the session would sample its own window, then nothing, where its glyphs are.
+fn surface_index(win: Id, k: u32) -> Option<u32> {
+    win.index.checked_mul(SURFACE_INDICES).and_then(|i| i.checked_add(k)).and_then(|i| (Id::NONE.index - 1).checked_sub(i)).filter(|&i| i >= LENT_BASE)
+}
+
+/// The render targets behind an embedded window: the one the child draws into, and the one its
+/// parent samples through `alias`. A resize keeps the parent sampling the old size until the
+/// child's first frame at the new size completed, so the parent never shows an empty window.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Embedded {
-    /// in the child's texture table
+    /// The render target the child's next frame draws into, in the child's texture table.
     pub tex: Id,
-    /// in the parent's texture table
+    /// In the parent's texture table: stands for `front`, for as long as the window lives.
     pub alias: Id,
-    /// bumped by every resize (the generation of both ids)
+    /// Generation of `tex`.
     pub version: u32,
     pub dpi: f32,
+    /// First frame submitted into `tex` since it became the target.
+    pub(crate) first_frame: Option<u64>,
     /// frames the child rendered into it, and the id of the last
     pub frames: u64,
     pub last_frame: u64,
+    /// The render target the parent samples: the newest whose frame completed, of the old
+    /// size while a resize waits for its first frame; NONE until a frame completed.
+    pub front: Id,
+    /// The ring at the window's size: each slot's render target (NONE: not made yet) and the
+    /// newest frame drawing into it that has not completed (0: none).
+    pub(crate) ring: [(Id, u64); EMBEDDED_SLOTS_MAX],
+}
+
+impl Embedded {
+    /// The render target the parent samples now.
+    pub fn shown(&self) -> Id {
+        if self.front.is_none() { self.tex } else { self.front }
+    }
+
+    /// Frame `frame` of the child completed: every slot's frames up to it are done, and the slot
+    /// of the newest of them becomes the front. Returns (the new front, the old one).
+    fn complete(&mut self, frame: u64) -> Option<(Id, Id)> {
+        let newest = self.ring.iter().filter(|(t, f)| !t.is_none() && *f != 0 && *f <= frame).max_by_key(|(_, f)| *f).map(|(t, _)| *t)?;
+        for slot in self.ring.iter_mut().filter(|(_, f)| *f != 0 && *f <= frame) {
+            slot.1 = 0;
+        }
+        Some((newest, std::mem::replace(&mut self.front, newest)))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -187,13 +421,15 @@ pub struct BufferObj {
 pub struct PipelineObj {
     pub dialect: u32,
     pub desc: PipelineDesc,
+    /// Failure shared by all layout probes, including probes made after creation.
+    pub(crate) unsupported: Option<&'static str>,
     /// The `PipelineCreate` blob as received (header, code, bindings, vertex layout): frame
     /// capture replays exactly this code.
     pub blob: std::sync::Arc<[u8]>,
 }
 
-/// An opaque host panel. Its pixels and the application's pixels have separate
-/// lifetimes; an idle or parked application need not redraw to show or dismiss it.
+/// An opaque host panel, or a window layer. Its pixels and the application's pixels have
+/// separate lifetimes; an idle or parked application need not redraw to show or dismiss it.
 #[derive(Clone, Debug)]
 pub struct WindowOverlay {
     pub rect: [f32; 4],
@@ -202,10 +438,15 @@ pub struct WindowOverlay {
     pub layer: Id,
     /// a window layer that takes the window's input from the borrower (a panel always does)
     pub input: bool,
-    /// The executor composes this opaque panel as the window's layer (`Gpu::overlays` false: the
-    /// backend draws no panels itself): while it is up the borrower's frames render into the
-    /// window's retained image and never reach the window; only the panel's frames present.
+    /// The executor composes this panel or window layer as the window's badge layer
+    /// (`Gpu::overlays` / `Gpu::layers` false: the backend composes neither itself): while it is
+    /// up the borrower's frames render into the window's retained image and never reach the
+    /// window; only session 0's frames of the window present.
     pub composed: bool,
+    /// A composed window layer: its texture has not taken the borrower's newest frame yet (a new
+    /// frame, or one still with the window system); `Gpu::layer_copy` before session 0's next
+    /// frame of the window.
+    pub fresh: bool,
 }
 
 impl WindowObj {
@@ -214,6 +455,35 @@ impl WindowObj {
     fn host_has_input(&self) -> bool {
         !self.borrower_presented || self.overlay.as_ref().is_some_and(|o| o.layer.is_none() || o.input)
     }
+}
+
+/// What an adoptable host window's rect is to the app that adopts it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HostGeom {
+    /// Nobody chose it (the host's default rect): the app's first window takes the size it
+    /// asks for, and the place when it names one.
+    #[default]
+    Open,
+    /// The person's, remembered from an earlier run: kept, unless the app names a place.
+    Remembered,
+    /// A launch size or a device's own window: kept whatever the app asks.
+    Fixed,
+}
+
+/// The rect an adopted window is moved to, or `None` when the host's rect stands.
+/// `asked` is the app's create rect; a NaN position means it named no place, and a place
+/// needs a size too.
+pub fn adopted_geom(host: [f32; 4], hold: HostGeom, asked: [f32; 4]) -> Option<[f32; 4]> {
+    let [x, y, width, height] = asked;
+    let sized = width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0;
+    if hold == HostGeom::Fixed || !sized {
+        return None;
+    }
+    if x.is_finite() && y.is_finite() {
+        return (asked != host).then_some(asked);
+    }
+    (hold == HostGeom::Open && (width, height) != (host[2], host[3]))
+        .then_some([host[0], host[1], width, height])
 }
 
 #[derive(Clone, Debug, Default)]
@@ -225,6 +495,12 @@ pub struct WindowObj {
     pub hosted_dpi: f32,
     /// Last window-system scale; session defaults cannot describe windows on different displays.
     pub dpi: Option<f32>,
+    /// The newest completed window frame. A dropped or offscreen pass
+    /// advances the session serial without replacing the displayed image.
+    pub presented_frame: u64,
+    /// The refresh its window system last said (`Display`), 0 while none did: embedded windows
+    /// of child sessions shown in it are paced at it (`World::embedded_frame_ns`).
+    pub refresh_hz: f32,
     pub state: u32,
     pub title: StrId,
     pub own_chrome: bool,
@@ -233,10 +509,8 @@ pub struct WindowObj {
     pub topmost: bool,
     /// a host window an app may take over (session 0 only)
     pub adoptable: bool,
-    /// An adoptable host window whose geometry is the user's (remembered from an earlier run) or
-    /// a launch size: the app that adopts it keeps it. Otherwise the app's first window gets the
-    /// size it asks for, as it would natively.
-    pub keeps_geom: bool,
+    /// How the host chose this window's rect, for use at adoption.
+    pub host_geom: HostGeom,
     /// An alias entry of an app: the complete host window id it stands for.
     pub alias_of: Option<Id>,
     /// a window of a child domain: no OS window, a render target lent to the parent
@@ -262,16 +536,37 @@ pub struct WindowObj {
     pub badge_hovered: bool,
     /// That badge takes a press (`window_style::BADGE_PRESS`).
     pub badge_press: bool,
+    /// Session 0's window: the pointer buttons held down on it now (`MouseDown` and `MouseUp`
+    /// bits, as they reach the window): a press while another one is down began elsewhere (a
+    /// drag across the badge, a second button), never the badge's.
+    pub buttons_down: u32,
     /// Session 0's window: its badge layer (`target::BADGES`), drawn over every frame it presents.
     pub badges: Option<std::sync::Arc<KeptFrame>>,
     /// Session 0's window: the backend has its layer on (`Gpu::badge_layer`) for its badges or a
     /// composed panel (`exec::sync_layer` keeps the two in step).
     pub layer_on: bool,
+    /// Session 0's lent window: whose `FrameRequest` asked for its next display beat
+    /// (`BEAT_HOST`, `BEAT_BORROWER`). The backend has one request per window, made by the
+    /// borrower's alias; the beat's `FrameReady` goes to each side that asked
+    /// (`World::window_event`), so session 0 draws its layer on the display's beats as the app
+    /// draws its frames.
+    pub beat_asked: u8,
+    /// Session 0's lent window: the beats handed out so far.
+    pub beats: u64,
+    /// The beat the borrower has and has not drawn a frame with yet.
+    pub borrower_beat: Option<u64>,
+    /// Session 0's badge frame that rides the borrower's frame (its serial, and the beat the
+    /// first of the frames it replaced began to wait at): kept, not presented; the borrower's
+    /// next frame shows it, or session 0's next `FrameRequest` two beats on presents it alone.
+    pub ride: Option<(u64, u64)>,
+    /// Session 0's lent window: the beat its last badge frame showed on (with the borrower's
+    /// frame, or presented alone). The next one, drawn on that beat, is the next beat's: it
+    /// rides the borrower's next frame (`World::badge_rides`).
+    pub shown_beat: Option<u64>,
 }
 
 /// A frame kept past its batch (session 0's badge layer): its packet with its own passes and
-/// draws (ranges from 0), the batch's arena, and a copy of every byte run its passes and draws
-/// borrowed from the client (uniforms, inline instances), which their slices point into now.
+/// draws (ranges from 0), the batch's arena, and the packet's uniform stream.
 #[derive(Debug, Default)]
 pub struct KeptFrame {
     frame: FramePacket,
@@ -279,13 +574,8 @@ pub struct KeptFrame {
     draws: Vec<Draw>,
     layers: Vec<Layer>,
     arena: Vec<u8>,
-    /// 8-aligned (the slices are read as words), never changed after `keep`
-    bytes: Vec<Box<[u64]>>,
+    uniforms: Vec<u8>,
 }
-
-// SAFETY: the only pointers are the slices into `bytes`, owned and immutable for the frame's life.
-unsafe impl Send for KeptFrame {}
-unsafe impl Sync for KeptFrame {}
 
 impl KeptFrame {
     /// A copy of packet `packet` of `view`; `None` when its ranges are out of bounds.
@@ -299,32 +589,16 @@ impl KeptFrame {
         };
         let passes = view.passes.get(within(p.passes, view.passes.len())?)?;
         let draws_at = within(p.draws, view.draws.len())?;
-        let mut kept = KeptFrame { arena: view.arena.to_vec(), ..Default::default() };
-        let own = |s: Slice, bytes: &mut Vec<Box<[u64]>>| -> Slice {
-            // SAFETY: inside the call that received the slice (see above)
-            let src = unsafe { s.as_bytes() };
-            if src.is_empty() { return Slice::EMPTY; }
-            let mut words = vec![0u64; src.len().div_ceil(8)].into_boxed_slice();
-            // SAFETY: `words` has at least `src.len()` bytes
-            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), words.as_mut_ptr() as *mut u8, src.len()) };
-            let out = Slice { ptr: words.as_ptr() as *const u8, len: src.len() };
-            bytes.push(words);
-            out
-        };
+        let uniforms = crate::backend::exec::packet_uniforms(view, &p)?.to_vec();
+        let mut kept = KeptFrame { arena: view.arena.to_vec(), uniforms, ..Default::default() };
         for pass in passes {
             let r = within(pass.draws, view.draws.len())?;
             if r.start < draws_at.start || r.end > draws_at.end { return None; }
             let mut pass = *pass;
-            pass.uniforms = own(pass.uniforms, &mut kept.bytes);
             pass.draws = Range { off: (r.start - draws_at.start) as u32, len: r.len() as u32 };
             kept.passes.push(pass);
         }
-        for d in &view.draws[draws_at] {
-            let mut d = *d;
-            for u in &mut d.uniforms { *u = own(*u, &mut kept.bytes); }
-            d.inst.data = own(d.inst.data, &mut kept.bytes);
-            kept.draws.push(d);
-        }
+        kept.draws.extend_from_slice(&view.draws[draws_at]);
         for layer in view.layers.get(within(p.layers, view.layers.len())?)? {
             let mut layer = *layer;
             if layer.kind == Layer::DRAWS {
@@ -335,6 +609,7 @@ impl KeptFrame {
             kept.layers.push(layer);
         }
         kept.frame = FramePacket {
+            uniforms: Range { off: 0, len: p.uniforms.len },
             passes: Range { off: 0, len: kept.passes.len() as u32 },
             draws: Range { off: 0, len: kept.draws.len() as u32 },
             layers: Range { off: 0, len: kept.layers.len() as u32 },
@@ -345,7 +620,7 @@ impl KeptFrame {
 
     /// The frame as a batch of one packet (packet 0).
     pub fn view(&self) -> crate::buffers::CmdView<'_> {
-        crate::buffers::CmdView { session: HOST, cmds: &[], arena: &self.arena, frames: std::slice::from_ref(&self.frame), passes: &self.passes, draws: &self.draws, layers: &self.layers }
+        crate::buffers::CmdView { session: HOST, cmds: &[], arena: &self.arena, uniforms: &self.uniforms, frames: std::slice::from_ref(&self.frame), passes: &self.passes, draws: &self.draws, layers: &self.layers }
     }
 
     /// Whether the frame draws anything (none: the layer ends).
@@ -383,7 +658,7 @@ pub struct TimerObj {
     pub due_ns: u64,
 }
 
-/// Counters of things the HAL refused to act on (each is visible, none panics).
+/// Counters of work the HAL handled or refused for this session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     /// an id whose slot is empty, freed or of another generation
@@ -399,6 +674,9 @@ pub struct Stats {
     /// (`exec::clamped_pass`; a pass is sized as its target, so any is a caller's bug)
     pub clamped_passes: u64,
     pub frames: u64,
+    /// frames whose GPU work failed on its own (the device stood): finished, never presented,
+    /// and drawn again on the next beat
+    pub failed_frames: u64,
     /// frames of this session that reached one of its windows, and the newest
     pub window_frames: u64,
     pub last_window_frame: u64,
@@ -419,11 +697,64 @@ pub struct Stats {
     pub gpu_ns_max: u64,
     pub passes: u64,
     pub draws: u64,
+    /// instance rows the draws drew: each draw's count, or the rows its ranges select
+    pub instance_rows: u64,
+    /// buffer and texture upload bytes handed to the backend
+    pub upload_bytes: u64,
+    /// commands the HAL received from this session
+    pub commands: u64,
+    /// buffer updates handed to the backend (`BufferUpdate`, `BufferUpdateParts`) and the writes
+    /// in them: a frame builder sends one update per instance slab a frame writes
+    pub buffer_updates: u64,
+    pub buffer_parts: u64,
+    /// Upload arenas taken from the pool or newly allocated (Vulkan).
+    pub arenas_taken: u64,
+    /// Buffer copy commands recorded for staged slab writes (Vulkan).
+    pub copy_cmds: u64,
+    /// Regions in the buffer copy commands recorded for staged slab writes (Vulkan).
+    pub copy_regions: u64,
+    /// Barriers recorded after staged slab copies (Vulkan).
+    pub upload_barriers: u64,
+    /// Batches handed to the submit worker (Vulkan) or command buffers committed (Metal); D3D11
+    /// and GL report zero.
+    pub submissions: u64,
+    /// Driver calls that wrote the bytes of buffer updates: `glBufferSubData` (GL; an orphaning
+    /// `glBufferData` writes none), `Map` and `UpdateSubresource` (D3D11), and
+    /// `vkFlushMappedMemoryRanges` on non-coherent memory (Vulkan). Metal writes mapped memory and
+    /// makes none.
+    pub driver_uploads: u64,
+    /// Packed uniform stream bytes per executed packet, including alignment padding.
+    pub uniform_bytes: u64,
+    /// CPU time spent handling frames in the backend, in ns
+    pub exec_ns: u64,
+    /// CPU time the backend spent applying this session's buffer and texture uploads, in ns.
+    /// GL includes time on its render thread.
+    pub upload_ns: u64,
+    /// buffers the backend created for this session (a steady frame creates none)
+    pub buffer_creates: u64,
+    /// bytes of APPEND updates copied through an upload arena for this session
+    pub staged_bytes: u64,
+    /// upload arenas created for this session's work, including those made ahead
+    pub arena_creates: u64,
+    /// time Cx spent building frame packets, in ns
+    pub build_ns: u64,
+    /// time the app spent walking draws, counted once per beat, in ns
+    pub walk_ns: u64,
+    /// pipeline and resource binding calls issued for draws
+    pub binds: u64,
+    /// descriptor set writes issued for draws
+    pub set_writes: u64,
     /// the longest CPU time Cx spent building one frame (`FrameMeta` build start to end), ns
     pub max_frame_ns: u64,
-    /// upload arenas (uniforms, inline instances, texture upload staging) the backend had to
+    /// upload arenas (uniforms, texture upload staging) the backend had to
     /// allocate for this session's frames and uploads; steady frames reuse theirs and add none
     pub arena_allocs: u64,
+    /// command buffer slots made for this session's frames, uploads and readbacks (Vulkan).
+    /// Recurring batches reuse their slots once their fences have signalled.
+    pub batch_slots_made: u64,
+    /// framebuffers the backend made for this session's passes; a pass drawn again into the same
+    /// attachments at the same size reuses its framebuffer, so steady frames add none (Vulkan)
+    pub framebuffers_made: u64,
     /// media commands a backend without media received
     pub media_unsupported: u64,
     /// WindowOverlay requests a backend could not draw
@@ -433,8 +764,9 @@ pub struct Stats {
     pub pipelines_taken: u64,
 }
 
-/// The display-rate tick embedded windows are paced at (60 Hz): they have no display link of their
-/// own, their pixels reach the screen through the parent's frames.
+/// The tick embedded windows are paced at while no window system said its parent's refresh
+/// (60 Hz): they have no display link of their own, their pixels reach the screen through the
+/// parent's frames (`World::embedded_frame_ns`).
 pub const EMBEDDED_FRAME_NS: u64 = 16_666_667;
 
 /// Submitted compute work, retained until its GPU completion (not merely
@@ -447,6 +779,11 @@ pub struct InFlightDispatch {
     pub groups: [u32; 3],
     pub indirect_buffer: Id,
     pub indirect_offset: u64,
+}
+
+/// A session's published events ([`Session::published`]), held.
+pub(crate) fn lock_queue(q: &std::sync::Mutex<EventQueue>) -> std::sync::MutexGuard<'_, EventQueue> {
+    q.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub struct Session {
@@ -465,7 +802,12 @@ pub struct Session {
     pub timers: FastMap<u32, TimerObj>,
     pub ledger: Ledger,
     pub events: EventQueue,
+    /// events the HAL published for the session's pump to take while another session's call
+    /// holds the HAL ([`World::publish_all`]); the pump delivers them before [`Session::events`]
+    pub(crate) published: std::sync::Arc<std::sync::Mutex<EventQueue>>,
     pub stats: Stats,
+    /// start of the last draw walk counted for this session
+    pub(crate) last_walk_start_ns: u64,
     /// the frame id of the newest frame submitted / finished
     pub frame: u64,
     pub last_frame_done: u64,
@@ -489,6 +831,8 @@ pub struct Session {
     pub pipelines_pending: u32,
     /// the targets of passes already reported larger than an attachment (logged once each)
     pub clamped_pass_targets: Vec<Id>,
+    /// texture ids whose backend create was refused (logged once each until a later create succeeds)
+    pub refused_textures: Vec<Id>,
     pub clipboard: String,
     /// (req, bytes) of `QueryReply` commands, taken by automation
     pub replies: Vec<(u32, Vec<u8>)>,
@@ -499,6 +843,8 @@ pub struct Session {
     pub parent: u32,
     /// may use the domain control commands (set by the host at creation, never by a command)
     pub privileged: bool,
+    /// secondary offscreen GPU session (cannot create/adopt windows or cancel app quit)
+    pub auxiliary: bool,
     /// holds the keyboard / IME / cursor / clipboard of its parent's window
     pub focused: bool,
     /// the app has opened it (a domain session exists from its `DomainStart` on)
@@ -521,6 +867,7 @@ impl Session {
             app_key,
             parent: 0,
             privileged: false,
+            auxiliary: false,
             focused: false,
             dpi: 1.0,
             attached: true,
@@ -538,7 +885,9 @@ impl Session {
                 if consumers != 0 { events.a11y_state(1, consumers); }
                 events
             },
+            published: Default::default(),
             stats: Stats::default(),
+            last_walk_start_ns: 0,
             frame: 0,
             last_frame_done: 0,
             compute_in_flight: Default::default(),
@@ -552,6 +901,7 @@ impl Session {
             quit: false,
             pipelines_pending: 0,
             clamped_pass_targets: Vec::new(),
+            refused_textures: Vec::new(),
             clipboard: String::new(),
             replies: Vec::new(),
             marks: Vec::new(),
@@ -589,6 +939,8 @@ impl Clock {
 /// All sessions.
 pub struct World {
     sessions: FastMap<u32, Session>,
+    #[cfg(any(makepad_os, test))]
+    pub(crate) game_host: Option<Box<crate::game_host::GameHost>>,
     next_host_window: u32,
     pub clock: Clock,
     /// the domains (sessions started by `DomainStart`), kept after they exit
@@ -600,6 +952,8 @@ pub struct World {
     /// the font service (made at its first command), and the call its workers wake the pumps with
     pub fonts: Option<Box<crate::font::FontService>>,
     pub font_notify: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// the largest texture dimension the device takes (`HalInfo::max_texture`), 0 before a backend opens
+    pub max_texture: u32,
     next_key: u64,
     /// sessions whose queue got an event from another session's command: the caller wakes them
     notified: Vec<u32>,
@@ -616,6 +970,11 @@ pub struct World {
     pub exec_log: Vec<ExecRecord>,
     /// the current GPU device, from 1; a device reset makes the next
     pub device_generation: u32,
+    /// how the backend wants embedded windows' render targets made (set when it is made)
+    pub surfaces: SurfaceSpec,
+    /// ring slots of embedded windows that left their ring: (session, texture), for the backend
+    /// to free (`take_retired_surfaces`)
+    retired_surfaces: Vec<(u32, Id)>,
 }
 
 /// How a session ends.
@@ -681,18 +1040,15 @@ pub struct ExecRecord {
     pub shown: Vec<(u32, Id, u64)>,
 }
 
-impl Default for World {
-    fn default() -> Self {
-        World::new()
-    }
-}
-
+#[relax_api::relax_api(loader = "the HAL's session table: JIT code opens a session with `makepad_hal::hal_open`")]
 impl World {
     pub fn new() -> World {
         let mut sessions = FastMap::default();
         sessions.insert(HOST, Session::new(HOST, 0));
         World {
             sessions,
+            #[cfg(any(makepad_os, test))]
+            game_host: None,
             next_host_window: 0,
             clock: Clock::default(),
             domains: BTreeMap::new(),
@@ -700,6 +1056,7 @@ impl World {
             next_lent: 0,
             fonts: None,
             font_notify: None,
+            max_texture: 0,
             next_key: 1,
             notified: Vec::new(),
             listeners: Default::default(),
@@ -708,6 +1065,8 @@ impl World {
             trace_exec: false,
             exec_log: Vec::new(),
             device_generation: 1,
+            surfaces: SurfaceSpec::default(),
+            retired_surfaces: Vec::new(),
         }
     }
 
@@ -719,6 +1078,17 @@ impl World {
     pub fn font_service(&mut self) -> &mut crate::font::FontService {
         let notify = self.font_notify.clone();
         self.fonts.get_or_insert_with(|| Box::new(crate::font::FontService::new(notify)))
+    }
+
+    /// A shell's `Lifecycle` event on its way to a session: going to the background lets the
+    /// font service give back the memory a grown atlas took, and not take more until it's back.
+    pub(crate) fn note_lifecycle(&mut self, kind: u32) {
+        let Some(fonts) = self.fonts.as_mut() else { return };
+        match kind {
+            crate::types::lifecycle::BACKGROUND => fonts.app_backgrounded(),
+            crate::types::lifecycle::FOREGROUND => fonts.app_foregrounded(),
+            _ => {}
+        }
     }
 
     /// A fresh id of the HAL's own (lent) range: what a session samples a host-owned texture by.
@@ -734,6 +1104,11 @@ impl World {
 
     pub fn session_mut(&mut self, id: u32) -> Option<&mut Session> {
         self.sessions.get_mut(&id)
+    }
+
+    #[cfg(any(makepad_os, test))]
+    pub(crate) fn game_session(&mut self, id: u32) -> Option<(&mut crate::game_host::GameHost, &mut Session)> {
+        Some((self.game_host.as_deref_mut()?, self.sessions.get_mut(&id)?))
     }
 
     pub fn session_ids(&self) -> Vec<u32> {
@@ -824,8 +1199,13 @@ impl World {
     /// host, embedded ones away from the parent, which hears `ChildWindowClosed`), and a domain's
     /// record takes the end state and tells its parent. `Relaunch` makes the session again, empty,
     /// under the same id.
+    #[relax_api::relax_api(loader = "the HAL ends a session: JIT code ends its own with `Cx::hal_close_session` (a `Quit` command)")]
     pub fn finish_close(&mut self, id: u32, how: CloseAs) -> bool {
         let Some(mut s) = self.sessions.remove(&id) else { return false };
+        #[cfg(any(makepad_os, test))]
+        if let Some(game) = self.game_host.as_mut() {
+            game.session_closed(id);
+        }
         crate::a11y::close_session(id);
         crate::gpu_prof::session_closed(id);
         self.listeners.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
@@ -922,9 +1302,16 @@ impl World {
         let Some(s) = self.sessions.get_mut(&sid) else { return };
         s.last_frame_done = s.last_frame_done.max(frame);
         while s.compute_in_flight.front().is_some_and(|d| d.frame <= frame) { s.compute_in_flight.pop_front(); }
-        // a window frame (not a pick pass) of a window lent to the parent is also the parent's news
+        // a window frame (not a pick pass) of a window lent to the parent is also the parent's
+        // news: the render target it completed is the one the parent samples from now on
         let lent = if kind & !(crate::types::target::CAPTURE | crate::types::target::SNAPSHOT) == crate::types::target::WINDOW {
-            s.windows.get(sid, target).ok().and_then(|w| w.val.embedded).map(|em| (s.parent, em.alias))
+            s.windows.get_mut(sid, target).ok().and_then(|w| {
+                let lent = w.val.embedded.as_mut().map(|em| (s.parent, em.alias, em.complete(frame)));
+                if !matches!(lent, Some((_, _, None))) {
+                    w.val.presented_frame = w.val.presented_frame.max(frame);
+                }
+                lent
+            })
         } else {
             None
         };
@@ -946,9 +1333,42 @@ impl World {
                 q.frame_done(d_target, d_frame, 0, d_now, 0.0, 0.0);
             }
         });
-        if let Some((parent, texture)) = lent {
+        if let Some((parent, texture, swap)) = lent {
+            if let Some((front, old)) = swap.filter(|(front, old)| front != old) {
+                self.show_surface(sid, parent, target, texture, front, old);
+            }
             self.to_session(parent, |q| q.child_frame(target, sid, texture, frame));
         }
+    }
+
+    /// The parent's `alias` of child `sid`'s window `win` stands for `front` from now on (its
+    /// frame completed). The `old` front goes unless the ring keeps it; a size the parent has
+    /// not seen is announced before the frame.
+    fn show_surface(&mut self, sid: u32, parent: u32, win: Id, alias: Id, front: Id, old: Id) {
+        let Some(s) = self.sessions.get(&sid) else { return };
+        let Ok(t) = s.textures.get(sid, front) else { return };
+        let (w, h) = (t.val.w, t.val.h);
+        let in_ring = s.windows.get(sid, win).ok().and_then(|e| e.val.embedded).is_some_and(|em| em.ring.iter().any(|(t, _)| *t == old));
+        let mut resized = false;
+        if let Some(a) = self.sessions.get_mut(&parent).and_then(|p| p.textures.get_mut(parent, alias).ok()) {
+            resized = (a.val.w, a.val.h) != (w, h);
+            a.val.w = w;
+            a.val.h = h;
+            a.val.bytes = format::level_bytes(a.val.format, w, h);
+            if let Some(l) = a.val.lent.as_mut() { l.tex = front; }
+        }
+        if !in_ring {
+            self.drop_surface(sid, old);
+        }
+        if resized {
+            self.announce_embedded(sid, win);
+        }
+    }
+
+    /// Render targets of embedded windows that nothing samples or draws into any more, since the
+    /// last call: (session, texture), for the backend to free (`Gpu::texture_destroy`).
+    pub fn take_retired_surfaces(&mut self) -> Vec<(u32, Id)> {
+        std::mem::take(&mut self.retired_surfaces)
     }
 
     /// A physical window actually received this frame. A skipped drawable or a texture-only
@@ -967,6 +1387,10 @@ impl World {
         let Some(wid) = wid else { return };
         let Some(host) = self.sessions.get_mut(&HOST) else { return };
         let Ok(w) = host.windows.get_mut(HOST, wid) else { return };
+        // session 0's frames of a window under its panel or layer are the overlay's (`target::OVERLAY`),
+        // not the window's presentations: they neither open the first-frame gate nor count as the
+        // app's frames (a backend reports them by window, not kind)
+        if sid == HOST && w.val.overlay.is_some() { return; }
         w.val.presentations += 1;
         if w.lent_to == sid && sid != HOST { w.val.borrower_presented = true; }
         // The owner reads the presentation record above. Do not give its native Cx
@@ -999,9 +1423,32 @@ impl World {
     /// automation), or the session ended under its app, which that pump tells it.
     pub fn quit_on_its_way(&self, id: u32) -> bool {
         match self.sessions.get(&id) {
-            Some(s) => s.events.quit_queued(),
+            Some(s) => s.events.quit_queued() || lock_queue(&s.published).quit_queued(),
             None => self.ended.contains(&id),
         }
+    }
+
+    /// Puts every session's published events back in front of its queue: [`Session::events`]
+    /// holds all its pending events again, in order (the state's release publishes them anew).
+    pub(crate) fn unpublish_all(&mut self) {
+        for s in self.sessions.values_mut() {
+            let mut published = lock_queue(&s.published);
+            if !published.is_empty() {
+                published.merge(&mut s.events);
+                std::mem::swap(&mut *published, &mut s.events);
+            }
+        }
+    }
+
+    /// Moves every session's queued events to its [`Session::published`] queue, where its pump
+    /// takes them without the HAL's state lock: (session, queue) of each that got some.
+    pub(crate) fn publish_all(&mut self) -> Vec<(u32, std::sync::Arc<std::sync::Mutex<EventQueue>>)> {
+        let mut published = Vec::new();
+        for (id, s) in self.sessions.iter_mut().filter(|(_, s)| !s.events.is_empty()) {
+            lock_queue(&s.published).merge(&mut s.events);
+            published.push((*id, s.published.clone()));
+        }
+        published
     }
 
     /// Whether the session was ended by the HAL and its app has not been told (once).
@@ -1038,6 +1485,7 @@ impl World {
 
     /// The privileged-only half of `DomainStart`: the child's session exists from now (state
     /// compiling), the parent hears it, and the returned launch is what the host is asked to run.
+    #[relax_api::relax_api(loader = "the host starts a domain: JIT code has no use for it")]
     pub fn start_domain(&mut self, parent: u32, req: u32, app: String, args: String) -> DomainLaunch {
         let dpi = self.domain_dpi(parent).expect("domain parent");
         let n = self.next_key;
@@ -1151,21 +1599,24 @@ impl World {
 
     // ---- embedded windows
 
-    fn surface(&mut self, sid: u32, parent: u32, win: Id, (w, h): (u32, u32), version: u32, dpi: f32, now: u64) -> Option<Embedded> {
-        let tex = Id::new(LENT_BASE + win.index, version);
-        let alias = Id::new(LENT_BASE + self.next_lent, 1);
-        self.next_lent += 1;
-        let bytes = w as u64 * h as u64 * format::texel_bytes(format::RGBA8) as u64;
-        let obj = TextureObj { format: format::RGBA8, w, h, depth: 1, mips: 1, usage: usage::RENDER_TARGET | usage::SAMPLED, bytes, imported: false, uploaded: 0, lent: None };
+    /// Makes render target `k` of child `sid`'s window `win` (`w` x `h`): in its table and its
+    /// ledger.
+    fn make_surface(&mut self, sid: u32, win: Id, k: u32, (w, h): (u32, u32), now: u64) -> Option<Id> {
+        let format = self.surfaces.format;
         let s = self.sessions.get_mut(&sid)?;
-        s.textures.insert(sid, tex, sid, obj.clone()).ok()?;
+        let index = surface_index(win, k)?;
+        let gen = s.textures.slot(index).and_then(|slot| slot.retired).unwrap_or(0).checked_add(1)?;
+        let tex = Id::new(index, gen);
+        let bytes = format::level_bytes(format, w, h);
+        let obj = TextureObj { format, w, h, depth: 1, mips: 1, usage: usage::RENDER_TARGET | usage::SAMPLED, bytes, imported: false, uploaded: 0, lent: None };
+        s.textures.insert(sid, tex, sid, obj).ok()?;
         s.ledger.add(LedgerEntry {
             kind: Kind::Texture,
             detail: "embedded window",
             index: tex.index,
             gen: tex.gen,
             bytes,
-            format: format::RGBA8,
+            format,
             width: w,
             height: h,
             mips: 1,
@@ -1177,30 +1628,85 @@ impl World {
             objects: 1,
             note: "",
         });
-        let p = self.sessions.get_mut(&parent)?;
-        let lent = TextureObj { lent: Some(LentRef { child: sid, tex, window: win }), ..obj };
-        p.textures.insert(parent, alias, sid, lent).ok()?;
-        Some(Embedded { tex, alias, version, dpi, frames: 0, last_frame: 0 })
+        Some(tex)
     }
 
+    /// Takes render target `tex` out of child `sid`'s table (once: a stale id is gone already);
+    /// the backend hears of it to free its storage (`take_retired_surfaces`).
+    fn drop_surface(&mut self, sid: u32, tex: Id) {
+        let Some(s) = self.sessions.get_mut(&sid) else { return };
+        if tex.is_none() || s.textures.remove(sid, tex).is_err() { return; }
+        s.ledger.remove(Kind::Texture, tex.index);
+        self.retired_surfaces.push((sid, tex));
+    }
+
+    /// The first render target of child `sid`'s new window `win` and its parent's alias of it.
+    fn surface(&mut self, sid: u32, parent: u32, win: Id, px: (u32, u32), dpi: f32, now: u64) -> Option<Embedded> {
+        let tex = self.make_surface(sid, win, 0, px, now)?;
+        let obj = self.sessions.get(&sid)?.textures.get(sid, tex).ok()?.val.clone();
+        let alias = Id::new(LENT_BASE + self.next_lent, 1);
+        self.next_lent += 1;
+        let lent = TextureObj { lent: Some(LentRef { child: sid, tex, window: win }), ..obj };
+        let Some(p) = self.sessions.get_mut(&parent) else { self.drop_surface(sid, tex); return None };
+        if p.textures.insert(parent, alias, sid, lent).is_err() { self.drop_surface(sid, tex); return None; }
+        let mut ring = [(Id::NONE, 0); EMBEDDED_SLOTS_MAX];
+        ring[0].0 = tex;
+        Some(Embedded { tex, alias, version: tex.gen, dpi, first_frame: None, frames: 0, last_frame: 0, front: Id::NONE, ring })
+    }
+
+    /// Every render target of the window and the parent's alias go.
     fn retire_surface(&mut self, sid: u32, parent: u32, em: Embedded) {
-        if let Some(s) = self.sessions.get_mut(&sid) {
-            let _ = s.textures.remove(sid, em.tex);
-            s.ledger.remove(Kind::Texture, em.tex.index);
+        for tex in em.ring.iter().map(|(t, _)| *t).chain([em.front]) {
+            self.drop_surface(sid, tex);
         }
         if let Some(p) = self.sessions.get_mut(&parent) {
             let _ = p.textures.remove(parent, em.alias);
         }
     }
 
+    /// The render target window `id`'s frame `frame` draws into: a slot of the ring that the
+    /// parent does not sample and no frame is drawing into (made at the ring's size when it has
+    /// none yet), else the target of the frame before (one slot: the one the parent samples).
+    pub fn embedded_target(&mut self, sid: u32, id: Id, frame: u64, now: u64) -> Option<Id> {
+        let slots = (self.surfaces.slots as usize).clamp(1, EMBEDDED_SLOTS_MAX);
+        let s = self.sessions.get(&sid)?;
+        let mut em = s.windows.get(sid, id).ok()?.val.embedded?;
+        let at = em.ring.iter().position(|(t, _)| *t == em.tex).unwrap_or(0);
+        let free = |k: usize| em.ring[k].0 != em.front && em.ring[k].1 == 0;
+        // the frame's other packets keep its target; then the target if free, then round the ring
+        let k = if em.ring[at].1 == frame { at } else { (0..slots).map(|i| (at + i) % slots).find(|&k| free(k)).unwrap_or(at) };
+        if em.ring[k].0.is_none() {
+            let size = s.textures.get(sid, em.tex).map(|t| (t.val.w, t.val.h)).ok()?;
+            let used: Vec<u32> = em.ring.iter().map(|(t, _)| *t).chain([em.front]).filter(|t| !t.is_none()).map(|t| t.index).collect();
+            let index = (0..SURFACE_INDICES).find(|&i| surface_index(id, i).is_some_and(|i| !used.contains(&i)))?;
+            em.ring[k].0 = self.make_surface(sid, id, index, size, now)?;
+        }
+        em.ring[k].1 = frame;
+        if em.ring[k].0 != em.tex || em.first_frame.is_none() {
+            em.first_frame = Some(frame);
+        }
+        em.tex = em.ring[k].0;
+        em.version = em.tex.gen;
+        em.frames += 1;
+        em.last_frame = frame;
+        let s = self.sessions.get_mut(&sid)?;
+        s.windows.get_mut(sid, id).ok()?.val.embedded = Some(em);
+        s.ledger.touch(Kind::Texture, em.tex.index, em.tex.gen, frame, now);
+        Some(em.tex)
+    }
+
     /// Creates the embedded window `id` of a child (no OS window): a render target in the child's
     /// table, lent to the parent under an alias, announced with `ChildWindow`. Returns the
     /// pixel size, or `None` for a stale id or a missing parent.
     pub fn create_embedded(&mut self, sid: u32, id: Id, kind: u32, parent_window: Id, geom: [f32; 4], now: u64) -> Option<(u32, u32)> {
-        let parent = self.sessions.get(&sid)?.parent;
+        let s = self.sessions.get(&sid)?;
+        if !s.windows.can_insert(sid, id) { return None; }
+        let parent = s.parent;
+        let old = s.windows.slot(id.index).and_then(|slot| slot.live.as_ref()).and_then(|w| w.val.embedded);
+        if let Some(old) = old { self.retire_surface(sid, parent, old); }
         let dpi = self.domain_dpi(parent)?;
         let px: (u32, u32) = crate::window_pixels([geom[2], geom[3]].map(f64::from), dpi as f64).into();
-        let em = self.surface(sid, parent, id, px, 1, dpi, now)?;
+        let em = self.surface(sid, parent, id, px, dpi, now)?;
         let s = self.sessions.get_mut(&sid)?;
         if s.windows.insert(sid, id, sid, WindowObj { kind, parent: parent_window, geom, dpi: Some(dpi), embedded: Some(em), ..Default::default() }).is_err() {
             self.retire_surface(sid, parent, em);
@@ -1210,14 +1716,60 @@ impl World {
         Some(px)
     }
 
+    /// The display beat embedded windows of `sid` are paced at: the refresh of the screen they
+    /// reach through their parent's main window (an embedded parent's own parent's), or
+    /// `EMBEDDED_FRAME_NS` while no window system said it.
+    pub fn embedded_frame_ns(&self, sid: u32) -> u64 {
+        let mut child = self.sessions.get(&sid);
+        while let Some(c) = child.filter(|c| c.parent != 0 && c.parent != c.id) {
+            let Some(p) = self.sessions.get(&c.parent) else { break };
+            let main = p.windows.keys_of(p.id).into_iter()
+                .filter_map(|id| p.windows.get(p.id, id).ok().map(|w| (id, &w.val)))
+                .filter(|(_, w)| w.parent.is_none())
+                .min_by_key(|(id, _)| id.index);
+            if let Some((_, w)) = main.filter(|(_, w)| w.refresh_hz > 0.0) {
+                return (1e9 / f64::from(w.refresh_hz)) as u64;
+            }
+            child = Some(p);
+        }
+        EMBEDDED_FRAME_NS
+    }
+
+    /// The first display beat of `sid`'s embedded windows after `now`: on the beats of the
+    /// nearest ancestor with a display clock (its newest `FrameReady`'s prediction, stepped by the
+    /// frame period), so a child's frames start with its compositor's instead of on a timer of
+    /// their own; one period after `now` while no ancestor has had a beat.
+    pub fn embedded_beat_after(&self, sid: u32, now: u64) -> u64 {
+        let period = self.embedded_frame_ns(sid).max(1);
+        let mut child = self.sessions.get(&sid);
+        while let Some(c) = child.filter(|c| c.parent != 0 && c.parent != c.id) {
+            let Some(p) = self.sessions.get(&c.parent) else { break };
+            let phase = p.events.beat_ns();
+            if phase != 0 {
+                return if phase > now { phase - (phase - now - 1) / period * period } else { phase + ((now - phase) / period + 1) * period };
+            }
+            child = Some(p);
+        }
+        now + period
+    }
+
+    /// A window's refresh as its window system says it: backends that write `Display`
+    /// themselves tell it here (`window_event` reads it from the event).
+    pub fn window_refresh(&mut self, sid: u32, id: Id, refresh_hz: f32) {
+        if let Some(w) = self.sessions.get_mut(&sid).and_then(|s| s.windows.get_mut(sid, id).ok()) {
+            w.val.refresh_hz = refresh_hz;
+        }
+    }
+
     /// An embedded window asked for a frame: it is answered by `deliver_embedded_frames` at the
-    /// next display-rate tick, never by the window system (the window has no OS window).
+    /// next display beat, never by the window system (the window has no OS window).
     pub fn request_embedded_frame(&mut self, sid: u32, id: Id, now: u64) {
+        let frame_ns = self.embedded_frame_ns(sid);
         let Some(s) = self.sessions.get_mut(&sid) else { return };
         if !s.embedded_frames.contains(&id) {
             s.embedded_frames.push(id);
         }
-        if s.embedded_due_ns <= now.saturating_sub(EMBEDDED_FRAME_NS) {
+        if s.embedded_due_ns <= now.saturating_sub(frame_ns) {
             // idle since longer than a frame: the next frame is due now
             s.embedded_due_ns = now;
         }
@@ -1226,14 +1778,15 @@ impl World {
     /// FrameReady for the session's embedded windows that asked for a frame, once due; the next
     /// tick is one display frame later. Returns when the next is due (None: nothing asked).
     pub fn deliver_embedded_frames(&mut self, sid: u32, now: u64) -> Option<u64> {
-        let s = self.sessions.get_mut(&sid)?;
+        let s = self.sessions.get(&sid)?;
         if s.embedded_frames.is_empty() {
             return None;
         }
         if now < s.embedded_due_ns {
             return Some(s.embedded_due_ns);
         }
-        let next = now + EMBEDDED_FRAME_NS;
+        let next = self.embedded_beat_after(sid, now);
+        let s = self.sessions.get_mut(&sid)?;
         s.embedded_due_ns = next;
         s.events.set_time(now);
         for id in std::mem::take(&mut s.embedded_frames) {
@@ -1247,7 +1800,7 @@ impl World {
         let Some(s) = self.sessions.get(&sid) else { return };
         let Ok(w) = s.windows.get(sid, id) else { return };
         let Some(em) = w.val.embedded else { return };
-        let Ok(t) = s.textures.get(sid, em.tex) else { return };
+        let Ok(t) = s.textures.get(sid, em.shown()) else { return };
         let (pw, ph) = (t.val.w, t.val.h);
         let title = s.string(w.val.title).unwrap_or("").to_string();
         let parent = s.parent;
@@ -1259,35 +1812,50 @@ impl World {
         });
     }
 
-    /// `ChildGeom`: the parent sets the child window's size (points) and dpi; the render target
-    /// is made again when its pixels change. The child hears `Display` on scale changes and
-    /// `Geom`; the parent hears `ChildWindow`.
+    /// `ChildGeom`: the parent sets the child window's size (points) and dpi. The child hears
+    /// `Display` on scale changes and `Geom`. When the pixels change, the child draws into a new
+    /// ring at the new size while the parent goes on sampling the front it has: the parent hears
+    /// `ChildWindow` with the new size (the same alias) once the child's first frame at that
+    /// size completed, right before that frame's `ChildFrame`, and never an empty window.
     pub fn resize_embedded(&mut self, sid: u32, id: Id, size: [f32; 2], dpi: f32, now: u64) -> bool {
-        let Some(parent) = self.sessions.get(&sid).map(|s| s.parent) else { return false };
+        let refresh = (1e9 / self.embedded_frame_ns(sid) as f64) as f32;
         let Some(s) = self.sessions.get_mut(&sid) else { return false };
         let Ok(w) = s.windows.get_mut(sid, id) else { return false };
-        let Some(old) = w.val.embedded else { return false };
+        let Some(mut em) = w.val.embedded else { return false };
+        let old_dpi = em.dpi;
         w.val.dpi = Some(dpi);
         w.val.geom[2] = size[0];
         w.val.geom[3] = size[1];
         let (geom, state) = (w.val.geom, w.val.state);
         let px: (u32, u32) = crate::window_pixels(size.map(f64::from), dpi as f64).into();
-        let same = s.textures.get(sid, old.tex).is_ok_and(|t| (t.val.w, t.val.h) == px);
-        if !(same && old.dpi == dpi) {
-            self.retire_surface(sid, parent, old);
-            let Some(mut em) = self.surface(sid, parent, id, px, old.version + 1, dpi, now) else { return false };
-            em.frames = old.frames;
-            em.last_frame = old.last_frame;
-            if let Some(w) = self.sessions.get_mut(&sid).and_then(|s| s.windows.get_mut(sid, id).ok()) {
-                w.val.embedded = Some(em);
+        let same = s.textures.get(sid, em.tex).is_ok_and(|t| (t.val.w, t.val.h) == px);
+        em.dpi = dpi;
+        if !same {
+            // nothing samples the ring's other slots: only the front stays, until the new size shows
+            let front = em.shown();
+            for (t, _) in em.ring {
+                if t != front { self.drop_surface(sid, t); }
             }
+            let Some(k) = (0..SURFACE_INDICES).find(|&k| surface_index(id, k) != Some(front.index)) else { return false };
+            let Some(tex) = self.make_surface(sid, id, k, px, now) else { return false };
+            em.front = front;
+            em.ring = [(Id::NONE, 0); EMBEDDED_SLOTS_MAX];
+            em.ring[0].0 = tex;
+            em.tex = tex;
+            em.version = tex.gen;
+            em.first_frame = None;
+        }
+        if let Some(w) = self.sessions.get_mut(&sid).and_then(|s| s.windows.get_mut(sid, id).ok()) {
+            w.val.embedded = Some(em);
         }
         self.to_session(sid, |q| {
             // Display precedes geometry so Cx invalidates scale-dependent layout and drawing.
-            if old.dpi != dpi { q.display(id, dpi, 60.0); }
+            if old_dpi != dpi { q.display(id, dpi, refresh); }
             q.geom(id, geom[0] as f64, geom[1] as f64, geom[2] as f64, geom[3] as f64, dpi, state);
         });
-        self.announce_embedded(sid, id);
+        if same {
+            self.announce_embedded(sid, id);
+        }
         true
     }
 
@@ -1303,6 +1871,12 @@ impl World {
                 continue;
             }
             s.focused = on;
+            #[cfg(any(makepad_os, test))]
+            if !on {
+                if let Some(game) = self.game_host.as_mut() {
+                    game.release(id);
+                }
+            }
             let wins: Vec<Id> = s.windows.keys_of(id).into_iter().filter(|w| s.windows.get(id, *w).is_ok_and(|e| e.val.embedded.is_some())).collect();
             self.to_session(id, |q| {
                 for w in wins {
@@ -1369,7 +1943,6 @@ impl World {
         self.to_session(HOST, |q| q.geom(hid, geom[0] as f64, geom[1] as f64, geom[2] as f64, geom[3] as f64, dpi, state));
     }
 
-    /// Creates a window owned by the host that an app may adopt (the spinner window).
     /// A fresh id for a window of session 0 the session makes itself (a badge: `window_kind::BADGE`).
     pub fn host_window_id(&mut self) -> Id {
         let id = Id::new(self.next_host_window, 1);
@@ -1377,19 +1950,18 @@ impl World {
         id
     }
 
-    /// `keeps_geom`: an app that adopts it keeps `geom` (WindowObj::keeps_geom).
-    pub fn host_window(&mut self, geom: [f32; 4], keeps_geom: bool) -> Id {
+    /// Creates an adoptable host window with an open, remembered or fixed rect.
+    pub fn host_window(&mut self, geom: [f32; 4], host_geom: HostGeom) -> Id {
         let id = Id::new(self.next_host_window, 1);
         self.next_host_window += 1;
         let host = self.sessions.get_mut(&HOST).expect("host session");
-        let _ = host.windows.insert(HOST, id, HOST, WindowObj { geom, adoptable: true, keeps_geom, ..Default::default() });
+        let _ = host.windows.insert(HOST, id, HOST, WindowObj { geom, adoptable: true, host_geom, ..Default::default() });
         id
     }
 
-    /// Lends the first adoptable, unlent host window to `session` under its own `id`; the
-    /// session's table gets an alias. `None` when there is nothing to adopt; else the window's
-    /// geometry and whether the app keeps it (WindowObj::keeps_geom).
-    pub fn adopt_window(&mut self, session: u32, id: Id) -> Option<([f32; 4], bool)> {
+    /// Lends the first available adoptable host window to `session` under its own `id`.
+    /// Returns the host rect and its [`HostGeom`] for [`adopted_geom`] when the alias is created.
+    pub fn adopt_window(&mut self, session: u32, id: Id) -> Option<([f32; 4], HostGeom)> {
         if session == HOST || !self.sessions.get(&session)?.windows.can_insert(session, id) {
             return None;
         }
@@ -1400,15 +1972,19 @@ impl World {
         e.lent_to = session;
         e.val.borrower_frame = false;
         e.val.borrower_presented = false;
+        e.val.beat_asked = 0;
+        e.val.borrower_beat = None;
+        e.val.shown_beat = None;
         let alias = WindowObj { alias_of: Some(pick), overlay: None, ..e.val.clone() };
-        let (geom, keeps) = (e.val.geom, e.val.keeps_geom);
+        let lent = (e.val.geom, e.val.host_geom);
         let s = self.sessions.get_mut(&session)?;
         s.dpi = dpi;
         s.windows.insert(session, id, HOST, alias).ok()?;
-        Some((geom, keeps))
+        Some(lent)
     }
 
     fn unlend(&mut self, id: Id) {
+        let mut ride = None;
         if let Some(host) = self.sessions.get_mut(&HOST) {
             for hid in host.windows.keys_of(HOST) {
                 if hid == id {
@@ -1417,10 +1993,46 @@ impl World {
                         e.val.borrower_frame = false;
                         e.val.borrower_presented = false;
                         e.val.overlay = None;
+                        e.val.beat_asked = 0;
+                        e.val.borrower_beat = None;
+                        e.val.shown_beat = None;
+                        ride = e.val.ride.take();
                     }
                 }
             }
         }
+        // a badge frame that waited for the borrower's frame stays the window's layer (the next
+        // frame shows it); session 0 hears it is done, and stops asking beats for it
+        if let Some((frame, _)) = ride {
+            let now = self.now();
+            self.retire_frame(HOST, id, frame, now);
+        }
+    }
+
+    /// Frame `frame` of `target` is done without a completion of its own (dropped before the
+    /// GPU, or a badge frame shown with another session's frame): its `FrameDone`, held while
+    /// an earlier frame of the session is still on the GPU, so completion serials never run
+    /// ahead of in-flight work.
+    pub(crate) fn retire_frame(&mut self, sid: u32, target: Id, frame: u64, now: u64) {
+        if frame == 0 { return; }
+        if let Some(s) = self.session_mut(sid) {
+            if s.last_frame_done < s.frame {
+                s.dropped_frames.push((s.frame, target, frame, now));
+                return;
+            }
+            s.last_frame_done = s.last_frame_done.max(frame);
+        }
+        self.to_session(sid, |q| q.frame_done(target, frame, 0, now, 0.0, 0.0));
+    }
+
+    /// A badge frame of session 0's lent window `hid` drawn now rides the borrower's frame: the
+    /// borrower draws with its beat (or with the one before: its frame is still coming), or the
+    /// last badge frame showed on this beat and the borrower asked for the next (the new one is
+    /// that beat's, so session 0 draws it as soon as the last one showed, a frame ahead).
+    pub fn badge_rides(&self, hid: Id) -> bool {
+        let Some(w) = self.sessions.get(&HOST).and_then(|s| s.windows.get(HOST, hid).ok()) else { return false };
+        w.lent_to != 0 && (w.val.borrower_beat.is_some_and(|b| b + 1 >= w.val.beats)
+            || w.val.shown_beat == Some(w.val.beats) && w.val.beat_asked & BEAT_BORROWER != 0)
     }
 
     /// Whether the host window `id` is lent, and to whom.
@@ -1434,7 +2046,8 @@ impl World {
     }
 
     /// Native input follows the visible owner through adoption. Geometry is mirrored
-    /// regardless of ownership; frame beats keep reaching the borrower so it can boot.
+    /// regardless of ownership; frame beats keep reaching the borrower so it can boot, and
+    /// reach session 0 too when it asked for one (`lent_beat`).
     pub fn window_event(&mut self, sid: u32, mut event: RawEvent, payload: &[u8]) {
         let alias = self.session(sid).and_then(|s| s.windows.get(sid, event.window).ok())
             .and_then(|w| w.val.alias_of);
@@ -1446,15 +2059,26 @@ impl World {
         if let (Some(crate::HalEvent::Chrome { x, y, w, h, topmost, .. }), Some(hid)) = (event.decode(payload), alias) {
             self.to_session(HOST, |q| q.chrome(hid, x, y, w, h, topmost));
         }
-        if let Some(crate::HalEvent::Display { window, dpi, .. }) = event.decode(payload) {
+        if let Some(crate::HalEvent::Display { window, dpi, refresh }) = event.decode(payload) {
             if let Some(w) = self.session(sid).and_then(|s| s.windows.get(sid, window).ok()) {
                 let (geom, state) = (w.val.geom, w.val.state);
                 self.window_geom(sid, window, geom, dpi, state);
+                self.window_refresh(sid, window, refresh);
+            }
+        }
+        if let Some(crate::HalEvent::Lifecycle { kind }) = event.decode(payload) {
+            self.note_lifecycle(kind);
+        }
+        if let (Some(hid), Some(crate::HalEvent::FrameReady { next_ns, .. })) = (alias, event.decode(payload)) {
+            if !self.lent_beat(sid, hid, next_ns) {
+                return;
             }
         }
         if let Some(hid) = alias {
             self.badge_hover(hid, &event, payload);
-            if self.badge_pressed(hid, &event, payload) {
+            let pressed = self.badge_pressed(hid, &event, payload);
+            self.note_buttons(hid, &event, payload);
+            if pressed {
                 return;
             }
         }
@@ -1476,23 +2100,66 @@ impl World {
         });
     }
 
+    /// A display beat of lent window `hid` (its `FrameReady` to borrower `sid`'s alias): to
+    /// session 0 when it asked for it, to the borrower when it asked or no one did (a backend's
+    /// own beat). False: it is not the borrower's.
+    fn lent_beat(&mut self, sid: u32, hid: Id, next_ns: u64) -> bool {
+        let Some(w) = self.sessions.get_mut(&HOST).and_then(|s| s.windows.get_mut(HOST, hid).ok()) else { return true };
+        if w.lent_to != sid {
+            return true;
+        }
+        let asked = std::mem::take(&mut w.val.beat_asked);
+        w.val.beats += 1;
+        let host = asked & BEAT_HOST != 0;
+        let borrower = asked & BEAT_BORROWER != 0 || !host;
+        if borrower {
+            w.val.borrower_beat = Some(w.val.beats);
+        }
+        if host {
+            self.to_session(HOST, |q| q.frame_ready(hid, next_ns));
+        }
+        borrower
+    }
+
     /// An injected pointer event on a borrowed window (`Hal::inject`) meets the window's badges as
     /// the OS's does ([`Self::window_event`]). True: it was a press on one, no longer the session's.
     pub(crate) fn injected_on_badge(&mut self, sid: u32, event: &RawEvent) -> bool {
         let alias = self.session(sid).and_then(|s| s.windows.get(sid, event.window).ok()).and_then(|w| w.val.alias_of);
         let Some(hid) = alias else { return false };
         self.badge_hover(hid, event, &[]);
-        self.badge_pressed(hid, event, &[])
+        let pressed = self.badge_pressed(hid, event, &[]);
+        self.note_buttons(hid, event, &[]);
+        pressed
+    }
+
+    /// The buttons held down on lent window `hid` ([`WindowObj::buttons_down`]) after `event`.
+    fn note_buttons(&mut self, hid: Id, event: &RawEvent, payload: &[u8]) {
+        let Some(w) = self.sessions.get_mut(&HOST).and_then(|s| s.windows.get_mut(HOST, hid).ok()) else { return };
+        match event.decode(payload) {
+            Some(crate::HalEvent::MouseDown { button, .. }) => w.val.buttons_down |= button,
+            Some(crate::HalEvent::MouseUp { button, .. } | crate::HalEvent::MouseCancel { button, .. }) => w.val.buttons_down &= !button,
+            // (a release the window never saw, as it lost the focus, holds nothing down)
+            Some(crate::HalEvent::Focus { focused: false, .. }) => w.val.buttons_down = 0,
+            _ => {}
+        }
     }
 
     /// A press on lent window `hid`'s badge that takes presses (`window_style::BADGE_PRESS`): it
-    /// goes to session 0 as an event of the badge. True: it is not the window owner's.
+    /// goes to session 0 as an event of the badge. True: it is not the window owner's. Only a
+    /// press that begins on the badge is: one while another press that began elsewhere is still
+    /// down (a drag across the badge, a second button) is the app's. A press held as the badge
+    /// came reaches it as no press at all: its release is the app's, as its press was.
     fn badge_pressed(&mut self, hid: Id, event: &RawEvent, payload: &[u8]) -> bool {
-        let Some(crate::HalEvent::MouseDown { x, y, .. }) = event.decode(payload) else { return false };
+        let Some(crate::HalEvent::MouseDown { x, y, button, .. }) = event.decode(payload) else { return false };
         let Some(w) = self.session(HOST).and_then(|s| s.windows.get(HOST, hid).ok()) else { return false };
         let Some((badge, [bx, by, bw, bh])) = w.val.badge_hover.filter(|_| w.val.badge_press) else { return false };
         let (fx, fy) = (x as f32, y as f32);
         if !(fx >= bx && fy >= by && fx < bx + bw && fy < by + bh) {
+            return false;
+        }
+        let held = w.val.buttons_down & !button;
+        if held != 0 {
+            eprintln!("makepad-hal: a press on window {}'s badge is the app's: a press that began elsewhere is still down (buttons {held:#x})", hid.index);
             return false;
         }
         let mut copy = *event;
@@ -1563,8 +2230,147 @@ mod texture_kind_tests {
     fn six_square_colour_layers_are_a_cube_unless_made_as_an_array() {
         assert!(tex(64, 64, 6, format::BGRA8, usage::SAMPLED).is_cube());
         assert!(!tex(64, 64, 6, format::BGRA8, usage::SAMPLED | usage::ARRAY).is_cube());
+        for depth in [1, 6] {
+            let volume = tex(64, 64, depth, format::RGBA8, usage::SAMPLED | usage::VOLUME);
+            assert!(volume.is_volume() && !volume.is_cube());
+        }
         assert!(!tex(64, 32, 6, format::BGRA8, usage::SAMPLED).is_cube());
         assert!(!tex(64, 64, 4, format::BGRA8, usage::SAMPLED).is_cube());
         assert!(!tex(64, 64, 6, format::DEPTH32F, usage::SAMPLED).is_cube());
+    }
+}
+
+#[cfg(test)]
+mod embedded_ring_tests {
+    use super::*;
+    use crate::events::HalEvent;
+
+    const WIN: Id = Id { index: 0, gen: 1 };
+
+    fn child_window(world: &mut World) -> (u32, u32) {
+        let parent = world.open_session(1, 0, true, 1.0);
+        let child = world.open_session(2, parent, false, 1.0);
+        world.create_embedded(child, WIN, window_kind::NORMAL, Id::NONE, [0.0, 0.0, 200.0, 100.0], 0).unwrap();
+        (parent, child)
+    }
+
+    fn alias(world: &World, child: u32) -> Id {
+        world.session(child).unwrap().windows.get(child, WIN).unwrap().val.embedded.unwrap().alias
+    }
+
+    /// What the parent's alias samples: (child texture, w, h).
+    fn shown(world: &World, parent: u32, alias: Id) -> (Id, u32, u32) {
+        let t = &world.session(parent).unwrap().textures.get(parent, alias).unwrap().val;
+        (t.lent.as_ref().unwrap().tex, t.w, t.h)
+    }
+
+    fn draw(world: &mut World, child: u32, frame: u64) -> Id {
+        world.embedded_target(child, WIN, frame, 0).unwrap()
+    }
+
+    fn done(world: &mut World, child: u32, frame: u64) {
+        world.frame_done(child, WIN, target::WINDOW, frame, 0, 0, [0.0; 2]);
+    }
+
+    /// The parent's queued ChildWindow (alias, w, h) and ChildFrame (alias, frame) events.
+    fn parent_news(world: &mut World, parent: u32) -> Vec<(u16, Id, u64)> {
+        let mut news = Vec::new();
+        world.session_mut(parent).unwrap().events.drain_with(|e, payload| match e.decode(payload) {
+            Some(HalEvent::ChildWindow { texture, w, h, .. }) => news.push((e.tag, texture, (w as u64) << 32 | h as u64)),
+            Some(HalEvent::ChildFrame { texture, frame, .. }) => news.push((e.tag, texture, frame)),
+            _ => {}
+        });
+        news
+    }
+
+    #[test]
+    fn a_resize_keeps_the_shown_surface_until_a_frame_at_the_new_size_completes() {
+        let mut world = World::new();
+        let (parent, child) = child_window(&mut world);
+        let alias = alias(&world, child);
+        let first = draw(&mut world, child, 1);
+        done(&mut world, child, 1);
+        assert_eq!(shown(&world, parent, alias), (first, 200, 100));
+        parent_news(&mut world, parent);
+        assert!(world.resize_embedded(child, WIN, [300.0, 150.0], 1.0, 0));
+        assert_eq!(shown(&world, parent, alias), (first, 200, 100), "the parent samples the old surface on");
+        assert!(world.session(child).unwrap().textures.get(child, first).is_ok());
+        let next = draw(&mut world, child, 2);
+        assert_ne!(next, first);
+        assert_eq!(shown(&world, parent, alias).0, first, "a frame in flight at the new size shows nothing yet");
+        assert!(world.take_retired_surfaces().is_empty());
+        assert!(parent_news(&mut world, parent).is_empty(), "no size change before the new size has a frame");
+        done(&mut world, child, 2);
+        assert_eq!(shown(&world, parent, alias), (next, 300, 150));
+        assert_eq!(world.take_retired_surfaces(), [(child, first)]);
+        assert!(world.session(child).unwrap().textures.get(child, first).is_err());
+        use crate::events::event_tag::{ChildFrame, ChildWindow};
+        assert_eq!(parent_news(&mut world, parent), [(ChildWindow, alias, 300 << 32 | 150), (ChildFrame, alias, 2)],
+            "the same alias at its new size, announced right before the frame");
+    }
+
+    #[test]
+    fn a_three_slot_ring_never_draws_into_the_shown_surface() {
+        let mut world = World::new();
+        world.surfaces = SurfaceSpec { slots: 3, ..Default::default() };
+        let (parent, child) = child_window(&mut world);
+        let alias = alias(&world, child);
+        let a = draw(&mut world, child, 1);
+        done(&mut world, child, 1);
+        let b = draw(&mut world, child, 2);
+        assert_ne!(b, a, "frame 2 draws beside the shown frame 1");
+        let c = draw(&mut world, child, 3);
+        assert!(c != a && c != b, "one surface shown and two frames in flight: three surfaces");
+        assert_eq!(shown(&world, parent, alias).0, a);
+        done(&mut world, child, 3);
+        assert_eq!(shown(&world, parent, alias).0, c, "the newest completed frame shows");
+        assert_eq!(draw(&mut world, child, 4), a, "the ring reuses its free surface");
+        assert!(world.take_retired_surfaces().is_empty(), "turning the ring frees nothing");
+        // one slot (the default): one surface per window, drawn where the parent samples
+        let mut single = World::new();
+        let (_, child) = child_window(&mut single);
+        let only = draw(&mut single, child, 1);
+        done(&mut single, child, 1);
+        assert_eq!(draw(&mut single, child, 2), only);
+    }
+
+    #[test]
+    fn ring_surfaces_never_take_the_ids_of_lent_aliases_in_their_table() {
+        let mut world = World::new();
+        world.surfaces = SurfaceSpec { slots: 3, ..Default::default() };
+        let (_, child) = child_window(&mut world);
+        // the font service lends its atlases into the child's table from the same lent range
+        let lent = LentRef { child: HOST, tex: Id::new(7, 1), window: Id::NONE };
+        let atlas = TextureObj { format: format::BGRA8, w: 64, h: 64, depth: 1, mips: 1, usage: usage::SAMPLED, bytes: 0, imported: false, uploaded: 0, lent: Some(lent) };
+        let aliases: Vec<Id> = (0..2 * SURFACE_INDICES).map(|_| {
+            let alias = world.alloc_lent();
+            world.session_mut(child).unwrap().textures.insert(child, alias, HOST, atlas.clone()).unwrap();
+            alias
+        }).collect();
+        // a ring of three slots, then a resize: every render target the window takes
+        draw(&mut world, child, 1);
+        done(&mut world, child, 1);
+        let mut targets = vec![draw(&mut world, child, 2), draw(&mut world, child, 3)];
+        assert!(world.resize_embedded(child, WIN, [300.0, 150.0], 1.0, 0));
+        targets.push(draw(&mut world, child, 4));
+        let s = world.session(child).unwrap();
+        for target in targets {
+            assert!(!aliases.iter().any(|a| a.index == target.index), "render target {target:?} took an alias's index");
+        }
+        for alias in aliases {
+            assert_eq!(s.textures.get(child, alias).ok().and_then(|e| e.val.lent), Some(lent), "alias {alias:?} still stands for the atlas");
+        }
+    }
+
+    #[test]
+    fn embedded_frames_start_on_the_compositors_beat() {
+        let mut world = World::new();
+        let (parent, child) = child_window(&mut world);
+        let period = world.embedded_frame_ns(child);
+        assert_eq!(world.embedded_beat_after(child, 5_000), 5_000 + period, "no beat yet: one period on");
+        world.session_mut(parent).unwrap().events.frame_ready(WIN, 1_000_000_000);
+        assert_eq!(world.embedded_beat_after(child, 1_000_000_000 + 10), 1_000_000_000 + period);
+        assert_eq!(world.embedded_beat_after(child, 1_000_000_000 - 10), 1_000_000_000);
+        assert_eq!(world.embedded_beat_after(child, 1_000_000_000 + 3 * period), 1_000_000_000 + 4 * period, "a beat itself is past");
     }
 }

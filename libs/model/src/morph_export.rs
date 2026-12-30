@@ -2,7 +2,7 @@ use crate::{Document,PrimitiveSource,Result,Error,mesh,transform::*,Interpolatio
 use makepad_gltf::*;
 
 fn num(v:f64)->Result<f32>{let out=v as f32;if out.is_finite(){Ok(out)}else{Err(Error::Invalid("morph render precision"))}}
-pub(crate) fn source<'a>(doc:&'a Document,name:&'a str)->Result<&'a str>{let mut name=name;for _ in 0..=doc.limits().max_objects{
+pub(crate) fn source<'a>(doc:&'a Document,name:&'a str)->Result<&'a str>{let mut name=name;for _ in 0..=doc.scene().nodes.len(){
     match doc.scene().nodes.get(name).and_then(|n|n.linked_to.as_deref()){Some(next)=>name=next,None=>return Ok(name)}
 }Err(Error::Invalid("linked morph cycle"))}
 fn json_value(value:json::Value)->Result<JsonValue>{Ok(match value{
@@ -10,25 +10,72 @@ fn json_value(value:json::Value)->Result<JsonValue>{Ok(match value{
     json::Value::Arr(v)=>JsonValue::Array(v.into_iter().map(json_value).collect::<Result<_>>()?),
     json::Value::Obj(v)=>JsonValue::Object(v.into_iter().map(|(k,v)|Ok((k,json_value(v)?))).collect::<Result<_>>()?),
 })}
-pub(crate) fn finish(doc:&Document,glb:Vec<u8>,primitives:&[PrimitiveSource],ctx:&mut mesh::Context<'_>)->Result<Vec<u8>>{
+/// The render index already splits creases and UV seams. A shared vertex
+/// gets the area-weighted rotation of its incident faces, preserving any
+/// authored custom normal. Uniform translations leave normals unchanged.
+fn deltas(primitive: &PrimitiveSource, count: usize, indices: &[u32], morph: &crate::MorphTarget,
+    active: bool, world: Matrix4, ctx: &mut mesh::Context<'_>) -> Result<GlbMorphDeltas> {
+    let mut stream = GlbMorphDeltas { positions: vec![[0.; 3]; count], normals: vec![[0.; 3]; count] };
+    if !active || indices.is_empty() { return Ok(stream); }
+    let mut changed = false;
+    for (&index, vertex) in indices.iter().zip(&primitive.source_vertices) {
+        ctx.checkpoint(1)?;
+        if let Some(&delta) = morph.deltas.get(vertex) {
+            let d = transform_vector(world, delta);
+            stream.positions[index as usize] = [num(d[0])?, num(d[1])?, num(d[2])?];
+            changed = true;
+        }
+    }
+    if !changed { return Ok(stream); }
+    let mut sum = vec![[0.; 3]; count];
+    let mut moved = vec![false; count];
+    for (face, tri) in indices.chunks_exact(3).enumerate() {
+        ctx.checkpoint(1)?;
+        let p = |i: usize| primitive.positions[3 * face + i].map(f64::from);
+        let q = |i: usize| add(p(i), stream.positions[tri[i] as usize].map(f64::from));
+        let before = cross(sub(p(1), p(0)), sub(p(2), p(0)));
+        let delta = |i: usize| stream.positions[tri[i] as usize];
+        let rotation = if delta(0) == delta(1) && delta(0) == delta(2) {
+            None
+        } else {
+            let after = cross(sub(q(1), q(0)), sub(q(2), q(0)));
+            Some(quat_from_to(before, after).map_err(|_| Error::Invalid("shape key collapses a render triangle"))?)
+        };
+        let area = length(before);
+        for (i, &index) in tri.iter().enumerate() {
+            let j = index as usize;
+            let n = primitive.normals[3 * face + i].map(f64::from);
+            let rotated = rotation.map_or(n, |r| quat_rotate(r, n));
+            sum[j] = add(sum[j], mul(rotated, area));
+            moved[j] |= rotated != n;
+        }
+    }
+    for (&index, &normal) in indices.iter().zip(&primitive.normals) {
+        let j = index as usize;
+        if moved[j] {
+            moved[j] = false;
+            let d = sub(normalized(sum[j])?, normal.map(f64::from));
+            stream.normals[j] = [num(d[0])?, num(d[1])?, num(d[2])?];
+        }
+    }
+    Ok(stream)
+}
+
+pub(crate) fn finish(doc:&Document,glb:Vec<u8>,primitives:&[PrimitiveSource],indices:&[(usize,Vec<u32>)],ctx:&mut mesh::Context<'_>)->Result<Vec<u8>>{
     if doc.rig().morphs.is_empty()&&doc.rig().clip_options.is_empty(){return Ok(glb);}
-    let vertices=primitives.iter().map(|p|p.positions.len()).sum::<usize>();
-    if vertices.saturating_mul(doc.rig().morphs.len()).saturating_mul(128).saturating_add(glb.len()*3)>ctx.limits.max_bytes{return Err(Error::Budget("morph export working bytes"));}
+    let vertices=indices.iter().map(|(count, _)| *count).sum::<usize>();
+    let needed=vertices.saturating_mul(doc.rig().morphs.len()).saturating_mul(128).saturating_add(glb.len()*3);
+    if needed>ctx.limits.max_bytes{return Err(Error::WorkingBytes{what:"morph export working bytes",needed,limit:ctx.limits.max_bytes});}
     let mut targets=Vec::new();
     for morph in doc.rig().morphs.values(){
         let mut streams=Vec::new();
-        for primitive in primitives{
-            ctx.checkpoint(1)?;let count=primitive.positions.len();let active=source(doc,&primitive.object)?==morph.object;
+        for (primitive, (count, indices)) in primitives.iter().zip(indices) {
+            ctx.checkpoint(1)?;
+            let active=source(doc,&primitive.object)?==morph.object;
             let world=if doc.skeleton().is_some(){doc.scene().world_matrix(&primitive.object)?}else{IDENTITY_MATRIX};
-            let mut positions=Vec::with_capacity(count);let mut normals=vec![[0.;3];count];
-            for vertex in &primitive.source_vertices{ctx.checkpoint(1)?;let delta=if active{morph.deltas.get(vertex).copied().unwrap_or([0.;3])}else{[0.;3]};let d=transform_vector(world,delta);positions.push([num(d[0])?,num(d[1])?,num(d[2])?]);}
-            if active{for base in (0..count).step_by(3){
-                let p=|i:usize|primitive.positions[base+i].map(|v|v as f64);let q=|i:usize|add(p(i),positions[base+i].map(|v|v as f64));
-                let before=cross(sub(p(1),p(0)),sub(p(2),p(0)));let after=cross(sub(q(1),q(0)),sub(q(2),q(0)));
-                let rotation=quat_from_to(before,after).map_err(|_|Error::Invalid("shape key collapses a render triangle"))?;
-                for i in 0..3{let n=primitive.normals[base+i].map(|v|v as f64);let d=sub(quat_rotate(rotation,n),n);normals[base+i]=[num(d[0])?,num(d[1])?,num(d[2])?];}
-            }}streams.push(GlbMorphDeltas{positions,normals});
-        }targets.push(GlbMorphTarget{name:morph.name.clone(),weight:num(morph.weight)?,primitives:streams});
+            streams.push(deltas(primitive, *count, indices, morph, active, world, ctx)?);
+        }
+        targets.push(GlbMorphTarget{name:morph.name.clone(),weight:num(morph.weight)?,primitives:streams});
     }
     let mut clips=Vec::new();
     for (name,options) in &doc.rig().clip_options{
@@ -36,10 +83,9 @@ pub(crate) fn finish(doc:&Document,glb:Vec<u8>,primitives:&[PrimitiveSource],ctx
         let mut times=Vec::new();let mut weights=Vec::new();
         if !options.morph_keys.is_empty(){
             let duration=clip.duration();
-            if options.interpolation==Interpolation::Cubic{let steps=(duration*60.).ceil()as usize;if steps>doc.limits().max_keyframes{return Err(Error::Budget("baked morph frames"));}
+            if options.interpolation==Interpolation::Cubic{let steps=(duration*60.).ceil()as usize;
                 for i in 0..=steps{times.push((i as f64/60.).min(duration));}}
             else{times.push(0.);times.push(duration);for keys in options.morph_keys.values(){times.extend(keys.iter().map(|k|k.time));}times.sort_by(f64::total_cmp);times.dedup();}
-            if times.len().saturating_mul(targets.len())>doc.limits().max_keyframes{return Err(Error::Budget("morph weight tracks"));}
             for &time in &times{for morph in doc.rig().morphs.values(){ctx.checkpoint(1)?;
                 let weight=options.morph_keys.get(&morph.name).map(|keys|{
                     let hi=keys.partition_point(|k|k.time<=time).min(keys.len()-1);let lo=hi.saturating_sub(1);let a=&keys[lo];let b=&keys[hi];

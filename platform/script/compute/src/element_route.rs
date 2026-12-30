@@ -17,7 +17,7 @@ use crate::air_shader::{Io, Tr};
 use crate::boundary::KernelRef;
 use crate::ir as air;
 use crate::lower::kernel::{K_BASE, K_COUNT, K_PARAMS, K_SEED, K_TIME};
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 use makepad_script::shader_ir::*;
 use makepad_script::shader_ir_compute::{CompiledKernel, CompiledKernelResult, ComputeTarget};
 use makepad_script::*;
@@ -119,7 +119,7 @@ impl ElementAir {
         let mut f = IrFunction::new("element_main".into(), TY_VOID);
         f.cost = self.cost;
         let index = f.local(id!(i), 0, TY_U32, true, LocalKind::Temp);
-        let mut t = Tr::new(&self.program, self.control, f);
+        let mut t = Tr::new(&self.program, self.control, f)?;
         let mut body = Vec::new();
         let gid = t.e(ExprKind::Builtin(Builtin::GlobalId, Vec::new()), v3u);
         let gx = t.e(ExprKind::Swizzle(gid, [0, 0, 0, 0], 1), TY_U32);

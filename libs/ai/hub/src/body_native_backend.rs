@@ -369,7 +369,7 @@ impl ContentBackend for BodyNativeBackend {
         frame: LiveFrameIn<'_>,
         cancel: &CancelToken,
     ) -> Result<LiveFrameOut, AssetAiError> {
-        cancel.check()?;
+        cancel.yield_if_preempted()?;
         let start = Instant::now();
         let init = frame.init.ok_or_else(|| {
             AssetAiError::Params("sam3dbody live step requires an input frame".to_string())
@@ -382,6 +382,9 @@ impl ContentBackend for BodyNativeBackend {
             aux_json: Some(packet),
             model_ms: start.elapsed().as_secs_f64() * 1000.0,
             text_encode_ms: 0.0,
+            encode_ms: 0.0,
+            denoise_ms: 0.0,
+            decode_ms: 0.0,
         })
     }
 }
@@ -561,7 +564,7 @@ mod tests {
             "target/body-native-missing-test-{}-{nonce}",
             std::process::id()
         ));
-        let spec = ModelSpec {
+        let spec = ModelSpec { on_demand: Vec::new(), host_load: None,
             id: "sam3dbody".to_string(),
             domain: Domain::Body,
             backend: "body-native".to_string(),

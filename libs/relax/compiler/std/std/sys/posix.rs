@@ -57,6 +57,8 @@ extern "C" {
     // io
     pub fn read(fd: c_int, buf: *mut c_void, count: size_t) -> ssize_t;
     pub fn write(fd: c_int, buf: *const c_void, count: size_t) -> ssize_t;
+    // `iov`: an array of `struct iovec`, which `io::IoSlice` is on unix (io/mod.rs IoBuf)
+    pub fn writev(fd: c_int, iov: *const c_void, iovcnt: c_int) -> ssize_t;
     pub fn pread(fd: c_int, buf: *mut c_void, count: size_t, offset: off_t) -> ssize_t;
     pub fn pwrite(fd: c_int, buf: *const c_void, count: size_t, offset: off_t) -> ssize_t;
     pub fn close(fd: c_int) -> c_int;
@@ -79,15 +81,21 @@ extern "C" {
     pub fn rename(old: *const c_char, new: *const c_char) -> c_int;
     pub fn symlink(target: *const c_char, link: *const c_char) -> c_int;
     pub fn link(old: *const c_char, new: *const c_char) -> c_int;
+    pub fn linkat(olddirfd: c_int, old: *const c_char, newdirfd: c_int, new: *const c_char, flags: c_int) -> c_int;
     pub fn readlink(path: *const c_char, buf: *mut c_char, size: size_t) -> ssize_t;
     pub fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char;
     pub fn chmod(path: *const c_char, mode: mode_t) -> c_int;
     pub fn fchmod(fd: c_int, mode: mode_t) -> c_int;
+    pub fn chown(path: *const c_char, owner: uid_t, group: gid_t) -> c_int;
+    pub fn lchown(path: *const c_char, owner: uid_t, group: gid_t) -> c_int;
+    pub fn fchown(fd: c_int, owner: uid_t, group: gid_t) -> c_int;
     pub fn access(path: *const c_char, mode: c_int) -> c_int;
     pub fn opendir(path: *const c_char) -> *mut c_void;
     pub fn closedir(dir: *mut c_void) -> c_int;
     pub fn getcwd(buf: *mut c_char, size: size_t) -> *mut c_char;
     pub fn chdir(path: *const c_char) -> c_int;
+    #[cfg(not(target_os = "fuchsia"))]
+    pub fn chroot(path: *const c_char) -> c_int;
     // env / process
     pub fn getenv(name: *const c_char) -> *mut c_char;
     pub fn setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int;
@@ -179,6 +187,24 @@ pub fn thread_yield() {
     }
 }
 
+/// A thread's name cut as real std cuts it before naming the thread (sys/thread/unix.rs
+/// `truncate_cstr`): its first `N - 1` bytes and a NUL, `N` the OS's buffer with its NUL. The OS
+/// refuses a longer name (glibc and bionic: ERANGE past 15 bytes; macOS: ENAMETOOLONG past 63),
+/// and the thread kept its creator's name.
+pub fn cut_thread_name<const N: usize>(name: *const c_char) -> [c_char; N] {
+    let mut cut = [0 as c_char; N];
+    let mut n = 0;
+    while n + 1 < N {
+        let c = unsafe { *name.add(n) };
+        if c == 0 {
+            break;
+        }
+        cut[n] = c;
+        n += 1;
+    }
+    cut
+}
+
 /// Real std's (sys/thread/unix.rs): on Linux and Android the CPUs of the affinity mask, capped by
 /// the cgroup CPU quota; on Apple targets (no affinity masks) the online CPUs. 0: unknown.
 pub fn available_parallelism() -> usize {
@@ -239,13 +265,16 @@ pub fn join_thread(t: NativeThread) {
     // pthread_join consumes the native resource, so Drop must not detach it afterwards.
     let t = core::mem::ManuallyDrop::new(t);
     // makepad inspect's wait registry: this thread waits for thread `t` (kind 7: join)
+    #[cfg(not(relax_standalone))]
     extern "C" {
         fn __relax_wait_enter(kind: u32, addr: usize, holder: usize);
         fn __relax_wait_leave();
     }
     unsafe {
+        #[cfg(not(relax_standalone))]
         __relax_wait_enter(7, 0, t.0 as usize);
         pthread_join(t.0, core::ptr::null_mut());
+        #[cfg(not(relax_standalone))]
         __relax_wait_leave();
     }
 }

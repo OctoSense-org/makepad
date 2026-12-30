@@ -371,20 +371,28 @@ pub struct Tip {
     /// Whether the pointer is over the wrapped child right now.
     #[rust]
     hovered: bool,
-    /// Whether the wrapped child held the key focus at the last look: a tip
-    /// that only answers the pointer is invisible to someone working by
-    /// keyboard.
+    /// Whether this wrapper currently has a raised focus tip (unsuppressed
+    /// key focus arrived while non-empty and visible): a tip that only
+    /// answers the pointer is invisible to someone working by keyboard.
     #[rust]
     focused: bool,
-    /// Whether the last press, a mouse button's or a finger's, landed on the
-    /// wrapped child with no key pressed since. The focus a press hands over
-    /// is the pointer's and raises no tip: a finger has no hover, so nothing
-    /// would ever take that tip down.
+    /// A mouse press, finger press or accessibility activation reached the
+    /// wrapped control. Suppress the tip for the focus that press hands over.
     #[rust]
     pressed: bool,
     /// The finger that came down on the wrapped child and is still down.
     #[rust]
     finger: Option<u64>,
+    /// Whether a long press on `finger` currently has a raised tip.
+    #[rust]
+    long_pressed: bool,
+    /// Whether a press took the tip down and the pointer has not left the child since.
+    #[rust]
+    spent: bool,
+    /// The text changed while this tip was raised: the next finished draw
+    /// reports it again, so the tip on screen follows its words.
+    #[rust]
+    refresh_request: bool,
 }
 
 impl WidgetNode for Tip {
@@ -400,6 +408,10 @@ impl WidgetNode for Tip {
         self.view.visible() && !self.children_all_hidden()
     }
     fn set_visible(&mut self, cx: &mut Cx, visible: bool) {
+        if !visible && self.view.visible {
+            // A hidden wrapper may receive no further pointer or focus events.
+            self.reset_hidden(cx, self.widget_uid());
+        }
         if self.sole_child().is_none() {
             return self.view.set_visible(cx, visible);
         }
@@ -410,7 +422,7 @@ impl WidgetNode for Tip {
         // the full repaint.
         if self.view.visible != visible {
             self.view.visible = visible;
-            if visible && self.area().is_empty() {
+            if visible && self.area().is_empty() && !cx.is_in_draw_walk {
                 cx.redraw_all();
             } else {
                 self.redraw(cx);
@@ -487,16 +499,45 @@ impl Tip {
         }
     }
 
+    /// Takes a raised tip down: a press on the control, or nothing left to say.
+    fn drop_tip(&mut self, cx: &mut Cx, uid: WidgetUid) {
+        if self.hovered || self.focused || self.long_pressed {
+            self.hovered = false;
+            self.focused = false;
+            self.long_pressed = false;
+            cx.widget_action(uid, TipAction::HoverOut);
+        }
+    }
+
+    fn has_active_state(&self) -> bool {
+        self.hovered
+            || self.focused
+            || self.long_pressed
+            || self.finger.is_some()
+            || self.pressed
+            || self.spent
+    }
+
+    /// Clears all live interaction state when the wrapper or its control hides,
+    /// dropping any raised tip once.
+    fn reset_hidden(&mut self, cx: &mut Cx, uid: WidgetUid) {
+        self.finger = None;
+        self.drop_tip(cx, uid);
+        self.spent = false;
+        self.pressed = false;
+        self.refresh_request = false;
+    }
+
     /// The control holding the key focus was typed into, edited, or
     /// activated from the keyboard. A tip its focus raised has said what the
     /// control is by now, and goes rather than sit over what the typing is
     /// for. Only focus arriving raises one, so it stays gone until the focus
     /// moves again. A tip the pointer raised is the pointer's to take down,
     /// and the owner rule keeps one raised over another control up.
-    fn typed(&self, cx: &mut Cx) {
+    fn typed(&mut self, cx: &mut Cx) {
         let area = self.area();
         if self.focused && !self.hovered && !area.is_empty() && cx.has_key_focus(area) {
-            cx.widget_action(self.widget_uid(), TipAction::HoverOut);
+            self.drop_tip(cx, self.widget_uid());
         }
     }
 
@@ -510,9 +551,64 @@ impl Tip {
             | KeyCode::NumpadEnter
             | KeyCode::Space => true,
             // Undo and redo.
-            KeyCode::KeyZ => key.modifiers.is_primary(),
+            KeyCode::KeyZ => key.modifiers.is_edit_primary(),
             _ => false,
         }
+    }
+
+    /// Accessibility actions that activate or edit a control, like a pointer press
+    /// or keyboard activation/edit (as against `FOCUS`, `SCROLL_INTO_VIEW`, or
+    /// `SET_TEXT_SELECTION`).
+    fn a11y_activates(action: a11y_tree::Actions) -> bool {
+        use a11y_tree::Actions as A;
+        action.intersects(
+            A::PRESS
+                | A::TOGGLE
+                | A::SELECT
+                | A::EXPAND
+                | A::COLLAPSE
+                | A::SHOW_MENU
+                | A::INCREMENT
+                | A::DECREMENT
+                | A::SET_VALUE
+                | A::REPLACE_TEXT,
+        )
+    }
+
+    /// Whether `node` (resolved to its owning widget uid) is this `Tip` or any
+    /// widget inside its wrapped subtree.
+    fn owns_a11y_node(&self, cx: &Cx, node: a11y_tree::NodeId) -> bool {
+        let target = WidgetUid(cx.a11y.action_owner(node).uid());
+        if target == WidgetUid(0) {
+            return false;
+        }
+        if self.widget_uid() == target {
+            return true;
+        }
+        fn walk(widget: &WidgetRef, target: WidgetUid) -> bool {
+            if widget.try_widget_uid() == Some(target) {
+                return true;
+            }
+            let mut found = false;
+            widget.try_children(&mut |_, child| {
+                if !found && walk(&child, target) {
+                    found = true;
+                }
+            });
+            found
+        }
+        self.view.children.iter().any(|(_, child)| walk(child, target))
+    }
+
+    /// Whether the wrapped control currently holds key focus or has a pending
+    /// focus request queued during the current event.
+    fn focus_pending_or_held(&self, cx: &Cx) -> bool {
+        let area = self.area();
+        !area.is_empty() && (cx.has_key_focus(area) || cx.next_key_focus() == area)
+    }
+
+    fn reports_tip(&self) -> bool {
+        self.hovered || self.focused || self.long_pressed
     }
 
     fn request(&self, cx: &Cx) -> TipRequest {
@@ -529,6 +625,14 @@ impl Tip {
 }
 
 impl Widget for Tip {
+    fn is_interactive(&self) -> bool {
+        self.sole_child().map_or(!self.view.children.is_empty(), WidgetRef::is_interactive)
+    }
+
+    fn lets_secondary_press_through(&self) -> bool {
+        self.sole_child().map_or(self.view.children.is_empty(), WidgetRef::lets_secondary_press_through)
+    }
+
     fn semantics(&self, cx: &Cx, node: &mut a11y_tree::Node) {
         let _ = cx;
         node.role = a11y_tree::Role::Tooltip;
@@ -547,9 +651,6 @@ impl Widget for Tip {
         if self.children_all_hidden() {
             return DrawStep::done();
         }
-        let Some(child) = self.sole_child() else {
-            return self.view.draw_walk(cx, scope, walk);
-        };
         if !self.view.visible {
             return DrawStep::done();
         }
@@ -560,7 +661,22 @@ impl Widget for Tip {
         // child a second time, against a box that is not its parent. A
         // child that yields hands its step up unchanged and is resumed
         // through here with the same walk.
-        child.draw_walk(cx, scope, walk)
+        let step = match self.sole_child() {
+            Some(child) => child.draw_walk(cx, scope, walk),
+            None => self.view.draw_walk(cx, scope, walk),
+        };
+        if self.refresh_request && step.is_done() {
+            self.refresh_request = false;
+            if self.reports_tip() {
+                if self.text.is_empty() {
+                    self.drop_tip(cx, self.widget_uid());
+                } else {
+                    let request = self.request(cx);
+                    cx.widget_action(self.widget_uid(), TipAction::HoverInWith(request));
+                }
+            }
+        }
+        step
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
@@ -579,17 +695,27 @@ impl Widget for Tip {
             _ => Area::Empty,
         };
         self.view.handle_event(cx, event, scope);
-        if self.text.is_empty() {
+        let uid = self.widget_uid();
+        // A hidden wrapper accepts no focus, press, hover, or touch state.
+        if !self.view.visible {
+            self.reset_hidden(cx, uid);
             return;
         }
-        let uid = self.widget_uid();
         // A control that went away takes its tip with it: the pointer may never move again over
-        // it, and a key focus stays on an area nothing draws any more.
-        if (self.hovered || self.focused) && self.children_all_hidden() {
-            self.hovered = false;
-            self.focused = false;
-            cx.widget_action(uid, TipAction::HoverOut);
+        // it, and a key focus stays on an area nothing draws any more. So does one a hidden
+        // ancestor took out of sight (a row removed with its own button): no pointer event
+        // reaches it there, only actions, which say so.
+        let active = self.has_active_state();
+        if active && (self.children_all_hidden() || crate::held_events::in_hidden_subtree(cx)) {
+            self.reset_hidden(cx, uid);
             return;
+        }
+        // A raised tip whose text went empty has nothing left to say, so take it down.
+        // Keep press, spend and finger bookkeeping running below while text stays empty,
+        // without setting `hovered`/`focused`/`long_pressed` or emitting any tip actions for an empty tip.
+        let empty = self.text.is_empty();
+        if empty {
+            self.drop_tip(cx, uid);
         }
         let claimed = || {
             let claimed_after = event.pointer_claimed_area();
@@ -598,6 +724,16 @@ impl Widget for Tip {
         match event {
             Event::MouseMove(_) => {
                 let over = claimed();
+                if !over {
+                    self.spent = false;
+                } else if !active && self.children_all_hidden() {
+                    return;
+                }
+                if empty {
+                    return;
+                }
+                // A press spent the tip: it stays down until the pointer leaves and returns.
+                let over = over && !self.spent;
                 if over != self.hovered {
                     self.hovered = over;
                     if over {
@@ -610,33 +746,84 @@ impl Widget for Tip {
                 }
             }
             Event::MouseLeave(_) | Event::ClearHover => {
+                self.spent = false;
                 if self.hovered {
                     self.hovered = false;
                     cx.widget_action(uid, TipAction::HoverOut);
                 }
             }
-            Event::MouseDown(_) => self.pressed = claimed(),
+            // A pressed control drops its tip, and the tip stays down while the pointer stays.
+            Event::MouseDown(_) => {
+                if claimed() {
+                    if !active && self.children_all_hidden() {
+                        return;
+                    }
+                    self.pressed = true;
+                    self.spent = true;
+                    self.drop_tip(cx, uid);
+                } else {
+                    self.pressed = false;
+                }
+            }
+            Event::MouseUp(_) => {
+                if self.pressed && self.finger.is_none() && !self.focus_pending_or_held(cx) {
+                    self.pressed = false;
+                }
+            }
             // A finger landing raises nothing, not even through the focus it
             // hands the control: with no hover there is nothing to take such
             // a tip down, and it would stand over every control tapped.
             Event::TouchUpdate(touch) => {
                 if let Some(start) = touch.touches.iter().find(|t| t.state == TouchState::Start) {
-                    self.pressed = claimed();
-                    if self.pressed {
+                    if claimed() {
+                        if !active && self.children_all_hidden() {
+                            return;
+                        }
+                        self.pressed = true;
                         self.finger = Some(start.uid);
+                        self.drop_tip(cx, uid);
+                    } else if self.finger.is_none() {
+                        self.pressed = false;
                     }
                 }
                 if let Some(finger) = self.finger {
-                    if touch.touches.iter().any(|t| t.uid == finger && t.state == TouchState::Stop) {
+                    if touch
+                        .touches
+                        .iter()
+                        .any(|t| t.uid == finger && matches!(t.state, TouchState::Stop | TouchState::Cancel))
+                    {
                         self.finger = None;
+                        if std::mem::take(&mut self.long_pressed) && !self.hovered && !self.focused {
+                            cx.widget_action(uid, TipAction::HoverOut);
+                        }
+                        if !self.focus_pending_or_held(cx) {
+                            self.pressed = false;
+                        }
+                    }
+                }
+            }
+            Event::FingerCancel(cancel) => {
+                // Match touch cancels by `digit_id`, never `device`: `CxFingers::queue_cancel`
+                // stamps `DigitDevice::Touch { uid: 0 }` on gesture-claim and row-recycle cancels.
+                if self.finger.is_some_and(|f| cancel.digit_id == live_id_num!(touch, f).into()) {
+                    self.finger = None;
+                    if std::mem::take(&mut self.long_pressed) && !self.hovered && !self.focused {
                         cx.widget_action(uid, TipAction::HoverOut);
+                    }
+                    if !self.focus_pending_or_held(cx) {
+                        self.pressed = false;
+                    }
+                } else if self.pressed && self.finger.is_none() && cancel.digit_id == live_id!(mouse).into() {
+                    if !self.focus_pending_or_held(cx) {
+                        self.pressed = false;
                     }
                 }
             }
             // Holding a finger on the control is how touch asks what it is.
             // The hold was the dwell, so the tip shows at once, and lifting
             // the finger takes it down again.
-            Event::LongPress(press) if self.finger == Some(press.uid) => {
+            Event::LongPress(press) if !empty && self.finger == Some(press.uid) => {
+                self.long_pressed = true;
                 let mut request = self.request(cx);
                 request.delay_secs = 0.0;
                 cx.widget_action(uid, TipAction::HoverInWith(request));
@@ -645,18 +832,30 @@ impl Widget for Tip {
             // is not the only way in, and a tip nobody can reach by Tab is
             // a tip half the users never see.
             Event::KeyFocus(_) | Event::KeyFocusLost(_) => {
+                if empty && !self.pressed {
+                    return;
+                }
                 // An area that was never drawn is empty, and so is the key
                 // focus when nothing holds it: without the guard every such
                 // wrapper would count itself focused the moment focus left.
                 let area = self.area();
                 let focused = !area.is_empty() && cx.has_key_focus(area);
-                if focused != self.focused {
-                    self.focused = focused;
-                    // Focus a press handed over came by the pointer, which
-                    // raises its own tips.
-                    if focused && !self.hovered && !self.pressed {
+                if focused && !active && self.children_all_hidden() {
+                    return;
+                }
+                if !focused && self.finger.is_none() {
+                    self.pressed = false;
+                }
+                if empty {
+                    return;
+                }
+                let show_for_focus = focused && !self.pressed;
+                if show_for_focus != self.focused {
+                    self.focused = show_for_focus;
+                    // Focus a press handed over came by the pointer or an a11y activation.
+                    if show_for_focus && !self.hovered {
                         cx.widget_action(uid, TipAction::HoverInWith(self.request(cx)));
-                    } else if !focused && !self.hovered {
+                    } else if !show_for_focus && !self.hovered && !self.long_pressed {
                         cx.widget_action(uid, TipAction::HoverOut);
                     }
                 }
@@ -671,6 +870,22 @@ impl Widget for Tip {
             Event::TextInput(_) | Event::TextRangeReplace(_) | Event::TextCut(_) | Event::ImeAction(_) => {
                 self.typed(cx)
             }
+            Event::A11yAction(request) if Self::a11y_activates(request.action) => {
+                let hit = self.owns_a11y_node(cx, request.node);
+                if hit {
+                    if !active && self.children_all_hidden() {
+                        return;
+                    }
+                    self.spent |= self.hovered;
+                    self.drop_tip(cx, uid);
+                    self.pressed = self.focus_pending_or_held(cx);
+                } else {
+                    self.pressed = false;
+                }
+            }
+            Event::A11yAction(request) if request.action == a11y_tree::Actions::FOCUS => {
+                self.pressed = false;
+            }
             _ => {}
         }
     }
@@ -680,7 +895,10 @@ impl TipRef {
     /// State-aware tips ("Open output window" / "Close output window").
     pub fn set_text(&self, text: &str) {
         if let Some(mut inner) = self.borrow_mut() {
-            inner.text = text.to_string();
+            if inner.text != text {
+                text.clone_into(&mut inner.text);
+                inner.refresh_request = inner.reports_tip();
+            }
         }
     }
 }
@@ -983,6 +1201,15 @@ impl Widget for TipLayer {
                     TipAction::None => None,
                 };
                 if let Some(request) = request {
+                    if self.owner == Some(action.widget_uid) {
+                        if self.showing.is_some() {
+                            self.showing = Some(request);
+                            self.redraw_layer(cx);
+                        } else {
+                            self.pending = Some(request);
+                        }
+                        continue;
+                    }
                     cx.stop_timer(self.timer);
                     let now = cx.seconds_since_app_start();
                     let delay =
@@ -1003,650 +1230,5 @@ impl Widget for TipLayer {
 }
 
 #[cfg(test)]
-mod tests {
-    //! A tipped control must sit exactly where the bare control sits. Each
-    //! layout test draws the same row twice in one window-less pass, once
-    //! bare and once tipped, one row-height apart, and compares the rects.
-    //! The pointer tests at the end draw nothing: they hang a bubble and
-    //! its pointer through the same function the layer draws with.
-    use super::*;
-    use crate::makepad_draw::cx_draw::CxDraw;
-    use crate::makepad_draw::event::{LongPressEvent, TouchPoint, TouchState, TouchUpdateEvent};
-    use crate::makepad_script::{script, ScriptMod};
-
-    fn cx() -> crate::PooledCx {
-        crate::checkout_test_cx()
-    }
-
-    /// What a test draws into. The areas read after a draw live in the pass
-    /// and the draw list, so the test keeps them for as long as it reads.
-    struct Target {
-        pass: DrawPass,
-        draw_list: DrawList2d,
-        size: DVec2,
-    }
-
-    impl Target {
-        fn new(cx: &mut Cx, size: DVec2) -> Self {
-            let pass = DrawPass::new(cx);
-            pass.set_size(cx, size);
-            let draw_list = DrawList2d::new(cx);
-            Target { pass, draw_list, size }
-        }
-
-        /// One frame of `root`, to completion.
-        fn draw(&mut self, cx: &mut Cx, root: &mut View) {
-            let event = DrawEvent::default();
-            let mut draw = CxDraw::new(cx, &event);
-            let mut cx2d = Cx2d::new(&mut draw);
-            cx2d.begin_pass(&self.pass, None);
-            self.draw_list.begin_always(&mut cx2d);
-            cx2d.begin_root_turtle(self.size, Layout::flow_overlay());
-            let walk = root.walk;
-            root.draw_walk_all(&mut cx2d, &mut Scope::empty(), walk);
-            cx2d.end_pass_sized_turtle();
-            self.draw_list.end(&mut cx2d);
-            cx2d.end_pass(&self.pass);
-        }
-    }
-
-    /// The widget reached from `root` by child indices, stepping through a
-    /// tip the way the widget tree does.
-    fn at(root: &View, path: &[usize]) -> WidgetRef {
-        let mut widget = root.children[path[0]].1.clone();
-        for &index in &path[1..] {
-            let mut children = Vec::new();
-            widget.children(&mut |_, child| children.push(child));
-            widget = children.into_iter().nth(index).expect("no such child");
-        }
-        widget
-    }
-
-    fn rect(cx: &Cx, widget: &WidgetRef) -> Rect {
-        widget.area().rect(cx)
-    }
-
-    fn below(rect: Rect, dy: f64) -> Rect {
-        Rect { pos: rect.pos + dvec2(0.0, dy), size: rect.size }
-    }
-
-    fn view(cx: &mut Cx, source: ScriptMod) -> View {
-        cx.with_vm(|vm| {
-            let value = vm.eval(source);
-            View::script_from_value(vm, value)
-        })
-    }
-
-    fn tip(cx: &mut Cx, source: ScriptMod) -> Tip {
-        cx.with_vm(|vm| {
-            let value = vm.eval(source);
-            Tip::script_from_value(vm, value)
-        })
-    }
-
-    /// The walk a parent lays out for a wrapper around one control is that
-    /// control's walk as it is when asked, not the wrapper's and not a copy;
-    /// around several controls it is the wrapper's own again.
-    #[test]
-    fn a_tip_around_one_control_walks_as_the_control_does_now() {
-        crate::on_test_cx(|| {
-        let mut cx = cx();
-        let mut one = tip(&mut cx, script! {
-            use mod.prelude.widgets.*
-            Tip{ text: "one" width: 33 height: 44
-                View{ width: Fill{min: 20. max: 120.} height: 12 margin: Inset{left: 3} }
-            }
-        });
-        let walk = one.walk(&mut cx);
-        assert_eq!(walk.width, Size::Fill { weight: 100.0, basis: FitBound::Abs(0.0), shrink: 0.0, min: Some(20.0), max: Some(120.0) });
-        assert_eq!(walk.height, Size::Fixed(12.0));
-        assert_eq!(walk.margin.left, 3.0);
-
-        // A host resizing the control at runtime, as a splitter turning does.
-        one.view.children[0].1.borrow_mut::<View>().unwrap().walk.height = Size::fill();
-        assert!(one.walk(&mut cx).height.is_fill(), "the walk is read when asked");
-
-        let mut several = tip(&mut cx, script! {
-            use mod.prelude.widgets.*
-            Tip{ text: "several" width: 33 height: 44
-                View{ width: 10 height: 12 }
-                View{ width: 10 height: 12 }
-            }
-        });
-        let walk = several.walk(&mut cx);
-        assert_eq!(walk.width, Size::Fixed(33.0));
-        assert_eq!(walk.height, Size::Fixed(44.0));
-        });
-    }
-
-    /// A bounded Fill with a margin beside a fixed sibling: the box keeps its
-    /// ceiling, its margin is counted once, and the sibling follows it
-    /// directly rather than after a wrapper that took the whole Fill share.
-    #[test]
-    fn a_bounded_fill_with_a_margin_lands_where_the_bare_control_does() {
-        crate::on_test_cx(|| {
-        let mut cx = cx();
-        let mut root = view(&mut cx, script! {
-            use mod.prelude.widgets.*
-            View{ width: 600 height: 80 flow: Down
-                View{ width: Fill height: 40 flow: Right spacing: 4
-                    View{ width: Fill{min: 20. max: 120.} height: 20 margin: Inset{left: 3 top: 2} }
-                    View{ width: 50 height: 20 }
-                }
-                View{ width: Fill height: 40 flow: Right spacing: 4
-                    Tip{ text: "tipped"
-                        View{ width: Fill{min: 20. max: 120.} height: 20 margin: Inset{left: 3 top: 2} }
-                    }
-                    View{ width: 50 height: 20 }
-                }
-            }
-        });
-        let mut target = Target::new(&mut cx, dvec2(600.0, 80.0));
-        target.draw(&mut cx, &mut root);
-
-        let bare = rect(&cx, &at(&root, &[0, 0]));
-        let tipped = rect(&cx, &at(&root, &[1, 0, 0]));
-        // A Fill's bounds hold its margin box: 120 less the 3 of margin.
-        assert_eq!(bare.size.x, 117.0, "the bare box keeps its ceiling");
-        assert_eq!(below(bare, 40.0), tipped);
-        assert_eq!(rect(&cx, &at(&root, &[1, 0])), tipped, "the tip hangs from the control's rect");
-        assert_eq!(below(rect(&cx, &at(&root, &[0, 1])), 40.0), rect(&cx, &at(&root, &[1, 1])));
-        });
-    }
-
-    /// A control whose walk the host turns at runtime: a grip that is a
-    /// full-width bar while its row is stacked and a full-height bar once the
-    /// row runs sideways. The wrapper follows both ways, and the Fill beside
-    /// it keeps the share the bare layout gives it.
-    #[test]
-    fn a_walk_turned_at_runtime_moves_the_wrapper_with_it() {
-        crate::on_test_cx(|| {
-        let mut cx = cx();
-        let mut root = view(&mut cx, script! {
-            use mod.prelude.widgets.*
-            View{ width: 400 height: 200 flow: Down
-                View{ width: Fill height: 100 flow: Right
-                    View{ width: Fill height: Fill }
-                    View{ width: Fill height: 7 }
-                    View{ width: 100 height: Fill }
-                }
-                View{ width: Fill height: 100 flow: Right
-                    View{ width: Fill height: Fill }
-                    Tip{ text: "grip" View{ width: Fill height: 7 } }
-                    View{ width: 100 height: Fill }
-                }
-            }
-        });
-        let mut target = Target::new(&mut cx, dvec2(400.0, 200.0));
-        let compare = |cx: &Cx, root: &View| {
-            for (bare, tipped) in [(vec![0, 0], vec![1, 0]), (vec![0, 1], vec![1, 1, 0]), (vec![0, 2], vec![1, 2])] {
-                assert_eq!(
-                    below(rect(cx, &at(root, &bare)), 100.0),
-                    rect(cx, &at(root, &tipped)),
-                    "{bare:?} against {tipped:?}"
-                );
-            }
-        };
-        target.draw(&mut cx, &mut root);
-        compare(&cx, &root);
-
-        for grip in [at(&root, &[0, 1]), at(&root, &[1, 1, 0])] {
-            let mut grip = grip.borrow_mut::<View>().unwrap();
-            grip.walk.width = Size::Fixed(7.0);
-            grip.walk.height = Size::fill();
-        }
-        target.draw(&mut cx, &mut root);
-        compare(&cx, &root);
-        let grip = rect(&cx, &at(&root, &[1, 1, 0]));
-        assert_eq!(grip.size, dvec2(7.0, 100.0), "the turned grip is full height");
-        assert_eq!(rect(&cx, &at(&root, &[1, 0])).size.x, 293.0, "the Fill beside it takes the rest");
-        });
-    }
-
-    /// A wrapper around a hidden control is hidden itself, so its row closes
-    /// up exactly as it does for the bare hidden control.
-    #[test]
-    fn a_hidden_control_leaves_no_gap_for_its_tip() {
-        crate::on_test_cx(|| {
-        let mut cx = cx();
-        let mut root = view(&mut cx, script! {
-            use mod.prelude.widgets.*
-            View{ width: 300 height: 60 flow: Down
-                View{ width: Fill height: 30 flow: Right spacing: 10
-                    View{ visible: false width: Fill height: 20 }
-                    View{ width: 50 height: 20 }
-                }
-                View{ width: Fill height: 30 flow: Right spacing: 10
-                    Tip{ text: "hidden" View{ visible: false width: Fill height: 20 } }
-                    View{ width: 50 height: 20 }
-                }
-            }
-        });
-        assert!(!at(&root, &[1, 0]).visible());
-        let mut target = Target::new(&mut cx, dvec2(300.0, 60.0));
-        target.draw(&mut cx, &mut root);
-        assert_eq!(below(rect(&cx, &at(&root, &[0, 1])), 30.0), rect(&cx, &at(&root, &[1, 1])));
-        });
-    }
-
-    /// A control that yields mid-draw hands its step up through the wrapper
-    /// and is resumed through it, finishing where the bare control would.
-    #[test]
-    fn a_yielding_control_resumes_through_its_tip() {
-        crate::on_test_cx(|| {
-        let mut cx = cx();
-        let mut root = view(&mut cx, script! {
-            use mod.prelude.widgets.*
-            View{ width: 200 height: 20 flow: Right
-                Tip{ text: "step" TurtleStep{ width: 30 height: 20 } }
-                View{ width: 40 height: 20 }
-            }
-        });
-        let target = Target::new(&mut cx, dvec2(200.0, 20.0));
-        let event = DrawEvent::default();
-        let mut draw = CxDraw::new(&mut cx, &event);
-        let mut cx2d = Cx2d::new(&mut draw);
-        let mut draw_list = target.draw_list;
-        cx2d.begin_pass(&target.pass, None);
-        draw_list.begin_always(&mut cx2d);
-        cx2d.begin_root_turtle(target.size, Layout::flow_overlay());
-        let walk = root.walk;
-        assert!(root.draw_walk(&mut cx2d, &mut Scope::empty(), walk).is_step());
-        assert!(root.draw_walk(&mut cx2d, &mut Scope::empty(), walk).is_done());
-        cx2d.end_pass_sized_turtle();
-        draw_list.end(&mut cx2d);
-        cx2d.end_pass(&target.pass);
-        drop(cx2d);
-        drop(draw);
-        assert_eq!(rect(&cx, &at(&root, &[1])).pos.x, 30.0);
-        });
-    }
-
-    fn tip_layer(cx: &mut Cx) -> TipLayer {
-        cx.with_vm(|vm| {
-            let value = vm.eval(script! {
-                use mod.prelude.widgets.*
-                TipLayer{}
-            });
-            TipLayer::script_from_value(vm, value)
-        })
-    }
-
-    /// The tip the layer holds, pending or on screen.
-    fn held(layer: &TipLayer) -> Option<String> {
-        layer.pending.as_ref().or(layer.showing.as_ref()).map(|tip| tip.text.clone())
-    }
-
-    /// Hands `event` to `root` and to `layer` the way a window does, then
-    /// the reports the tree made, and says which tip the layer then holds.
-    fn deliver(cx: &mut Cx, root: &mut View, layer: &mut TipLayer, event: &Event) -> Option<String> {
-        let actions = cx.capture_actions(|cx| root.handle_event(cx, event, &mut Scope::empty()));
-        layer.handle_event(cx, event, &mut Scope::empty());
-        layer.handle_event(cx, &Event::Actions(actions), &mut Scope::empty());
-        held(layer)
-    }
-
-    /// Lets a key focus asked for during the last dispatch change hands the
-    /// way the platform does, once actions drain, and reports the change.
-    fn settle_focus(cx: &mut Cx, root: &mut View, layer: &mut TipLayer) -> Option<String> {
-        let prev = cx.key_focus();
-        cx.action(());
-        cx.handle_actions();
-        let focus = cx.key_focus();
-        if focus != prev {
-            deliver(cx, root, layer, &Event::KeyFocus(KeyFocusEvent { prev, focus }));
-        }
-        held(layer)
-    }
-
-    /// Moves the key focus to `to` the way the platform does, lets `root`
-    /// report it, hands the reports to `layer`, and says which tip the
-    /// layer then holds, pending or on screen.
-    fn focus(cx: &mut Cx, root: &mut View, layer: &mut TipLayer, to: Area) -> Option<String> {
-        cx.set_key_focus(to);
-        let held = settle_focus(cx, root, layer);
-        assert_eq!(cx.key_focus(), to);
-        held
-    }
-
-    fn middle(cx: &Cx, widget: &WidgetRef) -> DVec2 {
-        let rect = rect(cx, widget);
-        rect.pos + rect.size * 0.5
-    }
-
-    /// Tabbing along a row of tipped controls shows each control's tip in
-    /// turn, forward as well as back. A row visits its last child first, so
-    /// moving forward the newcomer reports before the control it left, and
-    /// that control's HoverOut must not take the new tip down. Nor may a
-    /// control losing focus take down a tip somebody else raised.
-    #[test]
-    fn focus_moving_along_tipped_controls_keeps_the_tip_it_reached() {
-        crate::on_test_cx(|| {
-        let mut cx = cx();
-        // The layer times its reveal against the app clock.
-        cx.init_cx_os();
-        let mut root = view(&mut cx, script! {
-            use mod.prelude.widgets.*
-            View{ width: 300 height: 20 flow: Right
-                Tip{ text: "first" View{ width: 50 height: 20 } }
-                Tip{ text: "second" View{ width: 50 height: 20 } }
-                Tip{ text: "third" View{ width: 50 height: 20 } }
-            }
-        });
-        let mut layer = tip_layer(&mut cx);
-        let mut target = Target::new(&mut cx, dvec2(300.0, 20.0));
-        target.draw(&mut cx, &mut root);
-        let control = |root: &View, index: usize| at(root, &[index]).area();
-
-        let to = control(&root, 0);
-        assert_eq!(focus(&mut cx, &mut root, &mut layer, to).as_deref(), Some("first"));
-        let to = control(&root, 1);
-        assert_eq!(focus(&mut cx, &mut root, &mut layer, to).as_deref(), Some("second"), "forward");
-        let to = control(&root, 2);
-        assert_eq!(focus(&mut cx, &mut root, &mut layer, to).as_deref(), Some("third"), "forward again");
-        let to = control(&root, 0);
-        assert_eq!(focus(&mut cx, &mut root, &mut layer, to).as_deref(), Some("first"), "back");
-        assert_eq!(focus(&mut cx, &mut root, &mut layer, Area::Empty), None, "focus gone, tip gone");
-
-        // A host raises a tip of its own while a tipped control holds focus.
-        let to = control(&root, 1);
-        focus(&mut cx, &mut root, &mut layer, to);
-        let host = root.widget_uid();
-        let actions = cx.capture_actions(|cx| {
-            cx.widget_action(host, TipAction::HoverIn("host".to_string(), Rect::default()))
-        });
-        layer.handle_event(&mut cx, &Event::Actions(actions), &mut Scope::empty());
-        assert_eq!(focus(&mut cx, &mut root, &mut layer, Area::Empty).as_deref(), Some("host"));
-        });
-    }
-
-    /// A control that hides with its tip up takes the tip with it, on the next event of any
-    /// kind: nothing else would, with the pointer still or the key focus left behind on it.
-    #[test]
-    fn a_control_that_hides_takes_its_tip_with_it() {
-        crate::on_test_cx(|| {
-        let mut cx = cx();
-        cx.init_cx_os();
-        let mut root = view(&mut cx, script! {
-            use mod.prelude.widgets.*
-            View{ width: 300 height: 20 flow: Right
-                Tip{ text: "first" View{ width: 50 height: 20 } }
-            }
-        });
-        let mut layer = tip_layer(&mut cx);
-        let mut target = Target::new(&mut cx, dvec2(300.0, 20.0));
-        target.draw(&mut cx, &mut root);
-        let to = at(&root, &[0]).area();
-        assert_eq!(focus(&mut cx, &mut root, &mut layer, to).as_deref(), Some("first"));
-        assert_eq!(deliver(&mut cx, &mut root, &mut layer, &Event::Signal).as_deref(), Some("first"), "the control is still there");
-        at(&root, &[0, 0]).set_visible(&mut cx, false);
-        assert_eq!(deliver(&mut cx, &mut root, &mut layer, &Event::Signal), None, "the control went, and the tip");
-        });
-    }
-
-    /// A tip the key focus raised is there to say what the control is. Once
-    /// the control is typed into, edited or activated from the keyboard, the
-    /// reader knows, and the tip goes rather than sit over whatever the
-    /// typing is for. It stays gone until the focus moves again. Keys that
-    /// only move about leave it, and a tip the pointer raised over another
-    /// control is not the typing's to take down.
-    #[test]
-    fn typing_into_a_control_takes_down_the_tip_its_focus_raised() {
-        crate::on_test_cx(|| {
-        let mut cx = cx();
-        cx.init_cx_os();
-        let mut root = view(&mut cx, script! {
-            use mod.prelude.widgets.*
-            View{ width: 300 height: 20 flow: Right
-                Tip{ text: "search" View{ width: 50 height: 20 } }
-                Tip{ text: "sync" View{ width: 50 height: 20 } }
-                Tip{ text: "pointer" Button{ text: "p" width: 50 height: 20 } }
-            }
-        });
-        let mut layer = tip_layer(&mut cx);
-        let mut target = Target::new(&mut cx, dvec2(300.0, 20.0));
-        target.draw(&mut cx, &mut root);
-        let control = |root: &View, index: usize| at(root, &[index]).area();
-        let text = |input: &str| {
-            Event::TextInput(TextInputEvent { input: input.to_string(), ..Default::default() })
-        };
-        let key = |key_code| {
-            Event::KeyDown(KeyEvent { key_code, is_repeat: false, modifiers: KeyModifiers::default(), time: 0.0 })
-        };
-
-        let to = control(&root, 0);
-        assert_eq!(focus(&mut cx, &mut root, &mut layer, to).as_deref(), Some("search"));
-        assert_eq!(
-            deliver(&mut cx, &mut root, &mut layer, &key(KeyCode::ArrowLeft)).as_deref(),
-            Some("search"),
-            "a caret moving is not typing"
-        );
-        assert_eq!(deliver(&mut cx, &mut root, &mut layer, &text("a")), None, "typed into");
-        assert_eq!(deliver(&mut cx, &mut root, &mut layer, &key(KeyCode::ArrowLeft)), None, "and it stays gone");
-        assert_eq!(deliver(&mut cx, &mut root, &mut layer, &text("b")), None);
-
-        // Each key that edits or activates does the same, from a tip the
-        // focus has just raised afresh.
-        for (index, key_code) in [KeyCode::Backspace, KeyCode::Delete, KeyCode::ReturnKey, KeyCode::Space]
-            .into_iter()
-            .enumerate()
-        {
-            let to = control(&root, (index + 1) % 2);
-            let raised = focus(&mut cx, &mut root, &mut layer, to);
-            assert!(raised.is_some(), "focus moving brings a tip back before {key_code:?}");
-            assert_eq!(deliver(&mut cx, &mut root, &mut layer, &key(key_code)), None, "{key_code:?}");
-        }
-
-        // The focus moves on, the pointer comes to rest on another control,
-        // and the typing goes on in the focused one.
-        let to = control(&root, 1);
-        assert_eq!(focus(&mut cx, &mut root, &mut layer, to).as_deref(), Some("sync"));
-        let over = Event::MouseMove(MouseMoveEvent {
-            abs: middle(&cx, &at(&root, &[2])),
-            lock_delta: DVec2::default(),
-            window_id: WindowId(1, 1),
-            modifiers: KeyModifiers::default(),
-            time: 0.0,
-            handled: std::cell::Cell::new(Area::Empty),
-        });
-        assert_eq!(deliver(&mut cx, &mut root, &mut layer, &over).as_deref(), Some("pointer"));
-        assert_eq!(
-            deliver(&mut cx, &mut root, &mut layer, &text("c")).as_deref(),
-            Some("pointer"),
-            "typing elsewhere leaves the pointer's tip"
-        );
-        });
-    }
-
-    /// A finger has no hover. A tap hands a tipped button the key focus, and
-    /// that focus is the press's, not a keyboard arrival: no tip, neither on
-    /// the press nor after it. A tip already up goes the moment a finger
-    /// lands, as it does under a mouse press. The tip a finger can have is
-    /// the long press's: it shows at once while the finger is held and goes
-    /// when the finger lifts.
-    #[test]
-    fn a_finger_shows_a_tip_only_while_a_long_press_holds_it() {
-        crate::on_test_cx(|| {
-        let mut cx = cx();
-        cx.init_cx_os();
-        let mut root = view(&mut cx, script! {
-            use mod.prelude.widgets.*
-            View{ width: 300 height: 20 flow: Right
-                Tip{ text: "other" View{ width: 50 height: 20 } }
-                Tip{ text: "tap" Button{ text: "t" width: 50 height: 20 } }
-            }
-        });
-        let mut layer = tip_layer(&mut cx);
-        let mut target = Target::new(&mut cx, dvec2(300.0, 20.0));
-        target.draw(&mut cx, &mut root);
-        let button = at(&root, &[1]);
-        let abs = middle(&cx, &button);
-        let touch = |uid: u64, state: TouchState| {
-            Event::TouchUpdate(TouchUpdateEvent {
-                time: 0.0,
-                window_id: WindowId(1, 1),
-                modifiers: KeyModifiers::default(),
-                touches: vec![TouchPoint {
-                    state,
-                    abs,
-                    time: 0.0,
-                    uid,
-                    rotation_angle: 0.0,
-                    force: 1.0,
-                    radius: dvec2(1.0, 1.0),
-                    handled: std::cell::Cell::new(Area::Empty),
-                    sweep_lock: std::cell::Cell::new(Area::Empty),
-                }],
-            })
-        };
-
-        // A tap: the finger lands, the button takes the focus, the finger lifts.
-        assert_eq!(deliver(&mut cx, &mut root, &mut layer, &touch(1, TouchState::Start)), None);
-        assert_eq!(settle_focus(&mut cx, &mut root, &mut layer), None, "the tap's focus raises no tip");
-        assert!(cx.has_key_focus(button.area()), "the tap did hand the button the focus");
-        assert_eq!(
-            deliver(&mut cx, &mut root, &mut layer, &touch(1, TouchState::Stop)),
-            None,
-            "nor does the tap leave one"
-        );
-
-        // A tip up when a finger lands goes with the press.
-        let to = at(&root, &[0]).area();
-        assert_eq!(focus(&mut cx, &mut root, &mut layer, to).as_deref(), Some("other"));
-        assert_eq!(
-            deliver(&mut cx, &mut root, &mut layer, &touch(2, TouchState::Start)),
-            None,
-            "a finger landing takes a tip down"
-        );
-        assert_eq!(settle_focus(&mut cx, &mut root, &mut layer), None);
-        assert_eq!(deliver(&mut cx, &mut root, &mut layer, &touch(2, TouchState::Stop)), None);
-
-        // A long press.
-        assert_eq!(deliver(&mut cx, &mut root, &mut layer, &touch(3, TouchState::Start)), None);
-        assert_eq!(settle_focus(&mut cx, &mut root, &mut layer), None);
-        let long_press = |uid: u64| {
-            Event::LongPress(LongPressEvent { window_id: WindowId(1, 1), abs, uid, time: 0.5 })
-        };
-        assert_eq!(
-            deliver(&mut cx, &mut root, &mut layer, &long_press(9)),
-            None,
-            "another finger's long press"
-        );
-        assert_eq!(deliver(&mut cx, &mut root, &mut layer, &long_press(3)).as_deref(), Some("tap"));
-        assert_eq!(
-            layer.showing.as_ref().map(|tip| tip.text.as_str()),
-            Some("tap"),
-            "the hold was the dwell: on screen now"
-        );
-        assert_eq!(
-            deliver(&mut cx, &mut root, &mut layer, &touch(3, TouchState::Stable)).as_deref(),
-            Some("tap"),
-            "while the finger is held"
-        );
-        assert_eq!(
-            deliver(&mut cx, &mut root, &mut layer, &touch(3, TouchState::Stop)),
-            None,
-            "lifted, gone"
-        );
-        });
-    }
-
-    fn r(x: f64, y: f64, w: f64, h: f64) -> Rect {
-        Rect {
-            pos: dvec2(x, y),
-            size: dvec2(w, h),
-        }
-    }
-
-    /// Hang a bubble with a pointer off `anchor` in an 800x600 pass, and
-    /// give back where it went, the side it took, and its pointer's point,
-    /// window-absolute.
-    fn hang(anchor: Rect, size: DVec2, place: TipPlace) -> (Rect, Side, DVec2) {
-        let (placed, pointer) = hang_bubble(anchor, size, dvec2(800.0, 600.0), place, true);
-        (placed.rect, placed.side, placed.rect.pos + pointer.unwrap().tip)
-    }
-
-    #[test]
-    fn tip_pointer_aims_at_the_control_from_below_and_above() {
-        crate::on_test_cx(|| {
-        let anchor = r(300.0, 100.0, 80.0, 24.0);
-        let (_, side, point) = hang(anchor, dvec2(120.0, 24.0), TipPlace::Bottom);
-        assert_eq!(side, Side::Bottom);
-        assert_eq!(point, dvec2(340.0, 124.0 + TIP_GAP - TIP_ARROW + 0.5));
-        let (_, side, point) = hang(anchor, dvec2(120.0, 24.0), TipPlace::Top);
-        assert_eq!(side, Side::Top);
-        assert_eq!(point, dvec2(340.0, 100.0 - TIP_GAP + TIP_ARROW - 0.5));
-        });
-    }
-
-    #[test]
-    fn tip_pointer_turns_a_quarter_turn_beside_the_control() {
-        crate::on_test_cx(|| {
-        // A one-line bubble is too short for its corners and a pointer
-        // between them, so a side pointer sits at the middle of the edge.
-        let anchor = r(300.0, 100.0, 80.0, 24.0);
-        let (_, side, point) = hang(anchor, dvec2(100.0, 24.0), TipPlace::Left);
-        assert_eq!(side, Side::Left);
-        assert_eq!(point, dvec2(300.0 - TIP_GAP + TIP_ARROW - 0.5, 112.0));
-        let (_, side, point) = hang(anchor, dvec2(100.0, 24.0), TipPlace::Right);
-        assert_eq!(side, Side::Right);
-        assert_eq!(point, dvec2(380.0 + TIP_GAP - TIP_ARROW + 0.5, 112.0));
-        });
-    }
-
-    #[test]
-    fn tip_pointer_slides_along_the_bubble_the_window_pushed() {
-        crate::on_test_cx(|| {
-        // Too near the window's left edge to centre: the bubble is pushed
-        // right and the pointer still lands under the control's middle.
-        let anchor = r(0.0, 100.0, 40.0, 24.0);
-        let (rect, _, point) = hang(anchor, dvec2(120.0, 24.0), TipPlace::Bottom);
-        assert_eq!(rect.pos.x, 2.0);
-        assert_eq!(point.x, 20.0);
-        // With the control's middle off the straight part of the edge, the
-        // pointer stops where the corner starts.
-        let anchor = r(0.0, 100.0, 10.0, 24.0);
-        let (rect, _, point) = hang(anchor, dvec2(120.0, 24.0), TipPlace::Bottom);
-        assert_eq!(point.x, rect.pos.x + 0.5 + TIP_BUBBLE_R + TIP_ARROW);
-        });
-    }
-
-    #[test]
-    fn tip_pointer_stays_off_the_corner_of_a_short_tip_on_a_wide_control() {
-        crate::on_test_cx(|| {
-        let anchor = r(100.0, 100.0, 260.0, 24.0);
-        let (rect, _, point) = hang(anchor, dvec2(60.0, 24.0), TipPlace::BottomStart);
-        assert_eq!(rect.pos.x, 100.0);
-        assert_eq!(point.x, 160.0 - 0.5 - TIP_BUBBLE_R - TIP_ARROW);
-        });
-    }
-
-    #[test]
-    fn tip_beside_a_small_control_moves_to_aim_at_its_middle() {
-        crate::on_test_cx(|| {
-        // Lined up with the top of a control shorter than the bubble, the
-        // pointer's middle-of-the-edge would be below the control's middle:
-        // the bubble moves up until the two meet.
-        let anchor = r(300.0, 100.0, 16.0, 12.0);
-        let (rect, side, point) = hang(anchor, dvec2(100.0, 24.0), TipPlace::LeftStart);
-        assert_eq!(side, Side::Left);
-        assert_eq!(point.y, anchor.center().y);
-        assert!(rect.pos.y < anchor.pos.y);
-        // Below a small control, lined up with its start.
-        let (rect, side, point) = hang(anchor, dvec2(100.0, 24.0), TipPlace::BottomStart);
-        assert_eq!(side, Side::Bottom);
-        assert_eq!(point.x, anchor.center().x);
-        assert!(rect.pos.x < anchor.pos.x);
-        });
-    }
-
-    #[test]
-    fn tip_without_a_pointer_lines_up_with_the_control() {
-        crate::on_test_cx(|| {
-        let anchor = r(300.0, 100.0, 16.0, 12.0);
-        let (placed, pointer) = hang_bubble(anchor, dvec2(100.0, 24.0), dvec2(800.0, 600.0), TipPlace::BottomStart, false);
-        assert!(pointer.is_none());
-        assert_eq!(placed.rect.pos, dvec2(300.0, 112.0 + TIP_GAP));
-        });
-    }
-}
+#[path = "tip_tests.rs"]
+mod tests;

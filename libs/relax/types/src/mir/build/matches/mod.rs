@@ -249,7 +249,7 @@ impl<'a> Builder<'a> {
     ///
     /// For example, all of these would fail to error if borrowck could see the real CFG (examples
     /// taken from `tests/ui/nll/match-cfg-fake-edges.rs`):
-    /// ```ignore (too many errors, this is already in the test suite)
+    /// ```text
     /// let x = String::new();
     /// let _ = match true {
     ///     _ => {},
@@ -259,7 +259,7 @@ impl<'a> Builder<'a> {
     /// drop(x); //~ ERROR use of moved value
     ///
     /// let x;
-    /// # let y = true;
+    /// let y = true;
     /// match y {
     ///     _ if { x = 2; true } => {},
     ///     // Borrowck must not know the guard is always run.
@@ -267,7 +267,7 @@ impl<'a> Builder<'a> {
     /// };
     ///
     /// let x = String::new();
-    /// # let y = true;
+    /// let y = true;
     /// match y {
     ///     false if { drop(x); true } => {},
     ///     // Borrowck must not know the guard is not run in the `true` case.
@@ -581,11 +581,14 @@ impl<'a> Builder<'a> {
                 let first_sub_branch = &branch.sub_branches[0];
                 for binding in &first_sub_branch.bindings {
                     let local = self.var_local_id(binding.var_id, OutsideGuard);
-                    if let LocalInfo::User(BindingForm::Var(VarBindingForm { opt_match_place: Some((match_place, _)), .. })) =
-                        &mut self.local_decls[local.0 as usize].local_info
-                    {
-                        *match_place = Some(place.clone());
-                    } else {
+                    let mut has_match_place = false;
+                    self.local_decls.set_var_binding_mut(local, |var| {
+                        if let Some((match_place, _)) = &mut var.opt_match_place {
+                            *match_place = Some(place.clone());
+                            has_match_place = true;
+                        }
+                    });
+                    if !has_match_place {
                         return Err(self.error(binding.span, UnsupportedReason::UnresolvedFact("let binding to a non-user variable")));
                     }
                 }
@@ -689,9 +692,7 @@ impl<'a> Builder<'a> {
                 self.schedule_drop(span, region_scope, local_id, DropKind::Storage)?;
             }
         }
-        if let LocalInfo::User(BindingForm::Var(var_info)) = &mut self.local_decls[local_id.0 as usize].local_info {
-            var_info.introductions.push(VarBindingIntroduction { span, is_shorthand });
-        }
+        self.local_decls.set_var_binding_mut(local_id, |var_info| var_info.introductions.push(VarBindingIntroduction { span, is_shorthand }));
         Ok(Place::local(local_id))
     }
 
@@ -994,7 +995,10 @@ impl Candidate {
 
     /// Restores the invariant that or-patterns must be sorted to the end.
     fn sort_match_pairs(&mut self) {
-        self.match_pairs.sort_by_key(|pair| matches!(pair.testable_case, TestableCase::Or { .. }));
+        let (or_patterns, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.match_pairs).into_iter()
+            .partition(|pair| matches!(pair.testable_case, TestableCase::Or { .. }));
+        self.match_pairs = others;
+        self.match_pairs.extend(or_patterns);
     }
 
     /// Returns whether the first match pair of this candidate is an or-pattern.
@@ -1253,7 +1257,8 @@ struct MatchTreeBranch {
 /// corresponding `success_block`. If none of the patterns matches, we branch to `otherwise_block`.
 ///
 /// Each branch is made of one of more sub-branches, corresponding to or-patterns. E.g.
-/// ```ignore(illustrative)
+/// ```
+/// # let foo = (true, false);
 /// match foo {
 ///     (x, false) | (false, x) => {}
 ///     (true, true) => {}
@@ -1563,7 +1568,7 @@ impl Builder<'_> {
     ///
     /// For example, if we have something like this:
     ///
-    /// ```ignore (illustrative)
+    /// ```text
     /// ...
     /// Some(x) if cond1 => ...
     /// Some(x) => ...
@@ -2230,7 +2235,7 @@ impl Builder<'_> {
     ///
     /// So an input like:
     ///
-    /// ```ignore (illustrative)
+    /// ```text
     /// let place = Foo::new();
     /// match place { foo if inspect(foo)
     ///     => feed(foo), ... }
@@ -2238,7 +2243,7 @@ impl Builder<'_> {
     ///
     /// will be treated as if it were really something like:
     ///
-    /// ```ignore (illustrative)
+    /// ```text
     /// let place = Foo::new();
     /// match place { Foo { .. } if { let tmp1 = &place; inspect(*tmp1) }
     ///     => { let tmp2 = place; feed(tmp2) }, ... }
@@ -2246,7 +2251,7 @@ impl Builder<'_> {
     ///
     /// And an input like:
     ///
-    /// ```ignore (illustrative)
+    /// ```text
     /// let place = Foo::new();
     /// match place { ref mut foo if inspect(foo)
     ///     => feed(foo), ... }
@@ -2254,7 +2259,7 @@ impl Builder<'_> {
     ///
     /// will be treated as if it were really something like:
     ///
-    /// ```ignore (illustrative)
+    /// ```text
     /// let place = Foo::new();
     /// match place { Foo { .. } if { let tmp1 = & &mut place; inspect(*tmp1) }
     ///     => { let tmp2 = &mut place; feed(tmp2) }, ... }
@@ -2370,7 +2375,7 @@ impl Builder<'_> {
             user_ty,
             source_info,
             kind: LocalKind::UserVar,
-            local_info: LocalInfo::User(BindingForm::Var(VarBindingForm {
+            local_info: LocalInfo::User(BindingForm::Var(Box::new(VarBindingForm {
                 binding_mode: mode,
                 // hypothetically, `visit_primary_bindings` could try to unzip an outermost hir::Ty
                 // as we descend, matching up idents in pat; but complex w/ unclear UI payoff.
@@ -2379,15 +2384,15 @@ impl Builder<'_> {
                 opt_match_place,
                 pat_span,
                 introductions: Vec::new(),
-            })),
+                from_desugaring: self.desugaring_let,
+            }))),
         };
-        self.local_decls.push(local);
-        let for_arm_body = Local(self.local_decls.len() as u32 - 1);
+        let for_arm_body = self.local_decls.push(local);
         let name_text = self.root.cx.prog.syms.str(name).to_string();
         self.var_debug_info.push(VarDebugInfo { name: name_text.clone(), source_info: debug_source_info, place: Place::local(for_arm_body) });
         let locals = if has_guard.0 {
             let ref_ty = self.ref_ty(false, var_ty);
-            self.local_decls.push(crate::mir::LocalDecl {
+            let ref_for_guard = self.local_decls.push(crate::mir::LocalDecl {
                 // This variable isn't mutated but has a name, so has to be immutable to avoid the
                 // unused mut lint.
                 mutability: Mutability::Not,
@@ -2397,7 +2402,6 @@ impl Builder<'_> {
                 kind: LocalKind::UserVar,
                 local_info: LocalInfo::User(BindingForm::RefForGuard(for_arm_body)),
             });
-            let ref_for_guard = Local(self.local_decls.len() as u32 - 1);
             self.var_debug_info.push(VarDebugInfo { name: name_text, source_info: debug_source_info, place: Place::local(ref_for_guard) });
             LocalsForNode::ForGuard { ref_for_guard, for_arm_body }
         } else {

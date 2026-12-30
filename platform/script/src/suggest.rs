@@ -278,6 +278,13 @@ pub fn format_pod_type_from_ty(heap: &ScriptHeap, pod_ty: ScriptPodType) -> Stri
     match &pod_type.ty {
         ScriptPodTy::F32 => "f32".to_string(),
         ScriptPodTy::F16 => "f16".to_string(),
+        ScriptPodTy::BF16 => "bf16".to_string(),
+        ScriptPodTy::I8 => "i8".to_string(),
+        ScriptPodTy::U8 => "u8".to_string(),
+        ScriptPodTy::I16 => "i16".to_string(),
+        ScriptPodTy::U16 => "u16".to_string(),
+        ScriptPodTy::I64 => "i64".to_string(),
+        ScriptPodTy::U64 => "u64".to_string(),
         ScriptPodTy::U32 => "u32".to_string(),
         ScriptPodTy::I32 => "i32".to_string(),
         ScriptPodTy::Bool => "bool".to_string(),
@@ -327,11 +334,44 @@ pub fn format_pod_type_from_builtins(
     if pod_ty == builtins.pod_f16 {
         return "f16".to_string();
     }
+    if pod_ty == builtins.pod_bf16 {
+        return "bf16".to_string();
+    }
+    if pod_ty == builtins.pod_i8 {
+        return "i8".to_string();
+    }
+    if pod_ty == builtins.pod_u8 {
+        return "u8".to_string();
+    }
+    if pod_ty == builtins.pod_i16 {
+        return "i16".to_string();
+    }
+    if pod_ty == builtins.pod_u16 {
+        return "u16".to_string();
+    }
+    if pod_ty == builtins.pod_i64 {
+        return "i64".to_string();
+    }
+    if pod_ty == builtins.pod_u64 {
+        return "u64".to_string();
+    }
     if pod_ty == builtins.pod_u32 {
         return "u32".to_string();
     }
     if pod_ty == builtins.pod_i32 {
         return "i32".to_string();
+    }
+    if pod_ty == builtins.pod_bool {
+        return "bool".to_string();
+    }
+    if pod_ty == builtins.pod_vec2b {
+        return "vec2b".to_string();
+    }
+    if pod_ty == builtins.pod_vec3b {
+        return "vec3b".to_string();
+    }
+    if pod_ty == builtins.pod_vec4b {
+        return "vec4b".to_string();
     }
     if pod_ty == builtins.pod_vec2f {
         return "vec2f".to_string();
@@ -659,8 +699,22 @@ fn key_to_string_opt(heap: &ScriptHeap, key: ScriptValue) -> Option<String> {
 }
 
 /// Format suggestions for scope variable lookup
+/// Names only: the values in scope are the host's and the libraries', and their heap ids
+/// (`fn336`, `obj1442`) mean nothing to the script's author.
 pub fn suggest_scope_var(heap: &ScriptHeap, obj_ptr: ScriptObject, key: LiveId) -> String {
-    suggest_property(heap, obj_ptr, key.into())
+    let mut names: Vec<String> = Vec::new();
+    let mut ptr = obj_ptr;
+    for _ in 0..100 {
+        let object = &heap.objects[ptr];
+        let keys = object.map.iter().map(|(key, _)| *key).chain(object.vec.iter().map(|kv| kv.key));
+        for name in keys.filter_map(|key| key_to_string_opt(heap, key)) {
+            if !names.contains(&name) { names.push(name); }
+        }
+        let Some(next) = object.proto.as_object() else { break };
+        ptr = next;
+    }
+    let key_str = key.as_string(|s| s.unwrap_or("").to_string());
+    suggest_from_iter(&key_str, names.iter().map(String::as_str))
 }
 
 /// Format an enum variant error with a descriptive message about the received value.

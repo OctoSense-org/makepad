@@ -2,11 +2,11 @@
 //! registry tickets, never unchecked pointers or process-local FD numbers. A shell moves an
 //! owned DMA-BUF/AHardwareBuffer descriptor through this registry, then sends its ticket.
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 mod dma_buf;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) mod sync;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub mod copy;
 #[cfg(target_os = "android")]
 mod hardware_buffer;
@@ -20,9 +20,9 @@ use std::ffi::CStr;
 use std::sync::{Arc, Mutex, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub use dma_buf::DmaBuf as NativeHandle;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub use dma_buf::{DmaBufSupport, OpaqueMemory};
 #[cfg(target_os = "android")]
 pub use hardware_buffer::HardwareBuffer as NativeHandle;
@@ -99,10 +99,7 @@ impl NativeImages {
         let id = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
         lock(&self.entries).insert(id, Entry { session, handle: Arc::new(handle), image: Weak::new() }); id
     }
-    /// Export tickets become externally readable only after TextureShared is delivered (the
-    /// release-to-foreign barrier has completed). The shell must finish its external use before
-    /// allowing further HAL access, or register the finished producer handle for import.
-    pub fn handle(&self, ticket: u64) -> Option<Arc<NativeHandle>> { lock(&self.entries).get(&ticket).map(|e| e.handle.clone()) }
+    #[cfg(target_os = "android")]
     pub fn release(&self, ticket: u64) { lock(&self.entries).remove(&ticket); }
     pub(super) fn retire(&self, session: u32, image: &Arc<Image>) {
         let image = Arc::downgrade(image);
@@ -142,7 +139,7 @@ impl VkExternalImages for NativeImages {
     fn session_closed(&mut self, session: u32) { lock(&self.entries).retain(|_, e| e.session != session); }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 impl crate::dmabuf::Api for super::Vulkan {
     fn supported(&self) -> Result<(), String> {
         NativeHandle::supported(&self.dev)?;
@@ -170,18 +167,18 @@ impl crate::dmabuf::Api for super::Vulkan {
         }
     }
     fn acquire(&mut self, session: u32, id: crate::Id) -> Result<(), String> {
-        let image = self.tex.get(&(session, id.index)).filter(|t| t.gen == id.gen).ok_or("missing DMA-BUF texture")?;
+        let image = self.tex.get(session, id.index).filter(|t| t.gen == id.gen).ok_or("missing DMA-BUF texture")?;
         if image.image.external.is_none() { return Err("texture is not external".into()); }
         // Every submitted use releases to FOREIGN/GENERAL. The next use's transition
         // acquires it again, after the compositor has observed the producer's fence.
         Ok(())
     }
     fn available(&self, session: u32, id: crate::Id) -> Result<bool, String> {
-        let image = self.tex.get(&(session, id.index)).filter(|t| t.gen == id.gen).ok_or("missing hosted texture")?;
+        let image = self.tex.get(session, id.index).filter(|t| t.gen == id.gen).ok_or("missing hosted texture")?;
         match &image.image.timeline { Some(t) if t.producer => t.available(), _ => Err("hosted image has no writer timeline".into()) }
     }
     fn sequence(&self, session: u32, id: crate::Id) -> Result<u64, String> {
-        let image = self.tex.get(&(session, id.index)).filter(|t| t.gen == id.gen).ok_or("missing hosted texture")?;
+        let image = self.tex.get(session, id.index).filter(|t| t.gen == id.gen).ok_or("missing hosted texture")?;
         image.image.timeline.as_ref().filter(|t| t.producer).map(|t| t.sequence()).ok_or("hosted image has no writer timeline".into())
     }
     fn copy_frame(&mut self, session: &mut crate::session::Session, source: crate::Id, destination: crate::Id, sequence: u64) -> Result<(), String> {
@@ -211,12 +208,12 @@ impl crate::dmabuf::Api for super::Vulkan {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub(super) fn foreign_support(dev: &Device) -> Option<DmaBufSupport> { NativeHandle::support(dev) }
 
 /// A host compositor's shared image (a hosted window's swapchain image) as a render target of
 /// this device, with the host's timeline: [`Image::hosted_writable`], [`Image::hosted_sequence`].
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub(crate) fn import_foreign(dev: Arc<Device>, native: Arc<NativeHandle>) -> Result<Arc<Image>, String> {
     let opaque = native.fourcc == u32::from_le_bytes(*b"XR24");
     let mut image = NativeHandle::import(dev, native)?;
@@ -224,14 +221,14 @@ pub(crate) fn import_foreign(dev: Arc<Device>, native: Arc<NativeHandle>) -> Res
     Ok(image)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub(crate) fn import_hosted(dev: Arc<Device>, native: Arc<NativeHandle>) -> Result<Arc<Image>, String> {
     let image = NativeHandle::import(dev, native)?;
     if image.timeline.as_ref().is_none_or(|t| !t.producer) { return Err("hosted image has no writer timeline".into()); }
     Ok(image)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 impl Image {
     /// The host released this hosted image: the next frame may render into it.
     pub(crate) fn hosted_writable(&self) -> bool {

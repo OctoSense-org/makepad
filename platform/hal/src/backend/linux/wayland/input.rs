@@ -1,7 +1,13 @@
 use super::*;
 use crate::buffers::Wire;
 use std::os::unix::fs::FileExt;
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+relax_api::option_layouts! {
+    (Key, [f64; 2]),
+    (Key, u32),
+    Press,
+}
 
 #[derive(Default)]
 struct Axis {
@@ -30,6 +36,12 @@ struct Ime {
     commit: Option<String>,
     delete: Option<(u32, u32)>,
     last: String,
+    last_commit: Option<std::time::Instant>,
+}
+impl Ime {
+    fn suppresses_wl_keyboard_text(&self, key: Key) -> bool {
+        self.key == Some(key) && self.entered == Some(key) && !self.last.is_empty()
+    }
 }
 pub(super) struct Input {
     pub keyboard: common::Keyboard,
@@ -132,8 +144,11 @@ impl State {
             return;
         };
         let recipient = w.recipient;
+        if down && !repeat {
+            self.input.keyboard.pressed(code);
+        }
         let symbol = self.input.keyboard.sym(code);
-        let keycode = common::keycode(symbol);
+        let keycode = self.input.keyboard.code(code);
         let mods = self.input.keyboard.mods;
         self.shared.push(recipient, |q, id| {
             if down {
@@ -142,12 +157,8 @@ impl State {
                 q.key_up(id, keycode.to_index(), mods)
             }
         });
-        if down && !repeat {
-            self.input.keyboard.pressed(code);
-        } else if !down {
-            self.input.keyboard.released(code);
-        }
         if !down {
+            self.input.keyboard.released(code);
             return;
         }
         if keycode == makepad_key_code::KeyCode::Escape && w.popup.is_some() {
@@ -156,20 +167,30 @@ impl State {
         }
         if common::shortcut(mods) {
             if keycode == makepad_key_code::KeyCode::KeyV {
-                self.read_clipboard(selection::Purpose::Paste(recipient), false);
+                self.read_clipboard(selection::Purpose::Paste(recipient, raw::text::PASTE), false);
             }
             return;
         }
         if self.text.is_some()
-            && self.input.ime.key == Some(key)
-            && self.input.ime.entered == Some(key)
+            && (self.input.ime.suppresses_wl_keyboard_text(key)
+                || (self.input.ime.key == Some(key)
+                    && self.input.ime.entered == Some(key)
+                    && matches!(
+                        keycode,
+                        makepad_key_code::KeyCode::Space | makepad_key_code::KeyCode::ReturnKey
+                    )
+                    && self
+                        .input
+                        .ime
+                        .last_commit
+                        .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(50))))
         {
             return;
         }
         let text = self.input.keyboard.text(symbol);
         if common::printable(&text) {
             self.shared.push(recipient, |q, id| {
-                q.text(id, raw::text::TYPED, text.as_bytes())
+                q.text(id, raw::text::TYPED, text.as_bytes(), 0)
             });
         }
     }
@@ -279,11 +300,11 @@ impl State {
             }
         });
         if down && button == 0x112 {
-            self.read_clipboard(selection::Purpose::Paste(w.recipient), true);
+            self.read_clipboard(selection::Purpose::Paste(w.recipient, raw::text::PRIMARY_PASTE), true);
         }
         self.apply_selection();
     }
-    pub(super) fn caption_answer(&mut self, key: Key, answer: u32) {
+    pub(super) fn caption_answer(&mut self, key: Key, answer: u32, fullscreen: bool) {
         let Some(press) = self.input.pending.take() else {
             return;
         };
@@ -306,12 +327,20 @@ impl State {
                 } else if answer == raw::drag_query::CAPTION {
                     let double = self.input.last_caption.is_some_and(|(k, p, t)| {
                         k == key
-                            && t.elapsed() < Duration::from_millis(350)
-                            && (p[0] - press.pos[0]).abs() < 5.0
-                            && (p[1] - press.pos[1]).abs() < 5.0
+                            && common::closes_caption_double(
+                                t.elapsed().as_millis() as u64,
+                                p[0] - press.pos[0],
+                                p[1] - press.pos[1],
+                            )
                     });
                     if double {
-                        if w.state == window_state::MAXIMIZE {
+                        if fullscreen {
+                            if w.state == window_state::FULLSCREEN {
+                                top.unset_fullscreen();
+                            } else {
+                                top.set_fullscreen(None);
+                            }
+                        } else if w.state == window_state::MAXIMIZE {
                             top.unset_maximized();
                         } else {
                             top.set_maximized();
@@ -515,6 +544,9 @@ impl State {
                 self.input.ime.enabled = false;
                 return;
             }
+            if !self.input.ime.last.is_empty() {
+                return;
+            }
             if !self.input.ime.enabled {
                 text.enable();
                 self.input.ime.enabled = true;
@@ -598,6 +630,7 @@ impl State {
         self.input.ime.preedit = None;
         self.input.ime.commit = None;
         self.input.ime.delete = None;
+        self.input.ime.last_commit = None;
     }
     pub(super) fn ime_sync(&mut self, key: Key, selection: [u32; 2], text: String) {
         if self.input.ime.key == Some(key) {
@@ -976,7 +1009,7 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()> for St
         };
         if let Some(w) = s.input.pointer.and_then(|k| s.windows.get(&k)) {
             s.shared.push(w.recipient, |q, id| {
-                q.pinch(id, s.input.pos[0], s.input.pos[1], scale, phase)
+                q.pinch(id, s.input.pos[0], s.input.pos[1], scale, phase, 0)
             });
         }
     }
@@ -1093,15 +1126,10 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for State {
                 if let Some(text) = ime.commit.take() {
                     if !text.is_empty() {
                         s.shared.push(w.recipient, |q, id| {
-                            q.ime(
-                                id,
-                                raw::ime::COMMIT,
-                                0,
-                                if ime.last.is_empty() { 0 } else { 1 },
-                                text.as_bytes(),
-                            )
+                            q.ime(id, raw::ime::COMMIT, 0, 0, text.as_bytes())
                         });
                         ime.last.clear();
+                        ime.last_commit = Some(std::time::Instant::now());
                     }
                 }
                 let preedit = ime.preedit.take().unwrap_or_default();
@@ -1186,5 +1214,42 @@ impl Dispatch<LockedPointer, Key> for State {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Ime;
+    use crate::Id;
+
+    #[test]
+    fn wayland_text_input_enabled_without_preedit_still_emits_keyboard_text() {
+        let key = (1, Id::new(1, 1));
+        let mut ime = Ime {
+            key: Some(key),
+            entered: Some(key),
+            enabled: true,
+            ..Ime::default()
+        };
+        assert!(
+            !ime.suppresses_wl_keyboard_text(key),
+            "enabling IME blocked typing"
+        );
+
+        ime.last.push('a');
+        assert!(
+            ime.suppresses_wl_keyboard_text(key),
+            "active preedit allowed typing"
+        );
+        assert!(
+            !ime.suppresses_wl_keyboard_text((1, Id::new(2, 1))),
+            "preedit blocked typing in another window"
+        );
+
+        ime.last.clear();
+        assert!(
+            !ime.suppresses_wl_keyboard_text(key),
+            "clearing preedit left typing blocked"
+        );
     }
 }

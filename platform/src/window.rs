@@ -9,7 +9,7 @@ use crate::{
     //makepad_live_id::*,
     makepad_script::*,
     screen::{sanitize_window_geom, DEFAULT_WINDOW_SIZE},
-    script::vm::*,
+    script::{vm::*, HostGrants},
 };
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -19,6 +19,31 @@ pub struct WindowHandle(PoolId);
 
 #[derive(Clone, Debug, PartialEq, Copy)]
 pub struct WindowId(pub usize, pub u64);
+
+/// A corner of a screen's work area, inside the menu bar, Dock and taskbar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Script, ScriptHook, Default)]
+pub enum ScreenCorner {
+    TopLeft,
+    #[default]
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl ScreenCorner {
+    /// Where the desktop shows passing notices.
+    pub fn desktop_default() -> Self {
+        if cfg!(target_os = "windows") { Self::BottomRight } else { Self::TopRight }
+    }
+}
+
+/// Places a notice inside a corner of the primary screen's work area, in points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoticePlace {
+    pub corner: ScreenCorner,
+    pub size: Vec2d,
+    pub margin: f64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Script, ScriptHook, Default)]
 pub enum WindowBackdrop {
@@ -226,8 +251,8 @@ pub struct CxWindowPool(IdPool<CxWindow>);
 impl CxWindowPool {
     fn alloc(&mut self) -> WindowHandle {
         let window = WindowHandle(self.0.alloc());
-        self[window.window_id()].paint_paused = false;
-        self[window.window_id()].paint_once = false;
+        let id = window.window_id();
+        self[id] = CxWindow::default();
         window
     }
 
@@ -359,6 +384,7 @@ impl Cx {
             Event::WindowLostFocus(window_id)
         };
         self.call_event_handler(&event);
+        self.app_activity_focus(window_id, focused);
     }
 }
 
@@ -445,22 +471,11 @@ impl WindowHandle {
     pub fn new(cx: &mut Cx) -> Self {
         let window = cx.windows.alloc();
         let cxwindow = &mut cx.windows[window.window_id()];
-        cxwindow.is_created = false;
         cxwindow.create_title = crate::window::badge_window_title("Makepad".to_string());
-        cxwindow.create_inner_size = None;
-        cxwindow.create_position = None;
         cxwindow.create_app_id = default_app_id();
-        cxwindow.is_popup = false;
-        cxwindow.popup_parent = None;
-        cxwindow.popup_position = None;
-        cxwindow.popup_size = None;
-        cxwindow.popup_grab_keyboard = true;
-        cxwindow.wayland_decorations = WaylandDecorationPreference::default();
-        cxwindow.uses_client_side_decorations = false;
-        cxwindow.wayland_is_fullscreen = false;
-        cxwindow.draws_chrome_buttons = false;
-        cx.platform_ops
-            .push_back(CxOsOp::CreateWindow(window.window_id()));
+        if cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            cx.platform_ops.push_back(CxOsOp::CreateWindow(window.window_id()));
+        }
         window
     }
 
@@ -470,6 +485,9 @@ impl WindowHandle {
     /// This only affects a surface that has not been created yet and never
     /// closes an existing native window.
     pub fn cancel_initial_create(&self, cx: &mut Cx) -> bool {
+        if !cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return false;
+        }
         let window_id = self.window_id();
         if cx.windows[window_id].is_created {
             return false;
@@ -491,7 +509,6 @@ impl WindowHandle {
         let window_id = window.window_id();
         let grab_keyboard = {
             let cxwindow = &mut cx.windows[window_id];
-            cxwindow.is_created = false;
             cxwindow.create_title = "Makepad Popup".to_string();
             cxwindow.create_inner_size = Some(size);
             cxwindow.create_position = Some(position);
@@ -500,20 +517,17 @@ impl WindowHandle {
             cxwindow.popup_parent = Some(parent);
             cxwindow.popup_position = Some(position);
             cxwindow.popup_size = Some(size);
-            cxwindow.popup_grab_keyboard = true;
-            cxwindow.wayland_decorations = WaylandDecorationPreference::default();
-            cxwindow.uses_client_side_decorations = false;
-            cxwindow.wayland_is_fullscreen = false;
-            cxwindow.draws_chrome_buttons = false;
             cxwindow.popup_grab_keyboard
         };
-        cx.platform_ops.push_back(CxOsOp::CreatePopupWindow {
-            window_id,
-            parent_window_id: parent,
-            position,
-            size,
-            grab_keyboard,
-        });
+        if cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            cx.platform_ops.push_back(CxOsOp::CreatePopupWindow {
+                window_id,
+                parent_window_id: parent,
+                position,
+                size,
+                grab_keyboard,
+            });
+        }
         window
     }
 }
@@ -550,6 +564,9 @@ pub struct ScriptWindowHandle {
     /// on the `Window` and show it with `show_at_tray`.
     #[live]
     pub dropdown: bool,
+    /// A notice window. Set `create_on_start: false` and show it with `show_notice`.
+    #[live]
+    pub notice: bool,
     /// Wayland only. Server-side decorations are requested by default; set
     /// this to `ClientSide` to explicitly use Makepad's window frame.
     #[live(WaylandDecorationPreference::ServerSide)]
@@ -617,6 +634,9 @@ impl ScriptHook for ScriptWindowHandle {
         cx.windows[window_id].macos = macos;
         if !cx.windows[window_id].is_created {
             cx.windows[window_id].dropdown = self.dropdown;
+            if cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+                cx.windows[window_id].notice = self.notice;
+            }
         }
         if !cx.windows[window_id].is_created {
             cx.windows[window_id].wayland_decorations = self.wayland_decorations;
@@ -625,7 +645,7 @@ impl ScriptHook for ScriptWindowHandle {
             cx.windows[window_id].transparent = visuals.transparent;
             cx.windows[window_id].backdrop = visuals.backdrop;
             cx.windows[window_id].backdrop_intensity = visuals.backdrop_intensity;
-            if cx.windows[window_id].is_created {
+            if cx.windows[window_id].is_created && cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
                 cx.push_unique_platform_op(CxOsOp::SetWindowVisuals(window_id, visuals));
             }
         }
@@ -640,6 +660,9 @@ impl ScriptHook for ScriptWindowHandle {
 
 impl WindowHandle {
     pub fn set_title(&self, cx: &mut Cx, title: String) {
+        if !cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
         let title = crate::window::badge_window_title(title);
         let window_id = self.window_id();
         if cx.windows[window_id].create_title == title {
@@ -657,9 +680,8 @@ impl WindowHandle {
     }
     /// Startup-only: seeds what `CxOsOp::CreateWindow` builds the native window from.
     ///
-    /// `is_fullscreen` is the legacy maximize-or-fullscreen flag `window_geom` reports.
-    /// x11/Wayland/Win32 create maximized for it, macOS creates fullscreen. See
-    /// `WindowRef::configure_window` for the full contract.
+    /// `is_fullscreen` creates the window fullscreen on every desktop backend (the same window
+    /// state as `fullscreen()`). See `WindowRef::configure_window` for the full contract.
     pub fn configure_window(
         &mut self,
         cx: &mut Cx,
@@ -686,19 +708,55 @@ impl WindowHandle {
         }
     }
 
+    /// Configures a borderless window that can receive clicks without taking focus.
+    /// Set `create_on_start: false` to defer creation until its first notice.
+    pub fn configure_notice(&mut self, cx: &mut Cx) {
+        if cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) && !cx.windows[self.window_id()].is_created {
+            cx.windows[self.window_id()].notice = true;
+        }
+    }
+
+    /// Shows or repositions the notice without activating the app. Hide it with
+    /// `set_visible(cx, false)`. Requires a desktop that supports notice windows.
+    pub fn show_notice(&mut self, cx: &mut Cx, place: NoticePlace) {
+        if cx.desktop_has_notice_windows() {
+            self.queue_notice(cx, place);
+        }
+    }
+
+    fn queue_notice(&self, cx: &mut Cx, place: NoticePlace) {
+        let id = self.window_id();
+        if cx.windows[id].notice && cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            self.queue_placed_window(cx, place.size, CxOsOp::ShowWindowNotice(id, place));
+        }
+    }
+
     /// Shows dropdown window (`configure_dropdown`) at tray `tray`'s icon, `size` points large:
     /// under the macOS status item, next to the Windows notification icon, fitted into that
     /// screen's visible area, in front and with the focus. Again while it shows (a new size)
     /// re-places it. Creates the window the first time. Where the desktop has no tray
     /// (`Cx::has_tray` false) it shows the window where the window system puts it.
     pub fn show_at_tray(&mut self, cx: &mut Cx, tray: LiveId, size: Vec2d) {
+        if !cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
+        self.queue_placed_window(cx, size, CxOsOp::ShowWindowAtTray(self.window_id(), tray, size));
+    }
+
+    fn queue_placed_window(&self, cx: &mut Cx, size: Vec2d, op: CxOsOp) {
         let id = self.window_id();
         if !cx.windows[id].is_created && !cx.platform_ops.iter().any(|op| matches!(op, CxOsOp::CreateWindow(w) if *w == id)) {
             cx.windows[id].create_inner_size = Some(size);
             cx.platform_ops.push_back(CxOsOp::CreateWindow(id));
         }
-        cx.platform_ops.retain(|op| !matches!(op, CxOsOp::HideWindow(w) | CxOsOp::ShowWindow(w) | CxOsOp::ShowWindowAtTray(w, ..) if *w == id));
-        cx.platform_ops.push_back(CxOsOp::ShowWindowAtTray(id, tray, size));
+        self.queue_visibility(cx, op);
+    }
+
+    fn queue_visibility(&self, cx: &mut Cx, op: CxOsOp) {
+        let id = self.window_id();
+        cx.platform_ops.retain(|queued| !matches!(queued, CxOsOp::HideWindow(w) | CxOsOp::ShowWindow(w)
+            | CxOsOp::ShowWindowAtTray(w, ..) | CxOsOp::ShowWindowNotice(w, ..) if *w == id));
+        cx.platform_ops.push_back(op);
     }
 
     pub fn configure_macos_window(&mut self, cx: &mut Cx, config: MacosWindowConfig) {
@@ -736,18 +794,51 @@ impl WindowHandle {
     }
 
     pub fn minimize(&mut self, cx: &mut Cx) {
+        if !cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
         cx.push_unique_platform_op(CxOsOp::MinimizeWindow(self.window_id()));
     }
 
+    /// Brings the window to the front with the keyboard, the app with it, out of the Dock or
+    /// taskbar, under the rules the app's own activation follows (a `--remote`, no-focus or
+    /// hidden-windows instance never takes the focus; a window the app hid stays hidden).
+    /// `activation_token`: the token another process handed this one for the window system's
+    /// focus-stealing prevention (a Wayland `XDG_ACTIVATION_TOKEN`, an X11 `DESKTOP_STARTUP_ID`,
+    /// say from a single-instance app's second launch); `None` asks with the app's own last
+    /// input. A window not created yet is activated with the token when it is.
+    pub fn activate(&self, cx: &mut Cx, activation_token: Option<String>) {
+        if !cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
+        let window_id = self.window_id();
+        let window = &mut cx.windows[window_id];
+        if !window.is_created && !cx.platform_ops.iter().any(|op| matches!(op, CxOsOp::CreateWindow(id) if *id == window_id)) {
+            window.create_activation_token = activation_token;
+            return;
+        }
+        cx.platform_ops.retain(|op| !matches!(op, CxOsOp::ActivateWindow { window_id: id, .. } if *id == window_id));
+        cx.platform_ops.push_back(CxOsOp::ActivateWindow { window_id, activation_token });
+    }
+
     pub fn maximize(&mut self, cx: &mut Cx) {
+        if !cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
         cx.push_unique_platform_op(CxOsOp::MaximizeWindow(self.window_id()));
     }
 
     pub fn fullscreen(&mut self, cx: &mut Cx) {
+        if !cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
         cx.push_unique_platform_op(CxOsOp::FullscreenWindow(self.window_id()));
     }
 
     pub fn normal(&mut self, cx: &mut Cx) {
+        if !cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
         cx.push_unique_platform_op(CxOsOp::NormalizeWindow(self.window_id()));
     }
 
@@ -765,6 +856,10 @@ impl WindowHandle {
         cx.windows[self.window_id()].window_geom.is_fullscreen
     }
 
+    pub fn is_maximized(&self, cx: &Cx) -> bool {
+        cx.windows[self.window_id()].window_geom.is_maximized
+    }
+
     /// Whether this window is using Makepad-drawn decorations: Wayland
     /// client-side decorations, or an X11 window created after
     /// `Cx::set_linux_custom_window_chrome(true)`.
@@ -773,7 +868,7 @@ impl WindowHandle {
     }
 
     /// Whether this Wayland window is in true compositor fullscreen, as
-    /// distinct from the legacy `is_fullscreen` maximize-or-fullscreen flag.
+    /// `is_fullscreen` reports too (a maximized window is `is_maximized`).
     pub fn is_wayland_fullscreen(&self, cx: &Cx) -> bool {
         cx.windows[self.window_id()].wayland_is_fullscreen
     }
@@ -787,6 +882,9 @@ impl WindowHandle {
     }
 
     pub fn set_topmost(&mut self, cx: &mut Cx, set_topmost: bool) {
+        if !cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
         cx.push_unique_platform_op(CxOsOp::SetTopmost(self.window_id(), set_topmost));
     }
 
@@ -796,6 +894,9 @@ impl WindowHandle {
     /// clean fullscreen picture (a projector output, say) rather than a
     /// decorated window pinned to the screen. Other backends ignore it.
     pub fn set_chromeless_when_maximized(&mut self, cx: &mut Cx, chromeless: bool) {
+        if !cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
         cx.push_unique_platform_op(CxOsOp::SetChromelessWhenMaximized(
             self.window_id(),
             chromeless,
@@ -803,6 +904,9 @@ impl WindowHandle {
     }
 
     pub fn set_window_visuals(&mut self, cx: &mut Cx, visuals: WindowVisuals) {
+        if !cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
         let visuals = visuals.normalized();
         let window_id = self.window_id();
         if cx.windows[window_id].window_visuals() != visuals {
@@ -834,6 +938,9 @@ impl WindowHandle {
     }
 
     pub fn resize(&self, cx: &mut Cx, size: Vec2d) {
+        if !cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
         cx.push_unique_platform_op(CxOsOp::ResizeWindow(self.window_id(), size));
     }
 
@@ -844,21 +951,41 @@ impl WindowHandle {
     /// has no single factor to be logical in. Backends fit the request to the displays that
     /// are actually attached, so a window cannot be placed where it could not be reached.
     pub fn reposition(&self, cx: &mut Cx, position: Vec2d) {
+        if !cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
         cx.push_unique_platform_op(CxOsOp::RepositionWindow(self.window_id(), position));
     }
 
     pub fn restore(&mut self, cx: &mut Cx) {
+        if !cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
         cx.push_unique_platform_op(CxOsOp::RestoreWindow(self.window_id()));
     }
 
     /// What the window's own close button does: the app is asked (`Event::WindowCloseRequested`,
     /// a tray app hides the window there) and the window closes when it accepts. `close` closes
     /// it without asking.
+    #[track_caller]
     pub fn request_close(&mut self, cx: &mut Cx) {
+        if !cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
+        crate::log!("window {}: the app asks to close it at {}{}", self.window_id().id(), std::panic::Location::caller(), injected_note(cx));
         cx.push_unique_platform_op(CxOsOp::RequestCloseWindow(self.window_id()));
     }
 
+    /// Closes the window without asking; the log names the caller (a close the person did not
+    /// ask for is then the app's, 11-06).
+    #[track_caller]
     pub fn close(&mut self, cx: &mut Cx) {
+        if !cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
+        if !cx.windows[self.window_id()].is_popup {
+            crate::log!("window {}: the app closes it at {}{}", self.window_id().id(), std::panic::Location::caller(), injected_note(cx));
+        }
         cx.push_unique_platform_op(CxOsOp::CloseWindow(self.window_id()));
     }
 
@@ -866,6 +993,9 @@ impl WindowHandle {
     /// again in front like `set_visible(cx, true)`. A tray app makes its regular window this way
     /// when the person asks for it.
     pub fn show(&mut self, cx: &mut Cx) {
+        if !cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
         let id = self.window_id();
         if !cx.windows[id].is_created {
             if !cx.platform_ops.iter().any(|op| matches!(op, CxOsOp::CreateWindow(w) if *w == id)) {
@@ -880,9 +1010,11 @@ impl WindowHandle {
     /// shows it again in front of the others with the app activated. A tray app hides its
     /// window on `WindowCloseRequested` (`accept_close.set(false)`) and shows it from its menu.
     pub fn set_visible(&mut self, cx: &mut Cx, visible: bool) {
+        if !cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
         let id = self.window_id();
-        cx.platform_ops.retain(|op| !matches!(op, CxOsOp::HideWindow(w) | CxOsOp::ShowWindow(w) | CxOsOp::ShowWindowAtTray(w, ..) if *w == id));
-        cx.platform_ops.push_back(if visible { CxOsOp::ShowWindow(id) } else { CxOsOp::HideWindow(id) });
+        self.queue_visibility(cx, if visible { CxOsOp::ShowWindow(id) } else { CxOsOp::HideWindow(id) });
     }
 }
 
@@ -922,9 +1054,25 @@ pub struct CxWindow {
     pub(crate) paint_paused: bool,
     pub(crate) paint_once: bool,
     pub is_fullscreen: bool,
+    /// Startup-only, beside `is_fullscreen`: the window opens maximized (a restart in place
+    /// reopens a maximized window so).
+    pub(crate) create_maximized: bool,
+    /// The activation token [`WindowHandle::activate`] was given before the window existed: the
+    /// window's create activates it with that token.
+    pub(crate) create_activation_token: Option<String>,
     pub is_popup: bool,
     /// a tray app's dropdown (`WindowHandle::configure_dropdown`)
     pub dropdown: bool,
+    /// A passing notice (`WindowHandle::configure_notice`).
+    pub notice: bool,
+    /// On screen as far as the app asked: made, shown, or shown at its tray, and not hidden since
+    /// ([`Cx::show_to_person`] opens a tray app whose windows are all hidden)
+    pub(crate) shown: bool,
+    /// It has the keyboard focus (the window system's last focus event for it): `status` says so
+    /// (`"key"`), as a shown app's start must not take it from the app the person types in.
+    /// Only the remote endpoint reads it, and the web build has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) key: bool,
     pub popup_parent: Option<WindowId>,
     pub popup_position: Option<Vec2d>,
     pub popup_size: Option<Vec2d>,
@@ -948,6 +1096,8 @@ pub struct CxWindow {
     pub double_click_fullscreen: bool,
     /// The host window manager shows this window fullscreen (`ime::HostedFullscreen`).
     pub(crate) hosted_fullscreen: bool,
+    /// Last valid restored position and inner size, in the window system's points.
+    pub(crate) windowed_frame: Option<(Vec2d, Vec2d)>,
 }
 
 impl Default for CxWindow {
@@ -967,8 +1117,14 @@ impl Default for CxWindow {
             paint_paused: false,
             paint_once: false,
             is_fullscreen: false,
+            create_maximized: false,
+            create_activation_token: None,
             is_popup: false,
             dropdown: false,
+            notice: false,
+            shown: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            key: false,
             popup_parent: None,
             popup_position: None,
             popup_size: None,
@@ -983,6 +1139,7 @@ impl Default for CxWindow {
             draws_chrome_buttons: false,
             double_click_fullscreen: false,
             hosted_fullscreen: false,
+            windowed_frame: None,
         }
     }
 }
@@ -1029,6 +1186,9 @@ impl CxWindow {
         geom.inner_size *= scale;
         geom.outer_size *= scale;
         geom.safe_area_insets = geom.safe_area_insets.scale(scale);
+        for segment in &mut geom.viewport_segments {
+            *segment = Self::scale_rect(*segment, scale);
+        }
         geom.window_chrome_buttons = if self.draws_chrome_buttons {
             Rect {
                 pos: dvec2(geom.inner_size.x - Self::DRAWN_CHROME_BUTTONS_SIZE.x, 0.0),
@@ -1198,553 +1358,11 @@ impl CxWindow {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::event::Event;
-    use crate::script::vm::ScriptVmCx;
-    use std::{cell::RefCell, rc::Rc};
+#[path = "window_tests.rs"]
+mod tests;
 
-    fn test_cx() -> Cx {
-        Cx::new(Box::new(|_cx: &mut Cx, _event: &Event| {}))
-    }
-
-    fn web_geom(dpi_factor: f64, width: f64, height: f64) -> WindowGeom {
-        WindowGeom {
-            dpi_factor,
-            inner_size: dvec2(width, height),
-            outer_size: dvec2(width, height),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn web_cached_native_geometry_is_applied_when_window_zero_is_created() {
-        let mut windows = CxWindowPool::default();
-        let mut native_cache = WindowGeom::default();
-        let mut window_zero_cache = WindowGeom::default();
-        let native_geom = web_geom(3.0, 400.0, 300.0);
-
-        assert!(windows
-            .web_resize_window_geom(
-                &mut native_cache,
-                &mut window_zero_cache,
-                native_geom.clone(),
-            )
-            .is_none());
-        let window_zero = windows.alloc();
-        let window_zero_id = window_zero.window_id();
-        windows[window_zero_id].dpi_override = Some(2.0);
-
-        let event = windows.web_create_window_geom(
-            window_zero_id,
-            &native_cache,
-            &mut window_zero_cache,
-        );
-
-        assert_eq!(native_cache, native_geom);
-        assert_eq!(event.window_id, window_zero_id);
-        assert_eq!(event.old_geom, event.new_geom);
-        assert_eq!(event.new_geom.inner_size, dvec2(600.0, 450.0));
-        assert_eq!(windows[window_zero_id].window_geom, event.new_geom);
-        assert_eq!(window_zero_cache, event.new_geom);
-    }
-
-    #[test]
-    fn web_resize_caches_before_creation_then_converts_and_emits_after() {
-        let mut windows = CxWindowPool::default();
-        let mut native_cache = WindowGeom::default();
-        let mut window_zero_cache = WindowGeom::default();
-        let first_native = web_geom(2.0, 100.0, 80.0);
-        let replacement_native = web_geom(3.0, 120.0, 90.0);
-
-        assert!(windows
-            .web_resize_window_geom(
-                &mut native_cache,
-                &mut window_zero_cache,
-                first_native,
-            )
-            .is_none());
-        assert!(windows
-            .web_resize_window_geom(
-                &mut native_cache,
-                &mut window_zero_cache,
-                replacement_native.clone(),
-            )
-            .is_none());
-        assert_eq!(native_cache, replacement_native);
-        assert_eq!(window_zero_cache, replacement_native);
-
-        let window_zero = windows.alloc();
-        let window_zero_id = window_zero.window_id();
-        windows[window_zero_id].dpi_override = Some(2.0);
-        windows.web_create_window_geom(
-            window_zero_id,
-            &native_cache,
-            &mut window_zero_cache,
-        );
-        let old_window_geom = windows[window_zero_id].window_geom.clone();
-        window_zero_cache = web_geom(9.0, 1.0, 1.0);
-        let resized_native = web_geom(4.0, 200.0, 150.0);
-
-        let event = windows
-            .web_resize_window_geom(
-                &mut native_cache,
-                &mut window_zero_cache,
-                resized_native.clone(),
-            )
-            .unwrap();
-
-        assert_eq!(event.window_id, window_zero_id);
-        assert_eq!(event.old_geom, old_window_geom);
-        assert_eq!(event.new_geom.inner_size, dvec2(400.0, 300.0));
-        assert_eq!(native_cache, resized_native);
-        assert_eq!(window_zero_cache, event.new_geom);
-        assert_eq!(windows[window_zero_id].window_geom, event.new_geom);
-    }
-
-    #[test]
-    fn web_focus_is_delivered_without_a_window_and_uses_current_generation() {
-        let received = Rc::new(RefCell::new(Vec::new()));
-        let received_by_handler = received.clone();
-        let mut cx = Cx::new(Box::new(move |_cx, event| match event {
-            Event::WindowGotFocus(window_id) => {
-                received_by_handler.borrow_mut().push((true, *window_id));
-            }
-            Event::WindowLostFocus(window_id) => {
-                received_by_handler
-                    .borrow_mut()
-                    .push((false, *window_id));
-            }
-            _ => {}
-        }));
-
-        assert!(cx.windows.current_id_zero().is_none());
-        cx.call_window_zero_focus_event(true);
-        cx.call_window_zero_focus_event(false);
-
-        let first_window_zero = WindowHandle::new(&mut cx);
-        drop(first_window_zero);
-        let recycled_window_zero = WindowHandle::new(&mut cx);
-        assert_eq!(recycled_window_zero.window_id(), WindowId(0, 1));
-        cx.call_window_zero_focus_event(true);
-
-        assert_eq!(
-            *received.borrow(),
-            vec![
-                (true, WindowId(0, 0)),
-                (false, WindowId(0, 0)),
-                (true, recycled_window_zero.window_id()),
-            ]
-        );
-    }
-
-    #[test]
-    fn web_nonzero_window_creation_preserves_window_zero_geometry() {
-        let mut windows = CxWindowPool::default();
-        let mut window_zero_cache = WindowGeom::default();
-        let native_cache = web_geom(2.0, 100.0, 80.0);
-        let window_zero = windows.alloc();
-        let window_zero_id = window_zero.window_id();
-        windows[window_zero_id].dpi_override = Some(2.0);
-        windows.web_create_window_geom(
-            window_zero_id,
-            &native_cache,
-            &mut window_zero_cache,
-        );
-        let cached_before = window_zero_cache.clone();
-        let window_zero_before = windows[window_zero_id].window_geom.clone();
-
-        let second_window = windows.alloc();
-        let second_window_id = second_window.window_id();
-        windows[second_window_id].dpi_override = Some(1.0);
-        let event = windows.web_create_window_geom(
-            second_window_id,
-            &native_cache,
-            &mut window_zero_cache,
-        );
-
-        assert_eq!(event.new_geom.inner_size, dvec2(200.0, 160.0));
-        assert_eq!(window_zero_cache, cached_before);
-        assert_eq!(windows[window_zero_id].window_geom, window_zero_before);
-    }
-
-    #[test]
-    fn window_visuals_defaults() {
-        let mut cx = test_cx();
-        let window = WindowHandle::new(&mut cx);
-        let cx_window = &cx.windows[window.window_id()];
-        assert!(!cx_window.transparent);
-        assert_eq!(cx_window.backdrop, WindowBackdrop::None);
-        assert_eq!(cx_window.backdrop_intensity, 1.0);
-        assert_eq!(
-            cx_window.wayland_decorations,
-            WaylandDecorationPreference::ServerSide
-        );
-    }
-
-    #[test]
-    fn reused_window_slot_resets_wayland_decoration_state() {
-        let mut cx = test_cx();
-        let first = WindowHandle::new(&mut cx);
-        let first_id = first.window_id();
-        cx.windows[first_id].wayland_decorations = WaylandDecorationPreference::ClientSide;
-        cx.windows[first_id].uses_client_side_decorations = true;
-        cx.windows[first_id].wayland_is_fullscreen = true;
-        drop(first);
-
-        let second = WindowHandle::new(&mut cx);
-        let second_id = second.window_id();
-        assert_eq!(second_id.0, first_id.0);
-        assert_ne!(second_id.1, first_id.1);
-        assert_eq!(
-            cx.windows[second_id].wayland_decorations,
-            WaylandDecorationPreference::ServerSide
-        );
-        assert!(!cx.windows[second_id].uses_client_side_decorations);
-        assert!(!cx.windows[second_id].wayland_is_fullscreen);
-    }
-
-    #[test]
-    fn set_window_visuals_updates_and_dedups_platform_ops() {
-        let mut cx = test_cx();
-        let mut window = WindowHandle::new(&mut cx);
-        let window_id = window.window_id();
-
-        cx.windows[window_id].is_created = true;
-        cx.platform_ops.clear();
-
-        window.set_backdrop(&mut cx, WindowBackdrop::Mica);
-        assert_eq!(cx.platform_ops.len(), 1);
-        assert!(matches!(
-            cx.platform_ops[0],
-            CxOsOp::SetWindowVisuals(
-                _,
-                WindowVisuals {
-                    backdrop: WindowBackdrop::Mica,
-                    ..
-                }
-            )
-        ));
-
-        cx.platform_ops.clear();
-        window.set_backdrop(&mut cx, WindowBackdrop::Mica);
-        assert!(cx.platform_ops.is_empty());
-
-        window.set_backdrop_intensity(&mut cx, 0.25);
-        assert_eq!(cx.platform_ops.len(), 1);
-        assert!(matches!(
-            cx.platform_ops[0],
-            CxOsOp::SetWindowVisuals(
-                _,
-                WindowVisuals {
-                    backdrop_intensity: 0.25,
-                    ..
-                }
-            )
-        ));
-    }
-
-    #[test]
-    fn macos_window_config_default_preserves_standard_window_behavior() {
-        assert_eq!(
-            MacosWindowConfig::default(),
-            MacosWindowConfig {
-                kind: MacosWindowKind::Standard,
-                chrome: MacosWindowChrome::Titled,
-                level: MacosWindowLevel::Normal,
-                non_activating: false,
-                closable: true,
-                miniaturizable: true,
-                resizable: true,
-                join_all_spaces: false,
-                full_screen_auxiliary: false,
-                becomes_key_only_if_needed: false,
-            }
-        );
-    }
-
-    #[test]
-    fn macos_window_config_floating_panel_preset_matches_plan_defaults() {
-        assert_eq!(
-            MacosWindowConfig::floating_panel(),
-            MacosWindowConfig {
-                kind: MacosWindowKind::FloatingPanel,
-                chrome: MacosWindowChrome::Titled,
-                level: MacosWindowLevel::Floating,
-                non_activating: true,
-                closable: true,
-                miniaturizable: false,
-                resizable: false,
-                join_all_spaces: true,
-                full_screen_auxiliary: true,
-                becomes_key_only_if_needed: false,
-            }
-        );
-    }
-
-    #[test]
-    fn macos_window_config_script_hook_applies_floating_panel_defaults_only_when_missing() {
-        let mut host = test_cx();
-        let config = host.with_vm(|vm| {
-            let obj = vm.heap_mut().new_object();
-            vm.heap_mut().map_insert_own(obj, ScriptValue::from_id(id!(kind)), NIL);
-
-            let mut config = MacosWindowConfig::default();
-            config.kind = MacosWindowKind::FloatingPanel;
-            config.on_after_apply(vm, &Apply::New, &mut Scope::empty(), obj.into());
-            config
-        });
-
-        assert_eq!(config.level, MacosWindowLevel::Floating);
-        assert!(config.non_activating);
-        assert!(!config.miniaturizable);
-        assert!(!config.resizable);
-        assert!(config.join_all_spaces);
-        assert!(config.full_screen_auxiliary);
-    }
-
-    #[test]
-    fn configure_macos_window_preserves_explicit_floating_panel_overrides() {
-        let mut cx = test_cx();
-        let mut window = WindowHandle::new(&mut cx);
-        let config = MacosWindowConfig {
-            kind: MacosWindowKind::FloatingPanel,
-            chrome: MacosWindowChrome::Borderless,
-            level: MacosWindowLevel::Normal,
-            non_activating: false,
-            closable: false,
-            miniaturizable: true,
-            resizable: true,
-            join_all_spaces: false,
-            full_screen_auxiliary: false,
-            becomes_key_only_if_needed: true,
-        };
-
-        window.configure_macos_window(&mut cx, config);
-
-        assert_eq!(cx.windows[window.window_id()].macos, config);
-    }
-
-    #[test]
-    fn script_window_handle_on_after_apply_writes_macos_config_into_cx_window() {
-        let mut host = test_cx();
-        host.with_vm(|vm| {
-            let handle = WindowHandle::new(vm.cx_mut());
-            let window_id = handle.window_id();
-            let mut script_window = ScriptWindowHandle {
-                handle,
-                title: "Floating Panel".to_string(),
-                app_id: "floating-panel".to_string(),
-                inner_size: Some(dvec2(320.0, 80.0)),
-                position: Some(dvec2(40.0, 50.0)),
-                kind_id: 7,
-                dpi_override: Some(2.0),
-                topmost: false,
-                transparent: true,
-                backdrop: WindowBackdrop::Blur,
-                backdrop_intensity: 0.5,
-                macos: MacosWindowConfig::floating_panel(),
-                wayland_decorations: WaylandDecorationPreference::ClientSide,
-                caption_bar_height_override: None,
-                dropdown: false,
-            };
-
-            script_window.on_after_apply(vm, &Apply::New, &mut Scope::empty(), NIL);
-
-            let cx = vm.cx_mut();
-            let cx_window = &cx.windows[window_id];
-            assert_eq!(cx_window.create_title, badge_window_title("Floating Panel".to_string()));
-            assert_eq!(cx_window.create_app_id, "floating-panel");
-            assert_eq!(cx_window.create_inner_size, Some(dvec2(320.0, 80.0)));
-            assert_eq!(cx_window.create_position, Some(dvec2(40.0, 50.0)));
-            assert_eq!(cx_window.kind_id, 7);
-            assert_eq!(cx_window.dpi_override, Some(2.0));
-            assert_eq!(
-                cx_window.window_visuals(),
-                WindowVisuals {
-                    transparent: true,
-                    backdrop: WindowBackdrop::Blur,
-                    backdrop_intensity: 0.5,
-                }
-            );
-            assert_eq!(cx_window.macos, MacosWindowConfig::floating_panel());
-            assert_eq!(
-                cx_window.wayland_decorations,
-                WaylandDecorationPreference::ClientSide
-            );
-        });
-    }
-
-    #[test]
-    fn dpi_conversion_helpers_keep_native_geometry_physically_fixed() {
-        let window = CxWindow {
-            dpi_override: Some(2.0),
-            os_dpi_factor: Some(3.0),
-            window_geom: WindowGeom {
-                dpi_factor: 3.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        assert_eq!(window.native_points_to_layout(30.0), 45.0);
-        assert_eq!(window.physical_pixels_to_layout(90.0), 45.0);
-        assert_eq!(window.layout_points_to_native_points(45.0), 30.0);
-        assert_eq!(window.layout_points_to_physical_pixels(45.0), 90.0);
-        assert_eq!(
-            window.native_safe_area_insets_to_layout(SafeAreaInsets {
-                top: 30.0,
-                right: 10.0,
-                bottom: 12.0,
-                left: 4.0,
-            }),
-            SafeAreaInsets {
-                top: 45.0,
-                right: 15.0,
-                bottom: 18.0,
-                left: 6.0,
-            }
-        );
-    }
-
-    #[test]
-    fn native_window_geom_to_layout_converts_every_in_window_metric() {
-        let window = CxWindow {
-            dpi_override: Some(2.0),
-            os_dpi_factor: Some(3.0),
-            ..Default::default()
-        };
-
-        let geom = window.native_window_geom_to_layout(WindowGeom {
-            dpi_factor: 3.0,
-            inner_size: dvec2(400.0, 300.0),
-            outer_size: dvec2(420.0, 330.0),
-            safe_area_insets: SafeAreaInsets {
-                top: 30.0,
-                right: 10.0,
-                bottom: 12.0,
-                left: 4.0,
-            },
-            window_chrome_buttons: Rect {
-                pos: dvec2(8.0, 6.0),
-                size: dvec2(72.0, 24.0),
-            },
-            ..Default::default()
-        });
-
-        assert_eq!(geom.dpi_factor, 2.0);
-        assert_eq!(geom.inner_size, dvec2(600.0, 450.0));
-        assert_eq!(geom.outer_size, dvec2(630.0, 495.0));
-        assert_eq!(
-            geom.safe_area_insets,
-            SafeAreaInsets {
-                top: 45.0,
-                right: 15.0,
-                bottom: 18.0,
-                left: 6.0,
-            }
-        );
-        assert_eq!(geom.window_chrome_buttons.pos, dvec2(12.0, 9.0));
-        assert_eq!(geom.window_chrome_buttons.size, dvec2(108.0, 36.0));
-    }
-
-    #[test]
-    fn dpi_factor_helpers_fall_back_past_invalid_stored_values() {
-        let window = CxWindow {
-            os_dpi_factor: Some(f64::NAN),
-            dpi_override: None,
-            window_geom: WindowGeom {
-                dpi_factor: 3.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        assert_eq!(window.native_dpi_factor(), 3.0);
-        assert_eq!(window.effective_dpi_factor(), 3.0);
-
-        let window = CxWindow {
-            os_dpi_factor: Some(3.0),
-            dpi_override: Some(f64::NAN),
-            ..Default::default()
-        };
-
-        assert_eq!(window.native_dpi_factor(), 3.0);
-        assert_eq!(window.effective_dpi_factor(), 3.0);
-    }
-
-    #[test]
-    fn set_window_dpi_override_converts_every_in_window_metric() {
-        let mut cx = test_cx();
-        let window = WindowHandle::new(&mut cx);
-        let window_id = window.window_id();
-        cx.windows[window_id].os_dpi_factor = Some(3.0);
-        cx.windows[window_id].window_geom = WindowGeom {
-            dpi_factor: 3.0,
-            inner_size: dvec2(400.0, 300.0),
-            outer_size: dvec2(420.0, 330.0),
-            safe_area_insets: SafeAreaInsets {
-                top: 30.0,
-                right: 10.0,
-                bottom: 12.0,
-                left: 4.0,
-            },
-            window_chrome_buttons: Rect {
-                pos: dvec2(8.0, 6.0),
-                size: dvec2(72.0, 24.0),
-            },
-            ..Default::default()
-        };
-
-        cx.set_window_dpi_override(window_id, Some(2.0));
-
-        let geom = &cx.windows[window_id].window_geom;
-        assert_eq!(geom.dpi_factor, 2.0);
-        assert_eq!(geom.inner_size, dvec2(600.0, 450.0));
-        assert_eq!(geom.outer_size, dvec2(630.0, 495.0));
-        assert_eq!(
-            geom.safe_area_insets,
-            SafeAreaInsets {
-                top: 45.0,
-                right: 15.0,
-                bottom: 18.0,
-                left: 6.0,
-            }
-        );
-        assert_eq!(geom.window_chrome_buttons.pos, dvec2(12.0, 9.0));
-        assert_eq!(geom.window_chrome_buttons.size, dvec2(108.0, 36.0));
-        assert_eq!(cx.pending_window_geom_changes.len(), 1);
-
-        cx.set_window_dpi_override(window_id, None);
-
-        let geom = &cx.windows[window_id].window_geom;
-        assert_eq!(geom.dpi_factor, 3.0);
-        assert_eq!(geom.inner_size, dvec2(400.0, 300.0));
-        assert_eq!(geom.outer_size, dvec2(420.0, 330.0));
-        assert_eq!(
-            geom.safe_area_insets,
-            SafeAreaInsets {
-                top: 30.0,
-                right: 10.0,
-                bottom: 12.0,
-                left: 4.0,
-            }
-        );
-        assert_eq!(geom.window_chrome_buttons.pos, dvec2(8.0, 6.0));
-        assert_eq!(geom.window_chrome_buttons.size, dvec2(72.0, 24.0));
-        assert_eq!(cx.pending_window_geom_changes.len(), 2);
-    }
-
-    #[test]
-    fn create_window_then_set_topmost_queues_fifo() {
-        let mut cx = test_cx();
-        let mut window = WindowHandle::new(&mut cx);
-        window.set_topmost(&mut cx, true);
-
-        let first = cx.platform_ops.pop_front().unwrap();
-        let second = cx.platform_ops.pop_front().unwrap();
-        assert!(matches!(first, CxOsOp::CreateWindow(_)));
-        assert!(matches!(second, CxOsOp::SetTopmost(_, true)));
-        assert!(cx.platform_ops.is_empty());
-    }
+/// A close log line's note of injected input: who sent the input that led to it (empty for the
+/// window system's input).
+fn injected_note(cx: &Cx) -> String {
+    cx.injected_by().map_or(String::new(), |who| format!(" (in input injected by {who})"))
 }

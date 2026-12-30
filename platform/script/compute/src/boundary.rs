@@ -2,7 +2,7 @@
 //!
 //! Collections stay with the compiler that allocated them. A view borrows
 //! only for the call; an owned reference retains and releases in this crate.
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 
 use crate::kernel::{Kernel, KernelBody, Layout, LayoutField};
 use crate::{Backend, ShaderError};
@@ -41,6 +41,7 @@ pub struct LayoutView<'a> {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ErrorView<'a> {
+    pub kind: crate::ShaderErrorKind,
     pub start: usize,
     pub end: usize,
     pub message: &'a str,
@@ -290,7 +291,7 @@ impl CompileData {
                 #[cfg(feature = "vm")]
                 let count_records: Vec<Vec<&'static str>> = self.object.iter().flat_map(|o| o.counts.iter()).map(|c| c.records.iter().map(|r| forever(r.as_str())).collect()).collect();
                 Views {
-                    errors: self.errors.iter().map(|e| ErrorView { start: e.start, end: e.end, message: forever(e.message.as_str()) }).collect(),
+                    errors: self.errors.iter().map(|e| ErrorView { kind: e.kind, start: e.start, end: e.end, message: forever(e.message.as_str()) }).collect(),
                     places: (0..self.errors.len())
                         .map(|k| match self.places.get(k) {
                             Some(Some((message, file, line, col))) => ErrorPlaceView { file: forever(file.as_str()), line: *line, col: *col, message: forever(message.as_str()) },
@@ -520,17 +521,18 @@ pub enum CompileReq<'a> {
 
 /// The kernel compiles running now, as `kind [name] on thread` (the host's quit trace names
 /// what an app's stop waited for: a compile that has begun runs to its end).
+#[relax_api::relax_api(loader = "the loader waits at an app's stop for the compiles that began: JIT code has no use for it")]
 pub fn kernels_compiling() -> Vec<String> {
     COMPILING.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(_, what)| what.clone()).collect()
 }
 
-static COMPILING: makepad_relax_api::sync::Mutex<Vec<(u64, String)>> = makepad_relax_api::sync::Mutex::new(Vec::new());
+static COMPILING: relax_api::sync::Mutex<Vec<(u64, String)>> = relax_api::sync::Mutex::new(Vec::new());
 
 /// A run of this process's app ended in place (`makepad run`): a compile that ended with its thread
 /// never removed its row.
 pub(crate) fn end_run() {
-    COMPILING.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    registry().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    drop(std::mem::take(&mut *COMPILING.lock().unwrap_or_else(|e| e.into_inner())));
+    drop(std::mem::take(&mut *registry().lock().unwrap_or_else(|e| e.into_inner())));
 }
 
 /// One running compile in [`COMPILING`], removed when it ends.
@@ -797,9 +799,9 @@ impl<'a> BorrowedBuffer<'a> {
 }
 
 /// The record layouts apps registered as their own tables, by name.
-fn registry() -> &'static makepad_relax_api::sync::Mutex<Vec<Layout>> {
-    static REGISTRY: std::sync::OnceLock<makepad_relax_api::sync::Mutex<Vec<Layout>>> = std::sync::OnceLock::new();
-    REGISTRY.get_or_init(|| makepad_relax_api::sync::Mutex::new(Vec::new()))
+fn registry() -> &'static relax_api::sync::Mutex<Vec<Layout>> {
+    static REGISTRY: std::sync::OnceLock<relax_api::sync::Mutex<Vec<Layout>>> = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| relax_api::sync::Mutex::new(Vec::new()))
 }
 
 fn owned(layout: &LayoutView<'_>) -> Layout {

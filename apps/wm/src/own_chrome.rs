@@ -8,6 +8,7 @@
 //! with it, the app's own window drag query is asked where the press landed.
 //! The answer decides: `Caption` makes the desk move the window (the press is
 //! taken away from the app with a cancel), anything else was the app's press.
+use makepad_hal::window_controls::{WindowControls, WINDOW_OP_FULLSCREEN};
 use makepad_studio_protocol::{drag_answer, drag_double, window_op, HostedDragAnswer, HostedDragQuery, HostedWindowOp};
 use makepad_widgets::*;
 
@@ -22,27 +23,12 @@ pub enum WindowAction {
     /// Back from the dock (or wherever it was), raised and focused: a tray app opening its
     /// window again.
     Show,
-    /// Maximise in place (fill the space's usable area, the centre band while
-    /// something is parked) or restore; never the whole screen.
+    /// Maximise in place to the usable area, or restore.
     Maximise(bool),
-    /// Leave a fullscreen space (the desk's own fullscreen paths enter one).
+    /// Leave a fullscreen space, back to the exact rect the window had.
     LeaveFullscreen,
-    /// Fullscreen in a space of its own on the window's screen (bar and dock covered): a
-    /// double click on the caption of a window that declares it (`drag_double::FULLSCREEN`).
+    /// Fullscreen in a space of its own on the window's screen (bar and dock covered).
     EnterFullscreen,
-}
-
-/// A double click on the app's caption: what the window declared in its drag answer
-/// (`HostedDragAnswer::double_click`) -- maximise in place, or fullscreen on its screen --
-/// toggled; a fullscreen window leaves fullscreen (back to the exact rect it had).
-pub fn caption_double_click(double_click: u8, state: WindowState) -> WindowAction {
-    if state.fullscreen {
-        WindowAction::LeaveFullscreen
-    } else if double_click == drag_double::FULLSCREEN {
-        WindowAction::EnterFullscreen
-    } else {
-        WindowAction::Maximise(!state.maximised)
-    }
 }
 
 /// Where a window stands, which the app cannot see.
@@ -52,16 +38,60 @@ pub struct WindowState {
     pub fullscreen: bool,
 }
 
-/// Routes an app's window op. The app cannot see the window's state, so its
-/// maximise button toggles; a restore only leaves a maximised or fullscreen
-/// window and is nothing otherwise.
+// The WM routes both primary and secondary hosted window ops on its UI thread.
+// The wire op carries no family. Keep the desktop's caption policy alongside
+// the router, including when a live style switch changes it for existing apps.
+thread_local! {
+    static CAPTION_CONTROLS: std::cell::Cell<WindowControls> = const { std::cell::Cell::new(WindowControls::Lights) };
+}
+
+pub(crate) fn set_caption_style(style: crate::desktop::DesktopStyle) {
+    CAPTION_CONTROLS.set(WindowControls::of_family(style.id()));
+}
+
+/// A Windows maximise button keeps the taskbar. The green light owns a space.
+pub fn green_button(state: WindowState) -> WindowAction {
+    if CAPTION_CONTROLS.get() == WindowControls::Buttons {
+        caption_double_click(state)
+    } else if state.fullscreen {
+        WindowAction::LeaveFullscreen
+    } else {
+        WindowAction::EnterFullscreen
+    }
+}
+
+/// A double click on a caption, on every window (the app's own, the desk's): maximise
+/// in place, again restores; a full-screen window leaves full screen.
+pub fn caption_double_click(state: WindowState) -> WindowAction {
+    if state.fullscreen {
+        WindowAction::LeaveFullscreen
+    } else {
+        WindowAction::Maximise(!state.maximised)
+    }
+}
+
+/// A double click where an app's drag answer says the window drags from: a caption's, unless
+/// the window has no caption and drags by its content (a picture window: Amp's party window,
+/// a visualiser's output) and declared its own double click there
+/// (`HostedDragAnswer::double_click`, `drag_double::FULLSCREEN`, which an app sends only for
+/// such a window): full screen on its screen, and a double click there leaves it again.
+pub fn drag_double_click(double_click: u8, state: WindowState) -> WindowAction {
+    if double_click == drag_double::FULLSCREEN && !state.fullscreen {
+        WindowAction::EnterFullscreen
+    } else {
+        caption_double_click(state)
+    }
+}
+
+/// A caption button follows the desktop. An explicit `Window::fullscreen`
+/// request always enters full screen, and restore only leaves an enlarged window.
 pub fn route_window_op(op: &HostedWindowOp, state: WindowState) -> Option<WindowAction> {
     match op.op {
         window_op::CLOSE => Some(WindowAction::Close),
         window_op::MINIMIZE => Some(WindowAction::Minimize),
         window_op::SHOW => Some(WindowAction::Show),
-        window_op::MAXIMIZE if state.fullscreen => Some(WindowAction::LeaveFullscreen),
-        window_op::MAXIMIZE => Some(WindowAction::Maximise(!state.maximised)),
+        window_op::MAXIMIZE => Some(green_button(state)),
+        WINDOW_OP_FULLSCREEN => Some(WindowAction::EnterFullscreen),
         window_op::RESTORE if state.fullscreen => Some(WindowAction::LeaveFullscreen),
         window_op::RESTORE => state.maximised.then_some(WindowAction::Maximise(false)),
         _ => None,
@@ -153,7 +183,26 @@ mod tests {
     }
 
     #[test]
-    fn an_apps_window_ops_take_the_desks_own_paths() {
+    fn windows_maximise_in_place_and_explicit_fullscreen_still_owns_a_space() {
+        use crate::desktop::DesktopStyle;
+        let op = |op| HostedWindowOp { op };
+        for style in [DesktopStyle::Windows2000, DesktopStyle::Windows] {
+            set_caption_style(style);
+            for maximised in [false, true] {
+                let state = WindowState { maximised, fullscreen: false };
+                assert_eq!(route_window_op(&op(window_op::MAXIMIZE), state), Some(WindowAction::Maximise(!maximised)));
+                assert_eq!(route_window_op(&op(WINDOW_OP_FULLSCREEN), state), Some(WindowAction::EnterFullscreen));
+            }
+            assert_eq!(green_button(WindowState { maximised: false, fullscreen: true }), WindowAction::LeaveFullscreen);
+        }
+        set_caption_style(DesktopStyle::Macos);
+        assert_eq!(green_button(WindowState::default()), WindowAction::EnterFullscreen);
+    }
+
+    /// The green button goes full screen (and out again), a
+    /// double click on the caption maximises in place (and out of full screen).
+    #[test]
+    fn the_green_button_goes_full_screen_and_a_double_click_maximises() {
         let op = |op| HostedWindowOp { op };
         let st = |maximised, fullscreen| WindowState { maximised, fullscreen };
         let plain = st(false, false);
@@ -161,27 +210,37 @@ mod tests {
         assert_eq!(route_window_op(&op(window_op::CLOSE), st(true, false)), Some(WindowAction::Close));
         assert_eq!(route_window_op(&op(window_op::MINIMIZE), plain), Some(WindowAction::Minimize));
         assert_eq!(route_window_op(&op(window_op::SHOW), plain), Some(WindowAction::Show));
-        // The maximise button toggles in place: it never asks for fullscreen.
-        assert_eq!(route_window_op(&op(window_op::MAXIMIZE), plain), Some(WindowAction::Maximise(true)));
-        assert_eq!(route_window_op(&op(window_op::MAXIMIZE), st(true, false)), Some(WindowAction::Maximise(false)));
+        // The green button: full screen, a maximised window too; again leaves it.
+        assert_eq!(route_window_op(&op(window_op::MAXIMIZE), plain), Some(WindowAction::EnterFullscreen));
+        assert_eq!(route_window_op(&op(window_op::MAXIMIZE), st(true, false)), Some(WindowAction::EnterFullscreen));
         assert_eq!(route_window_op(&op(window_op::MAXIMIZE), st(false, true)), Some(WindowAction::LeaveFullscreen));
+        // The app's own full-screen request enters it, and a restore leaves it.
+        assert_eq!(route_window_op(&op(WINDOW_OP_FULLSCREEN), plain), Some(WindowAction::EnterFullscreen));
+        assert_eq!(route_window_op(&op(WINDOW_OP_FULLSCREEN), st(false, true)), Some(WindowAction::EnterFullscreen));
         assert_eq!(route_window_op(&op(window_op::RESTORE), st(true, false)), Some(WindowAction::Maximise(false)));
         assert_eq!(route_window_op(&op(window_op::RESTORE), st(false, true)), Some(WindowAction::LeaveFullscreen));
         assert_eq!(route_window_op(&op(window_op::RESTORE), plain), None);
         assert_eq!(route_window_op(&op(200), plain), None);
+        // A double click on the caption: maximise in place, again restores; out of full screen.
+        assert_eq!(caption_double_click(plain), WindowAction::Maximise(true));
+        assert_eq!(caption_double_click(st(true, false)), WindowAction::Maximise(false));
+        assert_eq!(caption_double_click(st(false, true)), WindowAction::LeaveFullscreen);
+        assert_eq!(green_button(plain), WindowAction::EnterFullscreen);
+        assert_eq!(green_button(st(false, true)), WindowAction::LeaveFullscreen);
     }
 
+    /// A window that drags by its content and declared full screen for its double click
+    /// (a picture window) gets it, and a double click leaves it again; any other drag answer
+    /// is a caption's, which maximises.
     #[test]
-    fn a_caption_double_click_does_what_the_window_declared() {
+    fn a_picture_window_keeps_its_declared_double_click() {
         let st = |maximised, fullscreen| WindowState { maximised, fullscreen };
-        // The default: maximise in place, again restores.
-        assert_eq!(caption_double_click(drag_double::MAXIMISE, st(false, false)), WindowAction::Maximise(true));
-        assert_eq!(caption_double_click(drag_double::MAXIMISE, st(true, false)), WindowAction::Maximise(false));
-        // A presenter's output: fullscreen on its screen, again back.
-        assert_eq!(caption_double_click(drag_double::FULLSCREEN, st(false, false)), WindowAction::EnterFullscreen);
-        assert_eq!(caption_double_click(drag_double::FULLSCREEN, st(true, false)), WindowAction::EnterFullscreen);
-        assert_eq!(caption_double_click(drag_double::FULLSCREEN, st(false, true)), WindowAction::LeaveFullscreen);
-        assert_eq!(caption_double_click(drag_double::MAXIMISE, st(false, true)), WindowAction::LeaveFullscreen);
+        assert_eq!(drag_double_click(drag_double::FULLSCREEN, st(false, false)), WindowAction::EnterFullscreen);
+        assert_eq!(drag_double_click(drag_double::FULLSCREEN, st(true, false)), WindowAction::EnterFullscreen);
+        assert_eq!(drag_double_click(drag_double::FULLSCREEN, st(false, true)), WindowAction::LeaveFullscreen);
+        assert_eq!(drag_double_click(drag_double::MAXIMISE, st(false, false)), WindowAction::Maximise(true));
+        assert_eq!(drag_double_click(drag_double::MAXIMISE, st(true, false)), WindowAction::Maximise(false));
+        assert_eq!(drag_double_click(drag_double::MAXIMISE, st(false, true)), WindowAction::LeaveFullscreen);
     }
 
     #[test]

@@ -222,6 +222,7 @@ fn subtype(codec: StreamVideoCodec) -> windows::core::GUID {
     match codec {
         StreamVideoCodec::H264 => MFVideoFormat_H264,
         StreamVideoCodec::Hevc => MFVideoFormat_HEVC,
+        StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => MFVideoFormat_H264,
     }
 }
 
@@ -327,6 +328,11 @@ impl HardwareMft {
         }
         if options.keyint > 0 {
             codec(&CODECAPI_AVEncMPVGOPSize, options.keyint, "GOP size");
+        } else if windows_mft::set_codec_api_u32(&transform, &CODECAPI_AVEncMPVGOPSize, u32::MAX).is_err() {
+            // keyint 0 is no scheduled key frames: left unset, an MFT keeps an interval of its
+            // own (the NVIDIA one: a key frame about every second). One that refuses an
+            // unbounded GOP gets an hour of pictures.
+            codec(&CODECAPI_AVEncMPVGOPSize, options.fps.max(1).saturating_mul(3600), "GOP size (no scheduled key frames)");
         }
         set_types(&transform, options)?;
         let stream_info = transform.GetOutputStreamInfo(0).map_err(|e| hr_err("IMFTransform::GetOutputStreamInfo", e))?;
@@ -504,9 +510,18 @@ unsafe fn set_types(transform: &IMFTransform, options: &VideoStreamEncoderOption
     a.SetUINT64(&MF_MT_FRAME_SIZE, size).map_err(|e| hr_err("set out frame size", e))?;
     a.SetUINT64(&MF_MT_FRAME_RATE, rate).map_err(|e| hr_err("set out frame rate", e))?;
     a.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).map_err(|e| hr_err("set out interlace mode", e))?;
-    // H.264 High (eAVEncH264VProfile_High = 100), H.265 Main (eAVEncH265VProfile_Main_420_8 = 1);
+    // H.264 High (eAVEncH264VProfile_High = 100), or baseline (eAVEncH264VProfile_Base = 66) for
+    // a decoder that takes no other; H.265 Main (eAVEncH265VProfile_Main_420_8 = 1);
     // the encoder picks the level for the size and rate
-    let _ = a.SetUINT32(&MF_MT_VIDEO_PROFILE, if options.codec == StreamVideoCodec::Hevc { 1 } else { 100 });
+    if options.constrained_baseline {
+        if options.codec != StreamVideoCodec::H264 {
+            return Err(VideoFileError::new("the constrained baseline profile is H.264 only"));
+        }
+        // An encoder that refuses the profile must not send another to that decoder.
+        a.SetUINT32(&MF_MT_VIDEO_PROFILE, 66).map_err(|e| hr_err("set out profile (H.264 baseline)", e))?;
+    } else {
+        let _ = a.SetUINT32(&MF_MT_VIDEO_PROFILE, if options.codec == StreamVideoCodec::Hevc { 1 } else { 100 });
+    }
     set_bt709(a);
     transform.SetOutputType(0, &out_type, 0).map_err(|e| hr_err("IMFTransform::SetOutputType", e))?;
     let in_type = MFCreateMediaType().map_err(|e| hr_err("MFCreateMediaType(in)", e))?;
@@ -550,6 +565,9 @@ pub struct WindowsStreamEncoder {
 impl WindowsStreamEncoder {
     /// `fast`: the encoder's fastest encode (a live view's `StreamTuning::sharp` off).
     fn new(options: &VideoStreamEncoderOptions, fast: bool) -> Result<Self, VideoFileError> {
+        if matches!(options.codec, StreamVideoCodec::Vp9 | StreamVideoCodec::Av1) {
+            return Err(VideoFileError::new("Windows stream encoder does not support VP9/AV1"));
+        }
         ensure_media_foundation()?;
         let (hardware, hardware_note) = match unsafe { HardwareMft::open(options, fast) } {
             Ok(Some(hw)) => (Some(hw), String::new()),
@@ -590,6 +608,15 @@ impl WindowsStreamEncoder {
         Ok(())
     }
 
+    fn encode_nv12_texture(&mut self, texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D, pts_100ns: i64) -> Result<Vec<EncodedPacket>, VideoFileError> {
+        let Some(hw) = self.hardware.as_mut() else {
+            return Err(VideoFileError::new(format!("no hardware encoder for GPU pictures ({})", self.hardware_note)));
+        };
+        let key = std::mem::take(&mut self.force_keyframe) || (self.options.keyint > 0 && self.frames_since_keyframe >= self.options.keyint);
+        self.frames_since_keyframe = if key { 1 } else { self.frames_since_keyframe + 1 };
+        unsafe { hw.encode(texture, key, pts_100ns) }
+    }
+
     fn push_frame_nv12(&mut self, nv12: &[u8], pts_100ns: i64) -> Result<Vec<EncodedPacket>, VideoFileError> {
         // COM apartment state is thread-local: `new()` initialized the MTA
         // only on the thread that constructed this encoder. Since this type
@@ -600,16 +627,13 @@ impl WindowsStreamEncoder {
         // thread is calling now — idempotent and cheap (a thread already in
         // the MTA is a no-op; `MFStartup` itself only runs once, process-wide).
         ensure_media_foundation()?;
-        if let Some(hw) = self.hardware.as_mut() {
-            let key = std::mem::take(&mut self.force_keyframe) || (self.options.keyint > 0 && self.frames_since_keyframe >= self.options.keyint);
-            self.frames_since_keyframe = if key { 1 } else { self.frames_since_keyframe + 1 };
-            return unsafe {
-                let texture = hw.upload(nv12)?;
-                hw.encode(&texture, key, pts_100ns)
-            };
+        if let Some(hw) = &self.hardware {
+            let texture = unsafe { hw.upload(nv12)? };
+            return self.encode_nv12_texture(&texture, pts_100ns);
         }
-        let keyint = self.options.keyint.max(1);
-        if self.force_keyframe || self.frames_since_keyframe >= keyint {
+        // a fresh encoder starts with a key frame: made when asked, or every keyint pictures
+        // (keyint 0: never on a schedule)
+        if self.force_keyframe || (self.options.keyint > 0 && self.frames_since_keyframe >= self.options.keyint) {
             self.recreate()?;
         }
         self.force_keyframe = false;
@@ -752,6 +776,13 @@ impl StreamEncoderOs for WindowsStreamEncoder {
 
     fn encode_nv12(&mut self, nv12: &[u8], pts_100ns: i64) -> Result<Vec<EncodedPacket>, VideoFileError> {
         self.push_frame_nv12(nv12, pts_100ns)
+    }
+
+    fn encode_picture(&mut self, picture: &crate::GpuPicture, pts_100ns: i64) -> Result<Vec<EncodedPacket>, VideoFileError> {
+        ensure_media_foundation()?;
+        let nv12 = makepad_hal::shared_texture::to_nv12(&picture.texture, self.options.width, self.options.height)
+            .map_err(VideoFileError::new)?;
+        self.encode_nv12_texture(&nv12, pts_100ns)
     }
 
     /// A keyed-mutex surface (its keyed mutex orders the read after the frame that drew it,

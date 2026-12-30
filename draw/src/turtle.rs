@@ -1151,6 +1151,32 @@ mod tests {
     }
 
     #[test]
+    fn a_marked_list_records_once() {
+        use crate::draw_list_2d::{DrawList2d, DrawListExt, RedrawingApi};
+        with_window_child_pass(|cx| {
+            let mut list = DrawList2d::new(cx);
+            let mut child = DrawList2d::new(cx);
+            let walk = Walk::fixed(20.0, 20.0);
+            assert!(list.begin(cx, walk).is_redrawing(), "the first visit records");
+            child.begin_always(cx);
+            child.end(cx);
+            list.end(cx);
+            assert!(list.begin(cx, walk).is_not_redrawing(), "the same rect and clip reuse the items");
+
+            cx.record_list_when_reached(list.id());
+            assert!(list.begin(cx, walk).is_redrawing(), "the mark forces a new recording");
+            child.begin_always(cx);
+            child.end(cx);
+            list.end(cx);
+            assert!(list.begin(cx, walk).is_not_redrawing(), "the following visit reuses the recording");
+
+            cx.record_list_when_reached(list.id());
+            assert!(list.begin_maybe(cx, false).is_redrawing(), "a caller's keep decision also honours the mark");
+            list.end(cx);
+        });
+    }
+
+    #[test]
     fn a_retained_list_redraws_when_the_clip_around_it_moves() {
         use crate::draw_list_2d::DrawList2d;
         // A list 500 tall at the top of a viewport that a bar resizes, inside a turtle that's still growing.
@@ -1697,31 +1723,95 @@ mod tests {
             spacing: 10.0,
             ..Layout::flow_right_wrap()
         };
-        with_turtle(dvec2(100.0, 100.0), layout, |cx| {
-            cx.walk_turtle(Walk::fixed(30.0, 10.0));
-            let fill_walk = Walk::new(flex(1.0, 20.0, 1.0), Size::Fixed(10.0));
-            assert!(cx.defer_walk_turtle(fill_walk).is_none());
-            let fill = cx.walk_turtle(fill_walk);
-            assert_eq!(fill.pos, dvec2(40.0, 0.0));
-            assert_eq!(fill.size.x, 60.0);
-        });
-
-        with_turtle(dvec2(100.0, 100.0), layout, |cx| {
-            cx.walk_turtle(Walk::fixed(30.0, 10.0));
-            let fresh = cx.walk_turtle(Walk {
-                width: Size::Fill {
+        for (min, pos, width) in [
+            (None, dvec2(40.0, 0.0), 60.0),
+            (Some(20.0), dvec2(40.0, 0.0), 60.0),
+            (Some(70.0), dvec2(0.0, 10.0), 100.0),
+        ] {
+            let walk = Walk::new(
+                Size::Fill {
                     weight: 1.0,
                     basis: FitBound::Abs(20.0),
                     shrink: 1.0,
-                    min: Some(70.0),
+                    min,
                     max: None,
                 },
-                height: Size::Fixed(10.0),
-                ..Default::default()
+                Size::Fixed(10.0),
+            );
+            with_turtle(dvec2(100.0, 100.0), layout, |cx| {
+                cx.walk_turtle(Walk::fixed(30.0, 10.0));
+                assert!(cx.defer_walk_turtle(walk).is_none());
+                let peek = cx.peek_walk_turtle(walk);
+                assert_eq!(peek.pos, dvec2(40.0, 0.0));
+                assert_eq!(peek.size, dvec2(width, 10.0));
+                let fill = cx.walk_turtle(walk);
+                assert_eq!(fill.pos, pos);
+                assert_eq!(fill.size.x, width);
+                assert!(cx.turtle().deferred_fills.is_empty());
             });
-            assert_eq!(fresh.pos, dvec2(0.0, 10.0));
-            assert_eq!(fresh.size.x, 100.0);
-            assert!(cx.turtle().deferred_fills.is_empty());
+            with_turtle(dvec2(100.0, 100.0), layout, |cx| {
+                cx.walk_turtle(Walk::fixed(30.0, 10.0));
+                let peek = cx.peek_walk_turtle(walk);
+                cx.begin_turtle(walk, Layout::default());
+                let child = cx.walk_turtle(Walk::fixed(5.0, 5.0));
+                let fill = cx.end_turtle();
+                assert_eq!(child.pos, pos);
+                assert_eq!(fill.pos, pos);
+                assert_eq!(fill.size, dvec2(width, 10.0));
+                assert_eq!(peek.size, fill.size);
+            });
+            // A ratio-sized widget peeks its width and fixes its height before beginning.
+            with_turtle(dvec2(100.0, 100.0), layout, |cx| {
+                cx.walk_turtle(Walk::fixed(30.0, 10.0));
+                let walk = Walk { height: Size::fit(), ..walk };
+                let peek = cx.peek_walk_turtle(walk);
+                cx.begin_turtle(Walk { height: Size::Fixed(peek.size.x / 2.0), ..walk }, Layout::default());
+                let fill = cx.end_turtle();
+                assert_eq!(fill.pos, pos);
+                assert_eq!(fill.size, dvec2(width, width / 2.0));
+            });
+        }
+
+        with_turtle(dvec2(100.0, 100.0), Layout::default(), |cx| {
+            cx.begin_turtle(Walk::fit(), layout);
+            cx.walk_turtle(Walk::fixed(30.0, 10.0));
+            assert!(cx.peek_walk_turtle(Walk::fill_fit()).size.x.is_nan());
+            cx.begin_turtle(Walk::fill_fit(), Layout::default());
+            cx.walk_turtle(Walk::fixed(5.0, 5.0));
+            let fill = cx.end_turtle();
+            assert_eq!(fill.pos, dvec2(40.0, 0.0));
+            assert_eq!(fill.size.x, 5.0);
+            cx.end_turtle();
+        });
+
+        with_turtle(dvec2(100.3, 100.0), Layout { spacing: 9.7, ..layout }, |cx| {
+            cx.walk_turtle(Walk::fixed(30.1, 10.0));
+            let fill = cx.walk_turtle(Walk::new(flex(1.0, 20.0, 1.0), Size::Fixed(10.0)));
+            assert_eq!(fill.pos.y, 0.0, "fractional spacing wrapped the leaf: {fill:?}");
+        });
+        with_turtle(dvec2(100.3, 100.0), Layout { spacing: 9.7, ..layout }, |cx| {
+            cx.walk_turtle(Walk::fixed(30.1, 10.0));
+            cx.begin_turtle(Walk::new(flex(1.0, 20.0, 1.0), Size::Fixed(10.0)), Layout::default());
+            cx.walk_turtle(Walk::fixed(5.0, 5.0));
+            let fill = cx.end_turtle();
+            assert_eq!(fill.pos.y, 0.0, "fractional spacing wrapped the nested turtle: {fill:?}");
+        });
+
+        // A padded row can start partway across the screen, for example in a side panel.
+        with_turtle(dvec2(700.0, 100.0), Layout::flow_right(), |cx| {
+            cx.walk_turtle(Walk::fixed(512.0, 10.0));
+            cx.begin_turtle(Walk::fixed(100.3, 50.0), Layout {
+                padding: Inset { left: 9.7, ..Default::default() },
+                spacing: 9.7,
+                ..layout
+            });
+            cx.walk_turtle(Walk::fixed(30.1, 10.0));
+            let fill = cx.walk_turtle(Walk {
+                min_width: Some(FitBound::Abs(70.0)),
+                ..Walk::new(Size::fill(), Size::Fixed(10.0))
+            });
+            assert_eq!(fill.pos, dvec2(512.0 + 9.7, 10.0));
+            cx.end_turtle();
         });
     }
 
@@ -2206,6 +2296,89 @@ mod tests {
     }
 
     #[test]
+    fn fit_max_wrapping_row_hugs_natural_width_and_wraps_at_parent_inner_bound() {
+        let fit_parent_max = Walk {
+            width: Size::Fit {
+                min: None,
+                max: Some(FitBound::Rel {
+                    base: Base::Parent,
+                    factor: 1.0,
+                }),
+            },
+            height: Size::fit(),
+            ..Default::default()
+        };
+        let wrap_layout = Layout {
+            padding: Inset { left: 8.0, right: 8.0, top: 4.0, bottom: 4.0 },
+            spacing: 4.0,
+            wrap_spacing: 4.0,
+            flow: Flow::Right { wrap: true, row_align: RowAlign::Center },
+            ..Default::default()
+        };
+        // Parent is 300 wide with 40 left + 100 right padding => 160 inner width.
+        let parent_layout = Layout {
+            padding: Inset { left: 40.0, right: 100.0, top: 0.0, bottom: 0.0 },
+            flow: Flow::Down,
+            ..Default::default()
+        };
+        with_turtle(dvec2(300.0, 200.0), parent_layout, |cx| {
+            // Fits on one row: hugs natural width (8 + 50 + 4 + 50 + 8 = 120 < 160).
+            cx.begin_turtle(fit_parent_max, wrap_layout);
+            let a = cx.walk_turtle(Walk::fixed(50.0, 20.0));
+            let b = cx.walk_turtle(Walk::fixed(50.0, 20.0));
+            let single = cx.end_turtle();
+            assert_close(single.size.x, 120.0);
+            assert_close(single.size.y, 28.0);
+            assert_close(a.pos.y, b.pos.y);
+
+            // Exceeds max inner width (160 - 16 = 144): wraps cleanly onto 2 rows, never exceeds 160.
+            cx.begin_turtle(fit_parent_max, wrap_layout);
+            let c1 = cx.walk_turtle(Walk::fixed(60.0, 20.0));
+            let c2 = cx.walk_turtle(Walk::fixed(60.0, 20.0));
+            let c3 = cx.walk_turtle(Walk::fixed(60.0, 20.0));
+            let wrapped = cx.end_turtle();
+            assert!(wrapped.size.x <= 160.0 + 1e-6, "wrapped fit_max exceeded parent inner width: {wrapped:?}");
+            assert_close(wrapped.size.x, 8.0 + 60.0 + 4.0 + 60.0 + 8.0);
+            assert_close(c1.pos.y, c2.pos.y);
+            assert!(c3.pos.y >= c1.pos.y + 24.0 - 1e-6, "third item must wrap onto row 2: c1={c1:?} c3={c3:?}");
+            assert_close(wrapped.size.y, 4.0 + 20.0 + 4.0 + 20.0 + 4.0);
+
+            // A nested wrapping group using Base::Line inside the Fit{max} row also wraps to 144px.
+            let nested_line_max = Walk {
+                width: Size::Fit {
+                    min: None,
+                    max: Some(FitBound::Rel {
+                        base: Base::Line,
+                        factor: 1.0,
+                    }),
+                },
+                height: Size::fit(),
+                ..Default::default()
+            };
+            cx.begin_turtle(fit_parent_max, wrap_layout);
+            cx.walk_turtle(Walk::fixed(50.0, 20.0));
+            cx.begin_turtle(
+                nested_line_max,
+                Layout {
+                    spacing: 4.0,
+                    wrap_spacing: 4.0,
+                    flow: Flow::Right { wrap: true, row_align: RowAlign::Center },
+                    ..Default::default()
+                },
+            );
+            let n1 = cx.walk_turtle(Walk::fixed(60.0, 20.0));
+            let n2 = cx.walk_turtle(Walk::fixed(60.0, 20.0));
+            let n3 = cx.walk_turtle(Walk::fixed(60.0, 20.0));
+            let nested = cx.end_turtle();
+            let outer = cx.end_turtle();
+            assert!(nested.size.x <= 144.0 + 1e-6, "nested Base::Line group must respect Fit{{max}} row inner width: {nested:?}");
+            assert!(outer.size.x <= 160.0 + 1e-6, "outer Fit{{max}} row stays <= 160: {outer:?}");
+            assert_close(n1.pos.y, n2.pos.y);
+            assert!(n3.pos.y >= n1.pos.y + 24.0 - 1e-6, "nested group wraps its own items: n1={n1:?} n3={n3:?}");
+        });
+    }
+
+    #[test]
     fn center_and_bottom_rows_ignore_baselines_and_report_the_shifted_one() {
         let (box_a, text_a, used_a, reported_a) = aligned_row(RowAlign::Center, true);
         let (box_b, text_b, used_b, reported_b) = aligned_row(RowAlign::Center, false);
@@ -2629,6 +2802,21 @@ pub(crate) enum Axis {
     Height,
 }
 
+/// What a wrapping Fill does when the row's remainder is not finite.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndefiniteRow {
+    UseMinimum,
+    Leave,
+}
+
+/// What the one-pass row fill gives a wrapping Fill, without placing it.
+struct WrappedFill {
+    /// The minimum outer width needs a fresh row.
+    wraps: bool,
+    /// Content width, excluding margins.
+    width: f64,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct ContentBounds {
     min: Option<f64>,
@@ -3046,6 +3234,9 @@ pub struct Turtle {
     origin: Vec2d,
     guard: Area,
     root: bool,
+    /// The clip open inside this turtle when it began: its own clip and every clip open around
+    /// it in its pass, intersected (see `Cx2d::open_clip`).
+    open_clip: (Vec2d, Vec2d),
 }
 
 impl Turtle {
@@ -4563,15 +4754,27 @@ impl<'a, 'b> Cx2d<'a, 'b> {
         // (icons, padding, spacing before this content) begins.
         let mut widget_origin_x = current.origin().x;
         let mut widget_margin_left = 0.0;
-        for turtle in outer_turtles.iter().rev() {
-            if !turtle.width().is_nan() {
+        for (index, turtle) in outer_turtles.iter().enumerate().rev() {
+            let line_inner = if !turtle.width().is_nan() {
                 let inner = turtle.inner_rect();
+                Some((inner.pos.x, inner.size.x))
+            } else {
+                self.content_bounds_for_turtle(&turtle.walk, Axis::Width, index)
+                    .max
+                    .map(|max_w| {
+                        (
+                            turtle.origin().x + turtle.padding().left,
+                            (max_w - turtle.padding().width()).max(0.0),
+                        )
+                    })
+            };
+            if let Some((inner_x, inner_w)) = line_inner {
                 let available = match turtle.layout().flow {
                     Flow::Right { wrap: false, .. } => {
-                        inner.pos.x + inner.size.x - start_x - trailing
+                        inner_x + inner_w - start_x - trailing
                     }
                     Flow::Right { wrap: true, .. } | Flow::Down | Flow::Overlay => {
-                        inner.size.x - widget_margin_left - (start_x - widget_origin_x) - trailing
+                        inner_w - widget_margin_left - (start_x - widget_origin_x) - trailing
                     }
                 };
                 return Some(available.max(0.0));
@@ -4624,6 +4827,7 @@ impl<'a, 'b> Cx2d<'a, 'b> {
             current_row_metrics: Metrics::default(),
             guard: Area::Empty,
             root: true,
+            open_clip: (dvec2(0.0, 0.0), size),
         };
 
         self.turtles.push(turtle);
@@ -4633,6 +4837,7 @@ impl<'a, 'b> Cx2d<'a, 'b> {
     pub fn begin_unclipped_root_turtle(&mut self, size: Vec2d, layout: Layout) {
         self.begin_root_turtle(size, layout);
         *self.align_list.last_mut().unwrap() = AlignEntry::Unset;
+        self.turtles.last_mut().unwrap().open_clip = UNCLIPPED;
     }
 
     /// Starts a root turtle for the current pass.
@@ -4671,6 +4876,7 @@ impl<'a, 'b> Cx2d<'a, 'b> {
     /// See [`begin_turtle`] for more information.
     pub fn begin_turtle_with_guard(&mut self, walk: Walk, layout: Layout, guard: Area) {
         let walk = self.resolve_walk(walk, ResolveAt::BeforeBegin);
+        let placed = self.place_wrapped_fill(walk, self.align_list.len(), IndefiniteRow::Leave);
         let parent = self.turtle();
 
         let outer_origin = if let Some(outer_origin) = walk.abs_pos {
@@ -4680,7 +4886,7 @@ impl<'a, 'b> Cx2d<'a, 'b> {
         };
         let origin = outer_origin + walk.margin.left_top();
 
-        let size = parent.next_walk_size(walk.width, walk.height, walk.margin);
+        let size = parent.next_walk_size(placed.width, placed.height, placed.margin);
 
         let clip_min = dvec2(
             if layout.clip_x { origin.x } else { f64::NAN },
@@ -4701,6 +4907,7 @@ impl<'a, 'b> Cx2d<'a, 'b> {
         );
 
         let origin = origin - layout.scroll;
+        let open_clip = meet_clip(self.open_clip(), (clip_min, clip_max));
 
         self.align_list
             .push(AlignEntry::BeginClip(clip_min, clip_max));
@@ -4730,6 +4937,7 @@ impl<'a, 'b> Cx2d<'a, 'b> {
             current_row_metrics: Metrics::default(),
             guard,
             root: false,
+            open_clip,
         };
 
         self.turtles.push(turtle);
@@ -5012,6 +5220,7 @@ impl<'a, 'b> Cx2d<'a, 'b> {
         self.finished_walks.truncate(turtle_walks_start);
         let mut turtle = self.turtles.pop().unwrap();
         self.recycle_fills(&mut turtle);
+        self.close_clip_rects_in(&turtle);
 
         if self.turtles.is_empty() {
             Rect {
@@ -5154,6 +5363,7 @@ impl<'a, 'b> Cx2d<'a, 'b> {
     /// The clip can later be modified via [`update_clip_rect_at`].
     pub fn push_clip_rect_tracked(&mut self, rect: Rect) -> usize {
         let index = self.align_list.len();
+        self.open_clip_rect(index, rect);
         self.align_list
             .push(AlignEntry::BeginClip(rect.pos, rect.pos + rect.size));
         index
@@ -5171,6 +5381,9 @@ impl<'a, 'b> Cx2d<'a, 'b> {
     pub fn remove_clip_rect_at(&mut self, index: usize) {
         debug_assert!(matches!(self.align_list[index], AlignEntry::BeginClip(..)));
         self.align_list[index] = AlignEntry::Unset;
+        if let Some(open) = self.clip_rects.iter().rposition(|&(open, _)| open == index) {
+            self.clip_rects.remove(open);
+        }
     }
 
     // Returns the end of the align list of the finished walk with the given index.
@@ -5189,38 +5402,79 @@ impl<'a, 'b> Cx2d<'a, 'b> {
         self.walk_turtle_internal(walk, self.align_list.len())
     }
 
-    fn walk_turtle_internal(&mut self, walk: Walk, align_list_start: usize) -> Rect {
-        let mut walk = self.resolve_walk(walk, ResolveAt::BeforeBegin);
-
-        // A wrapping Fill is intentionally a one-pass row fill, not part of
-        // the multi-item flex solver. Keep it on the current row when its
-        // minimum outer width fits; otherwise start fresh and use that row's
-        // full available width.
-        if matches!(self.turtle().flow(), Flow::Right { wrap: true, .. })
-            && walk.abs_pos.is_none()
-        {
-            if let Size::Fill { min, max, .. } = walk.width {
-                let bounds = ContentBounds::from_fill(min, max, walk.margin.width());
-                let spacing = self.turtle_next_walk_offset().x;
-                let remaining = self.turtle().unused_inner_width_for_current_row() - spacing;
-                let minimum_outer = bounds
-                    .min
-                    .map_or(walk.margin.width(), |min| min + walk.margin.width());
-                if self.turtle_current_row_has_in_flow_walks() && minimum_outer > remaining {
-                    self.wrap_turtle(align_list_start);
-                }
-
-                let spacing = self.turtle_next_walk_offset().x;
-                let mut outer = self.turtle().unused_inner_width_for_current_row() - spacing;
-                if !outer.is_finite() {
-                    outer = minimum_outer;
-                }
-                walk.width = Size::Fixed(bounds.clamp(outer - walk.margin.width()));
-                // Main-axis Fill is definite now, so transfer aspect to a Fit
-                // cross axis through the ordinary foundation resolver.
-                walk = self.resolve_walk(walk, ResolveAt::BeforeBegin);
-            }
+    fn wrapped_fill_bounds(&self, walk: &Walk) -> Option<ContentBounds> {
+        let Size::Fill { min, max, .. } = walk.width else { return None };
+        if walk.abs_pos.is_some() || !matches!(self.turtle().flow(), Flow::Right { wrap: true, .. }) {
+            return None;
         }
+        Some(ContentBounds::from_fill(min, max, walk.margin.width()))
+    }
+
+    /// A wrapping Fill uses the remainder after spacing if its minimum outer width
+    /// fits, or the full inner width of a fresh row. An indefinite row has no plan.
+    fn wrapped_fill_plan(&self, walk: &Walk) -> Option<WrappedFill> {
+        let bounds = self.wrapped_fill_bounds(walk)?;
+        let turtle = self.turtle();
+        let remaining = turtle.unused_inner_width_for_current_row() - self.turtle_next_walk_offset().x;
+        if !remaining.is_finite() {
+            return None;
+        }
+        let margin = walk.margin.width();
+        let minimum_outer = bounds.min.unwrap_or(0.0) + margin;
+        let wraps = minimum_outer > remaining && self.turtle_current_row_has_in_flow_walks();
+        let outer = if wraps { turtle.inner_width() } else { remaining };
+        Some(WrappedFill { wraps, width: bounds.clamp(outer - margin) })
+    }
+
+    fn place_wrapped_fill(
+        &mut self,
+        mut walk: Walk,
+        align_list_start: usize,
+        indefinite: IndefiniteRow,
+    ) -> Walk {
+        if let Some(plan) = self.wrapped_fill_plan(&walk) {
+            if plan.wraps {
+                self.wrap_turtle(align_list_start);
+                let remaining = self.turtle().unused_inner_width_for_current_row();
+                let inner = self.turtle().inner_width();
+                debug_assert!(
+                    (remaining - inner).abs() <= 1e-6,
+                    "a fresh row must have its full inner width available: {remaining} vs {inner}",
+                );
+            }
+            walk.width = Size::Fixed(plan.width);
+        } else {
+            if indefinite == IndefiniteRow::Leave {
+                return walk;
+            }
+            let Some(bounds) = self.wrapped_fill_bounds(&walk) else { return walk };
+            let margin = walk.margin.width();
+            let minimum_outer = bounds.min.unwrap_or(0.0) + margin;
+            walk.width = Size::Fixed(bounds.clamp(minimum_outer - margin));
+        }
+        // A definite main axis can now supply a Fit cross axis through aspect.
+        self.resolve_walk(walk, ResolveAt::BeforeBegin)
+    }
+
+    /// Remaining inner width on the current row for `Flow::Right { wrap: true }`: uses the
+    /// turtle's definite inner width when known, or falls back to a `Fit { max }` turtle's max
+    /// inner width so bounded fit-width containers wrap cleanly instead of overflowing past `max`.
+    fn current_row_wrap_remaining(&self) -> f64 {
+        let turtle = self.turtle();
+        let remaining = turtle.unused_inner_width_for_current_row();
+        if remaining.is_finite() {
+            return remaining;
+        }
+        let Some(max_w) = self.current_turtle_max_width() else {
+            return f64::NAN;
+        };
+        let max_inner = (max_w - turtle.padding().width()).max(0.0);
+        max_inner - turtle.inner_used_width_current_row().min(max_inner)
+    }
+
+    fn walk_turtle_internal(&mut self, walk: Walk, align_list_start: usize) -> Rect {
+        let walk = self.resolve_walk(walk, ResolveAt::BeforeBegin);
+        let walk = self.place_wrapped_fill(walk, align_list_start, IndefiniteRow::UseMinimum);
         let flow_spacing = self.turtle_next_walk_offset();
         let in_flow = walk.abs_pos.is_none() || walk.deferred;
         let flow_index = if walk.deferred {
@@ -5273,12 +5527,13 @@ impl<'a, 'b> Cx2d<'a, 'b> {
             Rect { pos: origin, size }
         } else {
             let spacing = flow_spacing;
+            let wrap_remaining = self.current_row_wrap_remaining();
             let turtle = self.turtles.last_mut().unwrap();
 
             let outer_origin = match turtle.flow() {
                 Flow::Right { wrap: true, .. }
                     if current_row_has_in_flow_walks
-                        && spacing.x + outer_size.x > turtle.unused_inner_width_for_current_row() =>
+                        && spacing.x + outer_size.x > wrap_remaining =>
                 {
                     self.wrap_turtle(align_list_start);
                     let turtle = self.turtles.last_mut().unwrap();
@@ -5466,6 +5721,7 @@ impl<'a, 'b> Cx2d<'a, 'b> {
     pub fn end_pass_sized_turtle_no_clip(&mut self) {
         let mut turtle = self.turtles.pop().unwrap();
         self.recycle_fills(&mut turtle);
+        self.close_clip_rects_in(&turtle);
 
         self.clip_and_shift_align_list(turtle.align_start, self.align_list.len());
         //log!("{:?}", self.align_list[turtle.align_start]);
@@ -5478,6 +5734,7 @@ impl<'a, 'b> Cx2d<'a, 'b> {
     pub fn end_pass_sized_turtle(&mut self) {
         let mut turtle = self.turtles.pop().unwrap();
         self.recycle_fills(&mut turtle);
+        self.close_clip_rects_in(&turtle);
         // lets perform clipping on our alignlist.
         self.align_list.push(AlignEntry::EndClip);
 
@@ -5492,6 +5749,7 @@ impl<'a, 'b> Cx2d<'a, 'b> {
     pub fn end_pass_sized_turtle_with_shift(&mut self, area: Area, shift: Vec2d) {
         let mut turtle = self.turtles.pop().unwrap();
         self.recycle_fills(&mut turtle);
+        self.close_clip_rects_in(&turtle);
         // lets perform clipping on our alignlist.
         self.align_list.push(AlignEntry::EndClip);
 
@@ -5525,6 +5783,8 @@ impl<'a, 'b> Cx2d<'a, 'b> {
         rect
     }
 
+    /// A wrapping Fill's size accounts for any row break. Its position is where
+    /// the walk would start if it stayed on the current row.
     pub fn peek_walk_turtle(&self, walk: Walk) -> Rect {
         self.walk_turtle_peek(walk)
     }
@@ -5648,7 +5908,11 @@ impl<'a, 'b> Cx2d<'a, 'b> {
         if self.turtles.is_empty() {
             return Rect::default();
         }
-        let walk = self.resolve_walk(walk, ResolveAt::BeforeBegin);
+        let mut walk = self.resolve_walk(walk, ResolveAt::BeforeBegin);
+        if let Some(plan) = self.wrapped_fill_plan(&walk) {
+            walk.width = Size::Fixed(plan.width);
+            walk = self.resolve_walk(walk, ResolveAt::BeforeBegin);
+        }
         let turtle = self.turtles.last().unwrap();
         let size = dvec2(
             turtle.next_walk_width(walk.width, walk.margin),
@@ -6110,6 +6374,9 @@ impl<'a, 'b> Cx2d<'a, 'b> {
     fn move_align_list(&mut self, start: usize, end: usize, dx: f64, dy: f64, shift_clip: bool) {
         debug_assert!(!dx.is_nan());
         debug_assert!(!dy.is_nan());
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
 
         let d = dvec2(dx, dy);
         let mut c = start;
@@ -6333,14 +6600,56 @@ impl<'a, 'b> Cx2d<'a, 'b> {
     /// matching `pop_clip_rect` will have their GPU `draw_clip` intersected
     /// with this rect. Must be balanced with `pop_clip_rect`.
     pub fn push_clip_rect(&mut self, rect: Rect) {
+        self.open_clip_rect(self.align_list.len(), rect);
         self.align_list
             .push(AlignEntry::BeginClip(rect.pos, rect.pos + rect.size));
     }
 
     /// Pop a clip rectangle previously pushed by `push_clip_rect`.
     pub fn pop_clip_rect(&mut self) {
+        self.clip_rects.pop();
         self.align_list.push(AlignEntry::EndClip);
     }
+
+    /// The clip a rect area recorded now is drawn under, as far as it is known yet: the open
+    /// turtle clips and clip rects of this pass, intersected, unbounded outside all of them (a
+    /// side a turtle sizes to its content stays open until it ends). The pass's clip pass sets
+    /// the final clip when the pass ends; until then a read during the draw (a widget's
+    /// semantics) sees this one. Kept as the turtles and clip rects open, so it costs nothing to read.
+    pub(crate) fn open_clip(&self) -> (Vec2d, Vec2d) {
+        let turtle = self.turtles.last();
+        match self.clip_rects.last() {
+            Some(&(index, clip)) if turtle.is_none_or(|turtle| index > turtle.align_start) => clip,
+            _ => turtle.map_or(UNCLIPPED, |turtle| turtle.open_clip),
+        }
+    }
+
+    fn open_clip_rect(&mut self, index: usize, rect: Rect) {
+        let clip = meet_clip(self.open_clip(), (rect.pos, rect.pos + rect.size));
+        self.clip_rects.push((index, clip));
+    }
+
+    /// Clip rects pushed inside a turtle and never popped close with it.
+    fn close_clip_rects_in(&mut self, turtle: &Turtle) {
+        while self.clip_rects.last().is_some_and(|&(index, _)| index > turtle.align_start) {
+            self.clip_rects.pop();
+        }
+    }
+}
+
+/// No clip: what a rect area recorded outside every clip is drawn under.
+const UNCLIPPED: (Vec2d, Vec2d) = (
+    Vec2d { x: f64::NEG_INFINITY, y: f64::NEG_INFINITY },
+    Vec2d { x: f64::INFINITY, y: f64::INFINITY },
+);
+
+/// Two clips intersected; a NaN side (a turtle that does not clip that axis, or sizes to its
+/// content and has not ended) leaves the other's side.
+fn meet_clip(outer: (Vec2d, Vec2d), inner: (Vec2d, Vec2d)) -> (Vec2d, Vec2d) {
+    (
+        dvec2(outer.0.x.max(inner.0.x), outer.0.y.max(inner.0.y)),
+        dvec2(outer.1.x.min(inner.1.x), outer.1.y.min(inner.1.y)),
+    )
 }
 
 pub struct TurtleAlignRange {
@@ -6371,6 +6680,12 @@ impl Turtle {
 
     pub fn used(&self) -> Vec2d {
         dvec2(self.used_width, self.used_height)
+    }
+
+    /// Content extent including the space after the last child on each axis.
+    pub fn used_padded(&self) -> Vec2d {
+        let padding = self.padding();
+        dvec2((self.used_width + padding.right).max(0.0), (self.used_height + padding.bottom).max(0.0))
     }
 
     pub fn set_used(&mut self, width_used: f64, height_used: f64) {

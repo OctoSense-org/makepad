@@ -1,13 +1,20 @@
 use crate::{
     cx::Cx,
     draw_list::DrawListId,
-    draw_pass::{DrawPassClearColor, DrawPassClearDepth, DrawPassId},
-    draw_shader::{CxDrawShaderCode, CxDrawShaderMapping, DrawShaderInputs},
+    draw_pass::{CxDrawPassParent, DrawPassClearColor, DrawPassClearDepth, DrawPassId},
+    draw_shader::{CxDrawShaderCode, CxDrawShaderMapping, DrawShaderBlendOp, DrawShaderColorFormat, DrawShaderInputs},
     draw_vars::DRAW_CALL_TEXTURE_SLOTS,
+    event::DisplayRotation,
     makepad_math::*,
     makepad_wasm_bridge::*,
+    os::cx_shared::{sampled_picture, PassPaintOutcome},
     os::web::from_wasm::*,
-    texture::TextureFormat,
+    os::web::{to_wasm::{ToWasmInstanceUploadFailed, WebGpuBackend}, CxOs, SlabBacking},
+    makepad_script::{shader::ShaderSampler, shader_ir_wgsl::WgslBindingTable},
+    draw_list::{draw_scissor, CxDrawItems, ItemRegion},
+    instance_store::{RegionRef, RegionUse, SlabEvent},
+    retained_instances::RetainedAllocationBudget,
+    texture::{CompressedTextureFormat, CxTexturePool, TextureFormat, TextureId, TextureUpdated, VolumeFormat, VolumeRegion},
 };
 use std::collections::BTreeSet;
 
@@ -69,32 +76,29 @@ impl Cx {
             geometry.indices = Default::default();
             geometry.dirty = true;
             geometry.dirty_vertices = true;
+            geometry.dirty_vertex_ranges.clear();
             geometry.dirty_indices = true;
         }
 
+        // Retired items' plain regions, then the freed items themselves: a publication's last
+        // user releases its region. Their VAOs go; the rows' slabs stay with the store.
+        self.draw_lists.release_retired_regions(&mut self.os.regions.store);
+        let pool = self.task_pool();
+        let regions = &mut self.os.regions;
         self.draw_lists
-            .retire_free_items(&self.task_pool(), self.repaint_id, |item| {
+            .retire_free_items_with_ids(&pool, self.repaint_id, |list, index, item| {
+                regions.release_item((list.index(), index), item);
                 let os = &mut item.os;
-                if let Some(id) = os.inst_vb_id {
-                    array_buffer_ids.push(id);
-                    os.inst_vb_generation = os.inst_vb_generation.wrapping_add(1);
-                }
                 if let Some(vao) = &mut os.vao {
                     vao_ids.push(vao.vao_id);
                     // Preserve the id high-water mark while ensuring reuse
-                    // emits FromWasmAllocVao and recreates its two UBOs.
+                    // emits FromWasmAllocVao.
                     vao.shader_id = None;
-                    vao.inst_vb_id = None;
+                    vao.inst = None;
                     vao.geom_vb_id = None;
                     vao.geom_ib_id = None;
                 }
-                os.uniforms_recording_gen = None;
-                os.draw_call_uniforms_gen = None;
-                os.user_uniforms_gen = None;
-                os.inst_capacity = 0;
-                os.retained_publication = None;
                 os.retained_failed = 0;
-                os.inst_charge.take()
             });
 
         for _ in 0..WEBGL_RESOURCE_RETIREMENT_SLOTS_PER_SAFE_POINT {
@@ -110,11 +114,15 @@ impl Cx {
             pass.main_draw_list_id = None;
             pass.parent = crate::draw_pass::CxDrawPassParent::None;
             pass.attached_by = None;
+            pass.readers.clear();
             pass.paint_dirty = false;
             pass.live_with_parent = false;
             pass.repaint_requested = false;
             pass.repaint_next = false;
             pass.time_owed = false;
+            pass.incomplete = false;
+            pass.left_out = false;
+            pass.kept_recording = false;
         }
 
         // Draw-list and pass cleanup above can release their final Texture Rc.
@@ -138,6 +146,7 @@ impl Cx {
             return;
         }
         self.os.from_wasm(FromWasmFreeWebGLResources {
+            instance_slabs: Vec::new(),
             array_buffer_ids,
             index_buffer_ids,
             vao_ids,
@@ -149,9 +158,8 @@ impl Cx {
     /// After the browser restored a lost WebGL context: every object of the
     /// old one is gone and the page's tables of them are empty. What the CPU
     /// side keeps is marked to upload again on its next draw (vec textures
-    /// from their data, geometries, instance buffers, VAOs and their uniform
-    /// buffers), programs are compiled again when a pass first draws them,
-    /// render targets are allocated again by their next pass, and every pass
+    /// from their data, geometries, instance buffers and VAOs). Programs are
+    /// compiled again on first draw, render targets are allocated by their next pass, and every pass
     /// with a draw list repaints. The old context's frames are over, so every
     /// submitted serial counts as complete (the upload budget frees what they
     /// held). Buffer, VAO and texture ids keep their numbers: an upload to an
@@ -169,10 +177,17 @@ impl Cx {
             let geometry = &mut slot.item;
             geometry.dirty = true;
             geometry.dirty_vertices = true;
+            geometry.dirty_vertex_ranges.clear();
             geometry.dirty_indices = true;
             geometry.os.vb_generation = geometry.os.vb_generation.wrapping_add(1);
             geometry.os.ib_generation = geometry.os.ib_generation.wrapping_add(1);
         }
+        // The page's slabs went with the context: every region is invalid, and so is every
+        // publication binding. Items write their rows again on their next draw.
+        self.os.regions.store.drop_all();
+        self.os.regions.store.take_events();
+        self.os.regions.clear_publications();
+        self.os.slab_backings.clear();
         for slot in &mut self.draw_lists.0.pool {
             let draw_list = &mut slot.item;
             for index in 0..draw_list.draw_items.len() {
@@ -183,21 +198,21 @@ impl Cx {
                 let os = &mut draw_item.os;
                 if let Some(vao) = &mut os.vao {
                     vao.shader_id = None;
-                    vao.inst_vb_id = None;
+                    vao.inst = None;
                     vao.geom_vb_id = None;
                     vao.geom_ib_id = None;
                 }
-                os.uniforms_recording_gen = None;
-                os.draw_call_uniforms_gen = None;
-                os.user_uniforms_gen = None;
-                os.inst_capacity = 0;
-                os.retained_publication = None;
                 os.retained_failed = 0;
-                os.inst_charge = None;
+                draw_item.retained_gpu_evicted = true;
             }
         }
         for slot in &mut self.passes.0.pool {
             let pass = &mut slot.item;
+            pass.incomplete = false;
+            pass.left_out = false;
+            pass.painted_frame = 0;
+            pass.painted_serial = 0;
+            pass.whole_paints = [(0, 0); 4];
             if pass.main_draw_list_id.is_some() {
                 pass.paint_dirty = true;
             }
@@ -214,13 +229,14 @@ impl Cx {
         self.textures.1.retired.clear();
     }
 
-    pub fn render_view(
+    fn render_view(
         &mut self,
         draw_pass_id: DrawPassId,
         draw_list_id: DrawListId,
+        pass_uniforms: WUniformRange,
         zbias: &mut f32,
         zbias_step: f32,
-    ) {
+    ) -> PassPaintOutcome {
         if !self.draw_lists.1.allocations.has_device_limit() {
             // WebGL deliberately exposes no VRAM query. Use the browser's
             // conservative process allowance and identify this fallback.
@@ -233,7 +249,44 @@ impl Cx {
             self.publications.set_envelope(allowance / 4);
             crate::log!("retained-upload budgets: process_allowance={} allocation_limit={} source=web_process_allowance_fallback", allowance, allowance / 4);
         }
-        let shaders_pending = self.os.webgl_shaders_pending != 0;
+        let dpi = self.passes[draw_pass_id].dpi_factor.unwrap();
+        let rect = self.get_pass_rect(draw_pass_id, dpi).unwrap();
+        let (w, h) = Self::pass_pixel_size(rect.size, dpi);
+        let pass = &self.passes[draw_pass_id];
+        let canvas = matches!(pass.parent, CxDrawPassParent::Window(_));
+        // The default canvas framebuffer has a depth buffer of its own.
+        let reset = self.depth_reset_for_pass(draw_pass_id, canvas, canvas || pass.depth_texture.is_some());
+        self.webgl_compile_draw_list_shaders(draw_list_id, reset);
+        let turn = self.canvas_display_rotation(draw_pass_id);
+        let mut outcome = PassPaintOutcome::default();
+        self.render_view_clipped(draw_pass_id, draw_list_id, pass_uniforms, zbias, zbias_step,
+            (rect.pos.x as f32, rect.pos.y as f32, dpi as f32), [w as f32, h as f32], turn, None, reset, &mut outcome);
+        outcome
+    }
+
+    /// The turn a window pass's picture takes on the canvas (`WindowGeom::display_rotation`):
+    /// the canvas keeps its size and the pass is drawn turned, its projection
+    /// (`DrawPassUniforms::on_display`) and scissors alike. Upright for a texture pass, whose
+    /// picture turns with whatever draws it, and while XR presents.
+    fn canvas_display_rotation(&self, draw_pass_id: DrawPassId) -> DisplayRotation {
+        let CxDrawPassParent::Window(window_id) = self.passes[draw_pass_id].parent else {
+            return DisplayRotation::Upright;
+        };
+        if !self.windows.is_valid(window_id) {
+            return DisplayRotation::Upright;
+        }
+        let geom = &self.windows[window_id].window_geom;
+        if geom.xr_is_presenting { DisplayRotation::Upright } else { geom.display_rotation }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_view_clipped(
+        &mut self, draw_pass_id: DrawPassId, draw_list_id: DrawListId, pass_uniforms: WUniformRange,
+        zbias: &mut f32, zbias_step: f32, pass_px: (f32, f32, f32), viewport: [f32; 2], turn: DisplayRotation,
+        inherited: Option<[f32; 4]>, reset: Option<DrawListId>, outcome: &mut PassPaintOutcome,
+    ) {
+        let scissor = self.draw_lists[draw_list_id].list_scissor(inherited, pass_px, viewport);
+        let mut draw_list_uniforms: Option<WUniformRange> = None;
         // tad ugly otherwise the borrow checker locks 'self' and we can't recur
         let draw_order_len = self.draw_lists[draw_list_id].draw_item_order_len();
         // Exploded z-layer view: z is the call's nesting depth, not paint order.
@@ -254,6 +307,9 @@ impl Cx {
             if let Some(sub_list_id) =
                 self.draw_lists[draw_list_id].draw_items[draw_item_id].sub_list()
             {
+                // a slot that holds a sub-list now lets go of the rows it drew before
+                let key = (draw_list_id.index(), draw_item_id);
+                self.os.regions.release_item(key, self.draw_lists[draw_list_id].draw_items.binding_mut(draw_item_id));
                 // A retained sub-list its owner dropped between the parent's
                 // last record and this paint: the slot may already hold
                 // another widget's list. Nothing to draw here.
@@ -275,181 +331,104 @@ impl Cx {
                 // list reported. See `CxDrawList::zbias_hold`.
                 if let Some(steps) = self.draw_lists[sub_list_id].zbias_hold {
                     let mut held = *child_zbias;
-                    self.render_view(draw_pass_id, sub_list_id, &mut held, 0.0);
+                    self.render_view_clipped(draw_pass_id, sub_list_id, pass_uniforms, &mut held, 0.0, pass_px, viewport, turn, scissor, reset, outcome);
                     *child_zbias += steps as f32 * zbias_step;
                 } else {
-                    self.render_view(draw_pass_id, sub_list_id, child_zbias, zbias_step);
+                    self.render_view_clipped(draw_pass_id, sub_list_id, pass_uniforms, child_zbias, zbias_step, pass_px, viewport, turn, scissor, reset, outcome);
                 }
             } else {
+                // the reader serial of this pass: it submits after its walk
+                let serial = self
+                    .textures
+                    .1
+                    .serials
+                    .submitted
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    + 1;
                 let (draw_list, upload_budget) =
                     self.draw_lists.list_and_upload_budget(draw_list_id);
-                let draw_list_recording_gen = draw_list.recording_gen;
-                //view.platform.uni_vw.update_with_f32_data(device, &view.uniforms);
-                let draw_item = &mut draw_list.draw_items[draw_item_id];
-                let draw_call = if let Some(draw_call) = draw_item.kind.draw_call_mut() {
-                    draw_call
-                } else {
+                let key = (draw_list_id.index(), draw_item_id);
+                let Some(shader_index) = draw_list.draw_items[draw_item_id]
+                    .kind
+                    .draw_call()
+                    .map(|call| call.draw_shader_id.index)
+                else {
+                    // an emptied slot draws nothing: what it drew goes
+                    self.os
+                        .regions
+                        .release_item(key, draw_list.draw_items.binding_mut(draw_item_id));
                     continue;
                 };
-
-                let sh = &self.draw_shaders[draw_call.draw_shader_id.index];
+                let sh = &self.draw_shaders[shader_index];
                 if sh.pipeline_id.is_none() {
-                    // shader didnt compile somehow
+                    if self.draw_shaders.compile_set.contains(&shader_index) {
+                        self.passes[draw_pass_id].paint_dirty = true;
+                        self.passes[draw_pass_id].repaint_next = true;
+                        outcome.left_out();
+                    }
                     continue;
                 }
-
-                // A publication the browser refused to upload is final for
-                // that content: skipped, never retried every frame. Changed
-                // content is a new publication and gets a fresh attempt.
-                if draw_item.os.retained_failed != 0
-                    && draw_item
-                        .retained_instances
-                        .as_ref()
-                        .is_some_and(|publication| publication.id() == draw_item.os.retained_failed)
-                {
-                    continue;
-                }
-
-                if (draw_call.instance_dirty
-                    || draw_item.os.inst_vb_id.is_none()
-                    || draw_item.retained_gpu_evicted)
-                    && !(draw_item.retained_gpu_evicted
-                        && draw_item.retained_instances.is_some()
-                        && draw_item.retained_instance_count == 0)
-                {
-                    upload_budget.allocations.collect_for_frame(
-                        self.repaint_id,
-                        self.textures
-                            .1
-                            .serials
-                            .completed
-                            .load(std::sync::atomic::Ordering::Acquire),
-                    );
-                    let bytes = draw_item.retained_instances.as_ref().map_or_else(
-                        || draw_item.instances.as_ref().map_or(0, |v| v.len() * 4),
-                        |p| p.byte_len(),
-                    );
-                    let plan = draw_item
-                        .retained_instances
-                        .as_ref()
-                        .and_then(|publication| {
-                            draw_item
-                                .os
-                                .retained_publication
-                                .as_ref()
-                                .filter(|_| draw_item.os.inst_capacity != 0)
-                                .map(|previous| publication.upload_plan(previous))
-                        });
-                    // Plain instances update their buffer in place (the page
-                    // grows its storage to the next power of two and shrinks
-                    // it below a quarter, see upload_numeric_buffer): a new
-                    // charge only when that storage is re-specified, so an
-                    // animated item re-uploading every frame holds one
-                    // allocation, not one per frame until the GPU catches up.
-                    let plain_capacity = bytes.next_power_of_two().max(256);
-                    let replaces = if draw_item.retained_instances.is_none() {
-                        draw_item.os.inst_vb_id.is_none()
-                            || draw_item.os.inst_charge.is_none()
-                            || plain_capacity != draw_item.os.inst_capacity
-                                && (bytes > draw_item.os.inst_capacity || bytes.saturating_mul(4) < draw_item.os.inst_capacity)
-                    } else {
-                        draw_item.os.inst_vb_id.is_none()
-                        || bytes > draw_item.os.inst_capacity
-                        || plan.as_ref().is_none_or(|plan| {
-                            !plan.can_update_in_place()
-                                || plan.writes.iter().any(|range| {
-                                    range.start
-                                        < draw_item
-                                            .os
-                                            .retained_publication
-                                            .as_ref()
-                                            .unwrap()
-                                            .float_len()
-                                })
-                        })
-                    };
-                    if replaces {
-                        let capacity = plain_capacity;
-                        // Accounting only: the storage an item needs is
-                        // allocated (a refused upload drew nothing, and a
-                        // budget that stayed full drew nothing at all). Real
-                        // exhaustion shows as GL OUT_OF_MEMORY on the page.
-                        let charge = upload_budget.allocations.reserve_visible(capacity);
-                        draw_item.os.inst_capacity = capacity;
-                        draw_item.os.inst_charge = Some(charge);
-                    }
-                    draw_item.instance_upload_pending = false;
-                    draw_call.instance_dirty = false;
-                    draw_item.retained_instance_id =
-                        draw_item.retained_instances.as_ref().map_or(0, |v| v.id());
-                    draw_item.resident_schema = draw_item.retained_schema;
-                    draw_item.retained_gpu_evicted = false;
-                    if draw_item.os.inst_vb_id.is_none() {
-                        draw_item.os.inst_vb_id = Some(self.os.vertex_buffers);
-                        self.os.vertex_buffers += 1;
-                    }
-
-                    let copy_started = Cx::monotonic_now();
-                    let uploaded = if let Some(retained) = &draw_item.retained_instances {
-                        let full = vec![0..retained.float_len()];
-                        let ranges = plan
+                let slots = sh.mapping.instances.total_slots;
+                let count = {
+                    let item = &draw_list.draw_items[draw_item_id];
+                    // A publication whose region write the page refused stays off screen
+                    // until its content changes: a new publication gets a fresh attempt.
+                    if item.os.retained_failed != 0
+                        && item
+                            .retained_instances
                             .as_ref()
-                            .map_or(full.as_slice(), |plan| plan.writes.as_slice());
-                        let mut writes = Vec::new();
-                        let mut uploaded = 0;
-                        for range in ranges {
-                            for (offset, data) in retained.data_slices(range.clone()) {
-                                writes.push(WRetainedBufferWrite {
-                                    destination_slot: offset,
-                                    data: WasmPtrF32::new(data),
-                                });
-                                uploaded += std::mem::size_of_val(data);
-                            }
-                        }
-                        self.os.from_wasm(FromWasmRetainedArrayUpdate {
-                            buffer_id: draw_item.os.inst_vb_id.unwrap(),
-                            slot_count: retained.float_len(),
-                            capacity_bytes: draw_item.os.inst_capacity,
-                            replace: replaces,
-                            copies: plan.as_ref().map_or_else(Vec::new, |plan| {
-                                plan.copies
-                                    .iter()
-                                    .map(|copy| WRetainedBufferCopy {
-                                        source_slot: copy.source.start,
-                                        destination_slot: copy.destination,
-                                        slot_count: copy.source.len(),
-                                    })
-                                    .collect()
-                            }),
-                            writes,
-                        });
-                        draw_item.os.retained_publication = Some(retained.clone());
-                        uploaded
-                    } else {
-                        self.os.from_wasm(FromWasmAllocArrayBuffer {
-                            buffer_id: draw_item.os.inst_vb_id.unwrap(),
-                            data: WasmPtrF32::new(draw_item.instances.as_deref().unwrap()),
-                            byte_data: WasmPtrU8::new(&[]),
-                        });
-                        draw_item.os.retained_publication = None;
-                        bytes
-                    };
-                    if replaces {
-                        draw_item.os.inst_vb_generation =
-                            draw_item.os.inst_vb_generation.wrapping_add(1);
+                            .is_some_and(|publication| publication.id() == item.os.retained_failed)
+                    {
+                        continue;
                     }
-                    upload_budget.stats.bytes = upload_budget.stats.bytes.saturating_add(uploaded);
+                    if item.retained_instances.is_some() {
+                        item.retained_instance_count
+                    } else if slots == 0 {
+                        0
+                    } else {
+                        item.instances.as_ref().map_or(0, |rows| rows.len() / slots)
+                    }
+                };
+                if count == 0 || slots == 0 {
+                    // nothing to draw, nothing owed: the content is consumed as it is, and
+                    // the rows the item drew before go
+                    let item = draw_list.draw_items.binding_mut(draw_item_id);
+                    self.os.regions.release_item(key, item);
+                    item.instance_upload_pending = false;
+                    item.retained_gpu_evicted = false;
+                    item.retained_instance_id =
+                        item.retained_instances.as_ref().map_or(0, |p| p.id());
+                    item.resident_schema = item.retained_schema;
+                    if let Some(call) = item.kind.draw_call_mut() {
+                        call.instance_dirty = false;
+                        call.resolve_zbias(*zbias, sploded, uniforms_gen);
+                    }
+                    *zbias += zbias_step;
+                    continue;
+                }
+                let copy_started = Cx::monotonic_now();
+                let (held, uploaded) = self.os.instance_rows(
+                    &mut upload_budget.allocations,
+                    &mut draw_list.draw_items,
+                    WebInstanceDraw { key, list_gen: draw_list_id.generation(), slots, count, serial },
+                );
+                if uploaded != 0 {
+                    upload_budget.stats.bytes =
+                        upload_budget.stats.bytes.saturating_add(uploaded as usize);
                     upload_budget.stats.install_us = upload_budget.stats.install_us.saturating_add(
                         ((Cx::monotonic_now() - copy_started).max(0.0) * 1_000_000.0) as u64,
                     );
-                    draw_call.instance_dirty = false;
-                    draw_item.retained_instance_id =
-                        draw_item.retained_instances.as_ref().map_or(0, |v| v.id());
-                    draw_item.resident_schema = draw_item.retained_schema;
-                    draw_item.retained_gpu_evicted = false;
                 }
+                let draw_item = &mut draw_list.draw_items[draw_item_id];
+                let draw_call = draw_item.kind.draw_call_mut().unwrap();
                 draw_call.resolve_zbias(*zbias, sploded, uniforms_gen);
                 *zbias += zbias_step;
+                let Some(held) = held else {
+                    if draw_item.instances.as_ref().is_some_and(|rows| rows.refused()) {
+                        outcome.left_out();
+                    }
+                    continue;
+                };
 
                 // update/alloc textures?
                 for i in 0..sh.mapping.textures.len() {
@@ -458,134 +437,19 @@ impl Cx {
                     } else {
                         continue;
                     };
-                    if crate::os::cx_shared::samples_incomplete_target(
+                    let picture = sampled_picture(
                         &self.passes,
                         &self.textures,
                         texture_id,
                         draw_pass_id,
-                    ) {
+                        self.repaint_id,
+                    );
+                    if picture.to_paint {
                         self.passes[draw_pass_id].paint_dirty = true;
                     }
+                    outcome.sampled(picture, self.textures[texture_id].alloc.is_some());
 
-                    let cxtexture = &mut self.textures[texture_id];
-                    if cxtexture.format.is_vec() {
-                        if cxtexture.alloc_vec() {}
-                        if !cxtexture.take_updated().is_empty() {
-                            match &cxtexture.format {
-                                TextureFormat::VecBGRAu8_32 {
-                                    width,
-                                    height,
-                                    data,
-                                    ..
-                                } => {
-                                    self.os.from_wasm(FromWasmAllocTextureImage2D_BGRAu8_32 {
-                                        texture_id: texture_id.0,
-                                        width: *width,
-                                        height: *height,
-                                        data: WasmPtrU32::new(match data {
-                                            Some(data) => data,
-                                            None => continue,
-                                        }),
-                                    });
-                                }
-                                // VecMipBGRAu8_32: level 0 only for now (safe, no mip chain).
-                                // Real mips (gl.generateMipmap) are a TODO for the web backend.
-                                TextureFormat::VecMipBGRAu8_32 {
-                                    width,
-                                    height,
-                                    data,
-                                    ..
-                                } => {
-                                    self.os.from_wasm(FromWasmAllocTextureImage2D_BGRAu8_32 {
-                                        texture_id: texture_id.0,
-                                        width: *width,
-                                        height: *height,
-                                        data: WasmPtrU32::new(match data {
-                                            Some(data) => data,
-                                            None => continue,
-                                        }),
-                                    });
-                                }
-                                TextureFormat::VecRu8 {
-                                    width,
-                                    height,
-                                    data,
-                                    ..
-                                } => {
-                                    self.os.from_wasm(FromWasmAllocTextureImage2D_Ru8 {
-                                        texture_id: texture_id.0,
-                                        width: *width,
-                                        height: *height,
-                                        data: WasmPtrU8::new(match data {
-                                            Some(data) => data,
-                                            None => continue,
-                                        }),
-                                    });
-                                }
-                                TextureFormat::VecRGBAf32 {
-                                    width,
-                                    height,
-                                    data,
-                                    ..
-                                } => {
-                                    self.os.from_wasm(FromWasmAllocTextureImage2D_RGBAf32 {
-                                        texture_id: texture_id.0,
-                                        width: *width,
-                                        height: *height,
-                                        data: WasmPtrF32::new(match data {
-                                            Some(data) => data,
-                                            None => continue,
-                                        }),
-                                    });
-                                }
-                                // Level 0 only, as VecMipBGRAu8_32 above: the layers'
-                                // level 0s must be contiguous (no mip chain in the data).
-                                TextureFormat::VecArrayMipBGRAu8_32 {
-                                    width,
-                                    height,
-                                    layers,
-                                    data,
-                                    max_level,
-                                    ..
-                                } => {
-                                    if max_level.unwrap_or(0) > 0 {
-                                        crate::error!("web: a 2D-array texture with mips is not uploaded (give max_level 0)");
-                                        continue;
-                                    }
-                                    self.os.from_wasm(FromWasmAllocTextureArray_BGRAu8_32 {
-                                        texture_id: texture_id.0,
-                                        width: *width,
-                                        height: *height,
-                                        layers: *layers,
-                                        data: WasmPtrU32::new(match data {
-                                            Some(data) => data,
-                                            None => continue,
-                                        }),
-                                    });
-                                }
-                                TextureFormat::VecCubeBGRAu8_32 {
-                                    width,
-                                    height,
-                                    data,
-                                    ..
-                                } => {
-                                    self.os.from_wasm(FromWasmAllocTextureCube_BGRAu8_32 {
-                                        texture_id: texture_id.0,
-                                        width: *width,
-                                        height: *height,
-                                        data: WasmPtrU32::new(match data {
-                                            Some(data) => data,
-                                            None => continue,
-                                        }),
-                                    });
-                                }
-                                _ => continue,
-                            }
-                            if self.textures[texture_id].discard_cpu_after_upload {
-                                self.textures.1.post_upload_discard.push(texture_id);
-                            }
-                        }
-                    }
+                    Self::webgl_upload_vec_texture(&mut self.textures, &mut self.os, texture_id);
                 }
 
                 let geometry_id = if let Some(geometry_id) = draw_call.geometry_id {
@@ -610,21 +474,21 @@ impl Cx {
                     continue;
                 }
 
-                if geometry.dirty_vertices || geometry.os.vb_id.is_none() {
+                if geometry.dirty_vertices || !geometry.dirty_vertex_ranges.is_empty() || geometry.os.vb_id.is_none() {
                     if geometry.os.vb_id.is_none() {
                         geometry.os.vb_id = Some(self.os.vertex_buffers);
                         self.os.vertex_buffers += 1;
                     }
                     match &geometry.vertices {
                         crate::geometry::VertexData::F32(v) => {
-                            self.os.from_wasm(FromWasmAllocArrayBuffer {
+                            self.os.pre_pass_uploads.from_wasm(FromWasmAllocArrayBuffer {
                                 buffer_id: geometry.os.vb_id.unwrap(),
                                 data: WasmPtrF32::new(v),
                                 byte_data: WasmPtrU8::new(&[]),
                             });
                         }
                         crate::geometry::VertexData::Bytes(v) => {
-                            self.os.from_wasm(FromWasmAllocArrayBuffer {
+                            self.os.pre_pass_uploads.from_wasm(FromWasmAllocArrayBuffer {
                                 buffer_id: geometry.os.vb_id.unwrap(),
                                 data: WasmPtrF32::new(&[]),
                                 byte_data: WasmPtrU8::new(v),
@@ -632,6 +496,7 @@ impl Cx {
                         }
                     }
                     geometry.dirty_vertices = false;
+                    geometry.dirty_vertex_ranges.clear();
                 }
 
                 if geometry.dirty_indices || geometry.os.ib_id.is_none() {
@@ -647,7 +512,7 @@ impl Cx {
                                 );
                                 continue;
                             };
-                            self.os.from_wasm(FromWasmAllocIndexBuffer {
+                            self.os.pre_pass_uploads.from_wasm(FromWasmAllocIndexBuffer {
                                 buffer_id: geometry.os.ib_id.unwrap(),
                                 data: WasmPtrU32::new(v),
                                 byte_data: WasmPtrU8::new(&[]),
@@ -661,7 +526,7 @@ impl Cx {
                                 );
                                 continue;
                             };
-                            self.os.from_wasm(FromWasmAllocIndexBuffer {
+                            self.os.pre_pass_uploads.from_wasm(FromWasmAllocIndexBuffer {
                                 buffer_id: geometry.os.ib_id.unwrap(),
                                 data: WasmPtrU32::new(&[]),
                                 byte_data: WasmPtrU8::new(unsafe {
@@ -677,38 +542,44 @@ impl Cx {
                     }
                     geometry.dirty_indices = false;
                 }
-                geometry.dirty = geometry.dirty_vertices || geometry.dirty_indices;
+                geometry.dirty = geometry.dirty_vertices || !geometry.dirty_vertex_ranges.is_empty() || geometry.dirty_indices;
+
+                let mut instance_ranges = Vec::<WInstanceRange>::new();
+                draw_item.draw_ranges(held.rows, &mut instance_ranges);
+                if instance_ranges.is_empty() {
+                    continue;
+                }
 
                 // lets check if our vao is still valid
                 if draw_item.os.vao.is_none() {
                     draw_item.os.vao = Some(CxOsDrawCallVao {
                         vao_id: self.os.vaos,
-                        shader_id: None,
-                        inst_vb_id: None,
-                        geom_vb_id: None,
-                        geom_ib_id: None,
-                        inst_vb_generation: 0,
-                        geom_vb_generation: 0,
-                        geom_ib_generation: 0,
+                        ..Default::default()
                     });
                     self.os.vaos += 1;
                 }
 
                 let vao = draw_item.os.vao.as_mut().unwrap();
-
-                if vao.inst_vb_id != draw_item.os.inst_vb_id
-                    || vao.geom_vb_id != geometry.os.vb_id
+                let inst = WebInstanceBinding {
+                    slab: held.slab,
+                    generation: self.os.slab_backings[held.slab as usize].generation,
+                    region_index: held.region.index,
+                    region_gen: held.region.gen,
+                    byte_off: u64::from(held.first_row) * u64::from(held.stride),
+                    byte_len: u64::from(held.rows) * u64::from(held.stride),
+                };
+                // A move inside the same backing keeps the VAO and updates its instance offset.
+                let rebinds = vao.geom_vb_id != geometry.os.vb_id
                     || vao.geom_ib_id != geometry.os.ib_id
                     || vao.shader_id != sh.pipeline_id
-                    || vao.inst_vb_generation != draw_item.os.inst_vb_generation
                     || vao.geom_vb_generation != geometry.os.vb_generation
                     || vao.geom_ib_generation != geometry.os.ib_generation
-                {
+                    || vao.inst.is_none_or(|old| (old.slab, old.generation) != (inst.slab, inst.generation));
+                if rebinds || vao.inst != Some(inst) {
                     vao.shader_id = sh.pipeline_id.clone();
-                    vao.inst_vb_id = draw_item.os.inst_vb_id;
+                    vao.inst = Some(inst);
                     vao.geom_vb_id = geometry.os.vb_id;
                     vao.geom_ib_id = geometry.os.ib_id;
-                    vao.inst_vb_generation = draw_item.os.inst_vb_generation;
                     vao.geom_vb_generation = geometry.os.vb_generation;
                     vao.geom_ib_generation = geometry.os.ib_generation;
 
@@ -717,39 +588,26 @@ impl Cx {
                         shader_id: vao.shader_id.unwrap(),
                         geom_ib_id: vao.geom_ib_id.unwrap(),
                         geom_vb_id: vao.geom_vb_id.unwrap(),
-                        inst_vb_id: draw_item.os.inst_vb_id.unwrap(),
+                        slab_slot: inst.slab,
+                        backing_generation: inst.generation,
+                        region: WInstanceRegion { index: inst.region_index, gen: inst.region_gen },
+                        byte_off: inst.byte_off as usize,
+                        byte_len: inst.byte_len as usize,
+                        instance_byte_offset: inst.byte_off as usize,
                     });
-                    draw_item.os.uniforms_recording_gen = None;
-                    draw_item.os.draw_call_uniforms_gen = None;
-                    draw_item.os.user_uniforms_gen = None;
                 }
 
-                let pass_uniforms: &[f32] = self.passes[draw_pass_id].pass_uniforms.as_slice();
-                let instances = if sh.mapping.instances.total_slots == 0 {
-                    0
-                } else if draw_item.retained_instances.is_some() {
-                    draw_item.retained_instance_count
-                } else {
-                    draw_item.instances.as_ref().map_or(0, |instances| {
-                        instances.len() / sh.mapping.instances.total_slots
-                    })
-                };
-                if instances == 0 {
-                    continue;
-                }
+                let draw_call = draw_item.kind.draw_call().unwrap();
                 if sh.mapping.flags.debug_draw {
-                    CxDrawShaderMapping::debug_dump_shader_draw_call(
-                        "webgl",
-                        draw_item_id,
-                        sh,
-                        draw_call,
-                        draw_item
-                            .retained_instances
-                            .as_ref()
-                            .map(|v| v.data())
-                            .unwrap_or_else(|| draw_item.instances.as_deref().unwrap()),
-                        instances,
-                    );
+                    let data = draw_item.retained_instances.as_ref()
+                        .map(|publication| publication.data())
+                        .unwrap_or_else(|| draw_item.instances.as_deref().unwrap());
+                    for range in &instance_ranges {
+                        CxDrawShaderMapping::debug_dump_shader_draw_call(
+                            "webgl", draw_item_id, sh, draw_call,
+                            &data[range.first as usize * slots..], range.count as usize,
+                        );
+                    }
                 }
 
                 let mut textures = [None; DRAW_CALL_TEXTURE_SLOTS];
@@ -759,42 +617,25 @@ impl Cx {
                     }
                 }
 
-                let reset_draw_uniforms =
-                    draw_item.os.uniforms_recording_gen != Some(draw_list_recording_gen);
-                let upload_draw_call_uniforms = reset_draw_uniforms
-                    || draw_item.os.draw_call_uniforms_gen != Some(draw_call.uniforms_gen);
-                let upload_user_uniforms = reset_draw_uniforms
-                    || draw_item.os.user_uniforms_gen != Some(draw_call.uniforms_gen);
-                let draw_call_uniforms: &[f32] = if upload_draw_call_uniforms {
-                    draw_call.draw_call_uniforms.as_slice()
-                } else {
-                    &[]
-                };
-                let user_uniforms = if upload_user_uniforms {
-                    draw_call.dyn_uniforms.as_slice()
-                } else {
-                    &[]
-                };
-                if !shaders_pending {
-                    draw_item.os.uniforms_recording_gen = Some(draw_list_recording_gen);
-                    if upload_draw_call_uniforms {
-                        draw_item.os.draw_call_uniforms_gen = Some(draw_call.uniforms_gen);
-                    }
-                    if upload_user_uniforms {
-                        draw_item.os.user_uniforms_gen = Some(draw_call.uniforms_gen);
-                    }
-                }
-
-                let pass_uniforms_gen = self.passes[draw_pass_id].pass_uniforms_gen;
-                let draw_list_uniforms_gen = draw_list.uniforms_gen;
-                let uniforms_gen = draw_call.uniforms_gen;
-                let live_uniforms_gen = sh.mapping.scope_uniforms_gen;
-                debug_assert_ne!(pass_uniforms_gen, 0);
-                debug_assert_ne!(draw_list_uniforms_gen, 0);
-                debug_assert_ne!(uniforms_gen, 0);
-                debug_assert_ne!(live_uniforms_gen, 0);
-
+                let draw_list_uniforms = *draw_list_uniforms.get_or_insert_with(|| {
+                    self.os.uniforms
+                        .put_f32s(draw_list.draw_list_uniforms.as_slice())
+                        .into()
+                });
+                let draw_call_uniforms = self.os.uniforms
+                    .put_draw_call(draw_call.draw_call_uniforms.as_slice())
+                    .into();
+                let user_uniforms = self.os.uniforms
+                    .put_dyn(draw_call.uniforms_gen, &draw_call.dyn_uniforms)
+                    .into();
+                let live_uniforms = self.os.uniforms
+                    .put_scope(shader_index, sh.mapping.scope_uniforms_gen, &sh.mapping.scope_uniforms_buf)
+                    .into();
                 self.os.from_wasm(FromWasmDrawCall {
+                    // Clipped in the picture's pixels, then turned onto the canvas's.
+                    scissor: draw_scissor(draw_call.options.scissor, scissor)
+                        .map(|rect| turn.scissor_to_display(rect, viewport)),
+                    instance_ranges,
                     custom_uniforms: sh
                         .mapping
                         .uniform_buffers
@@ -817,26 +658,15 @@ impl Cx {
                     index_width: geometry.index_width as u32,
                     depth_write: draw_call.options.depth_write,
                     depth_test_greater: draw_call.options.depth_test_greater,
-                    alpha_blend: draw_call.options.alpha_blend,
-                    blend_max: sh.mapping.blend_op == crate::draw_shader::DrawShaderBlendOp::Max,
-                    backface_culling: draw_call.options.backface_culling,
-                    pass_uniforms: WasmPtrF32::new(pass_uniforms),
-                    pass_uniforms_gen_lo: pass_uniforms_gen as u32,
-                    pass_uniforms_gen_hi: (pass_uniforms_gen >> 32) as u32,
-                    draw_list_uniforms: WasmPtrF32::new(draw_list.draw_list_uniforms.as_slice()),
-                    draw_list_uniforms_gen_lo: draw_list_uniforms_gen as u32,
-                    draw_list_uniforms_gen_hi: (draw_list_uniforms_gen >> 32) as u32,
-                    draw_call_uniforms: WasmPtrF32::new(draw_call_uniforms),
-                    draw_call_uniforms_gen_lo: uniforms_gen as u32,
-                    draw_call_uniforms_gen_hi: (uniforms_gen >> 32) as u32,
-                    user_uniforms: WasmPtrF32::new(user_uniforms),
-                    user_uniforms_gen_lo: uniforms_gen as u32,
-                    user_uniforms_gen_hi: (uniforms_gen >> 32) as u32,
-                    live_uniforms: WasmPtrF32::new(&sh.mapping.scope_uniforms_buf),
-                    live_uniforms_gen_lo: live_uniforms_gen as u32,
-                    live_uniforms_gen_hi: (live_uniforms_gen >> 32) as u32,
-                    reset_draw_uniforms,
-                    const_table: WasmPtrF32::new(&[]),
+                    alpha_blend: draw_call.options.alpha_blend && (sh.mapping.color_format.blends() || sh.mapping.blend_op == DrawShaderBlendOp::Add),
+                    blend_max: sh.mapping.blend_op == DrawShaderBlendOp::Max,
+                    blend_add: sh.mapping.blend_op == DrawShaderBlendOp::Add,
+                    cull_mode: draw_call.options.cull_mode as u32,
+                    pass_uniforms,
+                    draw_list_uniforms,
+                    draw_call_uniforms,
+                    user_uniforms,
+                    live_uniforms,
                     textures,
                 });
                 draw_item.consumed_instance_id = draw_item.retained_instance_id;
@@ -849,11 +679,10 @@ impl Cx {
                         .load(std::sync::atomic::Ordering::Acquire)
                         + 1
                 } else {
+                    // The browser may skip this draw while its program links.
+                    outcome.left_out();
                     0
                 };
-                if let Some(charge) = &draw_item.os.inst_charge {
-                    charge.submitted(draw_item.consumed_serial);
-                }
                 if let Some((block, _)) = draw_item.shared.as_ref() {
                     // The lease's receipt under the pass's serial; the frame
                     // frontier (`poll_texture_lifetimes`) completes it.
@@ -869,11 +698,19 @@ impl Cx {
                     .draw_call()
                     .map_or(0, |call| call.uniforms_gen);
                 if sh.mapping.uses_time {
-                    self.demo_time_repaint = true;
-                    self.passes[draw_pass_id].repaint_next = true;
+                    let time_fps = draw_item.kind.draw_call().map_or(0.0, |call| call.options.time_fps);
+                    self.demo_time_repaint |=
+                        self.passes[draw_pass_id].request_time_repaint(time_fps, &mut self.time_fps_clock);
                 }
             }
         }
+        if self.draw_lists[draw_list_id].hard_clip.is_some() {
+            if let Some(reset) = reset {
+                self.render_view_clipped(draw_pass_id, reset, pass_uniforms, &mut 0.0, 0.0, pass_px, viewport, turn, scissor, None, outcome);
+            }
+        }
+        // a list that recorded fewer items lets go of the discarded tail's rows
+        self.os.regions.release_spares(draw_list_id.index(), &mut self.draw_lists[draw_list_id].draw_items);
         /*
         if let Some(_) = &self.views[view_id].debug {
             let mut s = String::new();
@@ -882,12 +719,272 @@ impl Cx {
         }*/
     }
 
-    pub fn setup_render_pass(&mut self, draw_pass_id: DrawPassId, to_texture: bool) -> Vec2d {
+    /// A vec texture's pending data, sent to WebGL whole (a draw samples it, or it is staged).
+    fn webgl_upload_vec_texture(textures: &mut CxTexturePool, os: &mut CxOs, texture_id: TextureId) {
+        let cxtexture = &mut textures[texture_id];
+        if cxtexture.format.is_vec() {
+            // Leave the update pending while the data's taken, so its rect
+            // merges into the next upload instead of getting lost.
+            if let TextureFormat::VecBGRAu8_32 { data: None, .. } = cxtexture.format {
+                return;
+            }
+            if let TextureFormat::VecVolume(_) = cxtexture.format {
+                Self::webgl_upload_volume(textures, os, texture_id);
+                return;
+            }
+            let updated = cxtexture.take_updated();
+            if !updated.is_empty() {
+                // An empty update mustn't use up a size change,
+                // or the rect below would miss the texture.
+                let is_new_allocation = cxtexture.alloc_vec();
+                match &cxtexture.format {
+                    TextureFormat::VecBGRAu8_32 {
+                        width,
+                        height,
+                        data: Some(data),
+                        ..
+                    } => {
+                        if let (TextureUpdated::Partial(rect), false) = (updated, is_new_allocation) {
+                            os.pre_pass_uploads.from_wasm(FromWasmUpdateTextureRect_BGRAu8_32 {
+                                texture_id: texture_id.0,
+                                image_width: *width,
+                                image_height: *height,
+                                x: rect.origin.x,
+                                y: rect.origin.y,
+                                width: rect.size.width,
+                                height: rect.size.height,
+                                data: WasmPtrU32::new(data),
+                            });
+                            return;
+                        }
+                        os.pre_pass_uploads.from_wasm(FromWasmAllocTextureImage2D_BGRAu8_32 {
+                            texture_id: texture_id.0,
+                            width: *width,
+                            height: *height,
+                            generate_mipmaps: false,
+                            mip_levels: 1,
+                            data: WasmPtrU32::new(data),
+                        });
+                    }
+                    // The CPU levels go up where the driver takes them (WebGPU), else level 0
+                    // does and the GPU makes the chain.
+                    TextureFormat::VecMipBGRAu8_32 {
+                        width,
+                        height,
+                        data,
+                        max_level,
+                        ..
+                    } => {
+                        let Some(data) = data else { return };
+                        let data = data.as_slice();
+                        os.pre_pass_uploads.from_wasm(FromWasmAllocTextureImage2D_BGRAu8_32 {
+                            texture_id: texture_id.0,
+                            width: *width,
+                            height: *height,
+                            generate_mipmaps: true,
+                            mip_levels: web_mip_levels(*width, *height, *max_level, data.len(), |w, h| w * h),
+                            data: WasmPtrU32::new(data),
+                        });
+                    }
+                    // Block-compressed chains go up as they are, to a driver that reports the
+                    // format (GpuInfo::texture_bc7 / texture_astc4x4).
+                    TextureFormat::VecMipCompressed {
+                        width,
+                        height,
+                        format,
+                        data: Some(data),
+                        max_level,
+                        ..
+                    } => {
+                        let data = data.as_slice();
+                        os.pre_pass_uploads.from_wasm(FromWasmAllocTextureCompressed2D {
+                            texture_id: texture_id.0,
+                            width: *width,
+                            height: *height,
+                            format: web_compressed_format_code(*format),
+                            mip_levels: web_mip_levels(*width, *height, *max_level, data.len(), CompressedTextureFormat::level_bytes),
+                            data: WasmPtrU8::new(data),
+                        });
+                    }
+                    // An array's layers sit at a fixed stride: their chains are complete.
+                    TextureFormat::VecArrayMipCompressed {
+                        width,
+                        height,
+                        layers,
+                        format,
+                        data: Some(data),
+                        max_level,
+                        ..
+                    } => {
+                        os.pre_pass_uploads.from_wasm(FromWasmAllocTextureCompressedArray {
+                            texture_id: texture_id.0,
+                            width: *width,
+                            height: *height,
+                            layers: *layers,
+                            format: web_compressed_format_code(*format),
+                            mip_levels: max_level.unwrap_or(0) + 1,
+                            data: WasmPtrU8::new(data.as_slice()),
+                        });
+                    }
+                    TextureFormat::VecRu8 {
+                        width,
+                        height,
+                        data,
+                        ..
+                    } => {
+                        os.pre_pass_uploads.from_wasm(FromWasmAllocTextureImage2D_Ru8 {
+                            texture_id: texture_id.0,
+                            width: *width,
+                            height: *height,
+                            data: WasmPtrU8::new(match data {
+                                Some(data) => data,
+                                None => return,
+                            }),
+                        });
+                    }
+                    TextureFormat::VecRf32 {
+                        width,
+                        height,
+                        data,
+                        ..
+                    } => {
+                        os.pre_pass_uploads.from_wasm(FromWasmAllocTextureImage2D_Rf32 {
+                            texture_id: texture_id.0,
+                            width: *width,
+                            height: *height,
+                            data: WasmPtrF32::new(match data {
+                                Some(data) => data,
+                                None => return,
+                            }),
+                        });
+                    }
+                    TextureFormat::VecRGBAf32 {
+                        width,
+                        height,
+                        data,
+                        ..
+                    } => {
+                        os.pre_pass_uploads.from_wasm(FromWasmAllocTextureImage2D_RGBAf32 {
+                            texture_id: texture_id.0,
+                            width: *width,
+                            height: *height,
+                            data: WasmPtrF32::new(match data {
+                                Some(data) => data,
+                                None => return,
+                            }),
+                        });
+                    }
+                    // Each layer's complete chain (fixed stride) goes up where the driver takes
+                    // the levels, else level 0 of each and the GPU makes the rest.
+                    TextureFormat::VecArrayMipBGRAu8_32 {
+                        width,
+                        height,
+                        layers,
+                        data,
+                        max_level,
+                        ..
+                    } => {
+                        os.pre_pass_uploads.from_wasm(FromWasmAllocTextureArray_BGRAu8_32 {
+                            texture_id: texture_id.0,
+                            width: *width,
+                            height: *height,
+                            layers: *layers,
+                            generate_mipmaps: true,
+                            mip_levels: max_level.unwrap_or(0) + 1,
+                            data: WasmPtrU32::new(match data {
+                                Some(data) => data.as_slice(),
+                                None => return,
+                            }),
+                        });
+                    }
+                    TextureFormat::VecCubeBGRAu8_32 {
+                        width,
+                        height,
+                        data,
+                        ..
+                    } => {
+                        os.pre_pass_uploads.from_wasm(FromWasmAllocTextureCube_BGRAu8_32 {
+                            texture_id: texture_id.0,
+                            width: *width,
+                            height: *height,
+                            data: WasmPtrU32::new(match data {
+                                Some(data) => data,
+                                None => return,
+                            }),
+                        });
+                    }
+                    _ => return,
+                }
+                if textures[texture_id].discard_cpu_after_upload {
+                    textures.1.post_upload_discard.push(texture_id);
+                }
+            }
+        }
+    }
+
+    /// A volume's dirty regions (all of it when newly allocated), read before `take_updated`
+    /// clears them; only a driver with volumes gets them (WebGL2 reports none, so the app makes
+    /// none there).
+    fn webgl_upload_volume(textures: &mut CxTexturePool, os: &mut CxOs, texture_id: TextureId) {
+        let cxtexture = &mut textures[texture_id];
+        if cxtexture.updated().is_empty() {
+            return;
+        }
+        let is_new_allocation = cxtexture.alloc_vec();
+        let mut sent = false;
+        if let (TextureFormat::VecVolume(volume), WebGpuBackend::WebGpu) = (&cxtexture.format, os.gpu_backend) {
+            if let Some(data) = &volume.data {
+                let [width, height, depth] = volume.desc.extent.map(|n| n as usize);
+                let format = match volume.desc.format {
+                    VolumeFormat::R8Unorm => 0,
+                    VolumeFormat::Rgba8Unorm => 1,
+                };
+                let mut send = |region: &VolumeRegion| {
+                    os.pre_pass_uploads.from_wasm(FromWasmAllocTextureVolume {
+                        texture_id: texture_id.0,
+                        width,
+                        height,
+                        depth,
+                        format,
+                        x: region.origin[0] as usize,
+                        y: region.origin[1] as usize,
+                        z: region.origin[2] as usize,
+                        region_width: region.extent[0] as usize,
+                        region_height: region.extent[1] as usize,
+                        region_depth: region.extent[2] as usize,
+                        data: WasmPtrU8::new(data),
+                    })
+                };
+                if is_new_allocation {
+                    send(&volume.full());
+                } else {
+                    volume.dirty.iter().for_each(&mut send);
+                }
+                sent = true;
+            }
+        }
+        cxtexture.take_updated();
+        if sent && cxtexture.discard_cpu_after_upload {
+            textures.1.post_upload_discard.push(texture_id);
+        }
+    }
+
+    /// The staged textures ([`crate::Texture::set_staged_upload`]) that wait to upload, sent
+    /// whether a draw samples them or not.
+    pub(crate) fn webgl_staged_uploads(&mut self) {
+        let ids = self.take_staged_textures();
+        for &id in &ids {
+            if !self.textures[id].updated().is_empty() {
+                Self::webgl_upload_vec_texture(&mut self.textures, &mut self.os, id);
+            }
+        }
+        self.staged_textures = ids;
+    }
+
+    pub fn setup_render_pass(&mut self, draw_pass_id: DrawPassId, to_texture: bool) -> Option<Vec2d> {
         self.passes[draw_pass_id].paint_dirty = false;
-        // the bake transaction's paint receipt (whole draws: ranges ignored)
-        self.passes[draw_pass_id].painted_serial = self.repaint_id;
-        let dpi_factor = self.passes[draw_pass_id].dpi_factor.unwrap();
-        let pass_rect = self.get_pass_rect(draw_pass_id, dpi_factor).unwrap();
+        let dpi_factor = self.passes[draw_pass_id].dpi_factor?;
+        let pass_rect = self.get_pass_rect(draw_pass_id, dpi_factor)?;
         let dpi_uniforms_gen = self.next_uniform_gen();
         let changed_uniforms_gen = self.next_uniform_gen();
         let ortho_uniforms_gen = self.next_uniform_gen();
@@ -912,7 +1009,7 @@ impl Cx {
                 if to_texture { changed_uniforms_gen } else { ortho_uniforms_gen },
             );
         }
-        pass_rect.size
+        Some(pass_rect.size)
     }
 
     pub fn draw_pass_to_canvas(&mut self, draw_pass_id: DrawPassId) {
@@ -922,15 +1019,17 @@ impl Cx {
         // pass left dirty here was re-tried — and re-reported — every frame.
         let Some(draw_list_id) = self.passes[draw_pass_id].main_draw_list_id else {
             self.passes[draw_pass_id].paint_dirty = false;
+            self.passes[draw_pass_id].incomplete = false;
+            self.passes[draw_pass_id].left_out = false;
             crate::error!("Draw pass has no draw list!");
             return;
         };
         if self.draw_lists.is_id_freed(draw_list_id) {
             self.passes[draw_pass_id].paint_dirty = false;
+            self.passes[draw_pass_id].incomplete = false;
+            self.passes[draw_pass_id].left_out = false;
             return;
         }
-
-        self.webgl_compile_draw_list_shaders(draw_list_id);
 
         // get the color and depth
         let clear_color = if self.passes[draw_pass_id].color_textures.len() == 0 {
@@ -946,20 +1045,26 @@ impl Cx {
             DrawPassClearDepth::ClearWith(depth) => depth,
         };
 
+        let Some(_) = self.setup_render_pass(draw_pass_id, false) else { return };
         self.os.from_wasm(FromWasmBeginRenderCanvas {
             clear_color: clear_color.into(),
             clear_depth,
         });
-
-        self.setup_render_pass(draw_pass_id, false);
 
         self.os.from_wasm(FromWasmSetDefaultDepthAndBlendMode {});
 
         let mut zbias = 0.0;
         let zbias_step = self.passes[draw_pass_id].zbias_step;
 
-        self.render_view(draw_pass_id, draw_list_id, &mut zbias, zbias_step);
+        // The canvas keeps its size when the picture turns: the turn is the uploaded
+        // projection's alone, so the pass's own uniforms stay the picture's.
+        let turn = self.canvas_display_rotation(draw_pass_id);
+        let pass_uniforms = self.os.uniforms
+            .put_f32s(self.passes[draw_pass_id].pass_uniforms.on_display(turn).as_slice())
+            .into();
+        let outcome = self.render_view(draw_pass_id, draw_list_id, pass_uniforms, &mut zbias, zbias_step);
         let serial = self.textures.1.serials.submit();
+        self.finish_pass_paint(draw_pass_id, outcome, serial);
         self.readback_pass_submitted(draw_pass_id, serial);
     }
 
@@ -969,32 +1074,33 @@ impl Cx {
         // `draw_pass_to_canvas`.
         let Some(draw_list_id) = self.passes[draw_pass_id].main_draw_list_id else {
             self.passes[draw_pass_id].paint_dirty = false;
+            self.passes[draw_pass_id].incomplete = false;
+            self.passes[draw_pass_id].left_out = false;
             crate::error!("Draw pass has no draw list!");
             return;
         };
         if self.draw_lists.is_id_freed(draw_list_id) {
             self.passes[draw_pass_id].paint_dirty = false;
+            self.passes[draw_pass_id].incomplete = false;
+            self.passes[draw_pass_id].left_out = false;
             return;
         }
 
-        self.webgl_compile_draw_list_shaders(draw_list_id);
-
-        let pass_size = self.setup_render_pass(draw_pass_id, true);
+        let Some(pass_size) = self.setup_render_pass(draw_pass_id, true) else { return };
+        if pass_size.x < 0.5 || pass_size.y < 0.5 {
+            return;
+        }
         let dpi_factor = self.passes[draw_pass_id].dpi_factor.unwrap();
-        /*
-        self.platform.from_wasm(FromWasmBeginRenderTargets {
-            draw_pass_id,
-            width: (pass_size.x * dpi_factor) as usize,
-            height: (pass_size.y * dpi_factor) as usize
-        });*/
+        let (width, height) = Self::pass_pixel_size(pass_size, dpi_factor);
+        if width == 0 || height == 0 {
+            return;
+        }
 
         let mut color_targets: Vec<WColorTarget> = Vec::new();
         let mut depth_target = WDepthTarget::default();
 
         for color_texture in self.passes[draw_pass_id].color_textures.iter() {
-            let size = pass_size * dpi_factor;
-            self.textures[color_texture.texture.texture_id()]
-                .alloc_render(size.x as usize, size.y as usize);
+            self.textures[color_texture.texture.texture_id()].alloc_render(width, height);
             // Attachment format for the JS side: R32F float targets need a
             // different texImage2D (and EXT_color_buffer_float).
             let format = match &self.textures[color_texture.texture.texture_id()].format {
@@ -1027,8 +1133,7 @@ impl Cx {
 
         // attach/clear depth buffers, if any
         if let Some(depth_texture) = &self.passes[draw_pass_id].depth_texture {
-            let size = pass_size * dpi_factor;
-            self.textures[depth_texture.texture_id()].alloc_depth(size.x as usize, size.y as usize);
+            self.textures[depth_texture.texture_id()].alloc_depth(width, height);
             match self.passes[draw_pass_id].clear_depth {
                 DrawPassClearDepth::InitWith(clear_depth) => {
                     depth_target = WDepthTarget {
@@ -1051,10 +1156,11 @@ impl Cx {
 
         self.os.from_wasm(FromWasmBeginRenderTexture {
             pass_id: draw_pass_id.0,
-            width: (pass_size.x * dpi_factor) as usize,
-            height: (pass_size.y * dpi_factor) as usize,
+            width,
+            height,
             color_targets,
             depth_target,
+            color_scratch: self.passes[draw_pass_id].color_scratch,
         });
 
         // set the default depth and blendmode
@@ -1062,8 +1168,12 @@ impl Cx {
         let mut zbias = 0.0;
         let zbias_step = self.passes[draw_pass_id].zbias_step;
 
-        self.render_view(draw_pass_id, draw_list_id, &mut zbias, zbias_step);
+        let pass_uniforms = self.os.uniforms
+            .put_f32s(self.passes[draw_pass_id].pass_uniforms.as_slice())
+            .into();
+        let outcome = self.render_view(draw_pass_id, draw_list_id, pass_uniforms, &mut zbias, zbias_step);
         let serial = self.textures.1.serials.submit();
+        self.finish_pass_paint(draw_pass_id, outcome, serial);
         self.readback_pass_submitted(draw_pass_id, serial);
         if !self.textures.1.readbacks.slots.is_empty() {
             self.web_capture_texture_readbacks(Some(draw_pass_id));
@@ -1073,6 +1183,7 @@ impl Cx {
     fn webgl_collect_draw_list_shaders(
         &self,
         draw_list_id: DrawListId,
+        reset: Option<DrawListId>,
         draw_shader_ids: &mut BTreeSet<usize>,
     ) {
         // A retained sub-list its owner dropped since the parent last
@@ -1081,13 +1192,19 @@ impl Cx {
             return;
         }
         let draw_list = &self.draw_lists[draw_list_id];
+        if draw_list.hard_clip.is_some() {
+            if let Some(reset) = reset {
+                let call = self.draw_lists[reset].draw_items[0].kind.draw_call().unwrap();
+                draw_shader_ids.insert(call.draw_shader_id.index);
+            }
+        }
         for order_index in 0..draw_list.draw_item_order_len() {
             let Some(draw_item_id) = draw_list.draw_item_id_at_order_index(order_index) else {
                 continue;
             };
             let draw_item = &draw_list.draw_items[draw_item_id];
             if let Some(sub_list_id) = draw_item.sub_list() {
-                self.webgl_collect_draw_list_shaders(sub_list_id, draw_shader_ids);
+                self.webgl_collect_draw_list_shaders(sub_list_id, reset, draw_shader_ids);
             } else if let Some(draw_call) = draw_item.kind.draw_call() {
                 draw_shader_ids.insert(draw_call.draw_shader_id.index);
             }
@@ -1098,9 +1215,9 @@ impl Cx {
     /// Shader objects can be registered long before their widgets are visible;
     /// compiling the global registry here made the first WebGL frame pay for
     /// every hidden screen and template.
-    fn webgl_compile_draw_list_shaders(&mut self, draw_list_id: DrawListId) {
+    fn webgl_compile_draw_list_shaders(&mut self, draw_list_id: DrawListId, reset: Option<DrawListId>) {
         let mut draw_shader_ids = BTreeSet::new();
-        self.webgl_collect_draw_list_shaders(draw_list_id, &mut draw_shader_ids);
+        self.webgl_collect_draw_list_shaders(draw_list_id, reset, &mut draw_shader_ids);
 
         for draw_shader_id in draw_shader_ids {
             if self.draw_shaders.shaders[draw_shader_id]
@@ -1126,18 +1243,25 @@ impl Cx {
                     CxDrawShaderCode::Separate { vertex, fragment } => {
                         (vertex.clone(), fragment.clone())
                     }
-                    CxDrawShaderCode::Combined { .. } => {
-                        crate::error!("Combined shader code is not supported on wasm webgl");
+                    CxDrawShaderCode::Combined { code } => {
+                        let wgsl = code.clone();
+                        self.webgpu_compile_draw_shader(draw_shader_id, wgsl);
                         self.draw_shaders.compile_set.remove(&draw_shader_id);
                         continue;
                     }
                 };
-                let textures: Vec<WTextureInput> = cx_shader
-                    .mapping
-                    .textures
-                    .iter()
-                    .map(|v| v.to_from_wasm_texture_input())
-                    .collect();
+                let mapping = &cx_shader.mapping;
+                let textures = match mapping.glsl_texture_bindings.iter()
+                    .map(|binding| WTextureInput::from_binding(mapping, binding))
+                    .collect::<Result<Vec<_>, _>>()
+                {
+                    Ok(textures) => textures,
+                    Err(error) => {
+                        crate::error!("WebGL shader {}: {}", cx_shader.debug_id, error);
+                        self.draw_shaders.compile_set.remove(&draw_shader_id);
+                        continue;
+                    }
+                };
                 let compact = cx_shader.mapping.geometry_is_compact()
                     || cx_shader.mapping.instances.has_compact();
                 let (geom_attribs, inst_attribs) = if compact {
@@ -1164,10 +1288,17 @@ impl Cx {
                 crate::log!("{}\n{}", vertex, pixel);
             }
 
-            let mut pipeline_id = self.draw_shaders.shaders[draw_shader_id].pipeline_id;
+            let shader = &self.draw_shaders.shaders[draw_shader_id];
+            let color_format = shader.mapping.color_format;
+            let blend_op = shader.mapping.blend_op;
+            let outputs = shader.mapping.fragment_outputs as u32;
+            let shader_name = shader.debug_id.to_string();
+            let mut pipeline_id = shader.pipeline_id;
             if pipeline_id.is_none() {
                 for (index, ds) in self.draw_shaders.os_shaders.iter().enumerate() {
-                    if ds.in_vertex == vertex && ds.in_pixel == pixel {
+                    let same = matches!(&ds.source, WebShaderSource::Glsl { in_vertex, in_pixel, textures: t }
+                        if *in_vertex == vertex && *in_pixel == pixel && *t == textures);
+                    if same && ds.color_format == color_format && ds.blend_op == blend_op {
                         pipeline_id = Some(index);
                         break;
                     }
@@ -1175,19 +1306,27 @@ impl Cx {
             }
 
             if pipeline_id.is_none() {
-                let shp = CxOsDrawShader::new(vertex, pixel);
+                let (vertex_es, pixel_es) = CxOsDrawShader::glsl_es_stages(&vertex, &pixel);
                 let shader_id = self.draw_shaders.os_shaders.len();
                 self.os.from_wasm(FromWasmCompileWebGLShader {
                     shader_id,
-                    vertex: shp.vertex.clone(),
-                    pixel: shp.pixel.clone(),
+                    shader_name,
+                    color_format: web_color_format_code(color_format),
+                    blend_add: blend_op == DrawShaderBlendOp::Add,
+                    outputs,
+                    vertex: vertex_es,
+                    pixel: pixel_es,
                     geometry_slots,
                     instance_slots,
-                    textures,
+                    textures: textures.clone(),
                     geom_attribs,
                     inst_attribs,
                 });
-                self.draw_shaders.os_shaders.push(shp);
+                self.draw_shaders.os_shaders.push(CxOsDrawShader {
+                    color_format,
+                    blend_op,
+                    source: WebShaderSource::Glsl { in_vertex: vertex, in_pixel: pixel, textures },
+                });
                 self.os.webgl_shaders_pending += 1;
                 pipeline_id = Some(shader_id);
             }
@@ -1195,6 +1334,70 @@ impl Cx {
             self.draw_shaders.shaders[draw_shader_id].pipeline_id = pipeline_id;
             self.draw_shaders.compile_set.remove(&draw_shader_id);
         }
+    }
+
+    /// A WGSL draw shader's pipeline for the page's WebGPU driver (`FromWasmCompileWebGpuShader`),
+    /// shared with an earlier draw shader of the same module, target and sampler state.
+    fn webgpu_compile_draw_shader(&mut self, draw_shader_id: usize, wgsl: String) {
+        let shader = &self.draw_shaders.shaders[draw_shader_id];
+        let layout = match self.os.wgsl_layouts.get(draw_shader_id).and_then(Option::as_ref) {
+            Some(layout) if self.os.gpu_backend == WebGpuBackend::WebGpu => layout,
+            _ => {
+                crate::error!("draw shader {}: WGSL draws only on the page's WebGPU driver", shader.debug_id);
+                return;
+            }
+        };
+        let textures = layout.bindings.textures.len();
+        let max_textures = self.os.gpu_caps.max_sampled_textures_per_stage as usize;
+        if textures > max_textures {
+            crate::error!("WebGPU shader {}: {} textures, over the device's {} a stage", shader.debug_id, textures, max_textures);
+            return;
+        }
+        let mapping = &shader.mapping;
+        let (color_format, blend_op) = (mapping.color_format, mapping.blend_op);
+        let reuse = self.draw_shaders.os_shaders.iter().position(|ds| {
+            ds.color_format == color_format && ds.blend_op == blend_op && matches!(&ds.source,
+                WebShaderSource::Wgsl { wgsl: w, samplers } if *w == wgsl && *samplers == mapping.samplers)
+        });
+        if let Some(index) = reuse {
+            self.draw_shaders.shaders[draw_shader_id].pipeline_id = Some(index);
+            return;
+        }
+        let bindings = match WWgslBindingTable::from_table(&layout.bindings, layout.texture_binding_base, &mapping.samplers) {
+            Ok(bindings) => bindings,
+            Err(error) => {
+                crate::error!("WebGPU shader {}: {}", shader.debug_id, error);
+                return;
+            }
+        };
+        if mapping.flags.debug_code {
+            crate::log!("{}", wgsl);
+        }
+        let geometries = &mapping.geometries;
+        let stride = if geometries.stride_bytes != 0 { geometries.stride_bytes } else { geometries.total_slots * 4 };
+        let shader_id = self.draw_shaders.os_shaders.len();
+        let source = WebShaderSource::Wgsl { wgsl: wgsl.clone(), samplers: mapping.samplers.clone() };
+        let msg = FromWasmCompileWebGpuShader {
+            shader_id,
+            name: shader.debug_id.to_string(),
+            wgsl,
+            uses_f16: layout.uses_f16,
+            color_format: web_color_format_code(color_format),
+            blend_op: match blend_op {
+                DrawShaderBlendOp::Over => 0,
+                DrawShaderBlendOp::Max => 1,
+                DrawShaderBlendOp::Add => 2,
+            },
+            outputs: mapping.fragment_outputs as u32,
+            geometry_slots: layout.geometry_slots,
+            instance_slots: layout.instance_slots,
+            geom_attribs: wgsl_geometry_attribs(layout.geometry_slots, stride),
+            bindings,
+        };
+        self.os.from_wasm(msg);
+        self.draw_shaders.os_shaders.push(CxOsDrawShader { color_format, blend_op, source });
+        self.os.webgl_shaders_pending += 1;
+        self.draw_shaders.shaders[draw_shader_id].pipeline_id = Some(shader_id);
     }
 
     fn webgl_typed_attribs(prefix: &str, inputs: &DrawShaderInputs) -> Vec<WVertexAttrib> {
@@ -1227,14 +1430,279 @@ impl Cx {
     }
 }
 
+/// One draw's instance rows: whose they are and what this draw reads.
+struct WebInstanceDraw {
+    key: (usize, usize),
+    list_gen: u64,
+    slots: usize,
+    count: usize,
+    serial: u64,
+}
+
+fn f32_bytes(rows: &[f32]) -> &[u8] {
+    // SAFETY: f32 has no padding, and u8 has alignment 1.
+    unsafe { std::slice::from_raw_parts(rows.as_ptr().cast(), std::mem::size_of_val(rows)) }
+}
+
+impl CxOs {
+    /// The store's slab events, in stream order: a Destroy of a slot goes out before its
+    /// next Create. Each Create charges its whole capacity once; Destroy drops that charge,
+    /// which the budget collects once its last reader completed.
+    fn apply_slab_events(&mut self, budget: &mut RetainedAllocationBudget) {
+        let mut destroyed = Vec::new();
+        for event in self.regions.store.take_events() {
+            match event {
+                SlabEvent::Create { slab, bytes } => {
+                    self.free_slabs(&mut destroyed);
+                    self.last_backing_generation = self.last_backing_generation.wrapping_add(1).max(1);
+                    let generation = self.last_backing_generation;
+                    let at = slab as usize;
+                    if self.slab_backings.len() <= at {
+                        self.slab_backings.resize_with(at + 1, Default::default);
+                    }
+                    self.slab_backings[at] = SlabBacking { generation, charge: Some(budget.reserve_physical(bytes)) };
+                    self.pre_pass_uploads.from_wasm(FromWasmCreateInstanceSlab {
+                        slab_slot: slab,
+                        backing_generation: generation,
+                        capacity_bytes: bytes as f64,
+                    });
+                }
+                SlabEvent::Destroy { slab } => {
+                    if let Some(backing) = self.slab_backings.get_mut(slab as usize) {
+                        if backing.generation != 0 {
+                            destroyed.push(WInstanceSlab { slab_slot: slab, backing_generation: backing.generation });
+                        }
+                        *backing = SlabBacking::default();
+                    }
+                }
+            }
+        }
+        self.free_slabs(&mut destroyed);
+    }
+
+    fn free_slabs(&mut self, slabs: &mut Vec<WInstanceSlab>) {
+        if slabs.is_empty() {
+            return;
+        }
+        self.pre_pass_uploads.from_wasm(FromWasmFreeWebGLResources {
+            instance_slabs: std::mem::take(slabs),
+            array_buffer_ids: Vec::new(),
+            index_buffer_ids: Vec::new(),
+            vao_ids: Vec::new(),
+            texture_ids: Vec::new(),
+            framebuffer_ids: Vec::new(),
+        });
+    }
+
+    fn write_region(&mut self, held: ItemRegion, byte_off: u64, bytes: u64, parts: Vec<WasmPtrU8>) {
+        let generation = self.slab_backings.get(held.slab as usize).map_or(0, |b| b.generation);
+        self.pre_pass_uploads.from_wasm(FromWasmWriteInstanceRegion {
+            slab_slot: held.slab,
+            backing_generation: generation,
+            region: WInstanceRegion { index: held.region.index, gen: held.region.gen },
+            byte_off: byte_off as usize,
+            byte_len: bytes as usize,
+            parts,
+        });
+    }
+
+    /// Only CPU data and instance storage go ahead of the passes. Render targets
+    /// and readbacks stay in the command stream in producer/consumer order.
+    pub(crate) fn flush_pre_pass_uploads(&mut self) {
+        self.from_wasm.as_mut().unwrap().append_from(&self.pre_pass_uploads);
+        self.pre_pass_uploads.clear();
+    }
+
+    /// The region and its backing's charge stay until this draw's serial completes.
+    fn pin(&mut self, held: ItemRegion, serial: u64) {
+        self.regions.store.drawn(held.region, serial);
+        if let Some(charge) = self.slab_backings.get(held.slab as usize).and_then(|b| b.charge.as_ref()) {
+            charge.submitted(serial);
+        }
+    }
+
+    /// Make an item's rows resident in the page's slabs and pin them through this draw's
+    /// serial, as native's `fb_instances` does: a publication prefix (or a shared block, whole)
+    /// is written once for all its users, a recording into a fresh region when it changed.
+    /// Returns the item's region and the bytes written.
+    fn instance_rows(
+        &mut self,
+        budget: &mut RetainedAllocationBudget,
+        items: &mut CxDrawItems,
+        draw: WebInstanceDraw,
+    ) -> (Option<ItemRegion>, u64) {
+        let item = items.binding_mut(draw.key.1);
+        if item.retained_instances.is_some() {
+            self.regions.release_plain(item);
+        }
+        if let Some(publication) = &item.retained_instances {
+            let id = publication.id();
+            let block = item.shared.as_ref().map(|(block, _)| block);
+            let (held, written) =
+                match self.regions.publication(draw.key, draw.list_gen, publication, block, draw.count, draw.slots) {
+                    RegionUse::Reuse(held) => (held, 0),
+                    RegionUse::Write { held, byte_off, bytes } => {
+                        self.apply_slab_events(budget);
+                        let parts = match block {
+                            Some(block) => vec![WasmPtrU8::new(f32_bytes(block.data()))],
+                            None => publication
+                                .data_slices(0..(bytes / 4) as usize)
+                                .map(|(_, part)| WasmPtrU8::new(f32_bytes(part)))
+                                .collect(),
+                        };
+                        self.write_region(held, byte_off, bytes, parts);
+                        if let Some(block) = block {
+                            block.receipt().mark_ready();
+                        }
+                        (held, bytes)
+                    }
+                };
+            self.pin(held, draw.serial);
+            item.instance_upload_pending = false;
+            item.retained_gpu_evicted = false;
+            item.retained_instance_id = id;
+            item.resident_schema = item.retained_schema;
+            if let Some(call) = item.kind.draw_call_mut() {
+                call.instance_dirty = false;
+            }
+            return (Some(held), written);
+        }
+        // an item that stopped being retained lets go of its publication region
+        self.regions.release_publication(draw.key);
+        let decision = self.regions.recording(items, draw.key.1, draw.count, draw.slots);
+        let item = &mut items.buffer[draw.key.1];
+        if decision.is_none() && item.instances.as_ref().is_none_or(|r| r.refused()) {
+            return (None, 0);
+        }
+        item.instance_upload_pending = false;
+        item.retained_gpu_evicted = false;
+        item.resident_schema = item.retained_schema;
+        if let Some(call) = item.kind.draw_call_mut() {
+            call.instance_dirty = false;
+        }
+        let Some(decision) = decision else { return (None, 0) };
+        let (held, written) = match decision {
+            RegionUse::Reuse(held) => (held, 0),
+            RegionUse::Write { held, byte_off, bytes } => {
+                self.apply_slab_events(budget);
+                let rows = &item.instances.as_ref().unwrap()[..draw.count * draw.slots];
+                self.write_region(held, byte_off, bytes, vec![WasmPtrU8::new(f32_bytes(rows))]);
+                (held, bytes)
+            }
+        };
+        self.pin(held, draw.serial);
+        (Some(held), written)
+    }
+}
+
+impl Cx {
+    /// The instance store's once-per-repaint close: spares age, a mostly dead slab starts
+    /// evacuating, and an evacuated one drops what stayed behind.
+    pub(crate) fn webgl_instance_frame_end(&mut self) {
+        let submitted = self.frame_submission_serial();
+        let completed = self.textures.1.serials.completed.load(std::sync::atomic::Ordering::Acquire);
+        self.os.regions.store.end_frame(submitted, completed);
+        self.os.apply_slab_events(&mut self.draw_lists.1.allocations);
+        self.os.flush_pre_pass_uploads();
+    }
+
+    fn webgl_instance_user(&mut self, list: usize, index: usize) -> Option<&mut crate::draw_list::CxDrawItem> {
+        if list >= self.draw_lists.0.pool.len() || self.draw_lists.is_slot_freed(list) {
+            return None;
+        }
+        let items = &mut self.draw_lists.0.pool[list].item.draw_items;
+        (index < items.len()).then(|| items.binding_mut(index))
+    }
+
+    /// The page could not create or fill instance storage (`ToWasmInstanceUploadFailed`).
+    /// A reply for a backing that is no longer live is ignored.
+    pub(crate) fn webgl_instance_upload_failed(&mut self, failed: ToWasmInstanceUploadFailed) {
+        let live = self.os.slab_backings.get(failed.slab_slot as usize).map_or(0, |b| b.generation);
+        if live == 0 || live != failed.backing_generation {
+            return;
+        }
+        if failed.scope == 1 {
+            let Some(region) = failed.region else { return };
+            let token = RegionRef { index: region.index, gen: region.gen };
+            let key = self.os.regions.inst.iter().find(|(_, rec)| rec.held.region == token).map(|(key, _)| *key);
+            if let Some(key) = key {
+                // A publication prefix: final for that content, for every user of it.
+                let users: Vec<(usize, usize)> = self
+                    .os
+                    .regions
+                    .inst_items
+                    .iter()
+                    .filter(|(_, (_, used))| *used == key)
+                    .map(|(user, _)| *user)
+                    .collect();
+                for (list, index) in users {
+                    self.os.regions.release_publication((list, index));
+                    if let Some(item) = self.webgl_instance_user(list, index) {
+                        item.os.retained_failed = key.0;
+                        item.instance_upload_pending = false;
+                    }
+                }
+                crate::error!("WebGL refused the instance rows of publication {}; that content stays off screen until it changes", key.0);
+            } else {
+                // A recording's rows: written again on the item's next draw.
+                for slot in &mut self.draw_lists.0.pool {
+                    for index in 0..slot.item.draw_items.len() {
+                        let item = slot.item.draw_items.binding_mut(index);
+                        if item.instance_region.is_some_and(|held| held.region == token) {
+                            self.os.regions.release_plain(item);
+                            if let Some(call) = item.kind.draw_call_mut() {
+                                call.instance_dirty = true;
+                            }
+                        }
+                    }
+                }
+                crate::error!("WebGL refused a recording's instance rows; they are written again on its next draw");
+            }
+            return;
+        }
+        // The backing or its texture mirror is gone: as for a native slab eviction, its
+        // regions are written again into a new backing on their users' next draw.
+        let users = self.os.regions.evict_slab(failed.slab_slot);
+        self.os.apply_slab_events(&mut self.draw_lists.1.allocations);
+        self.os.flush_pre_pass_uploads();
+        for (list, index) in users {
+            if let Some(item) = self.webgl_instance_user(list, index) {
+                item.retained_gpu_evicted = true;
+                if let Some(call) = item.kind.draw_call_mut() {
+                    call.instance_dirty = true;
+                }
+            }
+        }
+        crate::error!(
+            "WebGL instance slab {} lost its {}; its rows are written again",
+            failed.slab_slot,
+            if failed.scope == 2 { "texture mirror" } else { "backing" }
+        );
+        // One repaint per refusal; a refusal right after the repaint the last one asked for
+        // waits for the app's next frame, so an allocation the browser keeps refusing never
+        // turns into a repaint loop.
+        if self.os.backing_refusal_repaint == 0 || self.os.backing_refusal_repaint + 1 < self.repaint_id {
+            self.os.backing_refusal_repaint = self.repaint_id;
+            for slot in &mut self.passes.0.pool {
+                if slot.item.main_draw_list_id.is_some() {
+                    slot.item.paint_dirty = true;
+                }
+            }
+        }
+    }
+}
+
 impl CxOsDrawShader {
-    pub fn new(in_vertex: String, in_pixel: String) -> Self {
+    /// The GLSL ES 3.0 stages WebGL2 compiles: the draw shader's stages after the web prelude.
+    fn glsl_es_stages(in_vertex: &str, in_pixel: &str) -> (String, String) {
         let vertex = format!(
             "#version 300 es
 #define VIEW_ID 0
 precision highp float;
 precision highp int;
+precision highp sampler2D;
 precision highp sampler2DShadow;
+precision highp sampler2DArray;
 vec4 sample2d(sampler2D sampler, vec2 pos){{return texture(sampler, vec2(pos.x, pos.y));}}
 vec4 sample2d_lod(sampler2D sampler, vec2 pos, float lod){{return textureLod(sampler, vec2(pos.x, pos.y), lod);}}
 vec4 samplecube(samplerCube sampler, vec3 dir){{return texture(sampler, dir);}}
@@ -1249,7 +1717,9 @@ vec4 depth_clip(vec4 w, vec4 c, float clip){{return c;}}
 #define VIEW_ID 0
 precision highp float;
 precision highp int;
+precision highp sampler2D;
 precision highp sampler2DShadow;
+precision highp sampler2DArray;
 vec4 sample2d(sampler2D sampler, vec2 pos){{return texture(sampler, vec2(pos.x, pos.y));}}
 vec4 sample2d_lod(sampler2D sampler, vec2 pos, float lod){{return textureLod(sampler, vec2(pos.x, pos.y), lod);}}
 vec4 samplecube(samplerCube sampler, vec3 dir){{return texture(sampler, dir);}}
@@ -1259,12 +1729,7 @@ vec4 depth_clip(vec4 w, vec4 c, float clip){{return c;}}
             in_pixel
         );
 
-        Self {
-            in_vertex,
-            in_pixel,
-            vertex,
-            pixel,
-        }
+        (vertex, pixel)
     }
 }
 
@@ -1274,14 +1739,25 @@ pub struct CxOsPass {}
 #[derive(Clone, Default)]
 pub struct CxOsDrawList {}
 
+/// The slab region a VAO's instance attributes read: the page's backing (slot and
+/// generation) and the region in it.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct WebInstanceBinding {
+    pub slab: u32,
+    pub generation: u32,
+    pub region_index: u32,
+    pub region_gen: u32,
+    pub byte_off: u64,
+    pub byte_len: u64,
+}
+
 #[derive(Default, Clone)]
 pub struct CxOsDrawCallVao {
     pub vao_id: usize,
     pub shader_id: Option<usize>,
-    pub inst_vb_id: Option<usize>,
+    pub inst: Option<WebInstanceBinding>,
     pub geom_vb_id: Option<usize>,
     pub geom_ib_id: Option<usize>,
-    pub inst_vb_generation: u64,
     pub geom_vb_generation: u64,
     pub geom_ib_generation: u64,
 }
@@ -1289,25 +1765,46 @@ pub struct CxOsDrawCallVao {
 #[derive(Default, Clone)]
 pub struct CxOsDrawCall {
     pub vao: Option<CxOsDrawCallVao>,
-    pub inst_vb_id: Option<usize>,
-    pub inst_vb_generation: u64,
-    pub inst_capacity: usize,
-    pub retained_publication: Option<crate::retained_instances::RetainedInstances>,
-    /// The publication whose upload the browser refused (0 = none). That
+    /// The publication whose region write the page refused (0 = none). That
     /// content is not drawn and not retried; a new publication is tried.
     pub retained_failed: u64,
-    pub inst_charge: Option<crate::retained_instances::RetainedAllocation>,
-    pub uniforms_recording_gen: Option<u64>,
-    pub draw_call_uniforms_gen: Option<u64>,
-    pub user_uniforms_gen: Option<u64>,
 }
 
+/// A program the page compiled; a later draw shader of the same source and target reuses it.
 #[derive(Clone)]
 pub struct CxOsDrawShader {
-    pub in_vertex: String,
-    pub in_pixel: String,
-    pub vertex: String,
-    pub pixel: String,
+    pub color_format: DrawShaderColorFormat,
+    pub blend_op: DrawShaderBlendOp,
+    pub source: WebShaderSource,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum WebShaderSource {
+    /// WebGL2: the draw shader's GLSL stages (before the prelude) and the textures they sample.
+    Glsl { in_vertex: String, in_pixel: String, textures: Vec<WTextureInput> },
+    /// WebGPU: the WGSL module and the sampler state its bindings take.
+    Wgsl { wgsl: String, samplers: Vec<ShaderSampler> },
+}
+
+/// What the WebGPU driver needs of a WGSL draw shader besides its module (the mapping's
+/// `CxDrawShaderCode::Combined`): set when draw_vars registers the shader (compiled, or from a
+/// shader pack entry's WGSL), kept across a GPU reset (the draw shader outlives its pipeline).
+pub struct WgslShaderLayout {
+    pub uses_f16: bool,
+    /// The binding of the draw's texture slot 0.
+    pub texture_binding_base: u32,
+    pub geometry_slots: usize,
+    pub instance_slots: usize,
+    pub bindings: WgslBindingTable,
+}
+
+impl CxOs {
+    pub(crate) fn set_wgsl_layout(&mut self, draw_shader_index: usize, layout: WgslShaderLayout) {
+        if self.wgsl_layouts.len() <= draw_shader_index {
+            self.wgsl_layouts.resize_with(draw_shader_index + 1, || None);
+        }
+        self.wgsl_layouts[draw_shader_index] = Some(layout);
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1378,6 +1875,7 @@ impl Cx {
         // actual object until previously queued commands are done. Delete all
         // FBO references too. Future use creates a new WebGL object at this id.
         self.os.from_wasm(FromWasmFreeWebGLResources {
+            instance_slabs: Vec::new(),
             texture_ids: vec![id.0],
             framebuffer_ids,
             array_buffer_ids: Vec::new(),
@@ -1412,4 +1910,80 @@ impl Cx {
             .retired
             .retain(|retired| retired.serial > completed);
     }
+}
+
+#[test]
+fn repaint_uploads_sampled_pixels_and_geometry_before_opening_the_pass() {
+    use crate::{
+        draw_list::DrawList,
+        draw_pass::{CxDrawPassRect, DrawPass},
+        draw_shader::{CxDrawShader, DrawShaderId, DrawShaderTextureInput},
+        geometry::Geometry,
+        makepad_live_id::LiveId,
+        makepad_script::{shader::TextureType, ScriptNew},
+        texture::Texture,
+    };
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.os.from_wasm = Some(FromWasmMsg::new());
+    let pass = DrawPass::new(&mut cx);
+    let list = DrawList::new(&mut cx);
+    let target = &mut cx.passes[pass.draw_pass_id()];
+    target.main_draw_list_id = Some(list.id());
+    target.dpi_factor = Some(1.0);
+    target.pass_rect = Some(CxDrawPassRect::Size(dvec2(4.0, 4.0)));
+    target.paint_dirty = true;
+
+    let mut mapping = cx.with_vm(|vm| {
+        let object = vm.new_object();
+        CxDrawShaderMapping::from_desc(vm.new_object_ref(object),
+            CxDrawShaderCode::Combined { code: String::new() }, vm, &Default::default())
+    });
+    mapping.instances.total_slots = 1;
+    mapping.textures.push(DrawShaderTextureInput { id: LiveId(1), tex_type: TextureType::Texture2d });
+    mapping.textures.push(DrawShaderTextureInput { id: LiveId(2), tex_type: TextureType::Texture2d });
+    let index = cx.draw_shaders.shaders.len();
+    cx.draw_shaders.shaders.push(CxDrawShader { debug_id: LiveId(0), pipeline_id: Some(0), mapping });
+    let geometry = Geometry::new(&mut cx);
+    geometry.update(&mut cx, vec![0, 1, 2], vec![0.0, 1.0, 2.0]);
+    let texture = Texture::new_with_format(&mut cx, TextureFormat::VecRGBAf32 {
+        width: 1, height: 1, data: Some(vec![1.0; 4]), updated: TextureUpdated::Full,
+    });
+    let mut vars = cx.with_vm(|vm| crate::DrawVars::script_new(vm));
+    vars.draw_shader_id = Some(DrawShaderId { index });
+    vars.geometry_id = Some(geometry.geometry_id());
+    vars.set_texture(0, &texture);
+    let single = Texture::new_with_format(&mut cx, TextureFormat::VecRf32 {
+        width: 3, height: 2, data: Some(vec![0.5; 6]), updated: TextureUpdated::Full,
+    });
+    vars.set_texture(1, &single);
+    let gen = cx.next_uniform_gen();
+    let item = cx.draw_lists[list.id()].append_draw_call(cx.redraw_id, &cx.draw_shaders[index], &vars, 0.0, gen);
+    item.instances.as_mut().unwrap().push(1.0);
+    cx.draw_lists[list.id()].draw_items.finish_recording();
+
+    cx.handle_repaint(1.0);
+    let batch = ToWasmMsg::take_ownership(cx.os.from_wasm.take().unwrap().release_ownership());
+    let mut reader = batch.as_ref();
+    let mut ids = Vec::new();
+    while !reader.was_last_block() {
+        let start = reader.u32_offset;
+        let id = LiveId(reader.read_u64());
+        ids.push(id);
+        // FromWasm message lengths are relative, in u64 words.
+        let next = start + reader.read_u32() as usize * 2;
+        if id == FromWasmAllocTextureImage2D_Rf32::live_id() {
+            let [texture_id, width, height, _ptr, len] = std::array::from_fn(|_| reader.read_u32());
+            assert_eq!([texture_id as usize, width as usize, height as usize, len as usize], [single.texture_id().0, 3, 2, 6]);
+        }
+        reader.u32_offset = next;
+    }
+    let position = |id| ids.iter().position(|&x| x == id).unwrap();
+    let begin = position(FromWasmBeginRenderTexture::live_id());
+    assert!(position(FromWasmAllocTextureImage2D_Rf32::live_id()) < begin);
+    assert!(position(FromWasmAllocTextureImage2D_RGBAf32::live_id()) < begin);
+    assert!(position(FromWasmAllocArrayBuffer::live_id()) < begin);
+    assert!(position(FromWasmAllocIndexBuffer::live_id()) < begin);
+    let flush = position(FromWasmFlushInstanceUploads::live_id());
+    assert!(position(FromWasmWriteInstanceRegion::live_id()) < flush && flush < begin);
+    assert!(begin < position(FromWasmDrawCall::live_id()));
 }

@@ -1333,7 +1333,7 @@ mod resident {
             stage: &dyn Fn(&str, f64),
         ) -> Result<Encoded, String> {
             let cancelled = || "cancelled".to_string();
-            if cancel.is_cancelled() {
+            if cancel.yield_if_preempted().is_err() {
                 return Err(cancelled());
             }
 
@@ -1364,7 +1364,7 @@ mod resident {
             let t_encode = Instant::now();
             let embeddings = tower.encode(&prepared).map_err(|e| format!("encode: {e:?}"))?;
             let encode_s = t_encode.elapsed().as_secs_f64();
-            if cancel.is_cancelled() {
+            if cancel.yield_if_preempted().is_err() {
                 return Err(cancelled());
             }
 
@@ -1407,7 +1407,7 @@ mod resident {
                 let stage = |name: &str, frac: f64| {
                     let _ = events.send(WorkerEvent::Stage(name.to_string(), frac));
                 };
-                if cancel.is_cancelled() {
+                if cancel.yield_if_preempted().is_err() {
                     return Err(cancelled());
                 }
 
@@ -1460,7 +1460,7 @@ mod resident {
                 };
                 let attempts = 1 + retries;
                 for attempt in 0..attempts {
-                    if cancel.is_cancelled() {
+                    if cancel.yield_if_preempted().is_err() {
                         return Err(cancelled());
                     }
                     page.attempts = attempt + 1;
@@ -1503,7 +1503,7 @@ mod resident {
                     let mut looped = false;
                     stage(&format!("decode 0/{max_new}"), 0.15);
                     while generated < max_new {
-                        if cancel.is_cancelled() {
+                        if cancel.yield_if_preempted().is_err() {
                             return Err(cancelled());
                         }
                         let token = {
@@ -1895,7 +1895,7 @@ mod resident {
             let mut finished = 0usize;
 
             loop {
-                if cancel.is_cancelled() {
+                if cancel.yield_if_preempted().is_err() {
                     return Err(cancelled());
                 }
 
@@ -2424,6 +2424,7 @@ mod tests {
     // whole of the discipline that makes that safe, and these pin it down
     // without a tower, a session or a GPU.
 
+    #[cfg(feature = "llm")] // lane_refill_wait lives behind llm
     #[test]
     fn a_lane_driver_with_nothing_resident_waits_for_the_tower() {
         // No lane holds a job, so there is nothing to stall: block.
@@ -2431,6 +2432,7 @@ mod tests {
         assert_eq!(lane_refill_wait(0, 0, 7, 8), RefillWait::Block);
     }
 
+    #[cfg(feature = "llm")]
     #[test]
     fn a_lane_mid_answer_is_never_stalled_on_an_encode() {
         // Someone is resident, so only take a page that is already there.
@@ -2439,6 +2441,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "llm")]
     #[test]
     fn a_staged_page_is_taken_without_touching_the_queue() {
         for resident in 0..=4usize {
@@ -2447,6 +2450,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "llm")]
     #[test]
     fn the_driver_never_blocks_once_the_batch_is_fully_received() {
         // The deadlock guard. Every page of the batch crosses the hand-off
@@ -2466,6 +2470,7 @@ mod tests {
         assert_eq!(lane_refill_wait(0, 0, 0, 0), RefillWait::None);
     }
 
+    #[cfg(feature = "llm")]
     #[test]
     fn a_lane_batch_always_reaches_its_last_page() {
         // Walk the decision the way the driver does: as long as pages are

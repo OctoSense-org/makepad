@@ -8,14 +8,14 @@
 //! templates looked up by name), through protos, map and vec values and
 //! arrays, with the module scopes and preludes as walls (a name merely
 //! bound is not a use). A build tool blanks the unused ones in a web build.
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 
 use makepad_script::makepad_live_id::*;
 use makepad_script::value::*;
 use makepad_script::heap::ScriptHeap;
 use makepad_script::vm::*;
 use std::collections::{HashMap, HashSet};
-use makepad_relax_api::sync::Mutex;
+use relax_api::sync::Mutex;
 
 /// A top-level statement of a Splash block: its byte range (from the end
 /// of the previous statement, so the comments above it are its own) and
@@ -492,8 +492,11 @@ fn touch_map_bodies(heap: &ScriptHeap, code: &ScriptCode, late: bool) {
         let at = match record.index.get(&key) {
             Some(&at) => at,
             None => {
-                record.blocks.push(TouchBlock { module_path: m.module_path.clone(), file: m.file.clone(), line: m.line, column: m.column, code: m.code.clone(), states: vec![1; statements.len()] });
-                record.index.insert(key, record.blocks.len() - 1);
+                // (the record is process-wide and outlives this program)
+                relax_api::process_heap(|| {
+                    record.blocks.push(TouchBlock { module_path: m.module_path.clone(), file: m.file.clone(), line: m.line, column: m.column, code: m.code.clone(), states: vec![1; statements.len()] });
+                    record.index.insert(key.clone(), record.blocks.len() - 1);
+                });
                 record.blocks.len() - 1
             }
         };
@@ -560,7 +563,7 @@ fn touch_edges(heap: &ScriptHeap, bodies: &[ScriptBody], record: &mut TouchRecor
         let from = ((*block as u32) << SLOT_BITS) | si as u32;
         for to in targets {
             if to != from {
-                record.edges.insert((from, to));
+                relax_api::process_heap(|| record.edges.insert((from, to)));
             }
         }
     }

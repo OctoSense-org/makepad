@@ -11,13 +11,25 @@ pub struct UniversalRegions {
     pub fr_static: RegionVid,
     pub fr_fn_body: Option<RegionVid>,
     regions: Vec<(RegionVid, RegionClassification)>,
+    vid_to_region: Vec<Option<RegionId>>,
     /// UniversalRegionIndices::indices: the universal regions by their original region.
     pub indices: Vec<(crate::types::RegionId, RegionVid)>,
 }
 impl UniversalRegions {
     pub fn new(fr_static: RegionVid, fr_fn_body: Option<RegionVid>, regions: Vec<(RegionVid, RegionClassification)>) -> Self {
         assert!(regions.contains(&(fr_static, RegionClassification::Global)));
-        Self { fr_static, fr_fn_body, regions, indices: Vec::new() }
+        Self { fr_static, fr_fn_body, regions, indices: Vec::new(), vid_to_region: Vec::new() }
+    }
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Self {
+        Self { fr_static: 0, fr_fn_body: None, regions: Vec::new(), indices: Vec::new(), vid_to_region: Vec::new() }
+    }
+    pub fn external_name(&self, vid: RegionVid) -> Option<RegionId> {
+        if self.vid_to_region.is_empty() {
+            self.indices.iter().find(|(_, v)| *v == vid).map(|x| x.0)
+        } else {
+            self.vid_to_region.get(vid as usize).copied().flatten()
+        }
     }
     /// universal_regions.rs to_region_vid: region variables are themselves, universal
     /// regions map through their indices.
@@ -67,7 +79,7 @@ impl DefiningTy {
         match *self {
             Self::FnDef(d, body) => {
                 let sig = tcx.fn_item_sig(prog, d).unwrap();
-                let mut inputs = sig.params.clone();
+                let mut inputs = sig.params(&tcx.tys).to_vec();
                 let mut bound_regions = sig.bound_regions;
                 if body && sig.header.c_variadic {
                     let region = tcx.tys.intern_region(RegionKind::ReBound(0, BoundVar(bound_regions)));
@@ -101,7 +113,7 @@ impl UniversalRegionIndices {
         }
     }
 }
-struct UniversalRegionsBuilder<'a> { tcx: &'a Tcx, prog: &'a Program, defining_ty: DefiningTy, parent: Option<SignatureRegions>, contract: RegionContract }
+struct UniversalRegionsBuilder<'a> { tcx: &'a Tcx, prog: &'a Program, defining_ty: DefiningTy, parent: Option<&'a SignatureRegions>, contract: RegionContract }
 impl UniversalRegionsBuilder<'_> {
     fn build(mut self) -> SignatureRegions {
         let tcx = self.tcx;
@@ -115,7 +127,7 @@ impl UniversalRegionsBuilder<'_> {
             // bound by an enclosing callable. Instantiate that outer binder as
             // external query identities before the ordinary erased-region pass.
             let raw: Vec<_> = inputs.iter().copied().chain([output]).collect();
-            let base = self.parent.as_ref().map_or(0,|p| placeholder_base(tcx,p.regions.iter().filter_map(|u| match u.identity { Identity::Region(_,r) => Some(r), _ => None })));
+            let base = self.parent.map_or(0,|p| placeholder_base(tcx,p.regions.iter().filter_map(|u| match u.identity { Identity::Region(_,r) => Some(r), _ => None })));
             let mut replaced = crate::borrowck::implied_bounds::replace_erased_regions_with_placeholders(tcx,&raw,base);
             let next = std::cell::Cell::new(base + crate::borrowck::implied_bounds::implied_bounds_query_var_values(tcx,&replaced,
                 |r| matches!(tcx.tys.region_kind(r),RegionKind::RePlaceholder { .. })).len() as u32);
@@ -187,18 +199,18 @@ impl UniversalRegionsBuilder<'_> {
         indices.regions.push(UniversalRegion { identity:Identity::FnBody(scope),class:RegionClassification::Local,name:"'fn_body".into() });
         SignatureRegions { regions:indices.regions,inputs,output,implicit_input:None,contract:self.contract,fr_static:0,fr_fn_body,query_placeholders }
     }
-    fn compute_indices(&mut self) -> UniversalRegionIndices {
-        let mut regions = match self.parent.take() {
+    fn compute_indices(&self) -> UniversalRegionIndices {
+        let mut regions = match self.parent {
             // The parent's erased regions (its signature's placeholders, its environment's erased regions) are its own
             // external regions: the nested closure's types hold them erased, as regions of their own.
-            Some(parent) => parent.regions.into_iter().filter(|r| !matches!(r.identity,Identity::FnBody(_)) && !match r.identity {
+            Some(parent) => parent.regions.iter().filter(|r| !matches!(r.identity,Identity::FnBody(_)) && !match r.identity {
                 Identity::Region(_,x) => match self.tcx.tys.region_kind(x) {
                     RegionKind::RePlaceholder { .. } => true,
                     RegionKind::ReLateParam(_,LateParamKind::Anon(n)) => n >= ENV_ERASED_BASE,
                     _ => false,
                 },
                 _ => false,
-            }).map(|mut r| {
+            }).cloned().map(|mut r| {
                 if r.class != RegionClassification::Global { r.class = RegionClassification::External; } r
             }).collect(),
             None => vec![],
@@ -314,7 +326,7 @@ impl SignatureRegions {
         let c = &mut self.contract;
         c.predicates.iter_mut().for_each(p);
         c.caller_predicates.iter_mut().for_each(p);
-        for t in c.assumed_wf.iter_mut().chain(c.trait_types.iter_mut()).chain(c.self_ty.iter_mut()) { *t = s(*t); }
+        for t in c.assumed_wf.iter_mut().chain(c.trait_types.iter_mut()) { *t = s(*t); }
         for cs in &mut c.callable_signatures { cs.signature = s(cs.signature); }
         self
     }
@@ -323,7 +335,7 @@ impl SignatureRegions {
     pub fn function_call(tcx: &Tcx, prog: &Program, owner: DefId) -> Option<Self> { Self::function_signature(tcx,prog,owner,false) }
     fn function_signature(tcx: &Tcx, prog: &Program, owner: DefId, body: bool) -> Option<Self> {
         let (defining_ty,contract) = if let Some(sig) = tcx.fn_sig(prog, owner).or_else(|| tcx.ctor_sigs.get(&owner)) {
-            (DefiningTy::FnDef(owner,body),sig.region_contract.clone())
+            (DefiningTy::FnDef(owner,body),sig.region_contract().clone())
         } else { tcx.const_ty(prog, owner)?;
             (DefiningTy::Const(owner),tcx.const_region_contract(prog, owner).cloned().unwrap_or_default()) };
         Some(UniversalRegionsBuilder { tcx,prog,defining_ty,parent:None,contract }.build())
@@ -334,7 +346,7 @@ impl SignatureRegions {
     /// parameters, local, with the root's where clauses. The root's signature (late-bound regions,
     /// assumed well-formed types) is not part of it.
     pub fn anon_const(tcx: &Tcx, prog: &Program, root: DefId) -> Self {
-        let mut contract = if let Some(sig) = tcx.fn_sig(prog, root).or_else(|| tcx.ctor_sigs.get(&root)) { sig.region_contract.clone() }
+        let mut contract = if let Some(sig) = tcx.fn_sig(prog, root).or_else(|| tcx.ctor_sigs.get(&root)) { sig.region_contract().clone() }
             else { tcx.const_region_contract(prog, root).cloned().unwrap_or_default() };
         contract.regions.retain(|(_, r)| matches!(tcx.tys.region_kind(*r), RegionKind::ReEarlyParam(_)));
         contract.callable_signatures.clear();
@@ -344,10 +356,11 @@ impl SignatureRegions {
     /// A closure's universal regions (universal_regions.rs `DefiningTy::Closure`): its parent's
     /// are external, its own signature's are local. The signature is the typeck result's, with
     /// the lifetime arguments of its types as written back.
+    /// Borrows the parent, cloning only its contract and the universal regions inherited by the closure.
     ///
     /// An async closure (`coroutine`: its upvar plan and its environment type, `&C`, `&mut C` or `C`) returns
     /// a coroutine whose upvars the signature fixes (`coroutine_closure_output`).
-    pub fn closure_in(tcx: &Tcx, prog: &Program, owner: DefId, expr: u32, sig: &crate::typeck::ClosureSignatures, coroutine: Option<(&CoroutineUpvars, TyId)>, parent: Self) -> Option<Self> {
+    pub fn closure_in(tcx: &Tcx, prog: &Program, owner: DefId, expr: u32, sig: &crate::typeck::ClosureSignatures, coroutine: Option<(&CoroutineUpvars, TyId)>, parent: &Self) -> Option<Self> {
         // compute_inputs_and_output: the closure's one (bound) signature, not
         // the body's supplied types; the annotation is ascribed onto it.
         let mut signature = sig.liberated_bound();
@@ -381,7 +394,8 @@ impl SignatureRegions {
     /// An inline constant's universal regions (`DefiningTy::InlineConst`): its creator's (the item or a
     /// closure) as external regions, and the regions of its type, external too. No inputs; the output
     /// is the constant's type.
-    pub fn inline_const_in(tcx: &Tcx, prog: &Program, owner: DefId, expr: u32, ty: TyId, parent: Self) -> Self {
+    /// Borrows the parent, cloning only its contract and the universal regions inherited by the constant.
+    pub fn inline_const_in(tcx: &Tcx, prog: &Program, owner: DefId, expr: u32, ty: TyId, parent: &Self) -> Self {
         UniversalRegionsBuilder { tcx,prog,defining_ty:DefiningTy::InlineConst { owner,expr,ty },contract:parent.contract.clone(),parent:Some(parent) }.build()
     }
     /// The closure body's implicit first argument (the environment, `&'env C`, `&'env mut C`
@@ -439,6 +453,8 @@ impl UniversalRegions {
             }
         }
         let mut universals = Self::new(fr_static.expect("'static is the first universal region"), fr_fn_body, regions);
+        universals.vid_to_region.resize(indices.iter().map(|&(_, vid)| vid as usize + 1).max().unwrap_or(0), None);
+        for &(r, vid) in &indices { universals.vid_to_region[vid as usize] = Some(r); }
         universals.indices = indices;
         universals
     }

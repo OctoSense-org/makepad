@@ -4,6 +4,7 @@ use crate::{
     makepad_draw::*,
     makepad_micro_serde::*,
     widget::*,
+    widget_tree::{next_frame_branch, NextFrameBranch},
 };
 
 script_mod! {
@@ -48,6 +49,8 @@ script_mod! {
         bar_reopens: false
         /** the pane a hand may fold: dragged shut (past half its floor) or a double click on the bar folds it, and a double click or a drag brings it back: SplitterCollapse.None A B */
         fold: mod.widgets.SplitterCollapse.None
+        /** seconds the pointer rests on the bar before its hover look comes in, 0 for at once 0..1 step 0.05 */
+        hover_dwell: 0.0
 
         draw_bg +: {
             /** dragging mix 0..1 step 0.01 */
@@ -190,6 +193,72 @@ script_mod! {
         }
     }
 
+    /** A pane edge drawn as a hairline: the line at rest, the bar in the hover
+     * colour across the whole strip once the pointer has rested on it (so a
+     * pointer crossing it does not flash it), and at once while it is
+     * dragged or has the keyboard. Nothing moves on hover. */
+    mod.widgets.Sash = mod.widgets.Splitter{
+        hover_dwell: 0.3
+        draw_bg +: {
+            /** the line's width at rest, in pixels 0..4 step 0.5 */
+            line_width: uniform(1.0)
+
+            pixel: fn() {
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.clear(self.color_bg)
+                let w = self.rect_size.x
+                let h = self.rect_size.y
+                // The line runs the bar's whole length, centred across it.
+                if self.is_vertical > 0.5 {
+                    sdf.rect(0.5 * (w - self.line_width), 0.0, self.line_width, h)
+                }
+                else {
+                    sdf.rect(0.0, 0.5 * (h - self.line_width), w, self.line_width)
+                }
+                sdf.fill(self.color)
+                let bar = self.color_hover
+                    .mix(self.color_drag, self.drag)
+                    .mix(self.color_focus, self.focus)
+                sdf.rect(0.0, 0.0, w, h)
+                sdf.fill(vec4(bar.rgb, bar.a * max(self.hover, self.focus)))
+                return sdf.result
+            }
+        }
+
+        animator: Animator{
+            hover: {
+                default: @off
+                off: AnimatorState{
+                    from: {all: Forward {duration: 0.12}}
+                    apply: {draw_bg: {drag: 0.0, hover: 0.0}}
+                }
+                // The dwell has passed (or a drag ended over the bar): the bar fades in.
+                on: AnimatorState{
+                    from: {
+                        all: Forward {duration: 0.12}
+                        drag: Forward {duration: 0.01}
+                    }
+                    apply: {draw_bg: {drag: 0.0, hover: 1.0}}
+                }
+                drag: AnimatorState{
+                    from: {all: Snap}
+                    apply: {draw_bg: {drag: 1.0, hover: 1.0}}
+                }
+            }
+            focus: {
+                default: @off
+                off: AnimatorState{
+                    from: {all: Forward {duration: 0.12}}
+                    apply: {draw_bg: {focus: 0.0}}
+                }
+                on: AnimatorState{
+                    from: {all: Snap}
+                    apply: {draw_bg: {focus: 1.0}}
+                }
+            }
+        }
+    }
+
     // Splitter and the enums are written out in full: this block's
     // `use mod.widgets.*` is a snapshot taken before any of them was
     // registered, so the bare names are not in scope here.
@@ -225,6 +294,13 @@ pub enum SplitterAxis {
     #[default]
     Horizontal,
     Vertical,
+}
+
+/// A child of a standalone splitter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitterSide {
+    A,
+    B,
 }
 
 #[derive(Clone, Copy, Debug, Script, ScriptHook, SerRon, DeRon)]
@@ -454,6 +530,7 @@ enum DrawState {
     DrawA,
     DrawSplit,
     DrawB,
+    Solo(SplitterSide),
 }
 
 #[derive(Script, ScriptHook, Widget, Animator)]
@@ -481,6 +558,8 @@ pub struct Splitter {
     /// unfolding restores the bar the user left, with nobody remembering it.
     #[live(SplitterCollapse::None)]
     pub collapse: SplitterCollapse,
+    #[rust]
+    solo: Option<SplitterSide>,
 
     /// Hold the align to the floors as a law, not as the rule of thumb the
     /// dock was built on.
@@ -504,6 +583,12 @@ pub struct Splitter {
     /// draw, because a host that wrote an ask wants to know what it got.
     #[live(false)]
     pub exact_floors: bool,
+    /// Whether the layout pass holds a host's align inside the floors, by
+    /// whichever arithmetic `exact_floors` picks. Off, a host may put the bar
+    /// past a floor (an animated close, a restored narrow pane) while a drag
+    /// and the keyboard still stop at the floors.
+    #[live(true)]
+    pub clamp_align_to_floors: bool,
     /// Points one arrow key press moves the bar. Nothing, which is the
     /// default, keeps the bar off the keyboard altogether: no focus stop,
     /// and a press does not take the focus from whatever had it. Anything
@@ -526,6 +611,15 @@ pub struct Splitter {
     /// This drag folded the pane: it stays folded until the finger lifts.
     #[rust]
     folded_by_drag: bool,
+    /// Seconds the pointer rests on the bar before the hover look comes in,
+    /// so a pointer crossing the bar does not flash it. Nothing, the
+    /// default, shows it at once. A drag and the keyboard's focus show their
+    /// looks at once either way.
+    #[live(0.0)]
+    pub hover_dwell: f64,
+    /// The dwell running for the pointer resting on the bar.
+    #[rust]
+    dwell: Timer,
 
     #[rust]
     rect: Rect,
@@ -540,6 +634,10 @@ pub struct Splitter {
     area_a: Area,
     #[rust]
     area_b: Area,
+    /// Temporarily bypasses pane floor clamps and dissolves the bar over the final pixels
+    /// during an animated pane collapse.
+    #[rust]
+    unclamp: bool,
 
     #[live]
     min_vertical: f64,
@@ -602,8 +700,31 @@ pub enum SplitterAction {
 }
 
 impl Widget for Splitter {
+    fn set_key_focus(&self, cx: &mut Cx) {
+        if self.solo.is_none() {
+            cx.set_key_focus(self.area());
+        }
+    }
+
+    fn key_focus(&self, cx: &Cx) -> bool {
+        self.solo.is_none() && cx.has_key_focus(self.area())
+    }
+
+    fn visit_cancel(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) -> bool {
+        match self.solo {
+            Some(SplitterSide::A) => visit(id!(a), self.a.clone()),
+            Some(SplitterSide::B) => visit(id!(b), self.b.clone()),
+            None => return self.cancel_children_impl(visit),
+        }
+        true
+    }
+
     fn semantics(&self, cx: &Cx, node: &mut a11y_tree::Node) {
         let _ = cx;
+        if self.solo.is_some() {
+            node.role = a11y_tree::Role::Generic;
+            return;
+        }
         node.role = a11y_tree::Role::Splitter;
         makepad_platform::a11y::set_string(&mut node.name, &self.text());
         node.range = Some(a11y_tree::RangeValue {
@@ -620,10 +741,32 @@ impl Widget for Splitter {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        // A frame for some widgets alone goes down their branches only (`Cx::new_next_frame_for`).
+        let branch = next_frame_branch(cx, event, self.widget_uid());
+        if branch == NextFrameBranch::Skip {
+            return;
+        }
+        if let Some(side) = self.solo {
+            let pane = self.pane(side);
+            if branch.reaches(cx, pane) {
+                pane.handle_event(cx, event, scope);
+            }
+            return;
+        }
+        if self.unclamp {
+            self.handle_panes(cx, event, scope, branch);
+            return;
+        }
         let uid = self.widget_uid();
 
         if self.animator_handle_event(cx, event).must_redraw() {
             self.draw_bg.redraw(cx);
+        }
+        if self.dwell.is_event(event).is_some() {
+            self.dwell = Timer::empty();
+            if self.drag_start_align.is_none() {
+                self.animator_play(cx, ids!(hover.on));
+            }
         }
 
         match event.hits_with_options(
@@ -638,9 +781,15 @@ impl Widget for Splitter {
                     SplitterAxis::Horizontal => cx.set_cursor(MouseCursor::ColResize),
                     SplitterAxis::Vertical => cx.set_cursor(MouseCursor::RowResize),
                 }
-                self.animator_play(cx, ids!(hover.on));
+                if self.hover_dwell > 0.0 {
+                    cx.stop_timer(self.dwell);
+                    self.dwell = cx.start_timeout(self.hover_dwell);
+                } else {
+                    self.animator_play(cx, ids!(hover.on));
+                }
             }
             Hit::FingerHoverOut(_) => {
+                cx.stop_timer(std::mem::replace(&mut self.dwell, Timer::empty()));
                 self.animator_play(cx, ids!(hover.off));
             }
             // A folded splitter's bar is dead unless it was told to bring
@@ -659,12 +808,13 @@ impl Widget for Splitter {
                 if self.collapse != SplitterCollapse::None && !self.bar_reopens && self.fold == SplitterCollapse::None => {}
             Hit::FingerDown(fe) if self.drag_start_align.is_none() && fe.is_primary_hit() => {
                 if self.key_step > 0.0 {
-                    cx.set_key_focus(self.draw_bg.area());
+                    cx.set_key_focus_from_user(self.draw_bg.area());
                 }
                 match self.axis {
                     SplitterAxis::Horizontal => cx.set_cursor(MouseCursor::ColResize),
                     SplitterAxis::Vertical => cx.set_cursor(MouseCursor::RowResize),
                 }
+                cx.stop_timer(std::mem::replace(&mut self.dwell, Timer::empty()));
                 self.animator_play(cx, ids!(hover.drag));
                 // Under the law, and out of a fold, the hand takes the bar
                 // from where it STANDS, so the bar tracks the hand rather
@@ -796,13 +946,27 @@ impl Widget for Splitter {
             }
             _ => {}
         }
-        self.a.handle_event(cx, event, scope);
-        self.b.handle_event(cx, event, scope);
+        self.handle_panes(cx, event, scope, branch);
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         if self.draw_state.begin(cx, DrawState::DrawA) {
-            self.begin(cx, walk);
+            if let Some(side) = self.solo {
+                cx.begin_turtle(walk, Layout::flow_down());
+                self.rect = cx.turtle().inner_rect();
+                self.draw_state.set(DrawState::Solo(side));
+            } else {
+                self.begin(cx, walk);
+            }
+        }
+        if let Some(DrawState::Solo(side)) = self.draw_state.get() {
+            self.pane(side).draw(cx, scope)?;
+            cx.end_turtle_with_area(match side {
+                SplitterSide::A => &mut self.area_a,
+                SplitterSide::B => &mut self.area_b,
+            });
+            self.draw_state.end();
+            return DrawStep::done();
         }
         if let Some(DrawState::DrawA) = self.draw_state.get() {
             self.a.draw(cx, scope)?;
@@ -822,6 +986,57 @@ impl Widget for Splitter {
 }
 
 impl Splitter {
+    fn pane(&mut self, side: SplitterSide) -> &mut WidgetRef {
+        match side {
+            SplitterSide::A => &mut self.a,
+            SplitterSide::B => &mut self.b,
+        }
+    }
+
+    fn set_solo(&mut self, cx: &mut Cx, side: Option<SplitterSide>) {
+        if self.solo == side {
+            return;
+        }
+        self.redraw(cx);
+        cx.redraw_area_and_children(self.area_a);
+        cx.redraw_area_and_children(self.area_b);
+        self.solo = side;
+        if side.is_some() {
+            let bar = self.draw_bg.area();
+            if !bar.is_empty() {
+                if cx.fingers.is_area_hovered(bar) || self.drag_start_align.is_some() {
+                    cx.set_cursor(MouseCursor::Default);
+                }
+                if let Some(digit) = cx.fingers.find_digit_for_captured_area(bar) {
+                    cx.fingers.cancel_digit_except(digit, Area::Empty);
+                    if cx.has_key_focus(bar) || self.key_step > 0.0 && self.drag_start_align.is_some() {
+                        cx.set_key_focus(Area::Empty);
+                    }
+                } else {
+                    cx.update_area_refs(bar, Area::Empty);
+                }
+                self.draw_bg.draw_vars.area = Area::Empty;
+            }
+            cx.stop_timer(std::mem::replace(&mut self.dwell, Timer::empty()));
+            self.animator_cut(cx, ids!(hover.off));
+            self.animator_cut(cx, ids!(focus.off));
+            self.drag_start_align = None;
+            self.drag_moved = false;
+            self.folded_by_drag = false;
+        }
+        self.area_a = Area::Empty;
+        self.area_b = Area::Empty;
+    }
+
+    fn handle_panes(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope, branch: NextFrameBranch) {
+        if branch.reaches(cx, &self.a) {
+            self.a.handle_event(cx, event, scope);
+        }
+        if branch.reaches(cx, &self.b) {
+            self.b.handle_event(cx, event, scope);
+        }
+    }
+
     pub fn begin(&mut self, cx: &mut Cx2d, walk: Walk) {
         // we should start a fill turtle in the layout direction of choice
         match self.axis {
@@ -844,28 +1059,49 @@ impl Splitter {
             SplitterAxis::Horizontal => Walk::new(Size::Fixed(self.position), Size::fill()),
             SplitterAxis::Vertical => Walk::new(Size::fill(), Size::Fixed(self.position)),
         };
-        cx.begin_turtle(walk, Layout::flow_down());
+        let pane_layout = if self.unclamp {
+            Layout {
+                clip_x: true,
+                clip_y: true,
+                ..Layout::flow_down()
+            }
+        } else {
+            Layout::flow_down()
+        };
+        cx.begin_turtle(walk, pane_layout);
     }
 
     pub fn middle(&mut self, cx: &mut Cx2d) {
         cx.end_turtle_with_area(&mut self.area_a);
-        match self.axis {
-            SplitterAxis::Horizontal => {
-                self.draw_bg.is_vertical = 1.0;
-                self.draw_bg
-                    .draw_walk(cx, Walk::new(Size::Fixed(self.size), Size::fill()));
+        let bar = self.active_bar_size();
+        if bar > 0.01 {
+            match self.axis {
+                SplitterAxis::Horizontal => {
+                    self.draw_bg.is_vertical = 1.0;
+                    self.draw_bg
+                        .draw_walk(cx, Walk::new(Size::Fixed(bar), Size::fill()));
+                }
+                SplitterAxis::Vertical => {
+                    self.draw_bg.is_vertical = 0.0;
+                    self.draw_bg
+                        .draw_walk(cx, Walk::new(Size::fill(), Size::Fixed(bar)));
+                }
             }
-            SplitterAxis::Vertical => {
-                self.draw_bg.is_vertical = 0.0;
-                self.draw_bg
-                    .draw_walk(cx, Walk::new(Size::fill(), Size::Fixed(self.size)));
+            // The bar is the control, so the bar is what the keyboard reaches.
+            if self.key_step > 0.0 && !self.unclamp {
+                cx.add_nav_stop(self.draw_bg.area(), NavRole::Slider, Inset::default());
             }
         }
-        // The bar is the control, so the bar is what the keyboard reaches.
-        if self.key_step > 0.0 {
-            cx.add_nav_stop(self.draw_bg.area(), NavRole::Slider, Inset::default());
-        }
-        cx.begin_turtle(Walk::default(), Layout::flow_down());
+        let pane_layout = if self.unclamp {
+            Layout {
+                clip_x: true,
+                clip_y: true,
+                ..Layout::flow_down()
+            }
+        } else {
+            Layout::flow_down()
+        };
+        cx.begin_turtle(Walk::default(), pane_layout);
     }
 
     pub fn end(&mut self, cx: &mut Cx2d) {
@@ -924,14 +1160,32 @@ impl Splitter {
         }
     }
 
+    /// Thickness of the bar this pass. When unclamped during an animated collapse,
+    /// dissolves the bar smoothly to zero over the closing pane's final pixels so
+    /// there is no final snap when the split is removed.
+    fn active_bar_size(&self) -> f64 {
+        if !self.unclamp {
+            return self.size;
+        }
+        let rem = self.position.min((self.room() - self.position).max(0.0));
+        let fade = (rem / 16.0).clamp(0.0, 1.0);
+        (self.size * fade).min(rem)
+    }
+
     /// Where the bar stands for the align, the fold and the room as they
     /// are now.
     fn resolve(&self) -> f64 {
         let asked = self.align.to_position(self.axis, self.rect);
+        if self.unclamp {
+            return asked.clamp(0.0, self.room().max(0.0));
+        }
+        let floors = self.clamp_align_to_floors;
         if self.exact_floors {
-            self.law().resolve(asked, self.collapse)
+            let law = self.law();
+            let law = if floors { law } else { Law { min_a: 0.0, min_b: 0.0, ..law } };
+            law.resolve(asked, self.collapse)
         } else {
-            let (min_a, min_b) = self.axis_min_max();
+            let (min_a, min_b) = if floors { self.axis_min_max() } else { (0.0, 0.0) };
             resolve_split_position(asked, self.room(), min_a, min_b, self.collapse, self.size)
         }
     }
@@ -989,6 +1243,34 @@ impl Splitter {
 
     pub fn axis(&self) -> SplitterAxis {
         self.axis
+    }
+
+    /// The full span along this splitter's axis as last laid out.
+    pub fn axis_span(&self) -> f64 {
+        self.room()
+    }
+
+    /// The rect this splitter last laid out in, whichever of its panes it showed.
+    pub fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    /// Temporarily lift floor clamping and pointer handling on the bar while
+    /// animating a pane smoothly to zero before removing it from the layout.
+    pub fn set_unclamp(&mut self, cx: &mut Cx, unclamp: bool) {
+        if self.unclamp == unclamp {
+            return;
+        }
+        self.unclamp = unclamp;
+        if unclamp {
+            cx.stop_timer(std::mem::replace(&mut self.dwell, Timer::empty()));
+            self.drag_start_align = None;
+            self.drag_moved = false;
+            self.folded_by_drag = false;
+            self.animator_cut(cx, ids!(hover.off));
+            self.animator_cut(cx, ids!(focus.off));
+        }
+        self.redraw(cx);
     }
 
     pub fn area_a(&self) -> Area {
@@ -1071,7 +1353,7 @@ impl Splitter {
     /// waiting for a draw. Otherwise the position is the layout pass's to
     /// set and nobody else's, as it always was.
     fn answer_at_once(&mut self) {
-        if self.exact_floors && self.laid_out() {
+        if (self.exact_floors || self.unclamp) && self.laid_out() {
             self.position = self.resolve();
         }
     }
@@ -1157,6 +1439,14 @@ impl Splitter {
 }
 
 impl SplitterRef {
+    /// Give one child the whole splitter, omitting the bar. Passing `None`
+    /// restores the split with its existing align and collapse state.
+    pub fn set_solo(&self, cx: &mut Cx, side: Option<SplitterSide>) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.set_solo(cx, side);
+        }
+    }
+
     pub fn changed(&self, actions: &Actions) -> Option<(SplitterAxis, SplitterAlign)> {
         self.borrow().and_then(|inner| inner.changed(actions))
     }
@@ -1574,7 +1864,7 @@ mod preset_tests {
     #[test]
     fn split_pane_is_the_splitter_with_the_law_switched_on() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.with_vm(|vm| {
+        let mut pane = cx.with_vm(|vm| {
             crate::script_mod(vm);
             let mut pane = built(vm, "SplitPane");
             assert!(pane.exact_floors);
@@ -1587,7 +1877,17 @@ mod preset_tests {
             // pairs, because which pair is read follows the axis.
             pane.set_axis(SplitterAxis::Vertical);
             assert_eq!(pane.axis_min_max(), (80.0, 80.0));
+            pane
         });
+        pane.set_collapse(&mut cx, SplitterCollapse::A);
+        for side in [Some(SplitterSide::A), Some(SplitterSide::B), None] {
+            pane.set_solo(&mut cx, side);
+            if side.is_some() {
+                assert!(!pane.key_focus(&cx), "a hidden bar cannot own keyboard focus");
+            }
+            assert_eq!(pane.collapse(), SplitterCollapse::A, "showing a single pane preserves a fold");
+            assert!(matches!(pane.align(), SplitterAlign::FromA(240.0)), "showing a single pane preserves its align");
+        }
     }
 
     /// The same ask on the two of them, in the same room. The plain one
@@ -1620,6 +1920,34 @@ mod preset_tests {
             pane.rect = narrow;
             assert_eq!(plain.resolve(), 45.0);
             assert_eq!(pane.resolve(), 41.0, "half of the 82 the bar leaves");
+        });
+    }
+
+    /// With `clamp_align_to_floors` off, a host's align goes past the floors
+    /// under either arithmetic, and a drag or a key still stops at them.
+    #[test]
+    fn an_unclamped_align_passes_the_floors_and_a_hand_does_not() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            let room = Rect { pos: dvec2(0.0, 0.0), size: dvec2(900.0, 300.0) };
+            for (name, clamped, limits) in [("Splitter", 50.0, (50.0, 850.0)), ("SplitPane", 80.0, (80.0, 812.0))] {
+                let mut splitter = built(vm, name);
+                assert!(splitter.clamp_align_to_floors, "{name}: on by default");
+                splitter.rect = room;
+                splitter.set_align(SplitterAlign::FromA(10.0));
+                assert_eq!(splitter.resolve(), clamped, "{name}: the floor holds the align");
+                splitter.unclamp = true;
+                splitter.position = splitter.resolve();
+                assert_eq!(splitter.position, 10.0, "{name}: a closing pane can pass the floor");
+                assert!(splitter.active_bar_size() < splitter.size);
+                splitter.unclamp = false;
+                assert_eq!(splitter.resolve(), clamped, "{name}: closing did not change the floor policy");
+                splitter.clamp_align_to_floors = false;
+                assert_eq!(splitter.resolve(), 10.0, "{name}: the host's align passes the floor");
+                assert_eq!(splitter.limits(), limits, "{name}: a hand still stops at the floors");
+                assert_eq!(splitter.clamp(10.0), clamped, "{name}: and so does a drag");
+            }
         });
     }
 }

@@ -14,7 +14,7 @@
 
 use crate::error::AssetAiError;
 use makepad_micro_serde::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const EMBEDDED_REGISTRY: &str = include_str!("../registry.json");
@@ -35,6 +35,8 @@ pub struct RegistryModelJson {
     pub backend: String,
     pub available: bool,
     pub gated: bool,
+    /// Only a request naming this model may use it. Omitted means false.
+    pub explicit_only: Option<bool>,
     pub vram_gb: Option<f64>,
     /// HARD requirement gate: the backend refuses to load this model on a
     /// box whose total VRAM is below this (fail closed — an unknown GPU also
@@ -50,6 +52,10 @@ pub struct RegistryModelJson {
     /// registry requires it (see tests).
     pub license: Option<ModelLicenseJson>,
     pub files: Vec<RegistryEntryFileJson>,
+    /// How the model's loader takes its weights into host memory: `maps`, `reads` or
+    /// `converts` ([`HostLoad`]). Every model of the embedded registry declares it; optional on
+    /// the wire, so an older box's override registry still parses.
+    pub host_load: Option<String>,
 }
 
 /// Registry JSON shape of a model-weight license. `restriction` is one of
@@ -97,6 +103,11 @@ pub struct RegistryEntryFileJson {
     /// fail the model, readiness ignores them, and the backend names the
     /// role when a job actually needs the file. Requires `role`.
     pub optional: Option<bool>,
+    /// True for an optional artifact fetched only when a job first needs it
+    /// (a chat model's vision tower, for a turn with a picture): never by a
+    /// pull or a model load, so a model's other users never download it.
+    /// Implies `optional`; its role goes in [`ModelSpec::on_demand`].
+    pub on_demand: Option<bool>,
     /// Cache-relative path ('/'-separated) of the converted form this
     /// download is turned into by the backend (e.g. Kokoro's upstream `.pth`
     /// -> `tts/kokoro-v1_0.mktts`). A file whose converted form exists counts
@@ -158,7 +169,7 @@ pub enum Domain {
     /// domain so image-domain affinity never routes a text-to-image job to
     /// a model that fails closed without a reference.
     Edit,
-    /// Image -> 4x upscaled image (RealESRGAN x4plus). Its own domain, like
+    /// Image -> enhanced or upscaled image. Its own domain, like
     /// `Edit`, so image-domain affinity never routes a text-to-image job to
     /// a model that fails closed without an input image.
     Upscale,
@@ -208,6 +219,11 @@ pub enum Domain {
     Sections,
     /// Image -> sewing-pattern JSON.
     Garment,
+    /// Views of one scene (images, with poses and intrinsics where known)
+    /// -> per-view metric depth, rays, poses and confidence (MapAnything).
+    /// Its own domain: a job needs every view of the scene at once, so no
+    /// single-image domain can route to it.
+    Multiview,
 }
 
 impl Domain {
@@ -242,6 +258,7 @@ impl Domain {
             "notes" => Some(Domain::Notes),
             "sections" => Some(Domain::Sections),
             "garment" => Some(Domain::Garment),
+            "multiview" => Some(Domain::Multiview),
             _ => None,
         }
     }
@@ -277,15 +294,17 @@ impl Domain {
             Domain::Notes => "notes",
             Domain::Sections => "sections",
             Domain::Garment => "garment",
+            Domain::Multiview => "multiview",
         }
     }
 
-    pub const ALL: [Domain; 29] = [
+    pub const ALL: [Domain; 30] = [
         Domain::Image, Domain::Mesh, Domain::Video, Domain::Audio, Domain::Text, Domain::Speech,
         Domain::World, Domain::Matte, Domain::Depth, Domain::Body, Domain::Segment, Domain::Rig,
         Domain::Motion, Domain::Music, Domain::Paint, Domain::Edit, Domain::Upscale, Domain::Control,
         Domain::Inpaint, Domain::Enhance, Domain::Splat, Domain::Vision, Domain::Ocr, Domain::Stt,
         Domain::Beats, Domain::Stems, Domain::Notes, Domain::Sections, Domain::Garment,
+        Domain::Multiview,
     ];
 
     /// What a job of this domain takes and what it answers with: the one
@@ -318,6 +337,8 @@ impl Domain {
         static VISION: DomainIo = io("image question", IMAGE_IN, false, Answer::Text);
         static OCR: DomainIo = io("text recognition", IMAGE_IN, false, Answer::Text);
         static GARMENT: DomainIo = io("sewing pattern", IMAGE_IN, false, Answer::Json);
+        // The first view is the primary input; the wire for the other views comes with the backend.
+        static MULTIVIEW: DomainIo = io("multi-view geometry", IMAGE_IN, false, Answer::Json);
         static VIDEO: DomainIo = io("text→video or image→video", &[port("image", Image, Primary, false),
             port("last_frame", Image, Named("last_frame"), false)], false, Answer::Video);
         static ENHANCE: DomainIo = io("video→video", &[port("video", Video, Primary, true)], false, Answer::Video);
@@ -347,7 +368,7 @@ impl Domain {
             Domain::Beats => &BEATS, Domain::Stems => &STEMS, Domain::Notes => &NOTES,
             Domain::Sections => &SECTIONS, Domain::Mesh => &MESH, Domain::Paint => &PAINT,
             Domain::Rig => &RIG, Domain::Motion => &MOTION, Domain::Splat => &SPLAT,
-            Domain::World => &WORLD, Domain::Text => &TEXT,
+            Domain::World => &WORLD, Domain::Text => &TEXT, Domain::Multiview => &MULTIVIEW,
         }
     }
 
@@ -428,10 +449,20 @@ pub struct DomainIo {
     pub answer: Answer,
 }
 
-/// The embedded registry, parsed once.
+/// The built-in catalog and its routing index are parsed together, once.
+fn embedded_catalog() -> &'static (Registry, HashSet<String>) {
+    static CATALOG: std::sync::OnceLock<(Registry, HashSet<String>)> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(|| Registry::load_embedded_catalog().unwrap_or_default())
+}
+
 pub fn embedded_registry() -> &'static Registry {
-    static REGISTRY: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
-    REGISTRY.get_or_init(|| Registry::embedded().unwrap_or_default())
+    &embedded_catalog().0
+}
+
+/// Selection policy for clients, including clients talking to a hub whose
+/// model list predates the explicit_only flag.
+pub fn explicit_only(id: &str) -> bool {
+    embedded_catalog().1.contains(id)
 }
 
 /// A pinned model of the `flux2` backend takes reference images, so it
@@ -570,6 +601,52 @@ pub struct ModelSpec {
     pub note: Option<String>,
     pub license: Option<ModelLicense>,
     pub files: Vec<FileSpec>,
+    /// Roles of optional files fetched when a job first needs them, never with a pull or a load:
+    /// see [`RegistryEntryFileJson::on_demand`].
+    pub on_demand: Vec<String>,
+    /// The registry's `host_load`: the first estimate of its host-memory peak (`crate::ram`).
+    pub host_load: Option<HostLoad>,
+}
+
+/// How a model's loader takes its weights into host memory, as its registry entry declares:
+/// its host-memory estimate until a load measures its peak (`crate::ram::host_estimate`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostLoad {
+    /// The weights stay in their files: mapped, or read a tensor at a time onto the device and
+    /// dropped there. A few percent of the files.
+    Maps,
+    /// A host copy of the files.
+    Reads,
+    /// A host copy bigger than the files (bf16 widened to f32, say).
+    Converts,
+}
+
+impl HostLoad {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "maps" => Some(Self::Maps),
+            "reads" => Some(Self::Reads),
+            "converts" => Some(Self::Converts),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Maps => "maps",
+            Self::Reads => "reads",
+            Self::Converts => "converts",
+        }
+    }
+
+    /// The host peak as a share of the files, in percent.
+    pub fn percent_of_files(self) -> u64 {
+        match self {
+            Self::Maps => 5,
+            Self::Reads => 100,
+            Self::Converts => 200,
+        }
+    }
 }
 
 /// Validated weight-license identity. The UI keys acknowledgements on
@@ -632,6 +709,15 @@ impl LicenseRestriction {
 }
 
 impl ModelSpec {
+    pub fn explicit_only(&self) -> bool {
+        explicit_only(&self.id)
+    }
+
+    /// Fleet CLI backends answer chat requests and return text artifacts.
+    pub fn advertised_domain(&self) -> &'static str {
+        if crate::chat_wire::is_fleet_cli(&self.backend) { "chat" } else { self.domain.as_str() }
+    }
+
     /// True when every registry file is present in the cache (in downloaded
     /// or converted form — see [`FileSpec::is_present`]). Optional roles do
     /// not gate readiness.
@@ -640,6 +726,12 @@ impl ModelSpec {
             .iter()
             .filter(|file| !file.optional)
             .all(|file| file.is_present(cache_dir))
+    }
+
+    /// Whether `file` is fetched when a job first needs it ([`Self::on_demand`]), and never by a
+    /// pull, a load, a catalogue download or a prefetch pass.
+    pub fn fetched_on_demand(&self, file: &FileSpec) -> bool {
+        file.role.as_deref().is_some_and(|role| self.on_demand.iter().any(|r| r == role))
     }
 
     pub fn file_by_role(&self, role: &str) -> Option<&FileSpec> {
@@ -656,9 +748,14 @@ pub struct Registry {
 
 impl Registry {
     pub fn parse(text: &str) -> Result<Self, AssetAiError> {
+        Self::parse_catalog(text).map(|(registry, _)| registry)
+    }
+
+    fn parse_catalog(text: &str) -> Result<(Self, HashSet<String>), AssetAiError> {
         let wire = RegistryFileJson::deserialize_json(text)
             .map_err(|e| AssetAiError::Registry(format!("registry json: {e:?}")))?;
         let mut models = Vec::new();
+        let mut explicit = HashSet::new();
         // Registry-wide logical cache paths are shared intentionally by
         // several models. They are safe only when every byte/provenance field
         // agrees; otherwise startup fails instead of silently aliasing two
@@ -687,6 +784,7 @@ impl Registry {
                 )));
             }
             let mut files = Vec::new();
+            let mut on_demand = Vec::new();
             let mut roles = HashMap::<String, usize>::new();
             for file in model.files {
                 let local = file.local.unwrap_or(false);
@@ -784,7 +882,13 @@ impl Registry {
                     .conversion
                     .map(|conversion| validate_conversion(&model.id, conversion))
                     .transpose()?;
-                let optional = file.optional.unwrap_or(false);
+                let on_demand_file = file.on_demand.unwrap_or(false);
+                let optional = file.optional.unwrap_or(false) || on_demand_file;
+                if on_demand_file {
+                    if let Some(role) = &file.role {
+                        on_demand.push(role.clone());
+                    }
+                }
                 if optional && file.role.is_none() {
                     return Err(AssetAiError::Registry(format!(
                         "model {}: optional file {} must declare a role",
@@ -855,6 +959,18 @@ impl Registry {
                 None => None,
                 Some(license) => Some(validate_license(&model.id, license)?),
             };
+            let host_load = match model.host_load.as_deref() {
+                None => None,
+                Some(text) => Some(HostLoad::parse(text).ok_or_else(|| {
+                    AssetAiError::Registry(format!(
+                        "model {}: host_load must be \"maps\", \"reads\" or \"converts\", got {text:?}",
+                        model.id
+                    ))
+                })?),
+            };
+            if model.explicit_only.unwrap_or(false) {
+                explicit.insert(model.id.clone());
+            }
             models.push(ModelSpec {
                 id: model.id,
                 domain,
@@ -867,13 +983,28 @@ impl Registry {
                 note: model.note,
                 license,
                 files,
+                on_demand,
+                host_load,
             });
         }
-        Ok(Registry { models })
+        Ok((Registry { models }, explicit))
     }
 
+    /// The registry built in. Every model declares its `host_load`: a model without it would
+    /// be estimated by its files' size alone.
     pub fn embedded() -> Result<Self, AssetAiError> {
-        Self::parse(EMBEDDED_REGISTRY)
+        Self::load_embedded_catalog().map(|(registry, _)| registry)
+    }
+
+    fn load_embedded_catalog() -> Result<(Self, HashSet<String>), AssetAiError> {
+        let (registry, explicit) = Self::parse_catalog(EMBEDDED_REGISTRY)?;
+        if let Some(model) = registry.models.iter().find(|model| model.host_load.is_none()) {
+            return Err(AssetAiError::Registry(format!(
+                "model {}: the embedded registry declares every model's host_load (\"maps\", \"reads\" or \"converts\")",
+                model.id
+            )));
+        }
+        Ok((registry, explicit))
     }
 
     pub fn load_file(path: &Path) -> Result<Self, AssetAiError> {
@@ -1077,6 +1208,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn kandinsky_imagesr_registry_pins() {
+        let registry = Registry::embedded().unwrap();
+        let model = registry.find("kandinsky-imagesr-2").unwrap();
+        assert_eq!(model.domain, Domain::Upscale);
+        assert_eq!(model.backend, "kandinsky-sr");
+        assert_eq!(model.host_load, Some(HostLoad::Maps));
+        assert_eq!(model.vram_gb, Some(12.0));
+        assert!(model.available && !model.gated && model.explicit_only());
+        assert!(!registry.find("realesrgan-x4plus").unwrap().explicit_only());
+        let license = model.license.as_ref().unwrap();
+        assert_eq!(license.name, "MIT License");
+        assert_eq!(license.restriction, LicenseRestriction::None);
+        assert!(license.summary.contains("Apache-2.0"));
+        assert_eq!(model.files.len(), 2);
+        for (part, size, hash) in [
+            ("transformer", 7_929_931_224, "ec04f8d456b197bb0281d0ea7bb263f096d4ba3899233fa5c2ff8aceea8796af"),
+            ("vae", 167_666_902, "f5b59a26851551b67ae1fe58d32e76486e1e812def4696a4bea97f16604d40a3"),
+        ] {
+            let file = model.file_by_role(&format!("sr-{part}")).unwrap();
+            assert_eq!(file.repo, "kandinskylab/Kandinsky-ImageSR-2.0");
+            assert_eq!(file.path, format!("{part}/diffusion_pytorch_model.safetensors"));
+            assert_eq!(file.cache_as, format!("upscale/kandinsky-imagesr-2/{part}.safetensors"));
+            assert_eq!(file.revision.as_deref(), Some("44f95143faaac940723baba66e82ad01e8f0cba7"));
+            assert_eq!(file.size, Some(size));
+            assert_eq!(file.sha256.as_deref(), Some(hash));
+        }
+    }
+
+    #[cfg(all(test, feature = "server"))]
+    #[test]
     fn registry_ci_vision_pairs_have_pinned_roles_and_admit_metal() {
         let registry = Registry::embedded().unwrap();
         for id in ["qwen3.5-9b-vision", "qwen3.5-4b-vision"] {
@@ -1156,6 +1317,30 @@ mod tests {
             hunyuan.file_by_role("vae").unwrap().cache_as,
             "paint21/vae/diffusion_pytorch_model.bin"
         );
+
+        // MRT3: the pinned checkpoint and SpectroStream encoder, nothing more
+        // (no .tflite in the required pulls); the synthetic tier stays crate-internal.
+        let mrt3 = registry.find("mrt3-base").unwrap();
+        assert_eq!(mrt3.domain, Domain::Music);
+        assert_eq!(mrt3.backend, "mrt3");
+        assert_eq!(mrt3.host_load, Some(HostLoad::Reads));
+        assert!(mrt3.available && !mrt3.gated && mrt3.min_vram_gb.is_none());
+        let mrt3_license = mrt3.license.as_ref().expect("mrt3 license");
+        assert!(mrt3_license.name.contains("CC-BY-4.0"), "{}", mrt3_license.name);
+        assert_eq!(mrt3_license.restriction, LicenseRestriction::None);
+        assert_eq!(mrt3.files.len(), 2);
+        for (role, size, sha256) in [
+            ("mrt3-checkpoint", 9_473_004_112u64, "7cf961f6b16a21e51ed10832051a9a7f7147e0d869d54d16d040edb411ab1b96"),
+            ("spectrostream-encoder", 37_013_392, "f20c197ddcbb9cd43e1a97f9bee0d07d211f79966cd3862d9830a32885090f72"),
+        ] {
+            let file = mrt3.file_by_role(role).unwrap();
+            assert_eq!(file.repo, "google/magenta-realtime-3", "{role}");
+            assert_eq!(file.revision.as_deref(), Some("d432ee581d834114ee99e1b11cca1b1d91f5b61b"), "{role} pins the audited revision");
+            assert_eq!((file.size, file.sha256.as_deref()), (Some(size), Some(sha256)), "{role}");
+            assert!(file.cache_as.starts_with("music/mrt3-base/") && !file.optional, "{role}");
+        }
+        assert!(registry.find("mrt3-test").is_none(), "the synthetic mrt3-test tier is crate-internal and must not advertise");
+        assert!(!registry.models.iter().any(|m| m.backend == "mrt3-test"));
 
         let music3 = registry.find("minimax-music3").unwrap();
         assert_eq!(music3.domain, Domain::Music);
@@ -1753,6 +1938,24 @@ mod tests {
         // The NC license guard lives in the note.
         assert!(woosh.note.as_deref().unwrap().contains("CC-BY-NC-4.0"));
 
+        // Idol shares the conditioning downloads and runs the same splat backend.
+        let idol = registry.find("idol").unwrap();
+        let triposplat = registry.find("triposplat").unwrap();
+        assert_eq!(idol.domain, Domain::Splat);
+        assert_eq!(idol.backend, "triposplat");
+        for role in ["dino-conditioner", "vae", "native-matte"] {
+            let shared = idol.file_by_role(role).unwrap();
+            let original = triposplat.file_by_role(role).unwrap();
+            assert_eq!(shared.repo, original.repo);
+            assert_eq!(shared.path, original.path);
+            assert_eq!(shared.revision, original.revision);
+            assert_eq!(shared.cache_as, original.cache_as);
+            assert_eq!(shared.size, original.size);
+            assert_eq!(shared.sha256, original.sha256);
+        }
+        assert!(idol.file_by_role("octree-decoder").is_some());
+        assert!(idol.file_by_role("splat-decoder").is_some());
+
         // Matte domain: pinned native BiRefNet CUDA artifact, shared at the
         // same cache path as TRELLIS's native matte stage.
         let matte = registry.find("birefnet-hr").unwrap();
@@ -2099,6 +2302,47 @@ mod tests {
         assert!(message.contains("unknown license restriction"), "{message}");
     }
 
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    #[test]
+    fn multiview_pair_is_pinned_enabled_apache_first_and_nc_behind_its_licence() {
+        use crate::catalogue::{licence_gate, LicenceGate};
+        let registry = Registry::embedded().unwrap();
+        // The Apache checkpoint comes first, so a request that names no model gets it.
+        let pins = [
+            ("mapanything-apache", "facebook/map-anything-apache", "00f9c245bbcb60522d1ed7f9e9d88462c6e3f38a",
+             "fa06c0fdccefc5048e072c85935d5789b1e36b307f3859033c17f9dcb9fd5201", LicenseRestriction::None,
+             LicenceGate::Open),
+            ("mapanything", "facebook/map-anything", "a1d87e9086706fb9974f3be5a3e3a0ca5401c5aa",
+             "981f060c64664dff3272b5f5a823d350abe71a2f144444db4cfc325f3ed5a3a0", LicenseRestriction::NonCommercial,
+             LicenceGate::Confirm("non-commercial".into())),
+        ];
+        let order: Vec<&str> = registry.models.iter().filter(|spec| spec.domain == Domain::Multiview).map(|spec| spec.id.as_str()).collect();
+        assert_eq!(order, ["mapanything-apache", "mapanything"]);
+        let mut caches = Vec::new();
+        for (id, repo, revision, sha256, restriction, gate) in pins {
+            let spec = registry.find(id).unwrap();
+            assert_eq!(spec.domain, Domain::Multiview, "{id}");
+            assert_eq!(spec.backend, "multiview-native", "{id}");
+            // Enabled: the native port matches the reference parity tensors and the backend runs it.
+            assert!(spec.available, "{id}");
+            // The measured peak at the request maximum of 32 views.
+            assert_eq!(spec.vram_gb, Some(14.0), "{id}");
+            assert_eq!(spec.license.as_ref().unwrap().restriction, restriction, "{id}");
+            assert_eq!(licence_gate(spec, false), gate, "{id}");
+            assert_eq!(spec.files.len(), 1, "{id}");
+            let weights = spec.file_by_role("native-multiview").unwrap();
+            assert_eq!(weights.repo, repo);
+            assert_eq!(weights.path, "model.safetensors");
+            assert_eq!(weights.revision.as_deref(), Some(revision));
+            assert_eq!(weights.size, Some(4_914_062_480));
+            assert_eq!(weights.sha256.as_deref(), Some(sha256));
+            assert!(weights.cache_as.starts_with("multiview/"), "{}", weights.cache_as);
+            caches.push(weights.cache_as.clone());
+        }
+        // Different weights, so never one cache file.
+        assert_ne!(caches[0], caches[1]);
+    }
+
     #[test]
     fn local_app_domains_round_trip() {
         for (text, domain) in [
@@ -2107,9 +2351,122 @@ mod tests {
             ("notes", Domain::Notes),
             ("sections", Domain::Sections),
             ("garment", Domain::Garment),
+            ("multiview", Domain::Multiview),
         ] {
             assert_eq!(Domain::parse(text), Some(domain));
             assert_eq!(domain.as_str(), text);
+        }
+    }
+
+    #[test]
+    fn nemochonk_tiers_pin_every_gguf_shard_in_the_same_directory() {
+        let registry = Registry::embedded().unwrap();
+        for (id, peak, shards, total) in [
+            ("nemochonk-nano-mxfp4", 54.0, 1, 53_382_640_032u64),
+            ("nemochonk-nano-ud-q4kxl", 54.0, 2, 53_382_844_864),
+            ("nemochonk-nano-ud-iq2xxs", 28.0, 1, 26_760_020_512),
+            ("nemochonk-flash-q2k", 185.0, 3, 192_123_067_488),
+            ("nemochonk-flash-mxfp4", 222.0, 3, 233_344_687_200),
+        ] {
+            let spec = registry.find(id).unwrap();
+            assert_eq!(spec.domain, Domain::Text);
+            assert_eq!(spec.backend, "llm");
+            assert!(spec.available && !spec.gated);
+            assert_eq!(spec.vram_gb, Some(peak));
+            let license = spec.license.as_ref().unwrap();
+            assert_eq!(license.name, "Mistral 5 Ecosystem Open-Weight License");
+            assert_eq!(license.restriction, LicenseRestriction::Community);
+            let first = spec.file_by_role("llm-gguf").unwrap();
+            assert_eq!(first.revision.as_ref().unwrap().len(), 40);
+            assert_eq!(spec.files.len(), shards);
+            assert_eq!(spec.files.iter().map(|f| f.size.unwrap()).sum::<u64>(), total);
+            for (index, file) in spec.files.iter().enumerate() {
+                assert_eq!(file.repo, first.repo);
+                assert_eq!(file.revision, first.revision);
+                assert_eq!(file.sha256.as_ref().unwrap().len(), 64);
+                assert!(!file.local && !spec.fetched_on_demand(file));
+                assert_eq!(file.cache_as, format!("llm/{}", file.path.rsplit('/').next().unwrap()));
+                if shards > 1 {
+                    let suffix = format!("-{:05}-of-{shards:05}.gguf", index + 1);
+                    assert!(file.cache_as.ends_with(&suffix), "{}", file.cache_as);
+                    assert_eq!(file.cache_as, first.cache_as.replace("-00001-of-", &format!("-{:05}-of-", index + 1)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4_and_minimax_m3_entries_are_valid_and_keep_qwen38_intact() {
+        let registry = Registry::embedded().unwrap();
+
+        // Fallback entry stays intact.
+        let qwen38 = registry.find("qwen3.8-27b").expect("qwen3.8-27b fallback");
+        assert_eq!(qwen38.domain, Domain::Text);
+        assert_eq!(qwen38.backend, "llm");
+        assert!(qwen38.available);
+
+        // Qwen4-35B-A3B text tiers across 96 GB / 32 GB / 24 GB classes.
+        for (id, vram_gb, min_vram_gb, filename) in [
+            ("qwen4-35b-a3b-q8", 56.0, 60.0, "Qwen4-35B-A3B-Q8_0.gguf"),
+            ("qwen4-35b-a3b-fp8", 52.0, 60.0, "Qwen4-35B-A3B-FP8.gguf"),
+            ("qwen4-35b-a3b-q4", 26.0, 28.0, "Qwen4-35B-A3B-Q4_K_M.gguf"),
+            ("qwen4-35b-a3b-iq4xs", 20.0, 22.0, "Qwen4-35B-A3B-IQ4_XS.gguf"),
+        ] {
+            let spec = registry.find(id).unwrap_or_else(|| panic!("missing {id}"));
+            assert_eq!(spec.domain, Domain::Text, "{id}");
+            assert_eq!(spec.backend, "llm", "{id}");
+            assert_eq!(spec.host_load, Some(HostLoad::Maps), "{id}");
+            assert!(spec.available && !spec.gated, "{id}");
+            assert_eq!(spec.vram_gb, Some(vram_gb), "{id}");
+            assert_eq!(spec.min_vram_gb, Some(min_vram_gb), "{id}");
+            assert_eq!(spec.min_compute_cap, None, "{id} must not exclude unified Metal hosts");
+            let license = spec.license.as_ref().expect("license");
+            assert_eq!(license.name, "Apache License 2.0", "{id}");
+            assert_eq!(license.restriction, LicenseRestriction::None, "{id}");
+            assert!(spec.note.as_deref().unwrap_or("").contains("PLE"), "{id} note documents PLE host offload");
+            let gguf = spec.file_by_role("llm-gguf").expect("llm-gguf");
+            assert_eq!(gguf.repo, "unsloth/Qwen4-35B-A3B-GGUF", "{id}");
+            assert_eq!(gguf.path, filename, "{id}");
+            let mmproj = spec.file_by_role("mmproj").expect("mmproj");
+            assert!(mmproj.optional && spec.fetched_on_demand(mmproj), "{id} mmproj is on-demand");
+        }
+
+        // Qwen4 vision entry shares the exact IQ4_XS GGUF and mmproj tower.
+        let iq4 = registry.find("qwen4-35b-a3b-iq4xs").unwrap();
+        let vision = registry.find("qwen4-35b-a3b-vision").expect("qwen4-35b-a3b-vision");
+        assert_eq!(vision.domain, Domain::Vision);
+        assert_eq!(vision.backend, "vision");
+        assert_eq!(vision.host_load, Some(HostLoad::Maps));
+        assert!(vision.available && !vision.gated);
+        assert_eq!(vision.vram_gb, Some(21.0));
+        assert_eq!(vision.min_vram_gb, Some(22.0));
+        assert_eq!(
+            vision.file_by_role("llm-gguf").unwrap().cache_as,
+            iq4.file_by_role("llm-gguf").unwrap().cache_as
+        );
+        assert_eq!(
+            vision.file_by_role("mmproj").unwrap().cache_as,
+            iq4.file_by_role("mmproj").unwrap().cache_as
+        );
+        #[cfg(feature = "server")]
+        crate::vision_backend::spec_is_servable(vision).unwrap();
+
+        // MiniMax-M3 frontier MoE tiers for 248/256 GB and 200 GB budgets.
+        for (id, vram_gb, min_vram_gb) in [
+            ("minimax-m3-iq4xs", 213.0, 220.0),
+            ("minimax-m3-iq3s", 164.0, 180.0),
+        ] {
+            let spec = registry.find(id).unwrap_or_else(|| panic!("missing {id}"));
+            assert_eq!(spec.domain, Domain::Text, "{id}");
+            assert_eq!(spec.backend, "llm", "{id}");
+            assert_eq!(spec.host_load, Some(HostLoad::Maps), "{id}");
+            assert!(spec.available && !spec.gated, "{id}");
+            assert_eq!(spec.vram_gb, Some(vram_gb), "{id}");
+            assert_eq!(spec.min_vram_gb, Some(min_vram_gb), "{id}");
+            let license = spec.license.as_ref().expect("license");
+            assert_eq!(license.restriction, LicenseRestriction::Community, "{id}");
+            let gguf = spec.file_by_role("llm-gguf").expect("llm-gguf");
+            assert_eq!(gguf.repo, "unsloth/MiniMax-M3-GGUF", "{id}");
         }
     }
 }

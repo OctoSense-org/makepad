@@ -5,6 +5,156 @@
 //! browser — can consume them without a schema.
 
 use makepad_micro_serde::*;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn requested_tokens(requested: Option<u32>) -> u32 {
+    requested.unwrap_or(512).max(16)
+}
+
+pub const BLOB_PATH_PREFIX: &str = "/v1/model_blob/";
+
+/// Default admission safety reserve on top of a model's estimated peak.
+pub const DEFAULT_RESERVE_MB: u64 = 2048;
+
+/// Default canvas for a fleet video request.
+pub const DEFAULT_WIDTH: u32 = 640;
+pub const DEFAULT_HEIGHT: u32 = 352;
+pub const DEFAULT_FRAMES: u32 = 124;
+
+/// The tier's measured canvas ceiling, shared by the fleet and the backend.
+pub fn video_max_pixel_frames(spec: &crate::registry::ModelSpec) -> Option<u64> {
+    video_tier::tier_plan_for_spec(spec).ok()?.max_pixel_frames
+}
+
+pub(crate) mod video_tier {
+    use crate::error::AssetAiError;
+    use crate::registry::ModelSpec;
+
+    /// Semantic file roles a quantized H3 tier manifest must carry. Their
+    /// presence — not the model id — selects the weight pipeline, so new tiers
+    /// are registry data, not code.
+    pub const ROLE_DIT_GGUF: &str = "dit-gguf";
+    pub const ROLE_TE_GGUF: &str = "te-gguf";
+    pub const ROLE_DIT_NVFP4: &str = "dit-nvfp4";
+    pub const ROLE_TE_NVFP4: &str = "te-nvfp4";
+    pub const ROLE_VIDEO_VAE: &str = "video-vae";
+    pub const ROLE_AUDIO_VAE: &str = "audio-vae";
+    pub const ROLE_AUDIO_VAE_CONFIG: &str = "audio-vae-config";
+    pub const ROLE_TOKENIZER_JSON: &str = "tokenizer-json";
+    /// A bf16 diffusers DiT swapped under the canonical bf16 tree: the role
+    /// names the shard set's `diffusion_pytorch_model.safetensors.index.json`,
+    /// and its directory becomes the DiT source while the text encoder, VAEs,
+    /// tokenizer and processor stay the tree's own. This is how the `fast`
+    /// backend (FastVideo FastH3, a DMD2-distilled MiniMax H3 transformer with
+    /// identical architecture) shares ~77 GB of unchanged components with the
+    /// H3 tiers instead of duplicating them. Exclusive with the quantized DiT
+    /// roles.
+    pub const ROLE_DIT_BF16: &str = "dit-bf16";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum H3TierKind {
+        /// The canonical bf16 diffusers tree (96GB class) — legacy manifests
+        /// anchored on `model_index.json`.
+        Bf16Tree,
+        /// GGUF Q4_K family (24GB class): pruned DiT + Q4_K_M TE, staged.
+        GgufQ4,
+        /// ComfyUI/ModelOpt NVFP4 (Blackwell 32GB class), staged.
+        Nvfp4,
+        /// The canonical bf16 tree with its DiT replaced by another bf16 shard
+        /// set ([`ROLE_DIT_BF16`]) — unstaged like the tree, same VRAM class.
+        Bf16Dit,
+    }
+
+    /// Everything `ensure_loaded` derives from a registry entry before any file
+    /// or GPU work: which weight pipeline runs and its hard canvas ceiling.
+    #[derive(Clone, Copy, Debug)]
+    pub struct H3TierPlan {
+        #[allow(dead_code)] // Clients only read the canvas ceiling.
+        pub kind: H3TierKind,
+        /// Sequential component residency (load/unload per phase).
+        #[allow(dead_code)] // Read by the video backend.
+        pub staged: bool,
+        /// Hard `width*height*frames` ceiling measured for the tier's VRAM
+        /// class; requests above it are refused (fail closed, no WDDM thrash).
+        pub max_pixel_frames: Option<u64>,
+    }
+
+    /// Measured tier ceilings (h3-tiers ladder, 2026-08-12): pruned-Q4 tops out
+    /// at 960x544x124 on 24GB; the full ladder passes up to 1344x768x124 within
+    /// 32GB.
+    const GGUF_Q4_MAX_PIXEL_FRAMES: u64 = 960 * 544 * 124;
+    const NVFP4_MAX_PIXEL_FRAMES: u64 = 1344 * 768 * 124;
+
+    /// Derives the tier plan from a registry entry's file roles. Fails closed on
+    /// contradictory or incomplete quantized manifests.
+    pub fn tier_plan_for_spec(spec: &ModelSpec) -> Result<H3TierPlan, AssetAiError> {
+        let has = |role: &str| spec.file_by_role(role).is_some();
+        let dit_roles = [ROLE_DIT_GGUF, ROLE_DIT_NVFP4, ROLE_DIT_BF16]
+            .into_iter()
+            .filter(|role| has(role))
+            .collect::<Vec<_>>();
+        if dit_roles.len() > 1 {
+            return Err(AssetAiError::Registry(format!(
+                "model {}: {} present — a tier manifest carries exactly one DiT",
+                spec.id,
+                dit_roles.join(" and ")
+            )));
+        }
+        let quant_kind = match dit_roles.first().copied() {
+            None => {
+                return Ok(H3TierPlan {
+                    kind: H3TierKind::Bf16Tree,
+                    staged: false,
+                    max_pixel_frames: None,
+                })
+            }
+            Some(ROLE_DIT_BF16) => {
+                // The swapped DiT streams like the tree's own; everything else
+                // IS the tree, so the tree's residency and (absent) ceiling apply.
+                return Ok(H3TierPlan {
+                    kind: H3TierKind::Bf16Dit,
+                    staged: false,
+                    max_pixel_frames: None,
+                });
+            }
+            Some(ROLE_DIT_GGUF) => H3TierKind::GgufQ4,
+            Some(_) => H3TierKind::Nvfp4,
+        };
+        let te_role = match quant_kind {
+            H3TierKind::GgufQ4 => ROLE_TE_GGUF,
+            _ => ROLE_TE_NVFP4,
+        };
+        for role in [
+            te_role,
+            ROLE_VIDEO_VAE,
+            ROLE_AUDIO_VAE,
+            ROLE_AUDIO_VAE_CONFIG,
+            ROLE_TOKENIZER_JSON,
+        ] {
+            if !has(role) {
+                return Err(AssetAiError::Registry(format!(
+                    "model {}: quantized tier manifest is missing the {role:?} file role",
+                    spec.id
+                )));
+            }
+        }
+        Ok(H3TierPlan {
+            kind: quant_kind,
+            staged: true,
+            max_pixel_frames: Some(match quant_kind {
+                H3TierKind::GgufQ4 => GGUF_Q4_MAX_PIXEL_FRAMES,
+                _ => NVFP4_MAX_PIXEL_FRAMES,
+            }),
+        })
+    }
+}
 
 // ---------------------------------------------------------------------------
 // GET /health
@@ -19,10 +169,13 @@ pub struct HealthJson {
     pub lan_listening: Option<bool>,
     /// `server` or `user`, independent of the user networking toggle.
     pub role: Option<String>,
-    /// GPU name when cheaply obtainable (nvidia-smi), else null.
+    /// GPU name when cheaply obtainable (Metal or nvidia-smi), else null.
     pub gpu: Option<String>,
     pub vram_free_mb: Option<u64>,
     pub vram_total_mb: Option<u64>,
+    /// `true`: the memory figures are a unified device's advisory working set (they guide eviction and sizing,
+    /// never refuse). Absent on older nodes, which reads as not unified.
+    pub vram_unified: Option<bool>,
     /// Maximum VRAM this service can make free after retiring all of its
     /// residents. Missing on older services; schedulers then fall back to
     /// `vram_total_mb` for the permanent card-size compatibility check.
@@ -51,8 +204,24 @@ pub struct HealthJson {
     /// admission is reported separately in `activity`.
     pub capabilities: Option<Vec<String>>,
     /// VRAM admission safety reserve in MB (see the server residency policy);
-    /// a heavy model loads only when fresh free VRAM >= estimate + reserve.
+    /// discrete-memory loads require fresh free VRAM >= estimate + reserve.
     pub vram_reserve_mb: Option<u64>,
+    /// Host memory free now and in all, in MB (`crate::ram::query_ram`; on Linux the kernel's
+    /// MemAvailable). Absent where unmeasured and on services predating them.
+    pub ram_free_mb: Option<u64>,
+    pub ram_total_mb: Option<u64>,
+    /// The host memory a load leaves free beside its estimate (`crate::ram::host_reserve_mb`).
+    /// Present only where a load waits for host memory (`crate::ram::HOST_GATE`): routing
+    /// weighs a box's host memory only when it does.
+    pub ram_reserve_mb: Option<u64>,
+    /// Host memory this hub's idle models hold, by their estimates (`crate::ram::host_estimate`),
+    /// in MB: what unloading them frees for a load, beside `ram_free_mb`. Routing counts it, never
+    /// memory other processes hold. Absent on services predating it.
+    pub ram_idle_mb: Option<u64>,
+    /// The box's OS, as Rust names it (`linux`, `macos`, `windows`): its models' measured host
+    /// peaks (`/models` `ram_mb`) are that OS's, and a router uses them only for boxes of the
+    /// same OS (`crate::ram::HostPeaks`). Absent on services predating it.
+    pub os: Option<String>,
     /// The chat model's context window set through `POST /llm/context`
     /// (absent until set), the window of the loaded session (absent when none),
     /// and the largest the node accepts. Absent on services predating the op.
@@ -64,8 +233,6 @@ pub struct HealthJson {
     /// predating the setting.
     pub llm_kv: Option<String>,
     pub llm_kv_loaded: Option<String>,
-    /// Max queued jobs before POST /generate refuses with 409 "queue full".
-    pub queue_limit: Option<u64>,
     /// Largest accepted JSON body for job submission. Missing on services
     /// predating per-endpoint upload limits.
     pub max_job_body_bytes: Option<u64>,
@@ -111,6 +278,14 @@ pub struct ActivityJson {
     /// The node's compute mode as its hosting WM set it (`auto`, `ui-first`,
     /// `ai-first`, `unavailable`). Missing on older services.
     pub mode: Option<String>,
+    /// Who holds the machine quiet now (a timed run, as its lease hub names
+    /// it; `crate::activity::ActivityGate::set_quiet`). Missing when nobody
+    /// does, and on older services.
+    pub quiet: Option<String>,
+    /// In the answer that ended a quiet: how many requests it refused, and
+    /// the first of them by route and caller.
+    pub refused: Option<u64>,
+    pub refused_said: Option<Vec<String>>,
 }
 
 /// What a box advertises about its concurrent decode capacity.
@@ -150,8 +325,6 @@ pub struct LanesJson {
     pub context_per_slot: u64,
     /// Requests waiting for a lane right now.
     pub queue_depth: u64,
-    /// Queue depth beyond which the box refuses rather than queues.
-    pub queue_max: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -165,8 +338,40 @@ pub const MODEL_STATE_LOADED: &str = "loaded";
 pub const MODEL_STATE_ERROR: &str = "error";
 pub const MODEL_STATE_TOO_SMALL: &str = "too_small";
 
-#[derive(Clone, Debug, SerJson, DeJson)]
-pub struct ModelInfoJson {
+// Preserve the model record's literal constructors in providers and in
+// the server. Publish the selection policy alongside the same set of fields.
+macro_rules! model_info {
+    ($($(#[$attr:meta])* pub $field:ident: $kind:ident $(<$value:ident>)?,)*) => {
+        #[derive(Clone, Debug)]
+        pub struct ModelInfoJson {
+            $($(#[$attr])* pub $field: $kind $(<$value>)?,)*
+        }
+
+        #[derive(SerJson, DeJson)]
+        struct ModelInfoWire {
+            $($field: $kind $(<$value>)?,)*
+            explicit_only: Option<bool>,
+        }
+
+        impl SerJson for ModelInfoJson {
+            fn ser_json(&self, d: usize, s: &mut SerJsonState) {
+                ModelInfoWire {
+                    $($field: self.$field.clone(),)*
+                    explicit_only: self.explicit_only().then_some(true),
+                }.ser_json(d, s);
+            }
+        }
+
+        impl DeJson for ModelInfoJson {
+            fn de_json(s: &mut DeJsonState, i: &mut std::str::Chars) -> Result<Self, DeJsonErr> {
+                let info = ModelInfoWire::de_json(s, i)?;
+                Ok(Self { $($field: info.$field,)* })
+            }
+        }
+    };
+}
+
+model_info! {
     pub id: String,
     pub domain: String,
     pub backend: String,
@@ -203,6 +408,20 @@ pub struct ModelInfoJson {
     /// `none` / `non-commercial` / `community` / `restricted`.
     pub license_restriction: Option<String>,
     pub license_sha256: Option<String>,
+    /// The host memory this model is expected to take on this box, in MB
+    /// (`crate::ram::host_estimate`): the newest peak measured for it on this box's OS, else its
+    /// weight files as its registry entry declares its loader takes them, else the files
+    /// themselves.
+    /// Absent when it counts none.
+    pub ram_mb: Option<u64>,
+    /// When `ram_mb` was measured (ms since the epoch); absent when it comes from the files.
+    pub ram_measured_ms: Option<u64>,
+}
+
+impl ModelInfoJson {
+    pub fn explicit_only(&self) -> bool {
+        crate::registry::explicit_only(&self.id)
+    }
 }
 
 #[derive(Clone, Debug, SerJson, DeJson)]
@@ -240,11 +459,62 @@ pub struct LorasJson {
 /// (the history is re-sent whole); the node identifies each picture by its
 /// bytes, so a conversation that keeps them stays a prefix hit and nothing is
 /// encoded twice.
+///
+/// Mistral accepts a leading `tools` row (JSON array), `reasoning` followed by
+/// `assistant` or `tool_call` (JSON object with `name` and `arguments`), and
+/// `tool` for the result. A verbatim assistant reply can also carry its own
+/// reasoning and tool calls, preserving the cached prefix.
 #[derive(Clone, Debug, Default, SerJson, DeJson)]
 pub struct ChatMessageJson {
     pub role: String,
     pub text: String,
     pub images: Option<Vec<String>>,
+}
+
+/// The chat subset of a generate body. Pictures carry the key of their base64
+/// and the original dimensions, so asking for room uploads no pixels.
+#[derive(Clone, Debug, Default, SerJson, DeJson)]
+pub struct ChatRoomRequest {
+    pub model: String,
+    pub prompt: Option<String>,
+    pub chat_system: Option<String>,
+    pub chat_messages: Option<Vec<ChatRoomRow>>,
+    pub thinking: Option<bool>,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub max_tokens: Option<u32>,
+}
+
+#[derive(Clone, Debug, SerJson, DeJson)]
+pub struct ChatRoomRow {
+    pub role: String,
+    pub text: String,
+    pub images: Option<Vec<ChatPictureSize>>,
+}
+
+#[derive(Clone, Debug, SerJson, DeJson)]
+pub struct ChatPictureSize {
+    pub key: String,
+    pub w: u32,
+    pub h: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SerJson, DeJson)]
+pub struct PictureTokens {
+    pub key: String,
+    pub tokens: Option<u64>,
+}
+
+/// Counts that need an unavailable vocabulary or tower geometry are absent.
+#[derive(Clone, Debug, PartialEq, Eq, SerJson, DeJson)]
+pub struct ChatMeasure {
+    pub model: String,
+    pub window: u64,
+    pub reserve: u64,
+    pub prompt_tokens: Option<u64>,
+    pub tail_tokens: Option<u64>,
+    pub pictures: Vec<PictureTokens>,
+    pub sees: String,
+    pub fits: Option<bool>,
 }
 
 /// Empty-think prefill so Qwen3 / Qwen3.6 skip the think block.
@@ -253,13 +523,166 @@ pub const CHAT_THINK_PREFILL: &str = "<think>\n\n</think>\n\n";
 /// `</think>` in the prefill makes 3.8 emit `<|im_end|>` immediately
 /// (empty expansion). Open the block and let `clean_expansion` strip it.
 pub const CHAT_THINK_PREFILL_OPEN: &str = "<think>\n";
-/// Official 3.8 `reasoning_effort=low` system line so an open think
-/// block does not eat the expander's token budget on `xhigh`.
+/// Official Qwen3.8 / Qwen4 `reasoning_effort=low` system line so an open think
+/// block stays brief without eating the token budget on `xhigh`.
 pub const QWEN38_LOW_EFFORT: &str = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
+/// Qwen4 `reasoning_effort=high` system line.
+pub const QWEN4_HIGH_EFFORT: &str = "Reasoning effort is set to high. Think carefully through the problem step by step and verify key details before answering.";
+/// Qwen4 `reasoning_effort=xhigh` system line.
+pub const QWEN4_XHIGH_EFFORT: &str = "Reasoning effort is set to xhigh. Please think thoroughly through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
+
+/// Configurable reasoning effort for chat models (e.g. Qwen4 / Qwen3.8).
+///
+/// Serializes canonically as `"off"`, `"low"`, `"high"`, or `"xhigh"`.
+/// Deserialization accepts those strings (case-insensitive, plus `"none"` as
+/// an alias for `Off` and `"max"` for `XHigh`) as well as legacy booleans (`false` -> `Off`,
+/// `true` -> `High`) so callers can migrate without breaking wire compatibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReasoningEffort {
+    Off,
+    Low,
+    High,
+    XHigh,
+}
+
+impl ReasoningEffort {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "false" => Some(Self::Off),
+            "low" => Some(Self::Low),
+            "high" | "true" => Some(Self::High),
+            "xhigh" | "extra_high" | "extra-high" | "max" => Some(Self::XHigh),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+        }
+    }
+
+    pub fn from_bool(thinking: bool) -> Self {
+        if thinking {
+            Self::High
+        } else {
+            Self::Off
+        }
+    }
+
+    pub fn is_thinking_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub fn system_instruction(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Low => Some(QWEN38_LOW_EFFORT),
+            Self::High => Some(QWEN4_HIGH_EFFORT),
+            Self::XHigh => Some(QWEN4_XHIGH_EFFORT),
+        }
+    }
+
+    fn mistral_settings(self) -> &'static str {
+        match self {
+            Self::Off | Self::Low => r#"[MODEL_SETTINGS]{"reasoning_effort":"low"}[/MODEL_SETTINGS]"#,
+            Self::High => r#"[MODEL_SETTINGS]{"reasoning_effort":"high"}[/MODEL_SETTINGS]"#,
+            Self::XHigh => r#"[MODEL_SETTINGS]{"reasoning_effort":"max"}[/MODEL_SETTINGS]"#,
+        }
+    }
+}
+
+impl SerJson for ReasoningEffort {
+    fn ser_json(&self, d: usize, s: &mut SerJsonState) {
+        self.as_str().ser_json(d, s);
+    }
+}
+
+impl DeJson for ReasoningEffort {
+    fn de_json(s: &mut DeJsonState, i: &mut std::str::Chars) -> Result<Self, DeJsonErr> {
+        match s.tok {
+            DeJsonTok::Bool(b) => {
+                s.next_tok(i)?;
+                Ok(Self::from_bool(b))
+            }
+            DeJsonTok::Str => {
+                let raw = s.as_string()?;
+                s.next_tok(i)?;
+                Self::parse(&raw).ok_or_else(|| {
+                    s.err_msg(&format!(
+                        "invalid reasoning_effort {:?} (expected off|low|high|xhigh|max or bool)",
+                        raw
+                    ))
+                })
+            }
+            _ => Err(s.err_msg("expected reasoning_effort string (off|low|high|xhigh|max) or boolean")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChatFormat {
+    ChatMl,
+    MistralV15,
+}
+
+impl ChatFormat {
+    /// Admission and room measurement also work before the GGUF is resident.
+    pub fn for_model(model: &str) -> Self {
+        let family = model.rsplit('/').next().unwrap_or(model).split('-').next().unwrap_or("");
+        if family.eq_ignore_ascii_case("nemochonk") {
+            Self::MistralV15
+        } else {
+            Self::ChatMl
+        }
+    }
+
+    #[cfg(feature = "llm")]
+    pub fn for_architecture(arch: &makepad_ai_llm::LlamaArchitecture) -> Self {
+        match arch {
+            makepad_ai_llm::LlamaArchitecture::NemoChonk => Self::MistralV15,
+            _ => Self::ChatMl,
+        }
+    }
+
+    pub fn think_tags(self) -> (&'static str, &'static str) {
+        match self {
+            Self::ChatMl => ("<think>", "</think>"),
+            Self::MistralV15 => ("[THINK]", "[/THINK]"),
+        }
+    }
+
+    pub fn stop_marker(self) -> &'static str {
+        match self {
+            Self::ChatMl => "<|im_end|>",
+            Self::MistralV15 => "</s>",
+        }
+    }
+
+    pub(crate) fn generation_control(self, model: &str, effort: Option<ReasoningEffort>) -> &'static str {
+        if self == Self::MistralV15 {
+            return effort.unwrap_or(ReasoningEffort::High).mistral_settings();
+        }
+        if !model_uses_open_think(model) {
+            return CHAT_THINK_PREFILL;
+        }
+        match effort {
+            Some(ReasoningEffort::Off) => CHAT_THINK_PREFILL_BRIEF_38,
+            None if chat_think_mode() == "brief" => CHAT_THINK_PREFILL_BRIEF_38,
+            _ => CHAT_THINK_PREFILL_OPEN,
+        }
+    }
+}
 
 pub fn model_uses_open_think(model_id: &str) -> bool {
     let id = model_id.to_ascii_lowercase();
-    id.contains("qwen3.8") || id.contains("qwen38")
+    id.contains("qwen3.8")
+        || id.contains("qwen38")
+        || id.contains("qwen4")
+        || id.contains("minimax-m3")
 }
 
 /// A CLOSED one-line thought for chat, the same shape that already works for
@@ -295,15 +718,7 @@ pub fn chat_think_mode() -> &'static str {
 }
 
 pub fn think_prefill_for_model(model_id: &str) -> &'static str {
-    if model_uses_open_think(model_id) {
-        if chat_think_mode() == "brief" {
-            CHAT_THINK_PREFILL_BRIEF_38
-        } else {
-            CHAT_THINK_PREFILL_OPEN
-        }
-    } else {
-        CHAT_THINK_PREFILL
-    }
+    think_prefill_for_effort(model_id, None, None)
 }
 
 /// The prefill for one chat request: `thinking: Some(false)` closes the think block
@@ -311,10 +726,83 @@ pub fn think_prefill_for_model(model_id: &str) -> &'static str {
 /// keeps it open whatever the node's `MAKEPAD_ASSET_AI_CHAT_THINK` says, `None`
 /// leaves the node's setting.
 pub fn think_prefill_for_request(model_id: &str, thinking: Option<bool>) -> &'static str {
-    match thinking {
-        Some(false) if model_uses_open_think(model_id) => CHAT_THINK_PREFILL_BRIEF_38,
-        Some(true) if model_uses_open_think(model_id) => CHAT_THINK_PREFILL_OPEN,
-        _ => think_prefill_for_model(model_id),
+    think_prefill_for_effort(model_id, thinking, None)
+}
+
+/// Resolves the effective [`ReasoningEffort`] from explicit `reasoning_effort`
+/// and legacy boolean `thinking`. Explicit `reasoning_effort` takes precedence.
+pub fn effective_reasoning_effort(
+    thinking: Option<bool>,
+    reasoning_effort: Option<ReasoningEffort>,
+) -> Option<ReasoningEffort> {
+    reasoning_effort.or_else(|| thinking.map(ReasoningEffort::from_bool))
+}
+
+/// The prefill for one chat request carrying `thinking` and/or `reasoning_effort`.
+/// Explicit `reasoning_effort` takes precedence over legacy boolean `thinking`;
+/// `Off` closes the think block on open-think models, while `Low`/`High`/`XHigh`
+/// keep it open. Mistral encodes the effort in a settings block before the
+/// conversation. Its opening think tag is generated by the model.
+pub fn think_prefill_for_effort(
+    model_id: &str,
+    thinking: Option<bool>,
+    reasoning_effort: Option<ReasoningEffort>,
+) -> &'static str {
+    let effort = effective_reasoning_effort(thinking, reasoning_effort);
+    ChatFormat::for_model(model_id).generation_control(model_id, effort)
+}
+
+/// Rewrite a JSON object whose legacy `"thinking"` field holds a string
+/// reasoning effort (`"off"|"low"|"high"|"xhigh"`) into `reasoning_effort` so
+/// wire callers can send `"thinking": false`, `"thinking": "low"`, or
+/// `"reasoning_effort": "low"` interchangeably.
+fn normalize_string_thinking_field(text: &str) -> Option<String> {
+    let Ok(makepad_strict_json::Value::Obj(mut pairs)) =
+        makepad_strict_json::parse(text.as_bytes())
+    else {
+        return None;
+    };
+    let pos = pairs.iter().position(|(key, _)| key == "thinking")?;
+    let makepad_strict_json::Value::Str(raw) = &pairs[pos].1 else {
+        return None;
+    };
+    let effort = ReasoningEffort::parse(raw)?;
+    pairs.remove(pos);
+    if !pairs.iter().any(|(key, _)| key == "reasoning_effort") {
+        pairs.push((
+            "reasoning_effort".to_string(),
+            makepad_strict_json::Value::Str(effort.as_str().to_string()),
+        ));
+    }
+    Some(makepad_strict_json::Value::Obj(pairs).to_json())
+}
+
+/// Leniently deserialize a `/generate` request, accepting both boolean
+/// `thinking` and explicit string/boolean `reasoning_effort` (as well as
+/// string `"thinking": "off"|"low"|"high"|"xhigh"`).
+pub fn deserialize_generate_request_lenient(
+    text: &str,
+) -> Result<GenerateRequestJson, DeJsonErr> {
+    match GenerateRequestJson::deserialize_json_lenient(text) {
+        Ok(request) => Ok(request),
+        Err(err) => match normalize_string_thinking_field(text) {
+            Some(normalized) => GenerateRequestJson::deserialize_json_lenient(&normalized),
+            None => Err(err),
+        },
+    }
+}
+
+/// Leniently deserialize a `/chat/room` request with the same backwards-compatible
+/// `thinking` / `reasoning_effort` wire handling as `/generate`.
+pub fn deserialize_chat_room_request_lenient(
+    text: &str,
+) -> Result<ChatRoomRequest, DeJsonErr> {
+    match ChatRoomRequest::deserialize_json_lenient(text) {
+        Ok(request) => Ok(request),
+        Err(err) => match normalize_string_thinking_field(text) {
+            Some(normalized) => ChatRoomRequest::deserialize_json_lenient(&normalized),
+            None => Err(err),
+        },
     }
 }
 
@@ -326,14 +814,16 @@ pub const CHAT_THINK_PREFILL_EXPAND_38: &str =
     "<think>\nWrite the expanded generation prompt next.\n</think>\n\n";
 
 pub fn think_prefill_for_expand(model_id: &str) -> &'static str {
+    if ChatFormat::for_model(model_id) == ChatFormat::MistralV15 {
+        return ReasoningEffort::Low.mistral_settings();
+    }
     if model_uses_open_think(model_id) {
         CHAT_THINK_PREFILL_EXPAND_38
     } else {
         CHAT_THINK_PREFILL
     }
 }
-/// Appended after the generated assistant text so the next chat prompt is
-/// a strict string-prefix extension (KV reuse).
+/// Closes a historical assistant reply at the start of the next warm prefill.
 pub const CHAT_COMMIT_SUFFIX: &str = "<|im_end|>\n";
 
 /// The think block a FINISHED assistant turn is rendered with.
@@ -389,6 +879,10 @@ pub fn assistant_history_text(text: &str) -> &str {
 /// resident KV stays a prefix of the next prompt.
 pub const CHAT_IMAGE_OPEN: &str = "<|vision_start|><|image_pad|>";
 pub const CHAT_IMAGE_CLOSE: &str = "<|vision_end|>";
+/// The start of a chat job's error when its model can't take the pictures it was given (no vision
+/// tower, or one not fetched yet): a caller may ask again without them.
+pub const NO_PICTURES: &str = "this node's chat model has no vision tower";
+
 /// Pictures one chat request may carry (all turns together).
 pub const MAX_CHAT_IMAGES: usize = 8;
 
@@ -448,7 +942,7 @@ pub fn split_chat_images(prompt: &str) -> Vec<PromptPiece<'_>> {
 
 /// Prefix-stable ChatML for multi-turn chat. Previous assistant turns are
 /// reconstructed with the same think-prefill the generation prompt used, so
-/// `prompt_n + reply + CHAT_COMMIT_SUFFIX` is a prefix of `prompt_{n+1}`.
+/// `prompt_{n+1}` extends the lane's `prompt_n + reply` with the closing marker.
 pub fn assemble_chat_prompt(system: &str, messages: &[ChatMessageJson]) -> String {
     assemble_chat_prompt_with_think(system, messages, CHAT_THINK_PREFILL)
 }
@@ -458,6 +952,127 @@ pub fn assemble_chat_prompt_with_think(
     messages: &[ChatMessageJson],
     think_prefill: &str,
 ) -> String {
+    render_chat(
+        system,
+        messages.iter().map(|m| (m.role.as_str(), m.text.as_str(), m.images.iter().flatten().map(|b64| chat_image_key(b64)))),
+        think_prefill, None, |_| {},
+    )
+}
+
+fn mistral_tool_call(out: &mut String, text: &str) {
+    out.push_str("[TOOL_CALLS]");
+    if let Ok(call) = makepad_strict_json::parse(text.as_bytes()) {
+        let function = call.get("function").unwrap_or(&call);
+        if let (Some(name), Some(args)) = (function.get("name").and_then(|v| v.as_str()), function.get("arguments")) {
+            out.push_str(name);
+            out.push_str("[ARGS]");
+            if let Some(json) = args.as_str() {
+                out.push_str(json);
+            } else {
+                args.write_into(out);
+            }
+            return;
+        }
+    }
+    // A client can also echo the original name[ARGS]json payload verbatim.
+    out.push_str(text.strip_prefix("[TOOL_CALLS]").unwrap_or(text));
+}
+
+fn render_mistral<'a, I: IntoIterator<Item = String>>(
+    system: &str,
+    mut rows: std::iter::Peekable<impl Iterator<Item = (&'a str, &'a str, I)>>,
+    settings: &str,
+    mut row_end: impl FnMut(usize),
+) -> String {
+    // The tokenizer adds BOS exactly once, including on a cold replay.
+    let format = ChatFormat::MistralV15;
+    let (open, close) = format.think_tags();
+    let mut out = String::new();
+    // Room measurement can supply the ChatML effort line. Only the settings
+    // block carries that instruction on Mistral.
+    let system = system.trim_end();
+    let system = ["/no_think", QWEN38_LOW_EFFORT, QWEN4_HIGH_EFFORT, QWEN4_XHIGH_EFFORT]
+        .into_iter().find_map(|line| system.strip_suffix(line)
+            .filter(|s| s.is_empty() || s.ends_with('\n'))).unwrap_or(system).trim_end();
+    if !system.is_empty() {
+        out.push_str("[SYSTEM_PROMPT]");
+        out.push_str(system);
+        out.push_str("[/SYSTEM_PROMPT]");
+    }
+    while let Some((role, text, _)) = rows.next_if(|(role, _, _)| matches!(*role, "system" | "tools" | "available_tools")) {
+        let (start, end) = if role == "system" {
+            ("[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]")
+        } else {
+            ("[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]")
+        };
+        out.push_str(start);
+        out.push_str(text);
+        out.push_str(end);
+    }
+    out.push_str(settings);
+    row_end(out.len());
+    while let Some((role, text, keys)) = rows.next() {
+        match role {
+            "assistant" | "tool_call" => {
+                let text = text.strip_suffix(format.stop_marker()).unwrap_or(text);
+                if role == "tool_call" {
+                    mistral_tool_call(&mut out, text);
+                } else {
+                    // A client may have stripped the opening block, or echoed
+                    // every generated byte. Never fabricate lost reasoning.
+                    let text = assistant_history_text(text);
+                    out.push_str(text.strip_prefix(close).unwrap_or(text));
+                }
+                if !matches!(rows.peek(), Some(("tool_call", _, _))) {
+                    out.push_str(format.stop_marker());
+                }
+            }
+            "reasoning" => {
+                out.push_str(open);
+                out.push_str(text);
+                out.push_str(close);
+            }
+            "tool" | "tool_results" => {
+                out.push_str("[TOOL_RESULTS]");
+                out.push_str(text);
+                out.push_str("[/TOOL_RESULTS]");
+            }
+            "system" => {
+                out.push_str("[SYSTEM_PROMPT]");
+                out.push_str(text);
+                out.push_str("[/SYSTEM_PROMPT]");
+            }
+            _ => {
+                out.push_str("[INST]");
+                for key in keys {
+                    out.push_str(&chat_image_marker(&key));
+                }
+                out.push_str(text);
+                out.push_str("[/INST]");
+            }
+        }
+        row_end(out.len());
+    }
+    out
+}
+
+/// Both job admission and room measurement render these bytes. The measure
+/// also uses each row boundary for memoizing text between control tokens.
+pub(crate) fn render_chat<'a, I: IntoIterator<Item = String>>(
+    system: &str,
+    rows: impl Iterator<Item = (&'a str, &'a str, I)>,
+    think_prefill: &str,
+    fallback: Option<&str>,
+    mut row_end: impl FnMut(usize),
+) -> String {
+    let mut rows = rows.peekable();
+    if let Some(fallback) = fallback.filter(|_| rows.peek().is_none()) {
+        row_end(fallback.len());
+        return fallback.to_string();
+    }
+    if think_prefill.starts_with("[MODEL_SETTINGS]") {
+        return render_mistral(system, rows, think_prefill, row_end);
+    }
     let history_prefill = history_think_prefill(think_prefill);
     let mut out = String::new();
     out.push_str("<|im_start|>system\n");
@@ -468,8 +1083,9 @@ pub fn assemble_chat_prompt_with_think(
         out.push_str(sys);
     }
     out.push_str("<|im_end|>\n");
-    for m in messages {
-        let role = match m.role.as_str() {
+    row_end(out.len());
+    for (role, text, keys) in rows {
+        let role = match role {
             "assistant" => "assistant",
             "system" => "system",
             _ => "user",
@@ -478,7 +1094,7 @@ pub fn assemble_chat_prompt_with_think(
         out.push_str(role);
         out.push('\n');
         if role == "assistant" {
-            let kept = assistant_history_text(&m.text);
+            let kept = assistant_history_text(text);
             if kept.contains("</think>") {
                 // The client echoed the reply VERBATIM — reasoning included.
                 // That text is the KV's own content: render it after the
@@ -493,15 +1109,17 @@ pub fn assemble_chat_prompt_with_think(
                 out.push_str(kept);
             }
         } else {
-            for image in m.images.iter().flatten() {
-                out.push_str(&chat_image_marker(&chat_image_key(image)));
+            for key in keys {
+                out.push_str(&chat_image_marker(&key));
             }
-            out.push_str(&m.text);
+            out.push_str(text);
         }
         out.push_str("<|im_end|>\n");
+        row_end(out.len());
     }
     out.push_str("<|im_start|>assistant\n");
     out.push_str(think_prefill);
+    row_end(out.len());
     out
 }
 
@@ -523,6 +1141,9 @@ pub struct PixalOptionsJson {
 #[derive(Clone, Debug, Default, SerJson, DeJson)]
 pub struct GenerateRequestJson {
     pub model: String,
+    /// With an empty model, allow fleet routing to choose a different model
+    /// for each node, including on admission retries.
+    pub any_model: Option<bool>,
     /// Lease origin (aicore §8): the submitter's durable node key. Absent on
     /// every legacy client — no origin, no lease, exactly today's behavior.
     pub origin_key: Option<String>,
@@ -540,9 +1161,25 @@ pub struct GenerateRequestJson {
     /// H3-style counts run the trained 4 — see `fast_backend`).
     pub steps: Option<u32>,
     pub guidance: Option<f64>,
-    /// "queue" (default): wait behind earlier jobs. "reject": fail with
+    /// "queue" (default): wait for a worker. "reject": fail with
     /// "busy" when any job is queued or running.
     pub queue_policy: Option<String>,
+    /// "interactive" or "batch". The heavy worker takes waiting interactive jobs first.
+    /// Chat replies default to interactive and other requests default to batch.
+    pub queue_class: Option<String>,
+    /// `"fleet"`: this hub routes the job for its caller, an app on this machine, the way
+    /// `/talk` routes its stages (this hub first, then the pinned hubs and the LAN fleet, by
+    /// ETA; images and videos without a queue policy try an idle GPU first), and keeps a job of its own
+    /// that mirrors the routed one: progress, streamed text and pieces, the artifacts (copied
+    /// here) and the end. The client polls, fetches and cancels that job as any other. The
+    /// node gets a plain request, so a job is routed once at most. Such a request does no work
+    /// here, so this machine's local use and a timed run's quiet do not refuse it (the node
+    /// applies its own); `queue_policy: "reject"` fails the job with the node's busy answer
+    /// instead of a 409. Absent: the job runs on this hub, as always.
+    pub route: Option<String>,
+    /// The generation domain of a routed request (`"image"`, `"music"`, ...). Required when
+    /// `model` is empty or unknown to this hub; when this hub knows the model, they must agree.
+    pub route_domain: Option<String>,
 
     // -- binary input (cross-stage chaining: image->mesh, image->video i2v,
     //    image->world; also audio analysis such as stems) --
@@ -606,10 +1243,14 @@ pub struct GenerateRequestJson {
     /// untouched. Any other value is refused.
     pub interpolate: Option<u32>,
 
-    // -- enhance domain (video-enhance backend) --
-    /// Resolution multiplier for the enhance stage: `2` or `4` (RealESRGAN
-    /// x4plus; x2 is the x4 pass box-downsampled). Absent or `1` = off.
+    // -- image upscale and video enhance --
+    /// Resolution multiplier (1, 2 or 4). ImageSR defaults to 4 and
+    /// enhances at 1. Video enhance treats an absent value or 1 as off.
     pub upscale: Option<u32>,
+    /// Explicit image factor, also accepted as `upscale`. If both are sent they must agree.
+    pub upscale_factor: Option<u32>,
+    /// ImageSR's detail strength, from 0 to 8 inclusive. Defaults to 4.
+    pub creativity: Option<u32>,
     /// Enhance stage: also compute a per-frame-pair RIFE motion field
     /// (flow + occlusion mask at t=0.5) and append it to the mp4 itself as
     /// a trailing `mkfl` box, for arbitrary-timestep playback warping.
@@ -637,7 +1278,8 @@ pub struct GenerateRequestJson {
     pub style: Option<String>,
     /// Cap on generated tokens per expansion. Default 512.
     pub max_tokens: Option<u32>,
-    /// 0 = greedy/deterministic; > 0 samples. Default 0.7.
+    /// Zero selects greedy generation. Sampling defaults to 1.0 for NemoChonk
+    /// and 0.7 for other models.
     pub temperature: Option<f64>,
     /// Number of alternative expansions (1..=8). When > 1 the job emits a
     /// second application/json artifact with all variants. Default 1.
@@ -651,6 +1293,9 @@ pub struct GenerateRequestJson {
     /// every conversation onto one identity and loses stickiness, exactly
     /// today's behavior.
     pub chat_session: Option<String>,
+    /// Optional shared-prefix identity for multi-worker swarm KV/DeltaNet
+    /// routing and warm prefix reuse across sessions sharing a system prompt.
+    pub prefix_id: Option<String>,
     /// Existing chat clients already send this (and `chat_messages`); the
     /// previous schema dropped the field, so every chat turn was wrapped as
     /// an image-expander job.
@@ -665,6 +1310,14 @@ pub struct GenerateRequestJson {
     /// Conversational reasoning control. Absent preserves the model/node
     /// default; `false` asks Qwen to answer without a generated think phase.
     pub thinking: Option<bool>,
+    /// Explicit reasoning effort level (`"off"|"low"|"high"|"xhigh"|"max"`, or
+    /// legacy booleans `false|true`). Takes precedence over `thinking` when both
+    /// are supplied.
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// The Claude model a `claude-cli` chat turn runs (`claude_cli::CLAUDE_MODELS`, e.g.
+    /// `claude-fable-5-2`). The claude-cli backend refuses a turn without one, or with one it
+    /// does not list; other backends ignore it.
+    pub claude_model: Option<String>,
 
     // -- speech domain (kokoro + indextts backends) --
     /// Text to speak. (`prompt` is accepted as a fallback when empty.)
@@ -680,6 +1333,10 @@ pub struct GenerateRequestJson {
     /// rendered, so playback can start at the first clause; the final artifacts
     /// (the whole take and its word timings) are unchanged.
     pub stream: Option<bool>,
+    /// The job's results stay in this hub's memory and never touch its disk
+    /// (people's voices and faces, say): the client fetches them and then
+    /// discards the job, which frees them. Default false: results are files.
+    pub memory_only: Option<bool>,
     /// Language for speech models: ISO 639-1 (`"en"`) or a BCP-47 tag.
     /// STT (`whisper`): the spoken language; TTS: the voice language when
     /// `voice` is unset. Absent = the model default (English).
@@ -733,8 +1390,9 @@ pub struct GenerateRequestJson {
     pub pixal: Option<PixalOptionsJson>,
 
     // -- splat domain (triposplat backend) --
-    /// Target gaussian count for the splat PLY. Default 262144 (the model's
-    /// maximum); clamped to 32768..=262144 and rounded to a multiple of 32,
+    /// Target gaussian count for the splat PLY. TripoSplat clamps to
+    /// 32768..=262144, Idol to 32768..=1048576; default 262144.
+    /// Rounded to a multiple of 32,
     /// the decoder's gaussians-per-anchor stride. More gaussians = more
     /// detail at linear storage and render cost; the denoiser runs once
     /// regardless, only the decode scales.
@@ -776,6 +1434,11 @@ pub struct GenerateRequestJson {
     /// operator-configured `MAKEPAD_AI_PEER_SOURCES` when the fleet shares a
     /// transfer secret.
     pub peer_tickets: Option<Vec<String>>,
+
+    /// Music domain, audio-to-audio accompaniment models (`mrt3`): the
+    /// accompaniment controls (role, style, CFG, Mirror, sampling) for the
+    /// clip on `input_b64`, or for autonomous generation without one.
+    pub accompaniment: Option<crate::realtime_wire::AudioControlUpdateJson>,
 }
 
 /// One requested LoRA adapter (see `GenerateRequestJson::loras`).
@@ -928,6 +1591,29 @@ mod stems_artifact_tests {
 // GET /job/<id>
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    #[test]
+    fn unified_memory_health_round_trips_and_older_nodes_read_not_unified() {
+        let old = r#"{"service":"makepad-asset-ai","version":"test","models_loaded":[]}"#;
+        let mut health = HealthJson::deserialize_json(old).unwrap();
+        assert_eq!(health.vram_unified, None);
+        for unified in [false, true] {
+            health.vram_unified = Some(unified);
+            health.vram_free_mb = Some(0);
+            health.vram_total_mb = Some(1);
+            let encoded = health.serialize_json();
+            let decoded = HealthJson::deserialize_json(&encoded).unwrap();
+            assert_eq!(decoded.vram_unified, Some(unified));
+            assert_eq!(decoded.vram_free_mb, Some(0));
+            assert_eq!(decoded.vram_total_mb, Some(1));
+            assert_eq!(decoded.serialize_json(), encoded);
+        }
+    }
+}
+
 pub const JOB_STATE_QUEUED: &str = "queued";
 pub const JOB_STATE_RUNNING: &str = "running";
 /// A live/realtime session (`POST /realtime`) that has started: the worker
@@ -1070,6 +1756,7 @@ pub struct ServingStatusJson {
     /// generated count of zero and its meter read an authoritative-looking
     /// `0 tok/s`. A counter is a counter; it does not belong in a label.
     pub gen_tokens: Option<u64>,
+    pub measure: Option<ChatMeasure>,
 }
 
 /// Live-session counters mirrored on `GET /job/<id>` (see
@@ -1128,6 +1815,17 @@ pub struct LiveStatusJson {
 // it; `"none"` sends no output frames while JSON messages continue; default
 // is "h264" when the service was built with the `video` cargo feature,
 // "raw" otherwise - see `RealtimeRequestJson::output_encoding`).
+//
+// Audio sessions (a model whose live medium is audio, e.g. `mrt3`; `/health`
+// lists `"audio_stream"` in `realtime` when the build has one) keep the same
+// header with kind 4 (interleaved LE i16) or 5 (interleaved LE f32), and
+// bytes 5..12 read `channels:u8 (1|2), frames_per_ch:u16, sample_rate_hz:u32`
+// (see `realtime_wire::AudioFrameHeader`). Live input must be 48 kHz; mono is
+// duplicated to stereo. Input queues in order (never coalesced) up to
+// `audio.max_queue_ms` (default 320; whole 1920-sample codec frames drop from
+// the front past it; 0 = lossless). Encodings: "pcm16" (default) | "f32" |
+// "none"; a video frame or video encoding on an audio session (and the
+// reverse) is refused. See `crate::realtime_audio`.
 // `frame_index` is the session's output counter. When a NEW socket
 // connects to an H.264-output session, the encoder is asked for a fresh
 // keyframe (SPS/PPS + IDR) so the new client can start decoding
@@ -1168,7 +1866,8 @@ pub struct LiveStatusJson {
 //    (when a backend produces structured per-frame data; sent before that
 //    frame, and still sent when output_encoding is "none")
 //   {"type":"stats", "frame_index":N, "fps":.., "frame_ms":..,
-//    "stage_ms":{"prep":..,"model":..,"text_encode":..,"post":..},
+//    "stage_ms":{"prep":..,"model":..,"text_encode":..,"encode":..,
+//    "denoise":..,"decode":..,"post":..},
 //    "frames_in":.., "frames_out":.., "dropped":..,
 //    "codec":{"input":"h264","output":"h264","dropped_decode":N},
 //    "loop_mode":"feed"|"feedback", "frame_diff":<mean |out - previous
@@ -1178,13 +1877,8 @@ pub struct LiveStatusJson {
 //   {"type":"stopped", "reason":"stopped"|"cancelled"|"error"}  (once, as
 //    the session ends; sockets are then closed from the server side)
 //
-// IMPORTANT TRANSPORT NOTE: the in-repo `HttpServer`'s websocket write
-// thread (platform/network/src/http_server.rs, `handle_web_socket`) always
-// frames server -> client pushes with the WebSocket **Binary** opcode —
-// there is no server -> client Text-frame path in this transport. So,
-// although the messages above are JSON text, they physically arrive as
-// Binary websocket frames, indistinguishable BY OPCODE from a pushed output
-// frame. Every server -> client push is therefore self-describing instead:
+// Realtime sends control JSON and output frames with the WebSocket Binary opcode.
+// Every server -> client push is self-describing:
 // if the first 4 bytes equal `FRAME_MAGIC` it is a binary frame per the
 // layout above; otherwise the whole payload is UTF-8 JSON. Clients MUST
 // dispatch on this signature, not the WS opcode (`realtime_wire::
@@ -1212,7 +1906,8 @@ pub struct RealtimeRequestJson {
     /// "feed" (default): wait for client-pushed input frames. "feedback":
     /// the session's own previous output (camera-warped) is the next init.
     pub loop_mode: Option<String>,
-    /// "none" | "raw" | "png" | "h264" - output frame payload format.
+    /// "none" | "raw" | "png" | "h264" - output frame payload format
+    /// ("none" | "pcm16" | "f32" on an audio session, default "pcm16").
     /// "none" suppresses output frames while stats/aux/error/stopped continue
     /// and is refused with `loop_mode = "feedback"`. Default:
     /// "h264" when this service was built with the `video` cargo feature
@@ -1239,6 +1934,20 @@ pub struct RealtimeRequestJson {
     pub noise_mode: Option<String>,
     pub camera: Option<crate::realtime_wire::CameraUpdateJson>,
     pub drift: Option<crate::realtime_wire::DriftUpdateJson>,
+    /// "stored" (default): the model computes as its weights are stored,
+    /// as its jobs do. "fast": the faster arithmetic the backend has for
+    /// live loops, speed over the last bits (flux2-klein: FP8 MLPs and f16
+    /// tensor-core VAE convs). Set at open only.
+    pub arithmetic: Option<String>,
+    /// How many rows of the prompt's text window the model reads: the
+    /// prompt's own tokens always, then pad rows up to this many (0: the
+    /// prompt's tokens alone). Absent: the whole window, as the reference
+    /// reads it (flux2-klein: 512). Fewer is less work every step. Set at
+    /// open only; a backend without a text window reads the prompt as ever.
+    pub text_rows: Option<u32>,
+    /// Audio sessions only (models whose live medium is audio): the initial
+    /// accompaniment controls. A malformed block is refused (400).
+    pub audio: Option<crate::realtime_wire::AudioControlUpdateJson>,
 }
 
 #[derive(Clone, Debug, SerJson, DeJson)]
@@ -1335,6 +2044,65 @@ mod warm_history_tests {
             role: role.to_string(),
             text: text.to_string(),
         }
+    }
+
+    #[test]
+    fn mistral_v15_effort_is_in_settings_and_never_a_qwen_system_line() {
+        let messages = [msg("user", "One?")];
+        for (requested, expected) in [
+            (None, "high"),
+            (Some(ReasoningEffort::Off), "low"),
+            (Some(ReasoningEffort::Low), "low"),
+            (Some(ReasoningEffort::High), "high"),
+            (Some(ReasoningEffort::XHigh), "max"),
+        ] {
+            let prefill = think_prefill_for_effort("nemochonk-nano-mxfp4", None, requested);
+            assert_eq!(assemble_chat_prompt_with_think("Help.", &messages, prefill),
+                format!(r#"[SYSTEM_PROMPT]Help.[/SYSTEM_PROMPT][MODEL_SETTINGS]{{"reasoning_effort":"{expected}"}}[/MODEL_SETTINGS][INST]One?[/INST]"#));
+        }
+        assert_eq!(think_prefill_for_request("nemochonk-flash-q2k", Some(false)),
+            r#"[MODEL_SETTINGS]{"reasoning_effort":"low"}[/MODEL_SETTINGS]"#);
+    }
+
+    #[test]
+    fn mistral_v15_preserves_echoed_reasoning_and_accepts_stripped_history() {
+        let prefill = think_prefill_for_model("nemochonk-nano-ud-q4kxl");
+        let user = msg("user", "One?");
+        let first = assemble_chat_prompt_with_think("Help.", std::slice::from_ref(&user), prefill);
+        let next = |reply: &str| assemble_chat_prompt_with_think("Help.", &[
+            user.clone(), msg("assistant", reply), msg("user", "Two?"),
+        ], prefill);
+        let reply = "[THINK]count[/THINK]1";
+        assert_eq!(next(reply), format!("{first}{reply}</s>[INST]Two?[/INST]"));
+        assert_eq!(next(&format!("{reply}</s>")), next(reply));
+        assert_eq!(next("[/THINK]1"), next("1"));
+        assert_eq!(next("1"), format!("{first}1</s>[INST]Two?[/INST]"));
+    }
+
+    #[test]
+    fn mistral_v15_renders_tools_in_order_and_closes_the_assistant_once() {
+        let prefill = think_prefill_for_effort("nemochonk-flash-mxfp4", Some(false), Some(ReasoningEffort::XHigh));
+        let messages = [
+            msg("tools", r#"[{"name":"lookup"}]"#),
+            msg("user", "Check A"),
+            msg("reasoning", "look up"),
+            msg("tool_call", r#"{"name":"lookup","arguments":{"q":"A"}}"#),
+            msg("tool", r#"{"answer":42}"#),
+        ];
+        let prompt = assemble_chat_prompt_with_think("Help.", &messages, prefill);
+        assert_eq!(prompt, concat!(
+            "[SYSTEM_PROMPT]Help.[/SYSTEM_PROMPT]",
+            r#"[AVAILABLE_TOOLS][{"name":"lookup"}][/AVAILABLE_TOOLS]"#,
+            r#"[MODEL_SETTINGS]{"reasoning_effort":"max"}[/MODEL_SETTINGS]"#,
+            "[INST]Check A[/INST][THINK]look up[/THINK]",
+            r#"[TOOL_CALLS]lookup[ARGS]{"q":"A"}</s>[TOOL_RESULTS]{"answer":42}[/TOOL_RESULTS]"#,
+        ));
+        let echoed = [
+            messages[0].clone(), messages[1].clone(),
+            msg("assistant", r#"[THINK]look up[/THINK][TOOL_CALLS]lookup[ARGS]{"q":"A"}"#),
+            messages[4].clone(),
+        ];
+        assert_eq!(assemble_chat_prompt_with_think("Help.", &echoed, prefill), prompt);
     }
 
     /// A stored assistant turn exactly as the game client sends it.
@@ -1445,10 +2213,8 @@ mod warm_history_tests {
 
     /// Open-think warmth, achieved: a client that echoes the reply VERBATIM
     /// (reasoning included — the fleet provider's wire transcript does
-    /// exactly this) gets a rendered turn that is byte-identical to the
-    /// tokens the lane generated, so the next prompt extends the KV and the
-    /// node prefills only the delta. This is the property the wire mirror
-    /// in `providers/qwen.rs` exists to provide.
+    /// exactly this) reproduces the prompt and raw reply held in the lane.
+    /// The next prefill supplies the closing marker and the new turn.
     #[test]
     fn an_echoed_raw_reply_makes_open_think_warm() {
         let (system, first_turn, visible) = a_real_conversation();
@@ -1457,7 +2223,7 @@ mod warm_history_tests {
         let prompt_1 = assemble_chat_prompt_with_think(&system, &first_turn, think);
         let reasoning = "The door is at x=3. A lamp goes beside it.";
         let raw = format!("{reasoning}\n</think>\n\n{visible}");
-        let committed = format!("{prompt_1}{raw}{CHAT_COMMIT_SUFFIX}");
+        let closed_turn = format!("{prompt_1}{raw}{CHAT_COMMIT_SUFFIX}");
 
         let mut second_turn = first_turn.clone();
         second_turn.push(msg("assistant", &raw));
@@ -1465,15 +2231,15 @@ mod warm_history_tests {
         let prompt_2 = assemble_chat_prompt_with_think(&system, &second_turn, think);
 
         assert!(
-            prompt_2.starts_with(&committed),
-            "an echoed raw turn must extend what the lane holds.\n  held:  {:?}\n  sent:  {:?}",
-            &committed[committed.len().saturating_sub(120)..],
-            &prompt_2[..prompt_2.len().min(committed.len() + 40)],
+            prompt_2.starts_with(&closed_turn),
+            "the next prompt must close the lane's raw reply.\n  expected:  {:?}\n  sent:  {:?}",
+            &closed_turn[closed_turn.len().saturating_sub(120)..],
+            &prompt_2[..prompt_2.len().min(closed_turn.len() + 40)],
         );
         assert!(
-            prompt_2.len() - committed.len() < 120,
-            "the delta should be one user turn, got {} bytes",
-            prompt_2.len() - committed.len()
+            prompt_2.len() - closed_turn.len() < 120,
+            "only the new user turn should follow the closing marker, got {} bytes",
+            prompt_2.len() - closed_turn.len()
         );
     }
 
@@ -1789,4 +2555,114 @@ pub struct SongTimingJson {
     pub version: u32,
     pub seconds: f64,
     pub sections: Vec<SongSectionJson>,
+}
+
+#[cfg(test)]
+mod reasoning_effort_tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_effort_round_trips_strings_and_booleans_and_rejects_invalid() {
+        for (variant, slug) in [
+            (ReasoningEffort::Off, "off"),
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::High, "high"),
+            (ReasoningEffort::XHigh, "xhigh"),
+        ] {
+            assert_eq!(variant.as_str(), slug);
+            assert_eq!(ReasoningEffort::parse(slug), Some(variant));
+            let json = variant.serialize_json();
+            assert_eq!(json, format!("\"{slug}\""));
+            assert_eq!(ReasoningEffort::deserialize_json(&json).unwrap(), variant);
+        }
+
+        // Case-insensitive and alias forms.
+        assert_eq!(ReasoningEffort::deserialize_json("\"NONE\"").unwrap(), ReasoningEffort::Off);
+        assert_eq!(ReasoningEffort::deserialize_json("\"LOW\"").unwrap(), ReasoningEffort::Low);
+        assert_eq!(ReasoningEffort::deserialize_json("\"Extra-High\"").unwrap(), ReasoningEffort::XHigh);
+        assert_eq!(ReasoningEffort::deserialize_json("\"MAX\"").unwrap(), ReasoningEffort::XHigh);
+
+        // Legacy boolean forms deserialize cleanly.
+        assert_eq!(ReasoningEffort::deserialize_json("false").unwrap(), ReasoningEffort::Off);
+        assert_eq!(ReasoningEffort::deserialize_json("true").unwrap(), ReasoningEffort::High);
+
+        // Invalid values fail closed.
+        assert!(ReasoningEffort::deserialize_json("\"medium\"").is_err());
+        assert!(ReasoningEffort::deserialize_json("42").is_err());
+    }
+
+    #[test]
+    fn generate_and_room_requests_accept_boolean_thinking_and_reasoning_effort() {
+        let bool_off = deserialize_generate_request_lenient(
+            r#"{"model":"qwen4-35b-a3b-q8","thinking":false}"#,
+        )
+        .unwrap();
+        assert_eq!(bool_off.thinking, Some(false));
+        assert_eq!(bool_off.reasoning_effort, None);
+        assert_eq!(
+            effective_reasoning_effort(bool_off.thinking, bool_off.reasoning_effort),
+            Some(ReasoningEffort::Off)
+        );
+
+        let explicit = deserialize_generate_request_lenient(
+            r#"{"model":"qwen4-35b-a3b-q8","reasoning_effort":"xhigh","prefix_id":"repo-v1"}"#,
+        )
+        .unwrap();
+        assert_eq!(explicit.reasoning_effort, Some(ReasoningEffort::XHigh));
+        assert_eq!(explicit.prefix_id.as_deref(), Some("repo-v1"));
+
+        // String sent in legacy `thinking` field normalizes into `reasoning_effort`.
+        let str_thinking = deserialize_generate_request_lenient(
+            r#"{"model":"qwen4-35b-a3b-q8","thinking":"low"}"#,
+        )
+        .unwrap();
+        assert_eq!(str_thinking.thinking, None);
+        assert_eq!(str_thinking.reasoning_effort, Some(ReasoningEffort::Low));
+
+        // Explicit `reasoning_effort` wins over legacy `thinking`.
+        let both = deserialize_generate_request_lenient(
+            r#"{"model":"qwen4-35b-a3b-q8","thinking":false,"reasoning_effort":"high"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            effective_reasoning_effort(both.thinking, both.reasoning_effort),
+            Some(ReasoningEffort::High)
+        );
+
+        // Invalid string in legacy `thinking` still errors cleanly.
+        assert!(deserialize_generate_request_lenient(
+            r#"{"model":"qwen4-35b-a3b-q8","thinking":"bogus"}"#,
+        )
+        .is_err());
+
+        // ChatRoomRequest accepts the same combinations.
+        let room = deserialize_chat_room_request_lenient(
+            r#"{"model":"qwen4-35b-a3b-q8","thinking":"low"}"#,
+        )
+        .unwrap();
+        assert_eq!(room.reasoning_effort, Some(ReasoningEffort::Low));
+    }
+
+    #[test]
+    fn open_think_and_prefill_cover_qwen4_and_minimax_m3() {
+        assert!(model_uses_open_think("qwen4-35b-a3b-q8"));
+        assert!(model_uses_open_think("qwen4-35b-a3b-iq4xs"));
+        assert!(model_uses_open_think("minimax-m3-iq4xs"));
+        assert!(!model_uses_open_think("qwen3.5-9b"));
+
+        assert_eq!(
+            think_prefill_for_effort("qwen4-35b-a3b-q8", None, Some(ReasoningEffort::Off)),
+            CHAT_THINK_PREFILL_BRIEF_38
+        );
+        for effort in [ReasoningEffort::Low, ReasoningEffort::High, ReasoningEffort::XHigh] {
+            assert_eq!(
+                think_prefill_for_effort("qwen4-35b-a3b-q8", Some(false), Some(effort)),
+                CHAT_THINK_PREFILL_OPEN
+            );
+        }
+        assert_eq!(
+            think_prefill_for_effort("qwen4-35b-a3b-q8", Some(false), None),
+            CHAT_THINK_PREFILL_BRIEF_38
+        );
+    }
 }

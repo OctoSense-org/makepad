@@ -2,8 +2,9 @@
 use makepad_font_core::{
     font::{Font, FontId},
     font_face::{FontData, FontFace},
-    rustybuzz,
+    harfrust,
 };
+#[cfg(feature = "desktop")]
 use makepad_script::{id, LiveId};
 use makepad_hal::{
     font::{wire, FontSource, GlyphEntry},
@@ -59,7 +60,6 @@ pub struct Text {
     font: Font,
     opened: bool,
     atlas: Id,
-    atlas_size: [f32; 2],
     generation: u32,
     ready: HashMap<Key, GlyphEntry>,
     pending: HashSet<Key>,
@@ -81,7 +81,6 @@ impl Text {
             font,
             opened: false,
             atlas: Id::NONE,
-            atlas_size: [1.0; 2],
             generation: 0,
             ready: HashMap::new(),
             pending: HashSet::new(),
@@ -109,17 +108,17 @@ impl Text {
             HalEvent::AtlasInfo {
                 kind: wire::atlas::RASTER,
                 texture,
-                w,
-                h,
                 generation,
+                ..
             } => {
                 if self.generation != 0 && self.generation != generation {
                     self.ready.clear();
                     self.pending.clear();
                 }
+                // a new size may have room for what had none
+                self.ready.retain(|_, entry| entry.atlas_kind != wire::glyph::NO_ROOM);
                 self.generation = generation;
                 self.atlas = texture;
-                self.atlas_size = [w as f32, h as f32];
             }
             HalEvent::GlyphsReady {
                 font: FONT_ID,
@@ -142,9 +141,11 @@ impl Text {
                 slots,
             } => {
                 if generation == self.generation {
+                    // what had no room is asked for again: there may be room now
                     let slots: HashSet<_> = wire::read_slots(slots, count).into_iter().collect();
-                    self.ready
-                        .retain(|_, entry| !slots.contains(&(entry.slot, entry.slot_gen)));
+                    self.ready.retain(|_, entry| {
+                        !slots.contains(&(entry.slot, entry.slot_gen)) && entry.atlas_kind != wire::glyph::NO_ROOM
+                    });
                 }
             }
             _ => return Ok(false),
@@ -153,6 +154,7 @@ impl Text {
     }
 
     /// Where the baseline of a line of `size` sits below the line's top.
+    #[cfg(feature = "desktop")]
     pub fn ascender(&self, size: f32) -> f32 {
         self.font.ascender_in_ems() * size
     }
@@ -165,6 +167,24 @@ impl Text {
 
     pub fn end_layout(&mut self) {
         self.runs.retain(|_, run| run.used);
+    }
+
+    /// One row, shortened at a character boundary if its shaped width exceeds the room.
+    #[cfg(feature = "desktop")]
+    pub fn single_line(&mut self, value: &str, size: f32, room: f32, height: f32) -> Arc<Shaped> {
+        let value = value.lines().next().unwrap_or_default();
+        let mut shape = |s: &str| self.shape(s, size, f32::INFINITY, height);
+        let run = shape(value);
+        if run.width <= room {
+            return run;
+        }
+        let ends: Vec<_> = value.char_indices().map(|(i, _)| i).collect();
+        let prefix = |end: usize| format!("{}…", value[..end].trim_end());
+        let count = ends.partition_point(|&end| shape(&prefix(end)).width <= room);
+        match ends[..count].last() {
+            Some(&end) => shape(&prefix(end)),
+            None => shape(""),
+        }
     }
 
     pub fn shape(&mut self, text: &str, size: f32, width: f32, height: f32) -> Arc<Shaped> {
@@ -186,12 +206,9 @@ impl Text {
         let ascender = self.font.ascender_in_ems() * size;
         let mut baseline = [ascender; 2];
         for paragraph in text.split('\n') {
-            let shaped = self.font.with_rustybuzz_face(|face| {
-                let mut input = rustybuzz::UnicodeBuffer::new();
-                input.push_str(paragraph);
-                input.guess_segment_properties();
-                rustybuzz::shape(face, &[], input)
-            });
+            let mut input = harfrust::UnicodeBuffer::new();
+            input.push_str(paragraph);
+            let shaped = self.font.shape(&[], input);
             let infos = shaped.glyph_infos();
             let positions = shaped.glyph_positions();
             // Keep shaping clusters intact. Prefer whitespace breaks; a single
@@ -288,6 +305,7 @@ impl Text {
 
     /// Appends the glyph instances of `line` (its top at `y`) clipped to `bounds`; the glyphs
     /// the atlas lacks are asked for in `requests`.
+    #[cfg(feature = "desktop")]
     #[allow(clippy::too_many_arguments)]
     pub fn glyph_instances(
         &mut self,
@@ -314,7 +332,7 @@ impl Text {
             let Some(entry) = self.lookup(glyph.id, line.style.size, dpi, requests) else {
                 continue;
             };
-            if entry.atlas_kind == wire::glyph::EMPTY {
+            if entry.atlas_kind == wire::glyph::EMPTY || entry.atlas_kind == wire::glyph::NO_ROOM {
                 continue;
             }
             let (rect, uv) = self.quad(entry, baseline, line.style.size);
@@ -400,6 +418,7 @@ impl Text {
     }
 
     /// What the last frame's text waits for before it can be drawn, while it waits (`drawable`).
+    #[cfg(any(feature = "desktop", test))]
     pub fn waits(&self) -> Option<&'static str> {
         if self.drawable(&self.used) {
             None
@@ -414,12 +433,14 @@ impl Text {
 
     /// A frame drawn apart from the boot window's (the JIT ring's tooltip): its glyphs are
     /// pinned (`finish_pinned`) instead of this frame's.
+    #[cfg(any(feature = "desktop", test))]
     pub fn begin_pinned(&mut self) {
         self.pinned.clear();
         self.pinning = true;
     }
 
     /// Asks for the pinned glyphs the atlas lacks; whether they are all there to draw.
+    #[cfg(any(feature = "desktop", test))]
     pub fn finish_pinned(&mut self, writer: &mut CmdWriter, requests: &[(u32, f32)]) -> bool {
         self.pinning = false;
         if !requests.is_empty() {
@@ -429,6 +450,7 @@ impl Text {
     }
 
     /// The pinned glyphs may go (the next frame of the boot window releases them).
+    #[cfg(feature = "desktop")]
     pub fn unpin(&mut self) {
         self.pinned.clear();
     }
@@ -438,7 +460,8 @@ impl Text {
     }
 
     /// Identical raster metric convention to DrawText: origin is relative to
-    /// the baseline, with padding around the host's raster rectangle.
+    /// the baseline, with padding around the host's raster rectangle. The UVs are texels, so
+    /// they stay right when the host's atlas grows.
     pub fn quad(&self, entry: GlyphEntry, baseline: [f32; 2], size: f32) -> ([f32; 4], [f32; 4]) {
         let scale = size / entry.scale;
         let [x, y, w, h] = entry.rect.map(|v| v as f32);
@@ -449,8 +472,7 @@ impl Text {
             w * scale,
             h * scale,
         ];
-        let [aw, ah] = self.atlas_size;
-        (rect, [x / aw, y / ah, (x + w) / aw, (y + h) / ah])
+        (rect, [x, y, x + w, y + h])
     }
 }
 

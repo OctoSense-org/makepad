@@ -13,29 +13,30 @@ pub struct CfgSet {
 
 impl CfgSet {
     /// The target the program is read for: the machine Relax runs on (JIT target), or
-    /// MAKEPAD_RUN_CHECK_TARGET's.
+    /// RELAX_CHECK_TARGET's.
     pub fn host(sess: &std::sync::Arc<crate::Session>, features: &[String]) -> CfgSet {
-        // MAKEPAD_RUN_CHECK_TARGET=x86_64-pc-windows-gnu: type-check (`makepad check` / `makepad run
-        // --check`, with cargo's `--target` of the same triple) another platform's code from here
-        // and MAKEPAD_RUN_CHECK_TARGET=aarch64-apple-darwin / x86_64-unknown-linux-gnu (`makepad host-gen`
-        // reads the provided crates as each target sees them)
-        let mut cs = match sess.options.check_target {
-            crate::options::CheckTarget::WindowsX64 => CfgSet::windows_x64(sess, features),
-            crate::options::CheckTarget::MacosArm64 => CfgSet::macos_arm64(sess, features),
-            crate::options::CheckTarget::LinuxX64 => CfgSet::linux_x64(sess, features),
-            crate::options::CheckTarget::AndroidArm64 => CfgSet::android_arm64(sess, features),
-            crate::options::CheckTarget::IosArm64 => CfgSet::ios_arm64(sess, features),
-            crate::options::CheckTarget::Web(w) => CfgSet::web(sess, w, features),
-            // machine() adds the extra cfgs itself
-            crate::options::CheckTarget::Host => return CfgSet::machine(sess, features),
-        };
-        // cargo with `--target` applies RUSTFLAGS to the target's artifacts only, not to the
-        // proc-macro world (machine()), which Relax builds for here
+        let mut cs = CfgSet::for_target(sess, sess.options.check_target, features);
         cs.set.extend(sess.options.cfgs.iter().cloned());
         cs
     }
 
-    /// The machine Relax runs on, whatever MAKEPAD_RUN_CHECK_TARGET checks: code Relax itself runs
+    /// Base target cfgs shared by resolution, target queries and program loading.
+    /// The caller adds any build-specific flags, such as makepad_os.
+    pub fn for_target(sess: &std::sync::Arc<crate::Session>, target: crate::options::CheckTarget, features: &[String]) -> CfgSet {
+        use crate::options::CheckTarget as C;
+        match target {
+            C::Host => Self::machine_base(sess, features),
+            C::WindowsX64 => Self::windows_x64(sess, features),
+            C::MacosArm64 => Self::macos_arm64(sess, features),
+            C::LinuxX64 => Self::linux_x64(sess, features),
+            C::LinuxArm64 => Self::linux_arm64(sess, features),
+            C::AndroidArm64 => Self::android_arm64(sess, features),
+            C::IosArm64 => Self::ios_arm64(sess, features),
+            C::Web(w) => Self::web(sess, w, features),
+        }
+    }
+
+    /// The machine Relax runs on, whatever RELAX_CHECK_TARGET checks: code Relax itself runs
     /// at compile time (the proc-macro world, pmhost.rs) is built for here. A world read as
     /// another target called that target's OS (Windows' FlsAlloc on Linux): every JIT derive
     /// failed, and `makepad host-gen` wrote a short Windows table.
@@ -58,6 +59,8 @@ impl CfgSet {
             CfgSet::ios_arm64(sess, features)
         } else if cfg!(windows) {
             CfgSet::windows_x64(sess, features)
+        } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            CfgSet::linux_arm64(sess, features)
         } else {
             CfgSet::linux_x64(sess, features)
         }
@@ -183,6 +186,35 @@ impl CfgSet {
         }
         CfgSet { session: sess.clone(), set }
     }
+
+    /// aarch64 Linux, release (no debug_assertions), panic=abort, not test.
+    pub fn linux_arm64(sess: &std::sync::Arc<crate::Session>, features: &[String]) -> CfgSet {
+        let mut set = Vec::new();
+        for s in [
+            "unix",
+            "target_os=linux",
+            "target_family=unix",
+            "target_arch=aarch64",
+            "target_pointer_width=64",
+            "target_endian=little",
+            "target_env=gnu",
+            "target_abi=",
+            "target_vendor=unknown",
+            "target_has_atomic=8",
+            "target_has_atomic=16",
+            "target_has_atomic=32",
+            "target_has_atomic=64",
+            "target_has_atomic=ptr",
+            "panic=abort",
+            "target_feature=neon",
+        ] {
+            set.push(s.to_string());
+        }
+        for f in features {
+            set.push(format!("feature={}", f));
+        }
+        CfgSet { session: sess.clone(), set }
+    }
     /// x86_64-pc-windows-gnu (`rustc --print cfg --target x86_64-pc-windows-gnu`), release,
     /// panic=abort, not test.
     pub fn windows_x64(sess: &std::sync::Arc<crate::Session>, features: &[String]) -> CfgSet {
@@ -255,6 +287,8 @@ impl CfgSet {
             "aarch64-apple-darwin"
         } else if self.has("target_os=ios") {
             "aarch64-apple-ios"
+        } else if self.has("target_arch=aarch64") {
+            "aarch64-unknown-linux-gnu"
         } else {
             "x86_64-unknown-linux-gnu"
         }
@@ -588,4 +622,55 @@ pub fn cfg_attr_pred_end(p: Src, a: &Attr) -> usize {
         i += 1;
     }
     i
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CfgSet;
+
+    #[test]
+    fn cross_target_cfg_keeps_proc_macros_on_the_build_machine() {
+        use crate::options::CheckTarget;
+        let mut session = crate::Session::default();
+        let target = CheckTarget::from_triple("aarch64-unknown-linux-gnu").unwrap();
+        session.options.check_target = target;
+        session.options.cfgs.push("makepad_os".to_string());
+        let sess = std::sync::Arc::new(session);
+        let app = CfgSet::host(&sess, &[]);
+        let macros = CfgSet::machine(&sess, &[]);
+        assert_eq!(app.triple(), target.triple());
+        assert_eq!(macros.triple(), CheckTarget::Host.triple());
+        assert!(app.has("makepad_os") && app.has("target_arch=aarch64") && app.has("target_os=linux"));
+        assert!(!macros.has("makepad_os"));
+    }
+
+    #[test]
+    fn linux_arm64_cfg_matches_target_model() {
+        let sess = std::sync::Arc::new(crate::Session::default());
+        let cfg = CfgSet::linux_arm64(&sess, &["demo".to_string()]);
+        assert_eq!(cfg.triple(), "aarch64-unknown-linux-gnu");
+        for expected in [
+            "unix",
+            "target_os=linux",
+            "target_family=unix",
+            "target_arch=aarch64",
+            "target_pointer_width=64",
+            "target_endian=little",
+            "target_env=gnu",
+            "target_abi=",
+            "target_vendor=unknown",
+            "target_feature=neon",
+            "target_has_atomic=8",
+            "target_has_atomic=16",
+            "target_has_atomic=32",
+            "target_has_atomic=64",
+            "target_has_atomic=ptr",
+            "panic=abort",
+            "feature=demo",
+        ] {
+            assert!(cfg.has(expected), "missing cfg {expected} in {:?}", cfg.set);
+        }
+        // Relax std does not provide AtomicU128/AtomicI128; match macos_arm64/ios_arm64/android_arm64.
+        assert!(!cfg.has("target_has_atomic=128"));
+    }
 }

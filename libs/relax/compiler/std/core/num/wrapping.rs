@@ -1,5 +1,4 @@
-//! Wrapping<T> and Saturating<T>. Integer `+ - * << >>` and unary `-` already wrap in Relax
-//! (release semantics, as rustc --release), so Wrapping's operators forward to them.
+//! Integer wrappers for modular and saturating arithmetic.
 
 use crate::fmt;
 use crate::ops::*;
@@ -39,221 +38,403 @@ impl<T: fmt::Octal> fmt::Octal for Wrapping<T> {
     }
 }
 
-impl<T: Add<Output = T>> Add for Wrapping<T> {
-    type Output = Wrapping<T>;
-    fn add(self, rhs: Wrapping<T>) -> Wrapping<T> {
-        Wrapping(self.0 + rhs.0)
-    }
-}
-impl<T: Sub<Output = T>> Sub for Wrapping<T> {
-    type Output = Wrapping<T>;
-    fn sub(self, rhs: Wrapping<T>) -> Wrapping<T> {
-        Wrapping(self.0 - rhs.0)
-    }
-}
-impl<T: Mul<Output = T>> Mul for Wrapping<T> {
-    type Output = Wrapping<T>;
-    fn mul(self, rhs: Wrapping<T>) -> Wrapping<T> {
-        Wrapping(self.0 * rhs.0)
-    }
-}
-impl<T: BitXor<Output = T>> BitXor for Wrapping<T> {
-    type Output = Wrapping<T>;
-    fn bitxor(self, rhs: Wrapping<T>) -> Wrapping<T> {
-        Wrapping(self.0 ^ rhs.0)
-    }
-}
-impl<T: BitOr<Output = T>> BitOr for Wrapping<T> {
-    type Output = Wrapping<T>;
-    fn bitor(self, rhs: Wrapping<T>) -> Wrapping<T> {
-        Wrapping(self.0 | rhs.0)
-    }
-}
-impl<T: BitAnd<Output = T>> BitAnd for Wrapping<T> {
-    type Output = Wrapping<T>;
-    fn bitand(self, rhs: Wrapping<T>) -> Wrapping<T> {
-        Wrapping(self.0 & rhs.0)
-    }
-}
-impl<T: Shl<usize, Output = T>> Shl<usize> for Wrapping<T> {
-    type Output = Wrapping<T>;
-    fn shl(self, rhs: usize) -> Wrapping<T> {
-        Wrapping(self.0 << rhs)
-    }
-}
-impl<T: Shr<usize, Output = T>> Shr<usize> for Wrapping<T> {
-    type Output = Wrapping<T>;
-    fn shr(self, rhs: usize) -> Wrapping<T> {
-        Wrapping(self.0 >> rhs)
-    }
-}
-impl<T: Not<Output = T>> Not for Wrapping<T> {
-    type Output = Wrapping<T>;
-    fn not(self) -> Wrapping<T> {
-        Wrapping(!self.0)
-    }
-}
-impl<T: Add<Output = T> + Copy> AddAssign for Wrapping<T> {
-    fn add_assign(&mut self, rhs: Wrapping<T>) {
-        self.0 = self.0 + rhs.0;
-    }
-}
-impl<T: Sub<Output = T> + Copy> SubAssign for Wrapping<T> {
-    fn sub_assign(&mut self, rhs: Wrapping<T>) {
-        self.0 = self.0 - rhs.0;
-    }
-}
-impl<T: Mul<Output = T> + Copy> MulAssign for Wrapping<T> {
-    fn mul_assign(&mut self, rhs: Wrapping<T>) {
-        self.0 = self.0 * rhs.0;
-    }
-}
-impl<T: BitXor<Output = T> + Copy> BitXorAssign for Wrapping<T> {
-    fn bitxor_assign(&mut self, rhs: Wrapping<T>) {
-        self.0 = self.0 ^ rhs.0;
-    }
-}
-impl<T: BitOr<Output = T> + Copy> BitOrAssign for Wrapping<T> {
-    fn bitor_assign(&mut self, rhs: Wrapping<T>) {
-        self.0 = self.0 | rhs.0;
-    }
-}
-impl<T: BitAnd<Output = T> + Copy> BitAndAssign for Wrapping<T> {
-    fn bitand_assign(&mut self, rhs: Wrapping<T>) {
-        self.0 = self.0 & rhs.0;
-    }
-}
-impl<T: Shl<usize, Output = T> + Copy> ShlAssign<usize> for Wrapping<T> {
-    fn shl_assign(&mut self, rhs: usize) {
-        self.0 = self.0 << rhs;
-    }
-}
-impl<T: Shr<usize, Output = T> + Copy> ShrAssign<usize> for Wrapping<T> {
-    fn shr_assign(&mut self, rhs: usize) {
-        self.0 = self.0 >> rhs;
+macro_rules! forward_ref_unop {
+    (impl $imp:ident, $method:ident for $t:ty) => {
+        impl $imp for &$t {
+            type Output = <$t as $imp>::Output;
+
+            #[inline]
+            fn $method(self) -> <$t as $imp>::Output {
+                $imp::$method(*self)
+            }
+        }
     }
 }
 
-// library/core/src/num/wrapping.rs wrapping_impl! and sh_impl_all!: what is per integer type
-// there. Div and Rem go through wrapping_div / wrapping_rem (MIN / -1 is MIN, not a panic), unary
-// minus is 0 - x (so the unsigned words have it), and every operator gets its forward_ref_binop!,
-// forward_ref_unop! and forward_ref_op_assign! family -- `a op &b`, `&a op b`, `&a op &b`,
-// `a op= &b` -- plus `a op= int` and `a op= &int` (ring's SHA-1 adds the `&Wrapping<u32>` a slice
-// iterator hands it).
-macro_rules! wrapping_forward_binop {
-    ($t:ty, $rhs:ty, $($tr:ident $m:ident)*) => ($(
-        impl<'a> $tr<$rhs> for &'a Wrapping<$t> {
-            type Output = Wrapping<$t>;
+macro_rules! forward_ref_binop {
+    (impl $imp:ident, $method:ident for $t:ty, $u:ty) => {
+        impl $imp<$u> for &$t {
+            type Output = <$t as $imp<$u>>::Output;
+
             #[inline]
-            fn $m(self, rhs: $rhs) -> Wrapping<$t> {
-                <Wrapping<$t> as $tr<$rhs>>::$m(*self, rhs)
+            #[track_caller]
+            fn $method(self, other: $u) -> <$t as $imp<$u>>::Output {
+                $imp::$method(*self, other)
             }
         }
-        impl<'a> $tr<&'a $rhs> for Wrapping<$t> {
-            type Output = Wrapping<$t>;
+
+        impl $imp<&$u> for $t {
+            type Output = <$t as $imp<$u>>::Output;
+
             #[inline]
-            fn $m(self, rhs: &'a $rhs) -> Wrapping<$t> {
-                <Wrapping<$t> as $tr<$rhs>>::$m(self, *rhs)
+            #[track_caller]
+            fn $method(self, other: &$u) -> <$t as $imp<$u>>::Output {
+                $imp::$method(self, *other)
             }
         }
-        impl<'a, 'b> $tr<&'a $rhs> for &'b Wrapping<$t> {
-            type Output = Wrapping<$t>;
+
+        impl $imp<&$u> for &$t {
+            type Output = <$t as $imp<$u>>::Output;
+
             #[inline]
-            fn $m(self, rhs: &'a $rhs) -> Wrapping<$t> {
-                <Wrapping<$t> as $tr<$rhs>>::$m(*self, *rhs)
+            #[track_caller]
+            fn $method(self, other: &$u) -> <$t as $imp<$u>>::Output {
+                $imp::$method(*self, *other)
             }
         }
+    }
+}
+
+macro_rules! forward_ref_op_assign {
+    (impl $imp:ident, $method:ident for $t:ty, $u:ty) => {
+        impl $imp<&$u> for $t {
+            #[inline]
+            #[track_caller]
+            fn $method(&mut self, other: &$u) {
+                $imp::$method(self, *other);
+            }
+        }
+    }
+}
+
+#[allow(unused_macros)]
+macro_rules! sh_impl_signed {
+    ($t:ident, $f:ident) => {
+        impl Shl<$f> for Wrapping<$t> {
+            type Output = Wrapping<$t>;
+
+            #[inline]
+            fn shl(self, other: $f) -> Wrapping<$t> {
+                if other < 0 {
+                    Wrapping(self.0.wrapping_shr(-other as u32))
+                } else {
+                    Wrapping(self.0.wrapping_shl(other as u32))
+                }
+            }
+        }
+        forward_ref_binop! { impl Shl, shl for Wrapping<$t>, $f }
+
+        impl ShlAssign<$f> for Wrapping<$t> {
+            #[inline]
+            fn shl_assign(&mut self, other: $f) {
+                *self = *self << other;
+            }
+        }
+        forward_ref_op_assign! { impl ShlAssign, shl_assign for Wrapping<$t>, $f }
+
+        impl Shr<$f> for Wrapping<$t> {
+            type Output = Wrapping<$t>;
+
+            #[inline]
+            fn shr(self, other: $f) -> Wrapping<$t> {
+                if other < 0 {
+                    Wrapping(self.0.wrapping_shl(-other as u32))
+                } else {
+                    Wrapping(self.0.wrapping_shr(other as u32))
+                }
+            }
+        }
+        forward_ref_binop! { impl Shr, shr for Wrapping<$t>, $f }
+
+        impl ShrAssign<$f> for Wrapping<$t> {
+            #[inline]
+            fn shr_assign(&mut self, other: $f) {
+                *self = *self >> other;
+            }
+        }
+        forward_ref_op_assign! { impl ShrAssign, shr_assign for Wrapping<$t>, $f }
+    };
+}
+
+macro_rules! sh_impl_unsigned {
+    ($t:ident, $f:ident) => {
+        impl Shl<$f> for Wrapping<$t> {
+            type Output = Wrapping<$t>;
+
+            #[inline]
+            fn shl(self, other: $f) -> Wrapping<$t> {
+                Wrapping(self.0.wrapping_shl(other as u32))
+            }
+        }
+        forward_ref_binop! { impl Shl, shl for Wrapping<$t>, $f }
+
+        impl ShlAssign<$f> for Wrapping<$t> {
+            #[inline]
+            fn shl_assign(&mut self, other: $f) {
+                *self = *self << other;
+            }
+        }
+        forward_ref_op_assign! { impl ShlAssign, shl_assign for Wrapping<$t>, $f }
+
+        impl Shr<$f> for Wrapping<$t> {
+            type Output = Wrapping<$t>;
+
+            #[inline]
+            fn shr(self, other: $f) -> Wrapping<$t> {
+                Wrapping(self.0.wrapping_shr(other as u32))
+            }
+        }
+        forward_ref_binop! { impl Shr, shr for Wrapping<$t>, $f }
+
+        impl ShrAssign<$f> for Wrapping<$t> {
+            #[inline]
+            fn shr_assign(&mut self, other: $f) {
+                *self = *self >> other;
+            }
+        }
+        forward_ref_op_assign! { impl ShrAssign, shr_assign for Wrapping<$t>, $f }
+    };
+}
+
+macro_rules! sh_impl_all {
+    ($($t:ident)*) => ($(
+        //sh_impl_unsigned! { $t, u8 }
+        //sh_impl_unsigned! { $t, u16 }
+        //sh_impl_unsigned! { $t, u32 }
+        //sh_impl_unsigned! { $t, u64 }
+        //sh_impl_unsigned! { $t, u128 }
+        sh_impl_unsigned! { $t, usize }
+
+        //sh_impl_signed! { $t, i8 }
+        //sh_impl_signed! { $t, i16 }
+        //sh_impl_signed! { $t, i32 }
+        //sh_impl_signed! { $t, i64 }
+        //sh_impl_signed! { $t, i128 }
+        //sh_impl_signed! { $t, isize }
     )*)
 }
 
-macro_rules! wrapping_forward_assign {
-    ($t:ty, $($tr:ident $m:ident)*) => ($(
-        impl<'a> $tr<&'a Wrapping<$t>> for Wrapping<$t> {
-            #[inline]
-            fn $m(&mut self, rhs: &'a Wrapping<$t>) {
-                <Wrapping<$t> as $tr<Wrapping<$t>>>::$m(self, *rhs)
-            }
-        }
-        impl $tr<$t> for Wrapping<$t> {
-            #[inline]
-            fn $m(&mut self, rhs: $t) {
-                <Wrapping<$t> as $tr<Wrapping<$t>>>::$m(self, Wrapping(rhs))
-            }
-        }
-        impl<'a> $tr<&'a $t> for Wrapping<$t> {
-            #[inline]
-            fn $m(&mut self, rhs: &'a $t) {
-                <Wrapping<$t> as $tr<Wrapping<$t>>>::$m(self, Wrapping(*rhs))
-            }
-        }
-    )*)
-}
+sh_impl_all! { u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize }
 
 macro_rules! wrapping_impl {
     ($($t:ty)*) => ($(
+        impl Add for Wrapping<$t> {
+            type Output = Wrapping<$t>;
+
+            #[inline]
+            fn add(self, other: Wrapping<$t>) -> Wrapping<$t> {
+                Wrapping(self.0.wrapping_add(other.0))
+            }
+        }
+        forward_ref_binop! { impl Add, add for Wrapping<$t>, Wrapping<$t> }
+
+        impl AddAssign for Wrapping<$t> {
+            #[inline]
+            fn add_assign(&mut self, other: Wrapping<$t>) {
+                *self = *self + other;
+            }
+        }
+        forward_ref_op_assign! { impl AddAssign, add_assign for Wrapping<$t>, Wrapping<$t> }
+
+        impl AddAssign<$t> for Wrapping<$t> {
+            #[inline]
+            fn add_assign(&mut self, other: $t) {
+                *self = *self + Wrapping(other);
+            }
+        }
+        forward_ref_op_assign! { impl AddAssign, add_assign for Wrapping<$t>, $t }
+
+        impl Sub for Wrapping<$t> {
+            type Output = Wrapping<$t>;
+
+            #[inline]
+            fn sub(self, other: Wrapping<$t>) -> Wrapping<$t> {
+                Wrapping(self.0.wrapping_sub(other.0))
+            }
+        }
+        forward_ref_binop! { impl Sub, sub for Wrapping<$t>, Wrapping<$t> }
+
+        impl SubAssign for Wrapping<$t> {
+            #[inline]
+            fn sub_assign(&mut self, other: Wrapping<$t>) {
+                *self = *self - other;
+            }
+        }
+        forward_ref_op_assign! { impl SubAssign, sub_assign for Wrapping<$t>, Wrapping<$t> }
+
+        impl SubAssign<$t> for Wrapping<$t> {
+            #[inline]
+            fn sub_assign(&mut self, other: $t) {
+                *self = *self - Wrapping(other);
+            }
+        }
+        forward_ref_op_assign! { impl SubAssign, sub_assign for Wrapping<$t>, $t }
+
+        impl Mul for Wrapping<$t> {
+            type Output = Wrapping<$t>;
+
+            #[inline]
+            fn mul(self, other: Wrapping<$t>) -> Wrapping<$t> {
+                Wrapping(self.0.wrapping_mul(other.0))
+            }
+        }
+        forward_ref_binop! { impl Mul, mul for Wrapping<$t>, Wrapping<$t> }
+
+        impl MulAssign for Wrapping<$t> {
+            #[inline]
+            fn mul_assign(&mut self, other: Wrapping<$t>) {
+                *self = *self * other;
+            }
+        }
+        forward_ref_op_assign! { impl MulAssign, mul_assign for Wrapping<$t>, Wrapping<$t> }
+
+        impl MulAssign<$t> for Wrapping<$t> {
+            #[inline]
+            fn mul_assign(&mut self, other: $t) {
+                *self = *self * Wrapping(other);
+            }
+        }
+        forward_ref_op_assign! { impl MulAssign, mul_assign for Wrapping<$t>, $t }
+
         impl Div for Wrapping<$t> {
             type Output = Wrapping<$t>;
+
             #[inline]
-            fn div(self, rhs: Wrapping<$t>) -> Wrapping<$t> {
-                Wrapping(self.0.wrapping_div(rhs.0))
+            fn div(self, other: Wrapping<$t>) -> Wrapping<$t> {
+                Wrapping(self.0.wrapping_div(other.0))
             }
         }
+        forward_ref_binop! { impl Div, div for Wrapping<$t>, Wrapping<$t> }
+
         impl DivAssign for Wrapping<$t> {
             #[inline]
-            fn div_assign(&mut self, rhs: Wrapping<$t>) {
-                self.0 = self.0.wrapping_div(rhs.0);
+            fn div_assign(&mut self, other: Wrapping<$t>) {
+                *self = *self / other;
             }
         }
+        forward_ref_op_assign! { impl DivAssign, div_assign for Wrapping<$t>, Wrapping<$t> }
+
+        impl DivAssign<$t> for Wrapping<$t> {
+            #[inline]
+            fn div_assign(&mut self, other: $t) {
+                *self = *self / Wrapping(other);
+            }
+        }
+        forward_ref_op_assign! { impl DivAssign, div_assign for Wrapping<$t>, $t }
+
         impl Rem for Wrapping<$t> {
             type Output = Wrapping<$t>;
+
             #[inline]
-            fn rem(self, rhs: Wrapping<$t>) -> Wrapping<$t> {
-                Wrapping(self.0.wrapping_rem(rhs.0))
+            fn rem(self, other: Wrapping<$t>) -> Wrapping<$t> {
+                Wrapping(self.0.wrapping_rem(other.0))
             }
         }
+        forward_ref_binop! { impl Rem, rem for Wrapping<$t>, Wrapping<$t> }
+
         impl RemAssign for Wrapping<$t> {
             #[inline]
-            fn rem_assign(&mut self, rhs: Wrapping<$t>) {
-                self.0 = self.0.wrapping_rem(rhs.0);
+            fn rem_assign(&mut self, other: Wrapping<$t>) {
+                *self = *self % other;
             }
         }
-        impl Neg for Wrapping<$t> {
-            type Output = Wrapping<$t>;
+        forward_ref_op_assign! { impl RemAssign, rem_assign for Wrapping<$t>, Wrapping<$t> }
+
+        impl RemAssign<$t> for Wrapping<$t> {
             #[inline]
-            fn neg(self) -> Wrapping<$t> {
-                Wrapping((0 as $t).wrapping_sub(self.0))
+            fn rem_assign(&mut self, other: $t) {
+                *self = *self % Wrapping(other);
             }
         }
-        impl<'a> Neg for &'a Wrapping<$t> {
+        forward_ref_op_assign! { impl RemAssign, rem_assign for Wrapping<$t>, $t }
+
+        impl Not for Wrapping<$t> {
             type Output = Wrapping<$t>;
-            #[inline]
-            fn neg(self) -> Wrapping<$t> {
-                Wrapping((0 as $t).wrapping_sub(self.0))
-            }
-        }
-        impl<'a> Not for &'a Wrapping<$t> {
-            type Output = Wrapping<$t>;
+
             #[inline]
             fn not(self) -> Wrapping<$t> {
                 Wrapping(!self.0)
             }
         }
-        wrapping_forward_binop! { $t, Wrapping<$t>, Add add Sub sub Mul mul Div div Rem rem BitXor bitxor BitOr bitor BitAnd bitand }
-        wrapping_forward_binop! { $t, usize, Shl shl Shr shr }
-        wrapping_forward_assign! { $t, AddAssign add_assign SubAssign sub_assign MulAssign mul_assign DivAssign div_assign
-            RemAssign rem_assign BitXorAssign bitxor_assign BitOrAssign bitor_assign BitAndAssign bitand_assign }
-        impl<'a> ShlAssign<&'a usize> for Wrapping<$t> {
+        forward_ref_unop! { impl Not, not for Wrapping<$t> }
+
+        impl BitXor for Wrapping<$t> {
+            type Output = Wrapping<$t>;
+
             #[inline]
-            fn shl_assign(&mut self, rhs: &'a usize) {
-                self.0 = self.0 << *rhs;
+            fn bitxor(self, other: Wrapping<$t>) -> Wrapping<$t> {
+                Wrapping(self.0 ^ other.0)
             }
         }
-        impl<'a> ShrAssign<&'a usize> for Wrapping<$t> {
+        forward_ref_binop! { impl BitXor, bitxor for Wrapping<$t>, Wrapping<$t> }
+
+        impl BitXorAssign for Wrapping<$t> {
             #[inline]
-            fn shr_assign(&mut self, rhs: &'a usize) {
-                self.0 = self.0 >> *rhs;
+            fn bitxor_assign(&mut self, other: Wrapping<$t>) {
+                *self = *self ^ other;
             }
         }
+        forward_ref_op_assign! { impl BitXorAssign, bitxor_assign for Wrapping<$t>, Wrapping<$t> }
+
+        impl BitXorAssign<$t> for Wrapping<$t> {
+            #[inline]
+            fn bitxor_assign(&mut self, other: $t) {
+                *self = *self ^ Wrapping(other);
+            }
+        }
+        forward_ref_op_assign! { impl BitXorAssign, bitxor_assign for Wrapping<$t>, $t }
+
+        impl BitOr for Wrapping<$t> {
+            type Output = Wrapping<$t>;
+
+            #[inline]
+            fn bitor(self, other: Wrapping<$t>) -> Wrapping<$t> {
+                Wrapping(self.0 | other.0)
+            }
+        }
+        forward_ref_binop! { impl BitOr, bitor for Wrapping<$t>, Wrapping<$t> }
+
+        impl BitOrAssign for Wrapping<$t> {
+            #[inline]
+            fn bitor_assign(&mut self, other: Wrapping<$t>) {
+                *self = *self | other;
+            }
+        }
+        forward_ref_op_assign! { impl BitOrAssign, bitor_assign for Wrapping<$t>, Wrapping<$t> }
+
+        impl BitOrAssign<$t> for Wrapping<$t> {
+            #[inline]
+            fn bitor_assign(&mut self, other: $t) {
+                *self = *self | Wrapping(other);
+            }
+        }
+        forward_ref_op_assign! { impl BitOrAssign, bitor_assign for Wrapping<$t>, $t }
+
+        impl BitAnd for Wrapping<$t> {
+            type Output = Wrapping<$t>;
+
+            #[inline]
+            fn bitand(self, other: Wrapping<$t>) -> Wrapping<$t> {
+                Wrapping(self.0 & other.0)
+            }
+        }
+        forward_ref_binop! { impl BitAnd, bitand for Wrapping<$t>, Wrapping<$t> }
+
+        impl BitAndAssign for Wrapping<$t> {
+            #[inline]
+            fn bitand_assign(&mut self, other: Wrapping<$t>) {
+                *self = *self & other;
+            }
+        }
+        forward_ref_op_assign! { impl BitAndAssign, bitand_assign for Wrapping<$t>, Wrapping<$t> }
+
+        impl BitAndAssign<$t> for Wrapping<$t> {
+            #[inline]
+            fn bitand_assign(&mut self, other: $t) {
+                *self = *self & Wrapping(other);
+            }
+        }
+        forward_ref_op_assign! { impl BitAndAssign, bitand_assign for Wrapping<$t>, $t }
+
+        impl Neg for Wrapping<$t> {
+            type Output = Self;
+            #[inline]
+            fn neg(self) -> Self {
+                Wrapping(0) - self
+            }
+        }
+        forward_ref_unop! { impl Neg, neg for Wrapping<$t> }
+
     )*)
 }
 

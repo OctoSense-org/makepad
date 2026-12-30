@@ -18,15 +18,21 @@
 
 pub mod after;
 pub mod allapps;
+pub mod upstream;
+mod upstream_drive;
+pub mod dockbuild;
 pub mod arm;
 pub mod ci;
 pub mod ci_status;
+mod checkout;
 pub mod cli;
+pub mod fuzz;
 pub mod group;
 pub mod jitlegs;
 pub mod warm;
 pub mod job;
 pub mod lane;
+pub mod slot;
 pub mod live;
 pub mod live_shadow;
 pub mod promote;
@@ -47,7 +53,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The control services of the jobs (`cli` talks to them).
-pub const SERVICES: [&str; 14] = ["overlay-shadow", "lane", "job", "live", "show", "verify", "jitlegs", "warm", "after", "allapps", "push", "state", "ci", "master"];
+pub const SERVICES: [&str; 17] = ["checkout", "overlay-shadow", "lane", "job", "live", "show", "verify", "jitlegs", "warm", "after", "allapps", "upstream", "dockbuild", "push", "state", "ci", "master"];
 
 /// What every job has: the state, the leases, the checkout the master serves.
 pub struct Ctx {
@@ -105,6 +111,8 @@ pub fn start(ep: &makepad_remote::Endpoint, machine: &str, leases: Arc<LeaseMast
     let lanes = store.clone();
     leases.set_lane_trees(Arc::new(move |lane: &str| lanes.read(|d| d.lanes.iter().rev().find(|l| l.name == lane && l.state == "live").map(|l| l.path.clone()))));
     let ctx = Arc::new(Ctx { store, leases, machine: machine.to_string(), repo, home: crate::proto::home(), monitor });
+    // a build a self-update exec'd into rolls back by itself should it panic in its first minutes
+    roll::guard_fresh_build(&ctx);
     for svc in SERVICES {
         let c = ctx.clone();
         ep.register(svc, 1, makepad_remote::lines::service(svc, Arc::new(move |line, out| serve(&c, svc, line, out))));
@@ -124,13 +132,13 @@ pub fn go() {
             std::thread::sleep(std::time::Duration::from_secs(5));
         }
     });
+    live::start(ctx.clone());
     lane::start(ctx.clone());
     job::start(ctx.clone());
     show::start(ctx.clone());
     // the commit this master runs, read at its start (the checkout moves on)
     let _ = crate::lease::caps::hub_rev();
     roll::start(ctx.clone());
-    live::start(ctx.clone());
     ci::start(&ctx);
     verify::start(ctx.clone());
     jitlegs::start(ctx.clone());
@@ -138,6 +146,8 @@ pub fn go() {
     ci_status::start(ctx.clone());
     after::start(ctx.clone());
     allapps::start(ctx.clone());
+    upstream::start(ctx.clone());
+    dockbuild::start(ctx.clone());
     // the workflows read their records back above: a lease of the master's own work that no
     // record names has nothing that follows it, and frees its box now
     let named = ctx.store.read(|d| {
@@ -145,7 +155,7 @@ pub fn go() {
         strings_of(&d.to_value(), &mut ids);
         ids
     });
-    ctx.leases.end_unfollowed(&|id| named.contains(id));
+    ctx.leases.end_unfollowed(&|id| named.contains(id) || roll::follows_room(id));
 }
 
 /// Every string in `v` (a record names a lease by its id, wherever it sits).
@@ -172,32 +182,68 @@ pub fn leases() -> Option<Arc<LeaseMaster>> {
 }
 
 /// The rustc the boxes of `os` run, when most of them agree (verify and CI take only those: a box
-/// on another toolchain makes the agree fixtures disagree); None: no majority (a tie), nothing is
-/// held back. Every box off the fleet's own version is said once, as an error.
+/// on another toolchain makes the agree fixtures disagree). On a tie among `os`'s boxes the
+/// fleet-wide majority decides when it is one of the tied versions; None only when it is not
+/// (nothing is held back then, said once). Every box off the fleet's own version is said once, as
+/// an error.
 pub fn fleet_rustc(ctx: &Ctx, os: &str) -> Option<String> {
     let nodes = ctx.leases.nodes();
     let versions: Vec<(String, String, String)> = nodes.iter().filter(|n| n.up).filter_map(|n| n.caps.as_ref().map(|c| (n.name.clone(), c.os.to_ascii_lowercase(), c.rustc.clone()))).filter(|(_, _, v)| !v.is_empty()).collect();
-    let majority = |of: &mut dyn Iterator<Item = &String>| -> Option<String> {
-        let mut count: std::collections::BTreeMap<&String, usize> = std::collections::BTreeMap::new();
-        for v in of {
-            *count.entry(v).or_default() += 1;
+    static SAID: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap();
+    let mut say_once = |key: (String, String), sev: crate::proto::Sev, line: String| {
+        if !said.contains(&key) {
+            said.push(key);
+            ctx.store.event("toolchain", sev, line, None);
         }
-        let best = count.values().copied().max()?;
-        let top: Vec<&&String> = count.iter().filter(|(_, n)| **n == best).map(|(v, _)| v).collect();
-        (top.len() == 1).then(|| (*top[0]).clone())
     };
-    if let Some(fleet) = majority(&mut versions.iter().map(|(_, _, v)| v)) {
-        static SAID: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
-        let mut said = SAID.lock().unwrap();
+    if let Some(fleet) = top_version(versions.iter().map(|(_, _, v)| v)).one() {
         for (node, _, v) in versions.iter().filter(|(_, _, v)| *v != fleet) {
-            if !said.iter().any(|(n, x)| n == node && x == v) {
-                said.push((node.clone(), v.clone()));
-                ctx.store.event("toolchain", crate::proto::Sev::Err, format!("toolchain: {node} runs rustc {v}, most of the fleet {fleet} (verify and CI hold back a box that is off its own OS's majority; the box's owner updates it)"), None);
-            }
+            say_once((node.clone(), v.clone()), crate::proto::Sev::Err, format!("toolchain: {node} runs rustc {v}, most of the fleet {fleet} (verify and CI hold back a box that is off its own OS's majority; the box's owner updates it)"));
         }
     }
     let os = os.to_ascii_lowercase();
-    majority(&mut versions.iter().filter(|(_, o, _)| *o == os).map(|(_, _, v)| v))
+    let pick = os_rustc(versions.iter().map(|(_, o, v)| (o.as_str(), v.as_str())), &os);
+    if let Err(tied) = &pick {
+        if !tied.is_empty() {
+            say_once((format!("tie:{os}"), tied.join(" ")), crate::proto::Sev::Warn, format!("toolchain: the {os} boxes split evenly between rustc {} and the fleet's majority is none of them; verify and CI do not pin rustc for {os} legs until one side is updated", tied.join(" and ")));
+        }
+    }
+    pick.ok()
+}
+
+/// The versions that occur most often (one: a majority; several: a tie; none: no versions).
+struct Top(Vec<String>);
+
+impl Top {
+    fn one(&self) -> Option<String> {
+        (self.0.len() == 1).then(|| self.0[0].clone())
+    }
+}
+
+fn top_version<'a>(of: impl Iterator<Item = &'a String>) -> Top {
+    let mut count: std::collections::BTreeMap<&String, usize> = std::collections::BTreeMap::new();
+    for v in of {
+        *count.entry(v).or_default() += 1;
+    }
+    let best = count.values().copied().max().unwrap_or(0);
+    Top(count.into_iter().filter(|(_, n)| *n == best && best > 0).map(|(v, _)| v.clone()).collect())
+}
+
+/// `os`'s rustc from the up boxes' (os, rustc) pairs: its own majority, or on a tie the
+/// fleet-wide majority when that is one of the tied versions. Err holds the tied versions when
+/// neither decides (empty: `os` has no boxes).
+fn os_rustc<'a>(boxes: impl Iterator<Item = (&'a str, &'a str)> + Clone, os: &str) -> Result<String, Vec<String>> {
+    let own: Vec<String> = boxes.clone().filter(|(o, _)| *o == os).map(|(_, v)| v.to_string()).collect();
+    let top = top_version(own.iter());
+    if let Some(v) = top.one() {
+        return Ok(v);
+    }
+    let all: Vec<String> = boxes.map(|(_, v)| v.to_string()).collect();
+    match top_version(all.iter()).one() {
+        Some(fleet) if top.0.contains(&fleet) => Ok(fleet),
+        _ => Err(top.0),
+    }
 }
 
 /// Lane work that waited this long takes a box from background work.
@@ -232,7 +278,8 @@ pub fn preempt(ctx: &Ctx, last: &mut u64) {
     if now.saturating_sub(*last) < PREEMPT_AFTER_MS { return; }
     // Interactive work drains successors in the scheduler; only background work uses this path.
     let mut cands: Vec<_> = view.iter().filter(|l| l.state == State::Queued && crate::lease::sched::owed_leg(l)).collect();
-    cands.extend(view.iter().filter(|l| l.state == State::Queued && !leg::is_background(l) && now.saturating_sub(l.asked_ms) > PREEMPT_AFTER_MS));
+    // (a box's prebuild ends nothing: nobody waits on it)
+    cands.extend(view.iter().filter(|l| l.state == State::Queued && !leg::is_background(l) && !l.req.upkeep() && now.saturating_sub(l.asked_ms) > PREEMPT_AFTER_MS));
     cands.sort_by_key(|l| (!crate::lease::sched::owed_leg(l), l.asked_ms));
     // what may end, by box (owed background work asked at OWED_PRIO: it keeps its box)
     let mut boxes: std::collections::BTreeMap<&str, Vec<&crate::lease::sched::Lease>> = Default::default();
@@ -265,6 +312,7 @@ pub fn preempt(ctx: &Ctx, last: &mut u64) {
 pub fn on_record(r: &crate::proto::Record) {
     // JIT ownership is independent of the app/lane that happened to expose it.
     if matches!(r.kind.as_str(), "patch_failed" | "jit_error" | "jit_hot") { return; }
+    roll::on_record(r);
     if let Some(ctx) = CTX.get() {
         job::on_record(ctx, r);
         show::on_record(ctx, r);
@@ -274,6 +322,7 @@ pub fn on_record(r: &crate::proto::Record) {
 
 fn serve(ctx: &Arc<Ctx>, svc: &str, line: &str, out: &mut Vec<String>) {
     let r = match svc {
+        "checkout" => checkout::serve(ctx, line),
         "overlay-shadow" => crate::lease::shadow::serve(ctx, line),
         "lane" => lane::serve(ctx, line),
         "job" => job::serve(ctx, line),
@@ -284,14 +333,18 @@ fn serve(ctx: &Arc<Ctx>, svc: &str, line: &str, out: &mut Vec<String>) {
         "warm" => warm::serve(line),
         "after" => after::serve(ctx, line),
         "allapps" => allapps::serve(ctx, line),
+        "upstream" => upstream::serve(ctx, line),
+        "dockbuild" => dockbuild::serve(ctx, line),
         "push" => push::serve(ctx, line),
         "ci" => ci::serve(ctx, line),
         // builds work's tip and answers how that went: the exec follows the answer, a failed
         // build keeps this master running (and is in the inbox too). On the tip already (its
         // self-update came first) it says so: an exec onto the same build only drops what runs
-        // through it (a job's JIT build twice in 2 min, 11-02).
+        // through it (a job's JIT build twice in 2 min, 11-02); unless that build is known bad (it
+        // panicked), when a fresh start of it is what is left. `hub_rev` is the build it runs, a
+        // rolled-back one's too (`roll::rollback_master`).
         "master" if line.trim() == "master restart" => git(&ctx.repo, &["rev-parse", "refs/heads/work"])
-            .and_then(|work| if work == crate::lease::caps::hub_rev() { Ok(format!("the master already runs work's tip {}: nothing to restart", short(&work))) } else { roll::restart_master(ctx, &work, "`devhub master restart`") })
+            .and_then(|work| if work == crate::lease::caps::hub_rev() && roll::bad_build(&ctx.home, &work).is_none() { Ok(format!("the master already runs work's tip {}: nothing to restart", short(&work))) } else { roll::restart_master(ctx, &work, "`devhub master restart`", true) })
             .map(|done| format!("{{\"restart\":{}}}", json_str(&done))),
         "master" if line.trim() == "master rollback" => roll::rollback_master(ctx, "`devhub master rollback`").map(|done| format!("{{\"restart\":{}}}", json_str(&done))),
         "state" => {
@@ -343,6 +396,17 @@ pub fn snapshot(repo: &Path) -> Option<Pair> {
     let read = || Some(Pair { work: sha(&mk, "refs/heads/work")?, main: sha(&com, "refs/heads/main")? });
     let (a, b) = (read()?, read()?);
     (a == b && a.valid() && !lock.exists()).then_some(a)
+}
+
+/// The landed tips of every followed repository ([`crate::nested::branches`]): [`snapshot`]'s pair,
+/// and each other nested repository's branch tip.
+pub fn snapshot_pin(repo: &Path) -> Option<crate::lease::Pin> {
+    let pair = snapshot(repo)?;
+    let mut pin = crate::lease::Pin::at(&pair.work).with(crate::state::PAIRED, &pair.main);
+    for (name, branch) in crate::nested::branches(repo).into_iter().filter(|(n, _)| n != crate::state::PAIRED) {
+        pin.nested.insert(name.clone(), crate::gitread::rev(&repo.join(crate::nested::dir(&name)), &format!("refs/heads/{branch}"))?);
+    }
+    Some(pin)
 }
 
 /// `5s`, `3m`, `2h`, `4d` ago.
@@ -411,5 +475,24 @@ mod preempt_tests {
         assert!(!super::fits(&n("arch=arm64,os=macos"), Some(&caps)));
         assert!(super::fits(&n(""), Some(&caps)));
         assert!(!super::fits(&n(""), None));
+    }
+
+    #[test]
+    fn a_tie_on_one_os_takes_the_fleets_majority() {
+        let fleet = [("macos", "1.99.1"), ("macos", "1.100.0"), ("linux", "1.100.0"), ("linux", "1.100.0"), ("windows", "1.100.0")];
+        let pick = |boxes: &[(&'static str, &'static str)], os: &str| super::os_rustc(boxes.iter().copied(), os);
+        // one Mac per toolchain: the fleet's 1.100.0 decides, so the older Mac is held back
+        assert_eq!(pick(&fleet, "macos"), Ok("1.100.0".to_string()), "a per-OS tie falls back to the fleet's majority");
+        assert_eq!(pick(&fleet, "linux"), Ok("1.100.0".to_string()), "an OS with its own majority keeps it");
+        // a majority of its own wins over the fleet's
+        let own = [("macos", "1.99.1"), ("macos", "1.99.1"), ("macos", "1.100.0"), ("linux", "1.100.0"), ("linux", "1.100.0"), ("linux", "1.100.0")];
+        assert_eq!(pick(&own, "macos"), Ok("1.99.1".to_string()), "an OS's own majority is not overruled by the fleet");
+        // the fleet's majority is not among the tied versions: nothing to pin
+        let split = [("macos", "1.98.0"), ("macos", "1.99.1"), ("linux", "1.100.0"), ("linux", "1.100.0")];
+        assert_eq!(pick(&split, "macos"), Err(vec!["1.98.0".to_string(), "1.99.1".to_string()]), "a tie the fleet cannot decide names its versions");
+        // the fleet itself tied: no fallback either
+        let even = [("macos", "1.99.1"), ("macos", "1.100.0")];
+        assert_eq!(pick(&even, "macos"), Err(vec!["1.100.0".to_string(), "1.99.1".to_string()]), "a fleet-wide tie decides nothing");
+        assert_eq!(pick(&fleet, "freebsd"), Err(vec![]), "an OS without boxes has no rustc");
     }
 }

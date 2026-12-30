@@ -41,11 +41,12 @@ pub enum ProbeStep {
 #[derive(Clone)]
 pub struct Probe { pub steps: Box<[ProbeStep]>, pub kind: ProbeKind, pub final_state: Option<Box<CanonicalState>> }
 use crate::infer::opaque_types::OpaqueTypeKey;
-use super::canonical::{Canonical, CanonicalVarKind};
-pub fn canonical_state_bytes<T>(c: &Canonical<T>) -> usize { c.var_kinds.capacity() * std::mem::size_of::<CanonicalVarKind>() }
+use super::canonical::Canonical;
+/// (a canonical value's variable kinds are an interned list: no bytes of its own)
+pub fn canonical_state_bytes<T>(_: &Canonical<T>) -> usize { 0 }
 pub fn query_result_bytes(r: &QueryResult) -> usize {
     match r {
-        Ok(c) => c.var_kinds.capacity() * std::mem::size_of::<CanonicalVarKind>() + c.value.var_values.capacity() * std::mem::size_of::<GenericArg>()
+        Ok(c) => c.value.var_values.capacity() * std::mem::size_of::<GenericArg>()
             + c.value.external_constraints.region_constraints.capacity() * std::mem::size_of::<(RegionConstraint, bool)>()
             + c.value.external_constraints.opaque_types.capacity() * std::mem::size_of::<(OpaqueTypeKey, TyId)>()
             + c.value.external_constraints.normalization_nested_goals.capacity() * std::mem::size_of::<(GoalSource, Goal)>(),
@@ -87,7 +88,7 @@ impl Probe {
     }
 }
 pub struct GoalEvaluation {
-    pub uncanonicalized_goal: Goal, pub orig_values: Vec<GenericArg>, pub final_revision: Probe, pub result: QueryResult, pub required_depth: super::search_graph::RequiredDepth,
+    pub uncanonicalized_goal: Goal, pub orig_values: Vec<GenericArg>, pub final_revision: std::sync::Arc<Probe>, pub result: QueryResult, pub required_depth: super::search_graph::RequiredDepth,
 }
 #[derive(Default)]
 pub(crate) struct ProofTreeBuilder { state: Option<Option<Probe>> }
@@ -125,6 +126,8 @@ impl WipEvaluationStep {
     }
 }
 impl EvaluationStepBuilder {
+    #[inline]
+    pub fn is_noop(&self) -> bool { self.state.is_none() }
     pub fn take_and_enter_probe(&mut self) -> Self {
         let mut nested = Self { state: self.state.take() };
         if let Some(s) = &mut nested.state {
@@ -176,7 +179,7 @@ impl EvaluationStepBuilder {
 
 pub struct InspectGoal<'a, 'tcx> {
     pub infcx: &'a InferCtxt<'tcx>, pub prog: &'a crate::program::Program, pub goal: Goal, orig_values: Vec<GenericArg>, prev_universe: UniverseIndex,
-    final_revision: Probe, pub result: Result<Certainty, NoSolution>,
+    final_revision: std::sync::Arc<Probe>, pub result: Result<Certainty, NoSolution>,
 }
 pub struct InspectCandidate<'a, 'tcx> {
     pub goal: &'a InspectGoal<'a, 'tcx>, pub kind: &'a ProbeKind, steps: Vec<&'a ProbeStep>,

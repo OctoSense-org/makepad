@@ -52,6 +52,9 @@ pub const KEEP: usize = 200;
 /// How many finished jobs it keeps.
 pub const JOBS_KEEP: usize = 500;
 
+/// The nested repository ([`crate::nested`]) a [`Pair`] holds beside makepad: its `main`.
+pub const PAIRED: &str = "commercial";
+
 /// A makepad `work` commit and the commercial `main` commit landed with it: what verify, allapps
 /// and push name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
@@ -70,9 +73,20 @@ impl Pair {
         format!("{},{}", short(&self.work), short(&self.main))
     }
 
-    /// The lease `--rev` of the pair: `work@<sha>,main@<sha>`.
+    /// The lease `--rev` of the pair: `work@<sha>,commercial=main@<sha>`.
     pub fn rev(&self) -> String {
-        if self.main.is_empty() { format!("work@{}", self.work) } else { format!("work@{},main@{}", self.work, self.main) }
+        if self.main.is_empty() { format!("work@{}", self.work) } else { format!("work@{},{PAIRED}=main@{}", self.work, self.main) }
+    }
+
+    /// The pair as a pin's key ([`crate::lease::Pin::key`]): `<work>[,commercial=<main>]`, the form
+    /// of a node's caps (`deploy`, `tree`), the roll's tips and a timed ask's deployment pin.
+    pub fn pin_key(&self) -> String {
+        if self.main.is_empty() { self.work.clone() } else { format!("{},{PAIRED}={}", self.work, self.main) }
+    }
+
+    /// The pair a pin's key names ([`Pair::pin_key`]).
+    pub fn of_pin_key(key: &str) -> Option<Pair> {
+        crate::lease::Pin::parse(key).map(|p| p.pair())
     }
 
     pub fn valid(&self) -> bool {
@@ -184,11 +198,13 @@ pub struct Run {
 
 /// The state of a leg its run ended without: it never ran, so it passed nothing and failed nothing.
 pub const NOT_RUN: &str = "not run";
+/// The shard ran to completion and reported that it had nothing to judge.
+pub const NO_VERDICT: &str = "no verdict";
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Leg {
     pub name: String,
-    /// `wait` (queued), `run`, `ok`, `fail`, `incomplete`, [`NOT_RUN`]
+    /// `wait` (queued), `run`, `ok`, `fail`, `incomplete`, [`NOT_RUN`], [`NO_VERDICT`]
     pub state: String,
     pub lease: String,
     pub node: String,
@@ -269,6 +285,76 @@ pub struct PkgErrors {
     /// 0: the check printed no summary line
     pub errors: u32,
     pub first: Vec<String>,
+}
+
+// ---- upstream ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step { Fetch, Pack, Lane, Box, Guards, Gates, Commit, Land, Clean, Parked, Done }
+
+impl Step {
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Self::Fetch => "fetch", Self::Pack => "pack", Self::Lane => "lane",
+            Self::Box => "box", Self::Guards => "guards", Self::Gates => "gates",
+            Self::Commit => "commit", Self::Land => "land", Self::Clean => "clean",
+            Self::Parked => "parked", Self::Done => "done",
+        }
+    }
+
+    fn parse(word: &str) -> Option<Self> {
+        [Self::Fetch, Self::Pack, Self::Lane, Self::Box, Self::Guards, Self::Gates,
+         Self::Commit, Self::Land, Self::Clean, Self::Parked, Self::Done]
+            .into_iter().find(|step| step.word() == word)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpstreamRun {
+    pub name: String,
+    pub recipe: String,
+    pub old: String,
+    pub new: String,
+    pub lane: String,
+    pub step: Step,
+    pub round: u32,
+    pub stop: Option<(String, String)>,
+    pub accepted: Vec<String>,
+    pub review_items: Vec<String>,
+    /// The step that must be retried if the run stopped before the lane existed.
+    pub stopped_at: Option<Step>,
+    pub trailers: Vec<String>,
+    pub jobs: Vec<String>,
+    pub landing: Option<String>,
+    pub at_ms: u64,
+    pub log: String,
+    pub driver_pid: Option<u32>,
+    pub pack_only: bool,
+    pub no_land: bool,
+    /// First parent of the gated commit. Also identifies a commit in progress on replay.
+    pub commit_parent: String,
+    pub gated_tree: String,
+    pub sync_commit: String,
+    /// HEAD that requested a same-pin round. Kept across stops until its gates and commit finish.
+    pub same_pin_base: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Upstream {
+    pub recipe: String,
+    pub on: bool,
+    pub every_h: u32,
+    pub handin_auto: bool,
+    pub last_pin: String,
+    pub last_at_ms: u64,
+    pub running: Option<UpstreamRun>,
+}
+
+impl Default for Upstream {
+    fn default() -> Self {
+        Self { recipe: String::new(), on: false, every_h: 24, handin_auto: false,
+            last_pin: String::new(), last_at_ms: 0, running: None }
+    }
 }
 
 // ---- after ----
@@ -441,7 +527,7 @@ pub struct CiRun {
 pub struct CiShard {
     /// `check:<target>`, `jit:<group>`, `test:<pkg>:<target>`, `slice:<app>`, `smoke:<script dir>`
     pub id: String,
-    /// `wait`, `run`, `ok`, `fail`, `incomplete`
+    /// `wait`, `run`, `ok`, `fail`, `incomplete`, [`NOT_RUN`], [`NO_VERDICT`]
     pub state: String,
     pub node: String,
     pub lease: String,
@@ -657,15 +743,30 @@ pub struct LaneRec {
     pub created_ms: u64,
     /// registered from an existing worktree
     pub adopted: bool,
-    /// `live`, `removed` (landed and cleaned up), `dropped`
+    /// `live`, `removed` (landed and cleaned up), `dropped`, `retired` (its worktree went, its
+    /// branches stay)
     pub state: String,
-    /// when the cleanup first saw both halves landed (it waits out a grace period of no activity)
+    /// when cleanup first saw both halves landed, advanced by later landings (11-15)
     pub landed_ms: u64,
+    /// newest file activity heard in either half, kept across master restarts (11-15)
+    pub active_ms: u64,
+    /// when the cleanup emptied the landed lane's node dirs; its worktree and branches wait for
+    /// its agents to be idle (11-16)
+    pub dirs_ms: u64,
+    /// newest devhub call of the lane's agents the cleanup heard, or the end of its newest run,
+    /// kept across master restarts (11-16)
+    pub agent_ms: u64,
     /// `devhub lane keep`: never cleaned up automatically
     pub keep: bool,
     /// `devhub lane live <name> on`: the user waits for this lane (the manager's mark): its
     /// landings take the fast path (merge + check; the boot at `devhub show`, the tests after)
     pub waited: bool,
+    /// `devhub lane first <name>.. on`: the user's priority now: the lane's leases go first,
+    /// ahead of every other lane's and of the land queue's, at interactive priority
+    /// (`Sched::first_lanes`)
+    pub first: bool,
+    /// `devhub lane park <name> [why]`: why it waits (empty: not parked); its branches are held
+    pub parked: String,
     pub ended_ms: u64,
     /// what the cleanup did, a drop's bundles, or why a landed lane is still kept
     pub note: String,
@@ -690,6 +791,14 @@ pub struct Show {
     pub pid: u32,
     /// the landed commit it runs (work at launch; a landing while it runs patches it live)
     pub sha: String,
+    /// and the commercial `main` with it
+    pub main: String,
+    /// a Mac show takes only proven tips: while the checkout's tip is not proven for its app,
+    /// why it stays at its pair (`held at <sha>: tip <sha2> <reason>`); empty: not held
+    pub held: String,
+    /// the fast bucket's red units (`check <pkg>`) when it took its pair: one of them red at a
+    /// later tip is no new break of the app
+    pub took_red: Vec<String>,
     pub added_ms: u64,
     pub started_ms: u64,
     pub ended_ms: u64,
@@ -700,12 +809,29 @@ pub struct Show {
     pub note: String,
     /// `devhub show pin`: an operation runs on it: no landing or edit reaches it, it does not restart
     pub pinned: bool,
+    /// landed edits its JIT could not apply live, waiting for the person's restart (never
+    /// devhub's): `restart pending since <sha>: N landed edit(s) not running (first: <why>)`, its
+    /// `sha` then no longer what it wholly runs; empty: none wait
+    pub restart: String,
+    /// the sha it wholly ran when the first of them was seen (`ran_before`: the listing moved
+    /// before the JIT took the move's edits), kept while any waits
+    pub restart_since: String,
+    /// the sha it was listed at before its listing last moved: what it wholly runs while that
+    /// move's edits wait for a restart
+    pub ran_before: String,
     /// when its launch began (its --after met)
     pub launch_ms: u64,
     /// what the launch took, stage by stage (`box 3 s, jit reused, first frame 6 s, settle 8 s`)
     pub stages: String,
     /// `devhub show <app> -- <args>`: the app's own arguments, kept for every start of this show
     pub args: Vec<String>,
+    /// how far its Mac launch's log was read for failures, the kinds of failure line it said (as
+    /// hashes) and the app records it said (`<pid>.<seq>.<its run's clock>`): kept here, not in the
+    /// process, for each landing re-execs the master (a morning's panic was said again at about 20
+    /// shows after, 11-06)
+    pub log_read: u64,
+    pub log_said: Vec<String>,
+    pub events_said: Vec<String>,
 }
 
 impl Show {
@@ -716,6 +842,18 @@ impl Show {
 
 // ---- live jobs ----
 
+/// A live session's run silent this long says how long, in its status and its caller's (a hung
+/// one is seen as one: W11754 read "still running: tests" 52 min with no line since its 4th test).
+pub const QUIET_SAID_MS: u64 = 60_000;
+/// What a session's measured time is given past it before it is called stuck: a client's phase
+/// notice and a run that read no startup line wait the same.
+pub const STARTUP_MARGIN_MS: u64 = 120_000;
+
+/// `N min` (or `N s` under a minute).
+pub fn ago(ms: u64) -> String {
+    if ms >= 60_000 { format!("{} min", ms / 60_000) } else { format!("{} s", ms / 1000) }
+}
+
 /// A long-running app on a box that edits patch into (`devhub live`).
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Live {
@@ -723,15 +861,30 @@ pub struct Live {
     pub id: String,
     pub app: String,
     pub test: bool,
+    pub offline: bool,
     /// target selection and libtest arguments, including `--`
     pub test_args: Vec<String>,
     pub env: Vec<(String, String)>,
     /// paths the run names in `DEVHUB_ALSO`: they ship with every patch, `local/` included
     pub also: Vec<String>,
+    /// `--home`: a tar archive on the master's machine whose files seed the app's own home on its
+    /// box; `box` (`orch::live::BOX_HOME`): the box user's home; empty: a fresh home for an app
+    /// session, the harness's own for a test session
+    pub home: String,
+    /// that home on its box, once placed: the app's `MAKEPAD_TEST_HOME`
+    pub home_dir: String,
+    /// its lease's work dir on its box (where its app runs), and the box's home there (`HOME`), once
+    /// placed: a helper's look at a session's files cost it a lease's queue for each probe (11-26)
+    pub work_dir: String,
+    pub box_home: String,
     pub lane: String,
     pub src: String,
     pub cost: String,
     pub est_min: Option<f64>,
+    /// `--cores`: what its run sees, charged its class's measure
+    pub cores: Option<f64>,
+    /// `--ram-gb`: what it asks, past its class's measure
+    pub ram_gb: Option<f64>,
     pub class: String,
     pub priority: String,
     pub loader: String,
@@ -740,19 +893,45 @@ pub struct Live {
     pub tree: String,
     pub rev: String,
     pub needs: String,
-    /// `--node`: the box it runs on, or waits for (empty: any that fits)
+    /// `--node`: the box it runs on, or waits for (empty: any that fits); with `joins`, that
+    /// session's box
     pub pin: String,
+    /// `--avoid`: the boxes it never takes, comma-separated (empty: none)
+    pub avoid: String,
+    /// `--series` and `--pin-why`: why it names its box (`pin`), as a lease's
+    pub series: String,
+    pub pin_why: String,
+    /// `--joins W<n>`: the session of its lane whose app this one's app joins (a hidden test WM a
+    /// visible app joins through `MAKEPAD_WM_SOCKET`): it runs on that session's box, and that
+    /// session is never parked or ended idle while this one is active
+    pub joins: String,
+    /// `--set <name>/<n>`: the lane's n sessions placed and parked together, or empty for none.
+    pub set: String,
     pub visible: bool,
+    /// `--timed`: its lease is a timed one ([`crate::orch::live::lease_kind`]): a drained box,
+    /// held while it lives
+    pub timed: bool,
     pub lease: String,
     pub node: String,
-    /// the app's JIT on the box
+    /// the app's JIT on the box: its newest announce's pid, which a process restart behind a
+    /// restart parent changes
     pub pid: u32,
+    /// the run's own process, when the app runs behind a restart parent (its announce's `run`):
+    /// the pid that stays while the app's process restarts; 0 when its announce named none
+    pub run_pid: u32,
     /// the run in its lease (a new master follows it from there)
     pub run_n: u64,
     pub run_log_start: u64,
+    /// A live test session on an outdated JIT must keep its old key and why across a master's
+    /// restart, until the replacement's verdict (11-15).
+    pub jit_restart: Option<(String, String)>,
     /// the name of the run it asked for last: a new master that finds no run of it asks again
     /// under it (`Held::run_asked` in orch::leg)
     pub ask: String,
+    /// The run `ask` comes after: `run_n` when it was asked. A new master whose `run_n` is still
+    /// this one follows the next run or asks again under `ask` (a relaunch's new run asked, not
+    /// yet noted: it followed the old run and started a second ask beside the first, 11-17).
+    pub ask_after: u64,
     /// Content last shipped, including whiteouts (`-`).
     pub sources: std::collections::BTreeMap<String, String>,
     /// `starting`, `running`, `paused` (a parked panic), then `ended`, `failed`
@@ -760,23 +939,65 @@ pub struct Live {
     pub started_ms: u64,
     /// the last edit or action (the idle timeout counts from it)
     pub touched_ms: u64,
+    /// what its lane last did with it (`live act W1 activity`, a look, a wait, a sync, a routed
+    /// inspect, its lane's wait on another session) and when: the work a park interrupts, said by
+    /// a park for timed work while it is in use ([`crate::orch::live::park`])
+    pub last_act: String,
+    pub last_act_ms: u64,
+    /// when the client of its last call went before that call's answer (0: its last call's client
+    /// stayed): its starter has gone, and the session ends after [`crate::orch::live::LEFT_MS`]
+    /// with no call or save
+    pub left_ms: u64,
+    /// what its app's builds built when they last kept it past its idle end, and when
+    /// (`orch::live::kept_by_build`): `live list` says "kept by a build" while no call came since
+    pub kept_by: String,
+    pub kept_ms: u64,
     pub ended_ms: u64,
+    /// The timed lease it was parked for while in use: once that lease ends it starts again by
+    /// itself, under its id ([`crate::lease::sched::Sched::park_live`]); empty: none.
+    pub resume_after: String,
+    /// The timed lease an idle park waits for on its next relevant save; empty otherwise.
+    pub resume_on_save: String,
+    /// First compile diagnostic of the current refusal confirmed by cargo.
+    pub held: String,
     /// the last edit: files, when saved, shipped, patched (or refused), the first frame after
     pub patch: Option<LivePatch>,
+    /// when a save first waited for a restart (0: none waits), how many have since and why the
+    /// last: the app runs the code before them until a relaunch. A lane that kept saving into such a session
+    /// measured code that was not running, 20 min and five saves of it (11-06)
+    pub restart_since_ms: u64,
+    pub restart_saves: u64,
+    pub restart_why: String,
     pub panic: Option<JobPanic>,
     pub log: String,
     pub note: String,
 }
 
 impl Live {
+    pub(crate) fn refusal_key(&self) -> Option<String> {
+        let p = self.patch.as_ref()?;
+        (self.test && self.state == "running" && self.pid != 0 && p.tests.is_none()
+            && matches!(p.outcome.as_str(), "compile_error" | "refused" | "jit_error" | "failed"))
+            .then(|| format!("{}:{}:{}", self.run_n, self.pid, p.edit_ms))
+    }
+
+    /// On a loaded record, the diagnostics that warrant a cargo cross-check.
+    pub(crate) fn compile_errors(&self) -> Vec<String> {
+        let Some(p) = self.patch.as_ref() else { return Vec::new() };
+        if self.state == "paused" || p.tests.is_some() || !matches!(p.outcome.as_str(), "compile_error" | "refused" | "jit_error" | "failed")
+            || makepad_remote::hot::Verdict::from_output(makepad_remote::hot::JIT_ERROR_EXIT, &p.reason).is_some() { return Vec::new(); }
+        crate::jit_misses::compile_errors(&format!("{}\n{}", p.reason, p.output))
+    }
+
     pub fn test_code(&self) -> i32 {
+        if !self.held.is_empty() { return 1; }
         let x = self;
         match &x.patch {
             Some(p) if p.outcome == "jit_error" => 3,
             Some(p) if matches!(p.outcome.as_str(), "none" | "failed") => 2,
             // (a run with none to rerun after this edit passes; one that has no test to run does
             // not; a session no longer running has no answer on what the caller has now)
-            Some(p) if x.state == "running" && p.tests.as_ref().is_some_and(|t| t.failed == 0 && (t.ran > 0 || t.skipped > 0)) => 0,
+            Some(p) if (x.state == "running" || p.outcome == "recovered") && p.tests.as_ref().is_some_and(|t| t.failed == 0 && (t.ran > 0 || t.skipped > 0)) => 0,
             _ => 1,
         }
     }
@@ -787,18 +1008,29 @@ impl Live {
         let x = &loaded;
         let Some(p) = &x.patch else { return format!("devhub test: {} {}: {}\n", x.app, x.state, x.note) };
         if p.outcome == "jit_error" { return jit_error_verdict(p); }
-        let Some(t) = &p.tests else { return format!("{}\n{}", if p.reason.is_empty() { &x.note } else { &p.reason }, p.output) };
-        if x.state != "running" { return format!("devhub test: {} {}: {}; no verdict on this source state\n", x.app, x.state, x.note); }
+        let Some(t) = &p.tests else { return format!("{}{}\n{}", p.jit_notice, if p.reason.is_empty() { &x.note } else { &p.reason }, p.output) };
+        if x.state != "running" && p.outcome != "recovered" { return format!("devhub test: {} {}: {}; no verdict on this source state\n", x.app, x.state, x.note); }
         let queued = if p.queued_ms > 0 { format!("queued {} ms behind {}, ", p.queued_ms, p.behind) } else { String::new() };
-        let mut out = format!("devhub test: {} {}/{} ran ({} skipped, selected {}) in {seconds:.3} s ({queued}ship {} ms, patch {:.0} ms, tests {:.0} ms) on {} [live {}]\n", x.app, t.passed, t.ran, t.skipped, if t.selected == "affected" { "affected" } else { "all" }, p.shipped_ms.saturating_sub(p.edit_ms.max(p.called_ms) + p.queued_ms), t.compile_ms, t.ms, x.node, x.id);
+        let mut out = format!("{}devhub test: {} {}/{} ran ({} skipped, selected {}) in {seconds:.3} s ({queued}ship {} ms, patch {:.0} ms, tests {:.0} ms) on {} [live {}]\n", p.jit_notice, x.app, t.fresh_passed(), t.ran, t.skipped, if t.selected == "affected" { "affected" } else { "all" }, p.shipped_ms.saturating_sub(p.edit_ms.max(p.called_ms) + p.queued_ms), t.compile_ms, t.ms, x.node, x.id);
+        if x.state != "running" && !p.reason.is_empty() { out.push_str(&format!("{}\n", p.reason)); }
         // an edit that reached no compiled code: a pass says little about it
         if let Some((items, 0)) = t.patch.filter(|p| p.0 > 0) {
             out.push_str(&format!("the JIT took {items} changed item(s) and replaced no code: nothing compiled so far used them\n"));
         }
-        for name in &t.failures { out.push_str(&format!("  {name}\n")); }
+        for name in t.fresh_failures() { out.push_str(&format!("  {name}\n")); }
+        if !t.stale.is_empty() { out.push_str(&format!("  {} earlier failure(s), not rerun for this edit (its changes reach none of them): {}\n", t.stale.len(), t.stale.join(", "))); }
+        if !t.warnings.is_empty() {
+            let mine = t.warnings.iter().filter(|(_, mine)| *mine).count();
+            out.push_str(&format!("relax: {} warning(s), {mine} in files this lane changed\n", t.warnings.len()));
+            for (line, _) in t.warnings.iter().filter(|(_, mine)| *mine) { out.push_str(&format!("  [this lane] {line}\n")); }
+            let others: Vec<&String> = t.warnings.iter().filter(|(_, mine)| !*mine).map(|(line, _)| line).collect();
+            for line in others.iter().take(OTHER_WARNINGS_SHOWN) { out.push_str(&format!("  {line}\n")); }
+            if others.len() > OTHER_WARNINGS_SHOWN { out.push_str(&format!("  and {} more in the session's log {}\n", others.len() - OTHER_WARNINGS_SHOWN, x.log)); }
+        }
         if t.ran == 0 && t.skipped == 0 {
             out.push_str("no test ran");
             if let Some(hint) = crate::testlog::bin_hint(&x.app, &x.test_args) { out.push_str(&format!(": {hint}")); }
+            out.push_str(&crate::testlog::elsewhere_hint(Path::new(&x.tree), &x.rev, &x.app, &x.test_args));
             out.push('\n');
         }
         out.push_str(&p.output);
@@ -810,10 +1042,16 @@ impl Live {
     }
 }
 
+/// How many of a live round's warnings in files the lane did not change its verdict lists (each
+/// of the lane's own it lists all); the session's log has the rest.
+const OTHER_WARNINGS_SHOWN: usize = 10;
+
 /// A live patch that ended in a JIT error: the typed verdict line, else the raw error.
 pub fn jit_error_verdict(p: &LivePatch) -> String {
-    if let Some(verdict) = makepad_remote::hot::Verdict::from_output(makepad_remote::hot::JIT_ERROR_EXIT, &p.reason) { return format!("{}\n", verdict.line()); }
-    format!("JIT error, not your change: {}\n", p.jit_error)
+    if let Some(verdict) = makepad_remote::hot::Verdict::from_output(makepad_remote::hot::JIT_ERROR_EXIT, &p.reason) { return format!("{}{}\n", p.jit_notice, verdict.line()); }
+    // what the JIT failed at, when the notice above does not say it already
+    let why = if p.reason.is_empty() || p.jit_notice.contains(p.reason.as_str()) { p.jit_error.to_string() } else { format!("{} (event {})", p.reason, p.jit_error) };
+    format!("{}JIT error, not your change: {why}\n", p.jit_notice)
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -837,6 +1075,13 @@ pub struct LivePatch {
     /// what it waited behind (`queued_ms`): the previous edit, by when it was saved and its group
     pub behind: String,
     pub shipped_ms: u64,
+    /// When a call's reply carried this round's verdict to a caller still there (0: none has):
+    /// only then is a later call's same verdict cached ([`crate::orch::live`]'s `cached_reply`).
+    /// A call whose link was cut asked again and read its own round's verdict as cached (11-26).
+    pub answered_ms: u64,
+    /// The JIT's installed patch count just before the ship (its `live` answer's `patches`): one
+    /// more after it is this edit installed, whether or not its verdict event came.
+    pub patches_at_ship: Option<u64>,
     /// Patch state, including `recovering` and terminal `jit_error`.
     pub outcome: String,
     pub outcome_ms: u64,
@@ -850,6 +1095,12 @@ pub struct LivePatch {
     pub reason_ref: TextRef,
     pub retried: bool,
     pub jit_error: u64,
+    /// The first verdict after a live test session on an outdated JIT says what replaced it,
+    /// even after the pending restart is cleared; includes its newline (11-15).
+    pub jit_notice: String,
+    /// The pending outcome a run's missing startup line failed ([`crate::orch::live`]'s
+    /// `no_startup_said`): the line read late brings it back, and its run's verdict with it.
+    pub startup_outcome: Option<String>,
     /// why a restart or a refusal
     pub reason: String,
 }
@@ -996,6 +1247,16 @@ impl Doc {
                 }
             }
         }
+        if let Some(Value::Obj(entries)) = value.get("upstream") {
+            for (name, cfg) in entries {
+                if let Some(run) = cfg.get("running").filter(|r| !r.is_null()) {
+                    let step = text(Some(run), "step");
+                    if Step::parse(&step).is_none() {
+                        return Err(format!("upstream {name}: invalid saved step {step:?}; state kept"));
+                    }
+                }
+            }
+        }
         let mut doc = Doc::from_value(&value);
         for record in arr(Some(&value), "records") {
             let key = text(Some(record), "key");
@@ -1019,16 +1280,33 @@ impl Doc {
 }
 
 fn archive_history(doc: &mut Doc) -> Vec<(&'static str, Value)> {
-    let mut archive = Vec::new();
-    for (section, entries, field, terminal) in [("land", &mut doc.land, "state", "landed"), ("merges", &mut doc.merges, "result", "landed")] {
-        let ended = entries.iter().filter(|v| v.get(field).and_then(Value::as_str) == Some(terminal)).count();
-        let mut excess = ended.saturating_sub(KEEP);
-        entries.retain(|v| {
-            if excess > 0 && v.get(field).and_then(Value::as_str) == Some(terminal) {
-                archive.push((section, v.clone())); excess -= 1; false
-            } else { true }
+    fn cut<T>(
+        entries: &mut Vec<T>, keep: usize, eligible: impl Fn(&T) -> bool, section: &'static str,
+        value: impl Fn(&T) -> Value, archive: &mut Vec<(&'static str, Value)>,
+    ) {
+        if entries.len() <= keep { return; }
+        let mut excess = entries.iter().filter(|entry| eligible(entry)).count().saturating_sub(keep);
+        if excess == 0 { return; }
+        entries.retain(|entry| {
+            if excess > 0 && eligible(entry) {
+                archive.push((section, value(entry)));
+                excess -= 1;
+                return false;
+            }
+            true
         });
     }
+
+    let mut archive = Vec::new();
+    for (section, entries, field, terminal) in [("land", &mut doc.land, "state", "landed"), ("merges", &mut doc.merges, "result", "landed")] {
+        cut(entries, KEEP, |v| v.get(field).and_then(Value::as_str) == Some(terminal), section, Value::clone, &mut archive);
+    }
+    cut(&mut doc.verify.verified, KEEP, |_| true, "verified", tip_value, &mut archive);
+    cut(&mut doc.verify.failures, KEEP, |_| true, "failures", failure_value, &mut archive);
+    cut(&mut doc.pushes, KEEP, |_| true, "pushes", pushed_value, &mut archive);
+    cut(&mut doc.lanes, KEEP, |l| l.state != "live", "lanes", lane_value, &mut archive);
+    cut(&mut doc.shows, KEEP, |x| !x.active(), "shows", show_value, &mut archive);
+    cut(&mut doc.jitlegs.runs, 20, |_| true, "jitlegs", jitlegs_run_value, &mut archive);
     archive
 }
 
@@ -1043,11 +1321,26 @@ pub struct LiveTests {
     pub skipped: u64,
     pub selected: String,
     pub failures: Vec<String>,
+    /// the failures carried from an earlier round, not rerun for this edit
+    pub stale: Vec<String>,
     pub ms: f64,
     pub compile_ms: f64,
     pub restarted: bool,
     /// the patch these tests ran on: the items it changed and the fns it installed
     pub patch: Option<(u64, u64)>,
+    /// the round's relax warnings as its log said them (the file as the tree names it), once
+    /// each, and whether the lane changed that file
+    pub warnings: Vec<(String, bool)>,
+}
+
+impl LiveTests {
+    pub fn fresh_failures(&self) -> Vec<&String> {
+        self.failures.iter().filter(|name| !self.stale.contains(name)).collect()
+    }
+
+    pub fn fresh_passed(&self) -> u64 {
+        self.ran.saturating_sub(self.fresh_failures().len() as u64)
+    }
 }
 
 // ---- job ----
@@ -1072,6 +1365,10 @@ pub struct Job {
     pub cores: Option<f64>,
     pub ram_gb: Option<f64>,
     pub whole: bool,
+    /// a hand-in's gate run ([`crate::lease::sched::Req::hand_in`])
+    pub hand_in: bool,
+    /// a Windows box runs it ([`crate::lease::sched::Req::windows`])
+    pub windows: bool,
     pub class: String,
     pub priority: String,
     pub loader: String,
@@ -1082,6 +1379,9 @@ pub struct Job {
     pub needs: String,
     /// the node it runs on (`--node`; it waits for it), or empty
     pub node_pref: String,
+    /// `--series`: why it names that node, a series compared on that one box, or empty
+    /// ([`crate::lease::sched::Req::series`])
+    pub series: String,
     pub prio: i32,
     /// the pinned `--rev` (`branch@sha[,branch@sha]`): the snapshot's base commits
     pub rev: String,
@@ -1095,6 +1395,13 @@ pub struct Job {
     pub source: String,
     /// placements so far (a box lost under it places it again)
     pub attempts: u32,
+    /// wall ms before which a placed-again job stays queued (`orch::job::again_after`); 0: none
+    pub again_ms: u64,
+    /// taken over from its client's lease (`job adopt`): never placed again, as it would run
+    /// without that client's tree
+    pub adopted: bool,
+    /// the boxes lost under it, oldest first: its next placement shuns them (`Req::lost_on`)
+    pub lost_on: Vec<String>,
     pub cmd: Vec<String>,
     pub cwd: String,
     pub holder: Option<u32>,
@@ -1139,6 +1446,8 @@ pub struct Job {
     pub waited_ms: u64,
     /// the lease whose idle verdict a `job wait` told its owner: told once a lease
     pub idle_told: String,
+    /// a timed run's box was not quiet: its box and why ([`crate::lease::master::unquiet`])
+    pub unquiet: String,
     pub note: String,
 }
 
@@ -1168,6 +1477,7 @@ pub struct Doc {
     pub verify: Verify,
     pub jitlegs: JitLegs,
     pub allapps: Allapps,
+    pub upstream: std::collections::BTreeMap<String, Upstream>,
     pub after: Vec<Waiter>,
     /// the id number of the next waiter (`A<n>`)
     pub after_next: u64,
@@ -1192,12 +1502,24 @@ pub struct Doc {
     pub land: Vec<Value>,
     /// why the landing train is paused (empty: it runs)
     pub land_paused: String,
+    /// why the land rule is switched off (empty: it runs; `devhub land rule on|off`): off, no
+    /// landing runs it and the master neither builds nor ticks its binary ([`crate::gate`])
+    pub land_rule_off: String,
+    /// the land rule's ledger witness as the last landing left it ([`crate::gate::witness_of`];
+    /// empty: none yet), handed to its next run; the user's `land rule off` drops it, so the first
+    /// landing after `on` starts a fresh one
+    pub land_witness: String,
     /// the merge bot's last result per lane half (`sync/lanes.rs`'s lanes, as their JSON)
     pub merges: Vec<Value>,
     /// the branches the merge bot keeps off (`devhub hold`): (branch, why)
     pub held: Vec<(String, String)>,
     /// the last pre-warm record per node (`sync/prewarm.rs`)
     pub prewarm: Vec<Value>,
+    /// each Mac node's dock build: on or off, asked, its last run (`orch/dockbuild.rs`'s JSON)
+    pub dockbuild: Vec<Value>,
+    /// the JIT warm plan, spares and running legs (`orch/warm.rs`'s, as its JSON): a master
+    /// restart takes each leg back on its lease
+    pub warm: Option<Value>,
 }
 
 impl Doc {
@@ -1219,6 +1541,7 @@ impl Doc {
                 ]),
             ),
             ("jitlegs", jitlegs_value(&self.jitlegs)),
+            ("upstream", Value::Obj(self.upstream.iter().map(|(name, u)| (name.clone(), upstream_value(u))).collect())),
             (
                 "allapps",
                 obj(vec![
@@ -1245,9 +1568,13 @@ impl Doc {
             ("snaps_next", int(self.snaps_next)),
             ("land", Value::Arr(self.land.clone())),
             ("land_paused", s(&self.land_paused)),
+            ("land_rule_off", s(&self.land_rule_off)),
+            ("land_witness", s(&self.land_witness)),
             ("merges", Value::Arr(self.merges.clone())),
             ("held", Value::Arr(self.held.iter().map(|(b, w)| obj(vec![("branch", s(b)), ("why", s(w))])).collect())),
             ("prewarm", Value::Arr(self.prewarm.clone())),
+            ("dockbuild", Value::Arr(self.dockbuild.clone())),
+            ("warm", self.warm.clone().unwrap_or(Value::Null)),
         ])
     }
 
@@ -1266,6 +1593,10 @@ impl Doc {
                 failing: ve.and_then(|x| x.get("failing")).filter(|f| !f.is_null()).map(failing_from),
             },
             jitlegs: jitlegs_from(v.get("jitlegs")),
+            upstream: match v.get("upstream") {
+                Some(Value::Obj(entries)) => entries.iter().map(|(name, u)| (name.clone(), upstream_from(u))).collect(),
+                _ => Default::default(),
+            },
             allapps: Allapps {
                 on: flag(al, "on", true),
                 last: al.and_then(|x| x.get("last")).filter(|r| !r.is_null()).map(allapps_from),
@@ -1278,7 +1609,7 @@ impl Doc {
             ci: ci_from(v.get("ci")),
             lanes: arr(Some(v), "lanes").iter().map(|l| {
                 let o = Some(l);
-                LaneRec { name: text(o, "name"), path: text(o, "path"), branch: text(o, "branch"), cbranch: text(o, "cbranch"), created_ms: uint(o, "created_ms"), adopted: flag(o, "adopted", false), state: text(o, "state"), landed_ms: uint(o, "landed_ms"), keep: flag(o, "keep", false), waited: flag(o, "waited", false), ended_ms: uint(o, "ended_ms"), note: text(o, "note") }
+                LaneRec { name: text(o, "name"), path: text(o, "path"), branch: text(o, "branch"), cbranch: text(o, "cbranch"), created_ms: uint(o, "created_ms"), adopted: flag(o, "adopted", false), state: text(o, "state"), landed_ms: uint(o, "landed_ms"), active_ms: uint(o, "active_ms"), dirs_ms: uint(o, "dirs_ms"), agent_ms: uint(o, "agent_ms"), keep: flag(o, "keep", false), waited: flag(o, "waited", false), first: flag(o, "first", false), parked: text(o, "parked"), ended_ms: uint(o, "ended_ms"), note: text(o, "note") }
             }).collect(),
             shows: arr(Some(v), "shows").iter().map(show_from).collect(),
             shows_next: uint(Some(v), "shows_next"),
@@ -1292,9 +1623,13 @@ impl Doc {
             snaps_next: uint(Some(v), "snaps_next"),
             land: arr(Some(v), "land").to_vec(),
             land_paused: text(Some(v), "land_paused"),
+            land_rule_off: text(Some(v), "land_rule_off"),
+            land_witness: text(Some(v), "land_witness"),
             merges: arr(Some(v), "merges").to_vec(),
             held: arr(Some(v), "held").iter().map(|h| (text(Some(h), "branch"), text(Some(h), "why"))).filter(|(b, _)| !b.is_empty()).collect(),
             prewarm: arr(Some(v), "prewarm").to_vec(),
+            dockbuild: arr(Some(v), "dockbuild").to_vec(),
+            warm: v.get("warm").filter(|w| !matches!(w, Value::Null)).cloned(),
         }
     }
 
@@ -1312,57 +1647,27 @@ impl Doc {
     }
 
     /// Keeps the lists bounded (finished entries go first).
-    fn trim(&mut self) {
-        fn cut<T>(v: &mut Vec<T>) {
-            if v.len() > KEEP {
-                v.drain(..v.len() - KEEP);
-            }
-        }
-        cut(&mut self.verify.verified);
-        cut(&mut self.verify.failures);
+    fn trim(&mut self, durable_live: impl Fn(&Live) -> bool) {
         // a retry comes within minutes: the newest receipts answer it (ids start with their time)
         while self.submissions.len() > JOBS_KEEP {
             self.submissions.pop_first();
         }
-        cut(&mut self.pushes);
         if self.ci.runs.len() > KEEP {
             let excess = self.ci.runs.len() - KEEP;
             self.ci.runs.drain(..excess);
         }
-        if self.jitlegs.runs.len() > 20 {
-            self.jitlegs.runs.drain(..self.jitlegs.runs.len() - 20);
-        }
-        let ended = self.lanes.iter().filter(|l| l.state != "live").count();
-        if ended > KEEP {
-            let mut drop = ended - KEEP;
-            self.lanes.retain(|l| {
-                let old = drop > 0 && l.state != "live";
-                if old {
-                    drop -= 1;
-                }
-                !old
-            });
-        }
-        let ended_lives = self.lives.iter().filter(|x| !x.active()).count();
-        if ended_lives > KEEP {
-            let mut drop = ended_lives - KEEP;
+        // Prefer to keep a parked hold's cold-start note. Both groups are oldest first.
+        // Keep unarchived versions until disk_value writes them, even if that leaves more than KEEP.
+        let history = |x: &Live| !x.active() && x.resume_after.is_empty() && x.resume_on_save.is_empty();
+        let mut excess = self.lives.iter().filter(|x| history(x)).count().saturating_sub(KEEP);
+        for plain in [true, false] {
+            if excess == 0 { break; }
             self.lives.retain(|x| {
-                let old = drop > 0 && !x.active();
-                if old {
-                    drop -= 1;
+                if excess > 0 && history(x) && x.held.is_empty() == plain && durable_live(x) {
+                    excess -= 1;
+                    return false;
                 }
-                !old
-            });
-        }
-        let ended = self.shows.iter().filter(|x| !x.active()).count();
-        if ended > KEEP {
-            let mut drop = ended - KEEP;
-            self.shows.retain(|x| {
-                let old = drop > 0 && !x.active();
-                if old {
-                    drop -= 1;
-                }
-                !old
+                true
             });
         }
         let jobs_done = self.jobs.iter().filter(|j| j.done()).count();
@@ -1481,7 +1786,7 @@ fn run_from(v: &Value) -> Run {
     Run { id: text(o, "id"), pair: Pair::from_value(v.get("pair")), started_ms: uint(o, "started_ms"), diff: text(o, "diff"), dry: flag(o, "dry", false), purpose: text(o, "purpose"), legs: arr(o, "legs").iter().map(leg_from).collect(), asked: flag(o, "asked", false), tries: uint(o, "tries") as u32 }
 }
 
-fn jitlegs_run_value(r: &JitLegsRun) -> Value {
+pub(crate) fn jitlegs_run_value(r: &JitLegsRun) -> Value {
     obj(vec![("pair", r.pair.to_value()), ("started_ms", int(r.started_ms)), ("ended_ms", int(r.ended_ms)), ("legs", Value::Arr(r.legs.iter().map(leg_value).collect()))])
 }
 
@@ -1527,6 +1832,44 @@ fn allapps_from(v: &Value) -> AllappsRun {
     }
 }
 
+pub(crate) fn upstream_value(u: &Upstream) -> Value {
+    let running = u.running.as_ref().map(|r| obj(vec![
+        ("name", s(&r.name)), ("recipe", s(&r.recipe)), ("old", s(&r.old)), ("new", s(&r.new)),
+        ("lane", s(&r.lane)), ("step", s(r.step.word())), ("round", int(r.round.into())),
+        ("stop", r.stop.as_ref().map_or(Value::Null, |(class, report)| obj(vec![("class", s(class)), ("report", s(report))]))),
+        ("accepted", strs(&r.accepted)), ("review_items", strs(&r.review_items)), ("stopped_at", r.stopped_at.map_or(Value::Null, |step| s(step.word()))), ("trailers", strs(&r.trailers)), ("jobs", strs(&r.jobs)),
+        ("landing", r.landing.as_ref().map_or(Value::Null, s)), ("at_ms", int(r.at_ms)), ("log", s(&r.log)),
+        ("pack_only", Value::Bool(r.pack_only)), ("no_land", Value::Bool(r.no_land)), ("commit_parent", s(&r.commit_parent)), ("gated_tree", s(&r.gated_tree)),
+        ("sync_commit", s(&r.sync_commit)), ("same_pin_base", s(&r.same_pin_base)),
+        ("driver_pid", r.driver_pid.map_or(Value::Null, |pid| int(pid.into()))),
+    ]));
+    obj(vec![("recipe", s(&u.recipe)), ("on", Value::Bool(u.on)), ("every_h", int(u.every_h.into())),
+        ("handin_auto", Value::Bool(u.handin_auto)), ("last_pin", s(&u.last_pin)),
+        ("last_at_ms", int(u.last_at_ms)), ("running", running.unwrap_or(Value::Null))])
+}
+
+pub(crate) fn upstream_from(v: &Value) -> Upstream {
+    let running = v.get("running").filter(|r| !r.is_null()).map(|r| {
+        let word = text(Some(r), "step");
+        // Store::open rejects an unknown step. A read-only view of damaged state stays parked.
+        let step = Step::parse(&word).unwrap_or(Step::Parked);
+        UpstreamRun {
+            name: text(Some(r), "name"), recipe: text(Some(r), "recipe"), old: text(Some(r), "old"),
+            new: text(Some(r), "new"), lane: text(Some(r), "lane"), step, round: uint(Some(r), "round") as u32,
+            stop: r.get("stop").filter(|s| !s.is_null()).map(|s| (text(Some(s), "class"), text(Some(s), "report"))),
+            accepted: strs_from(Some(r), "accepted"), review_items: strs_from(Some(r), "review_items"), stopped_at: r.get("stopped_at").and_then(Value::as_str).and_then(Step::parse), trailers: strs_from(Some(r), "trailers"), jobs: strs_from(Some(r), "jobs"),
+            landing: r.get("landing").and_then(Value::as_str).map(str::to_string),
+            at_ms: uint(Some(r), "at_ms"), log: text(Some(r), "log"),
+            pack_only: flag(Some(r), "pack_only", false), no_land: flag(Some(r), "no_land", false), commit_parent: text(Some(r), "commit_parent"), gated_tree: text(Some(r), "gated_tree"),
+            sync_commit: text(Some(r), "sync_commit"), same_pin_base: text(Some(r), "same_pin_base"),
+            driver_pid: r.get("driver_pid").and_then(Value::as_u64).and_then(|pid| u32::try_from(pid).ok()),
+        }
+    });
+    Upstream { recipe: text(Some(v), "recipe"), on: flag(Some(v), "on", false),
+        every_h: uint(Some(v), "every_h") as u32, handin_auto: flag(Some(v), "handin_auto", false),
+        last_pin: text(Some(v), "last_pin"), last_at_ms: uint(Some(v), "last_at_ms"), running }
+}
+
 fn waiter_value(w: &Waiter) -> Value {
     obj(vec![
         ("id", s(&w.id)),
@@ -1568,8 +1911,13 @@ pub fn lane_value(l: &LaneRec) -> Value {
         ("adopted", Value::Bool(l.adopted)),
         ("state", s(&l.state)),
         ("landed_ms", int(l.landed_ms)),
+        ("active_ms", int(l.active_ms)),
+        ("dirs_ms", int(l.dirs_ms)),
+        ("agent_ms", int(l.agent_ms)),
         ("keep", Value::Bool(l.keep)),
         ("waited", Value::Bool(l.waited)),
+        ("first", Value::Bool(l.first)),
+        ("parked", s(&l.parked)),
         ("ended_ms", int(l.ended_ms)),
         ("note", s(&l.note)),
     ])
@@ -1585,14 +1933,14 @@ fn panic_from(v: Option<&Value>) -> Option<JobPanic> {
 }
 
 fn live_tests_value(t: &LiveTests) -> Value {
-    obj(vec![("edit", s(&t.edit)), ("group", int(t.group)), ("ran", int(t.ran)), ("passed", int(t.passed)), ("failed", int(t.failed)), ("ignored", int(t.ignored)), ("skipped", int(t.skipped)), ("selected", s(&t.selected)), ("failures", strs(&t.failures)), ("ms", Value::F64(t.ms)), ("compile_ms", Value::F64(t.compile_ms)), ("restarted", Value::Bool(t.restarted)), ("items_changed", t.patch.map_or(Value::Null, |p| int(p.0))), ("fns_installed", t.patch.map_or(Value::Null, |p| int(p.1)))])
+    obj(vec![("edit", s(&t.edit)), ("group", int(t.group)), ("ran", int(t.ran)), ("passed", int(t.passed)), ("failed", int(t.failed)), ("ignored", int(t.ignored)), ("skipped", int(t.skipped)), ("selected", s(&t.selected)), ("failures", strs(&t.failures)), ("stale", strs(&t.stale)), ("ms", Value::F64(t.ms)), ("compile_ms", Value::F64(t.compile_ms)), ("restarted", Value::Bool(t.restarted)), ("items_changed", t.patch.map_or(Value::Null, |p| int(p.0))), ("fns_installed", t.patch.map_or(Value::Null, |p| int(p.1))), ("warnings", Value::Arr(t.warnings.iter().map(|(line, mine)| Value::Arr(vec![s(line), Value::Bool(*mine)])).collect()))])
 }
 
 pub fn live_tests_from(v: &Value) -> Option<LiveTests> {
     let edit = v.get("edit").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_json())).unwrap_or_default();
     // Initial runs and some restarts have no patch compile time.
     let compile_ms = match v.get("compile_ms") { None | Some(Value::Null) => 0.0, Some(v) => f64_of(v)? };
-    Some(LiveTests { edit, group: v.get("group")?.as_u64()?, ran: v.get("ran")?.as_u64()?, passed: v.get("passed")?.as_u64()?, failed: v.get("failed")?.as_u64()?, ignored: uint(Some(v), "ignored"), skipped: uint(Some(v), "skipped"), selected: text(Some(v), "selected"), failures: strs_from(Some(v), "failures"), ms: v.get("ms").and_then(f64_of)?, compile_ms, restarted: flag(Some(v), "restarted", false), patch: v.get("items_changed").and_then(Value::as_u64).zip(v.get("fns_installed").and_then(Value::as_u64)) })
+    Some(LiveTests { edit, group: v.get("group")?.as_u64()?, ran: v.get("ran")?.as_u64()?, passed: v.get("passed")?.as_u64()?, failed: v.get("failed")?.as_u64()?, ignored: uint(Some(v), "ignored"), skipped: uint(Some(v), "skipped"), selected: text(Some(v), "selected"), failures: strs_from(Some(v), "failures"), stale: strs_from(Some(v), "stale"), ms: v.get("ms").and_then(f64_of)?, compile_ms, restarted: flag(Some(v), "restarted", false), patch: v.get("items_changed").and_then(Value::as_u64).zip(v.get("fns_installed").and_then(Value::as_u64)), warnings: v.get("warnings").and_then(Value::as_arr).unwrap_or(&[]).iter().filter_map(|w| match w.as_arr()? { [line, mine] => Some((line.as_str()?.to_string(), mine.as_bool()?)), _ => None }).collect() })
 }
 
 pub fn live_value(x: &Live) -> Value {
@@ -1610,23 +1958,32 @@ pub fn live_value(x: &Live) -> Value {
 
 fn live_state_value(x: &Live) -> Value {
     let patch = x.patch.as_ref().map_or(Value::Null, |p| {
-        obj(vec![("files", strs(&p.files)), ("edit", s(&p.edit)), ("group", p.group.map_or(Value::Null, int)), ("seq", int(p.seq)), ("cursor", s(&p.cursor)), ("edit_ms", int(p.edit_ms)), ("called_ms", int(p.called_ms)), ("queued_ms", int(p.queued_ms)), ("behind", s(&p.behind)), ("shipped_ms", int(p.shipped_ms)), ("outcome", s(&p.outcome)), ("outcome_ms", int(p.outcome_ms)), ("frame_ms", int(p.frame_ms)), ("tests", p.tests.as_ref().map_or(Value::Null, live_tests_value)), ("verdict_ms", int(p.verdict_ms)),  ("log_start", int(p.log_start)), ("log_end", int(p.log_end)), ("output_ref", p.output_ref.to_value()), ("reason_ref", p.reason_ref.to_value()), ("retried", Value::Bool(p.retried)), ("jit_error", int(p.jit_error))])
+        obj(vec![("files", strs(&p.files)), ("edit", s(&p.edit)), ("group", p.group.map_or(Value::Null, int)), ("seq", int(p.seq)), ("cursor", s(&p.cursor)), ("edit_ms", int(p.edit_ms)), ("called_ms", int(p.called_ms)), ("answered_ms", int(p.answered_ms)), ("queued_ms", int(p.queued_ms)), ("behind", s(&p.behind)), ("shipped_ms", int(p.shipped_ms)), ("patches_at_ship", p.patches_at_ship.map_or(Value::Null, int)), ("outcome", s(&p.outcome)), ("outcome_ms", int(p.outcome_ms)), ("frame_ms", int(p.frame_ms)), ("tests", p.tests.as_ref().map_or(Value::Null, live_tests_value)), ("verdict_ms", int(p.verdict_ms)),  ("log_start", int(p.log_start)), ("log_end", int(p.log_end)), ("output_ref", p.output_ref.to_value()), ("reason_ref", p.reason_ref.to_value()), ("retried", Value::Bool(p.retried)), ("jit_error", int(p.jit_error)), ("jit_notice", s(&p.jit_notice)), ("startup_outcome", p.startup_outcome.as_ref().map_or(Value::Null, |o| s(o)))])
     });
     obj(vec![
         ("id", s(&x.id)),
         ("run_n", int(x.run_n)),
         ("run_log_start", int(x.run_log_start)),
+        ("jit_restart", x.jit_restart.as_ref().map_or(Value::Null, |(key, why)| obj(vec![("key", s(key)), ("why", s(why))]))),
         ("ask", s(&x.ask)),
+        ("ask_after", int(x.ask_after)),
         ("sources", Value::Obj(x.sources.iter().map(|(k, v)| (k.clone(), s(v))).collect())),
         ("app", s(&x.app)),
         ("test", Value::Bool(x.test)),
+        ("offline", Value::Bool(x.offline)),
         ("test_args", strs(&x.test_args)),
         ("env", Value::Arr(x.env.iter().map(|(k, v)| Value::Arr(vec![s(k), s(v)])).collect())),
         ("also", strs(&x.also)),
+        ("home", s(&x.home)),
+        ("home_dir", s(&x.home_dir)),
+        ("work_dir", s(&x.work_dir)),
+        ("box_home", s(&x.box_home)),
         ("lane", s(&x.lane)),
         ("src", s(&x.src)),
         ("cost", s(&x.cost)),
         ("est_min", x.est_min.map_or(Value::Null, Value::F64)),
+        ("cores", x.cores.map_or(Value::Null, Value::F64)),
+        ("ram_gb", x.ram_gb.map_or(Value::Null, Value::F64)),
         ("class", s(&x.class)),
         ("priority", s(&x.priority)),
         ("loader", s(&x.loader)),
@@ -1635,15 +1992,33 @@ fn live_state_value(x: &Live) -> Value {
         ("rev", s(&x.rev)),
         ("needs", s(&x.needs)),
         ("pin", s(&x.pin)),
+        ("avoid", s(&x.avoid)),
+        ("series", s(&x.series)),
+        ("pin_why", s(&x.pin_why)),
+        ("joins", s(&x.joins)),
+        ("set", s(&x.set)),
+        ("resume_after", s(&x.resume_after)),
+        ("resume_on_save", s(&x.resume_on_save)),
         ("visible", Value::Bool(x.visible)),
+        ("timed", Value::Bool(x.timed)),
         ("lease", s(&x.lease)),
         ("node", s(&x.node)),
         ("pid", int(x.pid as u64)),
+        ("run_pid", int(x.run_pid as u64)),
         ("state", s(&x.state)),
         ("started_ms", int(x.started_ms)),
         ("touched_ms", int(x.touched_ms)),
+        ("last_act", s(&x.last_act)),
+        ("last_act_ms", int(x.last_act_ms)),
+        ("left_ms", int(x.left_ms)),
+        ("held", s(&x.held)),
+        ("kept_by", s(&x.kept_by)),
+        ("kept_ms", int(x.kept_ms)),
         ("ended_ms", int(x.ended_ms)),
         ("patch", patch),
+        ("restart_since_ms", int(x.restart_since_ms)),
+        ("restart_saves", int(x.restart_saves)),
+        ("restart_why", s(&x.restart_why)),
         ("panic", panic_value(&x.panic)),
         ("log", s(&x.log)),
         ("note", s(&x.note)),
@@ -1666,20 +2041,29 @@ fn live_state_from(v: &Value) -> Live {
         id: text(o, "id"),
         run_n: uint(o, "run_n"),
         run_log_start: uint(o, "run_log_start"),
+        jit_restart: v.get("jit_restart").filter(|r| !r.is_null()).map(|r| (text(Some(r), "key"), text(Some(r), "why"))),
         ask: text(o, "ask"),
+        ask_after: uint(o, "ask_after"),
         sources: match v.get("sources") { Some(Value::Obj(fields)) => fields.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect(), _ => Default::default() },
         app: text(o, "app"),
         test: flag(o, "test", false),
+        offline: flag(o, "offline", false),
         test_args: strs_from(o, "test_args"),
         env: arr(o, "env").iter().filter_map(|pair| {
             let [k, v] = pair.as_arr()? else { return None };
             Some((k.as_str()?.to_string(), v.as_str()?.to_string()))
         }).collect(),
         also: strs_from(o, "also"),
+        home: text(o, "home"),
+        home_dir: text(o, "home_dir"),
+        work_dir: text(o, "work_dir"),
+        box_home: text(o, "box_home"),
         lane: text(o, "lane"),
         src: text(o, "src"),
         cost: text(o, "cost"),
         est_min: v.get("est_min").and_then(crate::lease::num),
+        cores: v.get("cores").and_then(crate::lease::num),
+        ram_gb: v.get("ram_gb").and_then(crate::lease::num),
         class: text(o, "class"),
         priority: text(o, "priority"),
         loader: text(o, "loader"),
@@ -1688,15 +2072,33 @@ fn live_state_from(v: &Value) -> Live {
         rev: text(o, "rev"),
         needs: text(o, "needs"),
         pin: text(o, "pin"),
+        avoid: text(o, "avoid"),
+        series: text(o, "series"),
+        pin_why: text(o, "pin_why"),
+        joins: text(o, "joins"),
+        set: text(o, "set"),
+        resume_after: text(o, "resume_after"),
+        resume_on_save: text(o, "resume_on_save"),
         visible: flag(o, "visible", false),
+        timed: flag(o, "timed", false),
         lease: text(o, "lease"),
         node: text(o, "node"),
         pid: uint(o, "pid") as u32,
+        run_pid: uint(o, "run_pid") as u32,
         state: text(o, "state"),
         started_ms: uint(o, "started_ms"),
         touched_ms: uint(o, "touched_ms"),
+        last_act: text(o, "last_act"),
+        last_act_ms: uint(o, "last_act_ms"),
+        left_ms: uint(o, "left_ms"),
+        held: text(o, "held"),
+        kept_by: text(o, "kept_by"),
+        kept_ms: uint(o, "kept_ms"),
         ended_ms: uint(o, "ended_ms"),
-        patch: p.map(|p| LivePatch { files: strs_from(Some(p), "files"), edit: text(Some(p), "edit"), group: p.get("group").and_then(Value::as_u64), seq: uint(Some(p), "seq"), cursor: text(Some(p), "cursor"), edit_ms: uint(Some(p), "edit_ms"), called_ms: uint(Some(p), "called_ms"), queued_ms: uint(Some(p), "queued_ms"), behind: text(Some(p), "behind"), shipped_ms: uint(Some(p), "shipped_ms"), outcome: text(Some(p), "outcome"), outcome_ms: uint(Some(p), "outcome_ms"), frame_ms: uint(Some(p), "frame_ms"), tests: p.get("tests").and_then(live_tests_from), verdict_ms: uint(Some(p), "verdict_ms"), log_start: uint(Some(p), "log_start"), log_end: uint(Some(p), "log_end"), output: String::new(), output_ref: TextRef::from_value(p.get("output_ref")), reason_ref: TextRef::from_value(p.get("reason_ref")), retried: flag(Some(p), "retried", false), jit_error: uint(Some(p), "jit_error"), reason: String::new() }),
+        patch: p.map(|p| LivePatch { files: strs_from(Some(p), "files"), edit: text(Some(p), "edit"), group: p.get("group").and_then(Value::as_u64), seq: uint(Some(p), "seq"), cursor: text(Some(p), "cursor"), edit_ms: uint(Some(p), "edit_ms"), called_ms: uint(Some(p), "called_ms"), answered_ms: uint(Some(p), "answered_ms"), queued_ms: uint(Some(p), "queued_ms"), behind: text(Some(p), "behind"), shipped_ms: uint(Some(p), "shipped_ms"), patches_at_ship: p.get("patches_at_ship").and_then(Value::as_u64), outcome: text(Some(p), "outcome"), outcome_ms: uint(Some(p), "outcome_ms"), frame_ms: uint(Some(p), "frame_ms"), tests: p.get("tests").and_then(live_tests_from), verdict_ms: uint(Some(p), "verdict_ms"), log_start: uint(Some(p), "log_start"), log_end: uint(Some(p), "log_end"), output: String::new(), output_ref: TextRef::from_value(p.get("output_ref")), reason_ref: TextRef::from_value(p.get("reason_ref")), retried: flag(Some(p), "retried", false), jit_error: uint(Some(p), "jit_error"), jit_notice: text(Some(p), "jit_notice"), startup_outcome: p.get("startup_outcome").and_then(Value::as_str).map(str::to_string), reason: String::new() }),
+        restart_since_ms: uint(o, "restart_since_ms"),
+        restart_saves: uint(o, "restart_saves"),
+        restart_why: text(o, "restart_why"),
         panic: panic_from(v.get("panic")),
         log: text(o, "log"),
         note: text(o, "note"),
@@ -1716,6 +2118,12 @@ pub fn show_value(x: &Show) -> Value {
         ("cond", x.cond.to_value()),
         ("pid", int(x.pid as u64)),
         ("sha", s(&x.sha)),
+        ("main", s(&x.main)),
+        ("held", s(&x.held)),
+        ("restart", s(&x.restart)),
+        ("restart_since", s(&x.restart_since)),
+        ("ran_before", s(&x.ran_before)),
+        ("took_red", strs(&x.took_red)),
         ("added_ms", int(x.added_ms)),
         ("started_ms", int(x.started_ms)),
         ("ended_ms", int(x.ended_ms)),
@@ -1724,6 +2132,9 @@ pub fn show_value(x: &Show) -> Value {
         ("by", s(&x.by)),
         ("log", s(&x.log)),
         ("note", s(&x.note)),
+        ("log_read", int(x.log_read)),
+        ("log_said", strs(&x.log_said)),
+        ("events_said", strs(&x.events_said)),
     ])
 }
 
@@ -1741,6 +2152,12 @@ pub fn show_from(v: &Value) -> Show {
         cond: Cond::from_value(v.get("cond")),
         pid: uint(o, "pid") as u32,
         sha: text(o, "sha"),
+        main: text(o, "main"),
+        held: text(o, "held"),
+        restart: text(o, "restart"),
+        restart_since: text(o, "restart_since"),
+        ran_before: text(o, "ran_before"),
+        took_red: strs_from(o, "took_red"),
         added_ms: uint(o, "added_ms"),
         started_ms: uint(o, "started_ms"),
         ended_ms: uint(o, "ended_ms"),
@@ -1749,6 +2166,9 @@ pub fn show_from(v: &Value) -> Show {
         by: text(o, "by"),
         log: text(o, "log"),
         note: text(o, "note"),
+        log_read: uint(o, "log_read"),
+        log_said: strs_from(o, "log_said"),
+        events_said: strs_from(o, "events_said"),
     }
 }
 
@@ -1764,6 +2184,8 @@ pub fn job_value(j: &Job) -> Value {
         ("cores", j.cores.map_or(Value::Null, Value::F64)),
         ("ram_gb", j.ram_gb.map_or(Value::Null, Value::F64)),
         ("whole", Value::Bool(j.whole)),
+        ("hand_in", Value::Bool(j.hand_in)),
+        ("windows", Value::Bool(j.windows)),
         ("class", s(&j.class)),
         ("priority", s(&j.priority)),
         ("loader", s(&j.loader)),
@@ -1771,6 +2193,7 @@ pub fn job_value(j: &Job) -> Value {
         ("kind", s(&j.kind)),
         ("needs", s(&j.needs)),
         ("node_pref", s(&j.node_pref)),
+        ("series", s(&j.series)),
         ("prio", Value::Int(j.prio as i64)),
         ("rev", s(&j.rev)),
         ("repo_dir", s(&j.repo_dir)),
@@ -1780,6 +2203,9 @@ pub fn job_value(j: &Job) -> Value {
         ("run_n", int(j.run_n)),
         ("log_base", int(j.log_base)),
         ("attempts", int(j.attempts as u64)),
+        ("again_ms", int(j.again_ms)),
+        ("adopted", Value::Bool(j.adopted)),
+        ("lost_on", strs(&j.lost_on)),
         ("granted_ms", int(j.granted_ms)),
         ("shipped_ms", int(j.shipped_ms)),
         ("first_out_ms", int(j.first_out_ms)),
@@ -1809,6 +2235,7 @@ pub fn job_value(j: &Job) -> Value {
         ("released", Value::Bool(j.released)),
         ("waited_ms", int(j.waited_ms)),
         ("idle_told", s(&j.idle_told)),
+        ("unquiet", s(&j.unquiet)),
         ("note", s(&j.note)),
     ])
 }
@@ -1826,6 +2253,8 @@ pub fn job_from(v: &Value) -> Job {
         cores: v.get("cores").and_then(crate::lease::num),
         ram_gb: v.get("ram_gb").and_then(crate::lease::num),
         whole: flag(o, "whole", false),
+        hand_in: flag(o, "hand_in", false),
+        windows: flag(o, "windows", false),
         class: text(o, "class"),
         priority: text(o, "priority"),
         loader: text(o, "loader"),
@@ -1833,6 +2262,7 @@ pub fn job_from(v: &Value) -> Job {
         kind: text(o, "kind"),
         needs: text(o, "needs"),
         node_pref: text(o, "node_pref"),
+        series: text(o, "series"),
         prio: v.get("prio").and_then(|x| x.as_i64()).unwrap_or(5) as i32,
         rev: text(o, "rev"),
         repo_dir: text(o, "repo_dir"),
@@ -1842,6 +2272,9 @@ pub fn job_from(v: &Value) -> Job {
         run_n: uint(o, "run_n"),
         log_base: uint(o, "log_base"),
         attempts: uint(o, "attempts") as u32,
+        again_ms: uint(o, "again_ms"),
+        adopted: flag(o, "adopted", false),
+        lost_on: strs_from(o, "lost_on"),
         granted_ms: uint(o, "granted_ms"),
         shipped_ms: uint(o, "shipped_ms"),
         first_out_ms: uint(o, "first_out_ms"),
@@ -1871,6 +2304,7 @@ pub fn job_from(v: &Value) -> Job {
         released: flag(o, "released", false),
         waited_ms: uint(o, "waited_ms"),
         idle_told: text(o, "idle_told"),
+        unquiet: text(o, "unquiet"),
         note: text(o, "note"),
     }
 }
@@ -1879,13 +2313,16 @@ fn pushed_value(p: &Pushed) -> Value {
     obj(vec![("pair", p.pair.to_value()), ("commit", s(&p.commit)), ("origin_was", s(&p.origin_was)), ("at_ms", int(p.at_ms)), ("files", int(p.files as u64))])
 }
 
-/// The master's state: one document behind one lock, saved on every change.
+/// The master's workflow state. Writers serialize commits and readers share the last committed document.
 pub struct Store {
     path: PathBuf,
     /// the machine its events name (the first open that knows it: the pre-warm board opens first
     /// and does not)
     machine: Mutex<String>,
     doc: Mutex<Versioned>,
+    published: Mutex<Arc<Doc>>,
+    #[cfg(test)]
+    before_persist: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     signals: Mutex<std::collections::HashMap<String, Vec<std::sync::Weak<Signal>>>>,
     /// where [`Store::event`] goes: the master's stream (set by the first [`Store::open`]; a
     /// [`Store::open_quiet`] module that writes its section publishes its own records)
@@ -1922,7 +2359,8 @@ pub fn committed(home: &Path) -> Result<Option<Value>, String> {
     }
 }
 
-/// A subscription belongs only to the requested job/session ids. Subscribe before reading.
+/// A subscription belongs only to the requested job/session ids (or `jitlegs:runs`, the jitlegs
+/// runs). Subscribe before reading.
 #[derive(Default)]
 pub struct Signal {
     generation: Mutex<u64>,
@@ -2005,7 +2443,18 @@ impl Store {
             let len = std::fs::metadata(home.join("history.jsonl")).map_err(|e| format!("workflow history: {e}; state kept"))?.len();
             if len < history_len { return Err("truncated workflow history; state kept".into()); }
         }
-        let store = Arc::new(Store { path: path.clone(), machine: Mutex::new(machine.to_string()), doc: Mutex::new(Versioned { doc, revision, records, history_len, disk, journal_len }), signals: Mutex::new(Default::default()), publish: Mutex::new(publish), changed: Condvar::new(), generation: Mutex::new(0) });
+        let store = Arc::new(Store {
+            path: path.clone(),
+            machine: Mutex::new(machine.to_string()),
+            published: Mutex::new(Arc::new(doc.clone())),
+            doc: Mutex::new(Versioned { doc, revision, records, history_len, disk, journal_len }),
+            #[cfg(test)]
+            before_persist: Mutex::new(None),
+            signals: Mutex::new(Default::default()),
+            publish: Mutex::new(publish),
+            changed: Condvar::new(),
+            generation: Mutex::new(0),
+        });
         store.migrate(home)?;
         open.push((path, Arc::downgrade(&store)));
         Ok(store)
@@ -2061,7 +2510,8 @@ impl Store {
     }
 
     pub fn read<T>(&self, f: impl FnOnce(&Doc) -> T) -> T {
-        f(&self.doc.lock().unwrap().doc)
+        let doc = Arc::clone(&*self.published.lock().unwrap());
+        f(&doc)
     }
 
     /// The candidate is published only after persistence succeeds. Equality detects actual
@@ -2077,7 +2527,10 @@ impl Store {
         if next == state.doc { return Ok(out); }
         next.spill(self.path.parent().unwrap())?;
         if next == state.doc { return Ok(out); }
-        next.trim();
+        next.trim(|live| {
+            state.records.contains_key(&format!("lives/{}", live.id))
+                && state.doc.lives.iter().find(|old| old.id == live.id) == Some(live)
+        });
         let revision = state.revision + 1;
         let archived = archive_history(&mut next);
         let mut history_len = state.history_len;
@@ -2100,6 +2553,11 @@ impl Store {
         // the edit as one journal line; the whole document only as a checkpoint: the first
         // write, and once the journal would pass its bound
         let line = (state.disk != Value::Null).then(|| journal::line(revision, history_len, &journal::diff(&state.disk, &value)));
+        #[cfg(test)]
+        {
+            let hook = self.before_persist.lock().unwrap().clone();
+            if let Some(hook) = hook { hook(); }
+        }
         let journal_len = match line {
             Some(line) if state.journal_len + line.len() as u64 <= journal::CHECKPOINT_BYTES => {
                 journal::append(&self.path, state.journal_len, &line)?;
@@ -2117,6 +2575,8 @@ impl Store {
                 }
             }
         };
+        // A waiter woken below must be able to read this commit.
+        *self.published.lock().unwrap() = Arc::new(next.clone());
         let mut signals = self.signals.lock().unwrap();
         signals.retain(|_, subscribers| { subscribers.retain(|w| w.strong_count() > 0); !subscribers.is_empty() });
         for (key, subscribers) in signals.iter() {
@@ -2124,6 +2584,9 @@ impl Store {
                 state.doc.jobs.iter().find(|j| j.id == id) != next.jobs.iter().find(|j| j.id == id)
             } else if let Some(id) = key.strip_prefix("live:") {
                 state.doc.lives.iter().find(|j| j.id == id) != next.lives.iter().find(|j| j.id == id)
+            } else if key.starts_with("jitlegs:") {
+                // only the newest run goes on; an older one has ended
+                state.doc.jitlegs.runs.last() != next.jitlegs.runs.last()
             } else { false };
             if changed { for signal in subscribers.iter().filter_map(std::sync::Weak::upgrade) { signal.notify(); } }
         }
@@ -2148,9 +2611,15 @@ impl Store {
         };
         let mut entries = std::collections::BTreeMap::new();
         let key = |v: &Value| if section == "land" { uint(Some(v), "id").to_string() } else { format!("{}/{}", text(Some(v), "repo"), text(Some(v), "branch")) };
+        // a line names its section before its record ([`Self::update`]): only the section's lines
+        // are parsed (the land queue's 2.6k of 232k lines, 1.3 of 82 MB: parsing every line took
+        // 1.1 s of the master's CPU at each bucket verdict, 11-06)
+        let named = format!(",\"section\":{}", s(section).to_json());
         match std::fs::File::open(self.path.with_file_name("history.jsonl")) {
             Ok(file) => for line in std::io::BufReader::new(file.take(history_len)).lines() {
                 let line = line.map_err(|e| e.to_string())?;
+                let Some((head, _)) = line.split_once(",\"record\":") else { return Err(format!("invalid workflow history: no record in {}", line.chars().take(80).collect::<String>())) };
+                if !head.ends_with(&named) { continue; }
                 let v = makepad_strict_json::parse_depth(line.as_bytes(), 16).map_err(|e| format!("invalid workflow history: {e:?}"))?;
                 if v.get("section").and_then(Value::as_str) == Some(section) {
                     if let Some(record) = v.get("record") { entries.insert(key(record), record.clone()); }
@@ -2188,11 +2657,24 @@ impl Store {
 
     /// Publishes an event and returns its stream sequence.
     pub fn event_seq(&self, kind: &str, sev: Sev, line: String, detail: Option<String>) -> u64 {
+        self.event_on("", kind, sev, line, detail)
+    }
+
+    /// [`Self::event`] about a box other than this hub's (a live session's on its box; empty:
+    /// this hub's). Its id stays this hub's, which filed it, and unique among its records.
+    pub fn event_on(&self, machine: &str, kind: &str, sev: Sev, line: String, detail: Option<String>) -> u64 {
         let p = self.publish.lock().unwrap().clone();
         p.map_or(0, |p| {
-            let machine = self.machine.lock().unwrap().clone();
-            p(hub_record(&machine, "", 0, kind, sev, line, detail.unwrap_or_default()))
+            let mut r = hub_record(&self.machine.lock().unwrap().clone(), "", 0, kind, sev, line, detail.unwrap_or_default());
+            if !machine.is_empty() { r.machine = machine.to_string(); }
+            p(r)
         })
+    }
+
+    /// A record made elsewhere (a hot-ledger record, with its node, app and pid) on the stream.
+    pub fn publish_record(&self, r: Record) -> u64 {
+        let p = self.publish.lock().unwrap().clone();
+        p.map_or(0, |p| p(r))
     }
 
     /// Wakes every waiter (a CLI asked for something).
@@ -2228,6 +2710,23 @@ mod tests {
         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
     }
 
+    /// A record about a session on another box names that box; its id stays the filing hub's.
+    /// Two Fab edits on pool boxes read as the user's Fab on the Mac (11-16).
+    #[test]
+    fn a_record_about_another_box_names_it_and_keeps_its_hubs_id() {
+        let dir = Scratch::new("event-on");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let into = seen.clone();
+        let store = Store::open(&dir.0, "master", Arc::new(move |r: Record| { into.lock().unwrap().push(r); 1 })).unwrap();
+        store.event_on("node-b", "live", Sev::Info, "live W1: 1 file(s) patched".into(), None);
+        store.event("verify", Sev::Info, "verify: ok".into(), None);
+        let seen = seen.lock().unwrap();
+        let live = seen.iter().find(|r| r.kind == "live").expect("the live record");
+        assert_eq!(live.machine, "node-b", "names the session's box");
+        assert!(live.id.starts_with("master.hub."), "its id is the filing hub's: {}", live.id);
+        assert_eq!(seen.iter().find(|r| r.kind == "verify").map(|r| r.machine.as_str()), Some("master"), "the hub's own stays its own");
+    }
+
     #[test]
     fn no_op_update_writes_nothing() {
         let dir = Scratch::new("noop");
@@ -2240,6 +2739,29 @@ mod tests {
         assert_eq!(store.doc.lock().unwrap().revision, 1, "equal assignment is not a revision");
         assert_eq!(old, std::fs::metadata(dir.0.join("state.json")).unwrap().modified().unwrap(), "no rewrite");
         assert!(!dir.0.join("state.new").exists(), "no temporary write");
+    }
+
+    #[test]
+    fn store_read_does_not_block_while_update_persists() {
+        let dir = Scratch::new("read-while-persisting");
+        let store = dir.store();
+        store.update(|d| d.jobs_next = 1).unwrap();
+
+        let (paused, wait_for_writer) = std::sync::mpsc::channel();
+        let (release, wait_for_reader) = std::sync::mpsc::channel();
+        let wait_for_reader = Mutex::new(wait_for_reader);
+        *store.before_persist.lock().unwrap() = Some(Arc::new(move || {
+            paused.send(()).unwrap();
+            wait_for_reader.lock().unwrap().recv().unwrap();
+        }));
+        let writer_store = Arc::clone(&store);
+        let writer = std::thread::spawn(move || writer_store.update(|d| d.jobs_next = 2));
+
+        wait_for_writer.recv().unwrap();
+        assert_eq!(store.read(|d| d.jobs_next), 1, "reader sees the previous commit while the writer is paused");
+        release.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+        assert_eq!(store.read(|d| d.jobs_next), 2, "reader sees the new commit after persistence");
     }
 
     #[test]
@@ -2286,6 +2808,32 @@ mod tests {
         x.state = "ended".into();
         assert_eq!(x.test_code(), 1);
         assert_eq!(x.test_result(1.0), "devhub test: a ended: released; no verdict on this source state\n");
+        x.state = "running".into();
+        let failures = ["a", "b", "c", "d"].map(String::from).to_vec();
+        let tests = LiveTests { ran: 4, passed: 196, failed: 4, failures: failures.clone(), stale: failures, ..Default::default() };
+        assert_eq!(live_tests_from(&live_tests_value(&tests)), Some(tests.clone()), "carried failures survive persistence");
+        x.patch.as_mut().unwrap().tests = Some(tests);
+        let out = x.test_result(1.0);
+        assert!(out.starts_with("devhub test: a 4/4 ran"), "{out}");
+        assert!(out.contains("  4 earlier failure(s), not rerun for this edit (its changes reach none of them): a, b, c, d\n"), "{out}");
+        for name in ["a", "b", "c", "d"] { assert!(!out.contains(&format!("\n  {name}\n")), "an earlier failure is not fresh: {out}"); }
+        assert_eq!(x.test_code(), 1, "earlier failures still keep the target red");
+        x.patch.as_mut().unwrap().tests = Some(LiveTests { ran: 200, passed: 199, failed: 1, failures: vec!["a".into()], ..Default::default() });
+        let out = x.test_result(1.0);
+        assert!(out.starts_with("devhub test: a 199/200 ran") && out.contains("\n  a\n"), "{out}");
+        assert!(!out.contains("earlier failure(s)"), "{out}");
+        // its round's relax warnings: the lane's own all, marked, then up to 10 of the rest
+        let warn = |n: usize| format!("libs/p/src/f{n}.rs:7:38: warning: unused import: `X` [unused_imports]");
+        let mut warnings = vec![(warn(0), true)];
+        warnings.extend((1..=12).map(|n| (warn(n), false)));
+        let tests = LiveTests { ran: 2, passed: 2, warnings, ..Default::default() };
+        assert_eq!(live_tests_from(&live_tests_value(&tests)), Some(tests.clone()), "warnings survive persistence");
+        x.log = "/h/live-logs/W1.log".into();
+        x.patch.as_mut().unwrap().tests = Some(tests);
+        let out = x.test_result(1.0);
+        assert!(out.contains(&format!("relax: 13 warning(s), 1 in files this lane changed\n  [this lane] {}\n  {}\n", warn(0), warn(1))), "{out}");
+        assert!(out.contains(&format!("  {}\n  and 2 more in the session's log /h/live-logs/W1.log\n", warn(10))) && !out.contains(&warn(11)), "{out}");
+        assert_eq!(x.test_code(), 0, "a warning is no failure");
     }
 
     #[test]
@@ -2402,6 +2950,79 @@ mod tests {
         Pair { work: c.to_string().repeat(40), main: "c".repeat(40) }
     }
 
+    fn check_cut_history<T: Clone + PartialEq>(
+        section: &str, bound: usize, list: fn(&mut Doc) -> &mut Vec<T>,
+        entry: impl Fn(u64) -> T, active: Option<T>, value: fn(&T) -> Value,
+    ) {
+        let dir = Scratch::new(section);
+        let store = dir.store();
+        store.update(|d| list(d).push(entry(0))).unwrap();
+        store.update(|d| {
+            let entries = list(d);
+            entries[0] = entry(1);
+            entries.extend(active.clone());
+            entries.extend((2..=bound as u64 + 2).map(&entry));
+        }).unwrap();
+        drop(store);
+
+        // Reopen and write another revision to check both the retained order and a single append.
+        let store = dir.store();
+        store.update(|d| {
+            let retained = active.into_iter().chain((3..=bound as u64 + 2).map(&entry));
+            assert!(list(d).iter().cloned().eq(retained), "{section} should keep its active and newest entries");
+            d.after_next += 1;
+        }).unwrap();
+        let history = std::fs::read_to_string(dir.0.join("history.jsonl")).expect("the cutting update writes workflow history");
+        let archived: Vec<Value> = history.lines().map(|line| {
+            let row = makepad_strict_json::parse(line.as_bytes()).unwrap();
+            assert_eq!(row.get("section").and_then(Value::as_str), Some(section));
+            row.get("record").unwrap().clone()
+        }).collect();
+        assert_eq!(archived, [value(&entry(1)), value(&entry(2))], "archive the amended and newly inserted entries exactly once");
+    }
+
+    #[test]
+    fn cut_history_verified() {
+        check_cut_history("verified", KEEP, |d| &mut d.verify.verified,
+            |i| Tip { pair: pair('a'), at_ms: i, diff: "all".into() }, None, tip_value);
+    }
+
+    #[test]
+    fn cut_history_failures() {
+        check_cut_history("failures", KEEP, |d| &mut d.verify.failures,
+            |i| Failure { pair: pair('b'), at_ms: i, blame: Some(Blame { good: pair('a'), bad: pair('b'), ..Default::default() }),
+                legs: vec![Leg { errors: vec![format!("failure {i}")], ..Default::default() }], ..Default::default() },
+            None, failure_value);
+    }
+
+    #[test]
+    fn cut_history_pushes() {
+        check_cut_history("pushes", KEEP, |d| &mut d.pushes,
+            |i| Pushed { pair: pair('b'), at_ms: i, commit: "c".repeat(40), origin_was: "a".repeat(40), files: 5 },
+            None, pushed_value);
+    }
+
+    #[test]
+    fn cut_history_lanes() {
+        check_cut_history("lanes", KEEP, |d| &mut d.lanes,
+            |i| LaneRec { name: format!("lane-{i}"), state: "retired".into(), ended_ms: i, note: "branch kept".into(), ..Default::default() },
+            Some(LaneRec { name: "working".into(), state: "live".into(), ..Default::default() }), lane_value);
+    }
+
+    #[test]
+    fn cut_history_shows() {
+        check_cut_history("shows", KEEP, |d| &mut d.shows,
+            |i| Show { id: format!("V{i}"), state: "replaced".into(), args: vec!["example".into()], exit: Some(0), ..Default::default() },
+            Some(Show { id: "V999".into(), state: "paused".into(), ..Default::default() }), show_value);
+    }
+
+    #[test]
+    fn cut_history_jitlegs() {
+        check_cut_history("jitlegs", 20, |d| &mut d.jitlegs.runs,
+            |i| JitLegsRun { pair: pair('c'), started_ms: i, ended_ms: i + 1,
+                legs: vec![Leg { summary: format!("run {i}"), ..Default::default() }] }, None, jitlegs_run_value);
+    }
+
     #[test]
     fn doc_round_trip() {
         let leg = Leg { name: "full-a".into(), state: "fail".into(), lease: "L9".into(), node: "node-c".into(), summary: "NODEGATE-FAIL: fuzz".into(), errors: vec!["fuzz: seed 7 disagrees".into()], log: "/x/full-a.log".into(), run_n: 4 };
@@ -2427,6 +3048,7 @@ mod tests {
                 running: None,
                 asked: true,
             },
+            upstream: Default::default(),
             after: vec![
                 Waiter { id: "A1".into(), cond: Cond::Landed { branch: "rc-foo".into(), repo: "makepad".into(), sha: "a".repeat(40) }, cmd: vec!["launch".into(), "mac".into(), "makepad-foo".into()], by: "lane".into(), added_ms: 3, state: "waiting".into(), fired_ms: 0, exit: None, note: String::new(), log: String::new() },
                 Waiter { id: "A2".into(), cond: Cond::Verified { contains: Some("abc".into()) }, cmd: vec!["verify".into()], by: String::new(), added_ms: 3, state: "done".into(), fired_ms: 4, exit: Some(0), note: "n".into(), log: "l".into() },
@@ -2437,10 +3059,10 @@ mod tests {
             pushes: vec![Pushed { pair: pair('a'), commit: "1".repeat(40), origin_was: "2".repeat(40), at_ms: 4, files: 12 }],
             jobs: vec![
                 Job { id: "J1".into(), batch: "B1".into(), lane: "l".into(), kind: "test".into(), prio: 5, cmd: vec!["cargo".into(), "test".into()], after: vec!["J0".into()], state: "paused".into(), snap: "S2".into(), snap_files: 3, attempts: 1, granted_ms: 5, shipped_ms: 6, first_out_ms: 7, exit: None, panic: Some(JobPanic { id: "P1".into(), pid: 9, message: "index".into(), thread: "main".into(), location: "a.rs:1".into(), at_ms: 3 }), ..Default::default() },
-                Job { id: "J2".into(), state: "failed".into(), exit: Some(101), errors: vec!["error[E1]".into()], tail: vec!["x".into()], prio: 9, ..Default::default() },
+                Job { id: "J2".into(), state: "failed".into(), exit: Some(101), errors: vec!["error[E1]".into()], tail: vec!["x".into()], prio: 9, again_ms: 7, adopted: true, lost_on: vec!["box-a".into(), "box-b".into()], ..Default::default() },
             ],
-            lanes: vec![LaneRec { name: "x".into(), path: "/w/x".into(), branch: "rc-x".into(), cbranch: "rc-x".into(), created_ms: 1, adopted: true, state: "live".into(), landed_ms: 4, keep: true, waited: true, ended_ms: 0, note: "n".into() }],
-            shows: vec![Show { id: "V1".into(), app: "makepad-foo".into(), args: vec!["--plate".into(), "a b.foo".into()], device: "mac".into(), state: "paused".into(), cond: Cond::Landed { branch: "rc-x".into(), repo: "makepad".into(), sha: String::new() }, pid: 4, sha: "s".into(), exit: Some(0), panic: Some(JobPanic { id: "P2".into(), ..Default::default() }), ..Default::default() }],
+            lanes: vec![LaneRec { name: "x".into(), path: "/w/x".into(), branch: "rc-x".into(), cbranch: "rc-x".into(), created_ms: 1, adopted: true, state: "live".into(), landed_ms: 4, active_ms: 6, dirs_ms: 7, agent_ms: 8, keep: true, waited: true, first: true, parked: "waits".into(), ended_ms: 0, note: "n".into() }],
+            shows: vec![Show { id: "V1".into(), app: "makepad-foo".into(), args: vec!["--plate".into(), "a b.foo".into()], device: "mac".into(), state: "paused".into(), cond: Cond::Landed { branch: "rc-x".into(), repo: "makepad".into(), sha: String::new() }, pid: 4, sha: "s".into(), main: "m".into(), held: "held at s: tip t waits".into(), restart: "restart pending since s: 1 landed edit not running".into(), restart_since: "s".into(), ran_before: "r".into(), took_red: vec!["check a".into()], exit: Some(0), panic: Some(JobPanic { id: "P2".into(), ..Default::default() }), ..Default::default() }],
             shows_next: 1,
             lives: vec![Live { id: "W1".into(), app: "makepad-app-calculator".into(), state: "running".into(), visible: true, pid: 7, ask: "18a-7-1".into(), patch: Some(LivePatch { files: vec!["a.rs".into()], edit_ms: 1, shipped_ms: 2, outcome: "patched".into(), outcome_ms: 3, frame_ms: 4, reason: String::new(), ..Default::default() }), ..Default::default() }],
             lives_next: 1,
@@ -2451,9 +3073,13 @@ mod tests {
             snaps_next: 3,
             land: vec![makepad_strict_json::parse(br#"{"id":4,"branch":"rc-x","state":"queued"}"#).unwrap()],
             land_paused: "user review".into(),
+            land_rule_off: "user review".into(),
+            land_witness: "ports.jsonl=1:aa".into(),
             merges: vec![makepad_strict_json::parse(br#"{"branch":"rc-x","repo":"makepad","result":"merged"}"#).unwrap()],
             held: vec![("rc-h".into(), "a viewer rebuild".into())],
             prewarm: vec![makepad_strict_json::parse(br#"{"node":"node-a","sev":"info","line":"prewarm: done","at_ms":5}"#).unwrap()],
+            dockbuild: vec![makepad_strict_json::parse(br#"{"node":"node-m","on":true,"apps":[{"app":"clock","build":"current"}]}"#).unwrap()],
+            warm: Some(makepad_strict_json::parse(br#"{"plan":null,"spares":{"generation":2},"legs":[]}"#).unwrap()),
         };
         let text = doc.to_value().to_json();
         assert_eq!(Doc::parse(&text), Some(doc.clone()));
@@ -2461,6 +3087,36 @@ mod tests {
         assert_eq!(makepad_strict_json::parse(doc.section(Some("jitlegs")).unwrap().as_bytes()).unwrap(), jitlegs_value(&doc.jitlegs));
         assert_eq!(Doc::parse("{}"), Some(Doc::default()));
         assert!(Doc::default().verify.on && Doc::default().allapps.on);
+    }
+
+    #[test]
+    fn upstream_record_survives_reopening_the_store() {
+        let dir = Scratch::new("upstream");
+        let store = Store::open_quiet(&dir.0, "").unwrap();
+        let mut source = Upstream { recipe: "sync.toml".into(), ..Default::default() };
+        assert!(!source.on && !source.handin_auto);
+        assert_eq!(source.every_h, 24);
+        source.running = Some(UpstreamRun {
+            name: "sample".into(), recipe: source.recipe.clone(), old: "a".repeat(40), new: "b".repeat(40),
+            lane: "sync-sample".into(), step: Step::Gates, round: 2, stop: None,
+            accepted: vec!["patch@digest".into()], review_items: Vec::new(), stopped_at: Some(Step::Box), trailers: vec!["Reviewed-by: Test".into()],
+            jobs: vec!["L7".into()], landing: None, at_ms: 2, log: "run.log".into(), driver_pid: Some(42),
+            pack_only: false, no_land: true, commit_parent: String::new(), gated_tree: String::new(),
+            sync_commit: "c".repeat(40), same_pin_base: "d".repeat(40),
+        });
+        store.update(|d| d.upstream.insert("sample".into(), source.clone())).unwrap();
+        drop(store);
+        let reopened = Store::open_quiet(&dir.0, "").unwrap();
+        assert_eq!(reopened.read(|d| d.upstream["sample"].clone()), source);
+        let run = source.running.as_mut().unwrap();
+        run.driver_pid = None;
+        run.step = Step::Parked;
+        run.stop = Some(("land".into(), "report.md".into()));
+        run.landing = Some("17".into());
+        reopened.update(|d| d.upstream.insert("sample".into(), source.clone())).unwrap();
+        drop(reopened);
+        let parked = Store::open_quiet(&dir.0, "").unwrap();
+        assert_eq!(parked.read(|d| d.upstream["sample"].clone()), source);
     }
 
     #[test]
@@ -2475,24 +3131,80 @@ mod tests {
         assert_eq!(Doc::parse(&doc.to_value().to_json()), Some(doc));
     }
 
+    /// A session keeps what it asked through a master's restart, and `live again` reads it there:
+    /// its cores and RAM, its home (the archive, and where its box holds the app's copy), whether
+    /// it is timed; and when its starter left, which ends it after a restart too. A verdict its
+    /// missing startup line failed keeps what it was pending as, for the line read late.
+    #[test]
+    fn a_live_session_keeps_its_asks_and_its_home() {
+        let x = Live { id: "W1".into(), cores: Some(4.0), ram_gb: Some(12.5), home: "/a/scan.tar".into(), home_dir: "/w/tmp/L1/app-home".into(), work_dir: "/w/run".into(), box_home: "/home/someone".into(), left_ms: 1_794_836_017_627, held: "error: missing item".into(), timed: true, ..Default::default() };
+        let back = live_from(&live_value(&x));
+        assert_eq!(back.held, x.held, "the session view keeps the confirmed diagnostic");
+        assert_eq!(live_state_from(&live_state_value(&x)).held, x.held, "the persisted session keeps it across restart");
+        let failed = Live { patch: Some(LivePatch { outcome: "failed".into(), startup_outcome: Some("initial".into()), ..Default::default() }), ..x.clone() };
+        assert_eq!(live_state_from(&live_state_value(&failed)).patch.and_then(|p| p.startup_outcome).as_deref(), Some("initial"), "the outcome a missing startup line failed");
+        assert_eq!(live_state_from(&live_state_value(&x)).patch.and_then(|p| p.startup_outcome), None);
+        assert!(live_from(&obj(vec![])).held.is_empty(), "older records default to unheld");
+        assert!(back.timed && !live_from(&live_value(&Live::default())).timed, "a timed session stays timed (`live again` asks it so)");
+        assert_eq!(back.left_ms, 1_794_836_017_627, "when its starter left");
+        assert_eq!((back.cores, back.ram_gb), (Some(4.0), Some(12.5)));
+        assert_eq!((back.home.as_str(), back.home_dir.as_str()), ("/a/scan.tar", "/w/tmp/L1/app-home"));
+        assert_eq!((live_state_from(&live_state_value(&x)).work_dir.as_str(), back.box_home.as_str()), ("/w/run", "/home/someone"), "where it runs on its box, across a restart");
+        assert_eq!(live_from(&live_value(&Live::default())).ram_gb, None);
+    }
+
+    #[test]
+    fn live_history_trims_only_archived_versions() {
+        let dir = Scratch::new("live-history");
+        let mut doc = Doc::default();
+        doc.lives.push(Live { id: "W1".into(), state: "running".into(), ..Default::default() });
+        for id in 2..=KEEP + 1 {
+            doc.lives.push(Live { id: format!("W{id}"), state: "ended".into(), ..Default::default() });
+        }
+        // An inline checkpoint has the newer sessions' ended records but no archive references.
+        std::fs::write(dir.0.join("state.json"), doc.to_value().to_json()).unwrap();
+        let store = dir.store();
+        let mut oldest = Live {
+            state: "ended".into(), note: "last call".into(),
+            patch: Some(LivePatch { outcome: "passed".into(), ..Default::default() }),
+            ..doc.lives[0].clone()
+        };
+        store.update(|d| d.lives[0] = oldest.clone()).unwrap();
+        let records = std::fs::read_to_string(dir.0.join("records.jsonl")).unwrap();
+        let archived = |live: &Live| {
+            let line = live_state_value(live).to_json();
+            records.lines().any(|r| r == line)
+        };
+        assert!(archived(&oldest), "the long-lived session's final note and patch reach the archive");
+        assert_eq!(store.read(|d| d.lives.len()), KEEP + 1, "each inline record survives until its first archive write");
+        assert!(archived(&doc.lives[1]), "the next eviction already has an archive copy");
+
+        oldest.note = "amended last call".into();
+        store.update(|d| d.lives[0] = oldest.clone()).unwrap();
+        store.read(|d| {
+            assert_eq!(d.lives.len(), KEEP, "the next update restores the bound");
+            assert_eq!(d.lives[0], oldest, "the archive reference for an earlier version cannot evict the amendment");
+            assert!(!d.lives.iter().any(|x| x.id == doc.lives[1].id), "the oldest unchanged archived record was evicted");
+        });
+        let amended = live_state_value(&oldest).to_json();
+        assert!(std::fs::read_to_string(dir.0.join("records.jsonl")).unwrap().lines().any(|r| r == amended), "the amendment reaches the archive");
+    }
+
     #[test]
     fn store_saves_and_lists_stay_bounded() {
-        let dir = std::env::temp_dir().join(format!("devhub-state-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = Scratch::new("bounded");
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s2 = seen.clone();
-        let store = Store::open(&dir, "mac", Arc::new(move |r: Record| { s2.lock().unwrap().push(r.kind.clone()); 0 })).expect("workflow state must open before services start");
+        let store = Store::open(&dir.0, "mac", Arc::new(move |r: Record| { s2.lock().unwrap().push(r.kind.clone()); 0 })).expect("workflow state must open before services start");
         store.update(|d| {
             for i in 0..KEEP + 5 {
                 d.verify.verified.push(Tip { pair: pair('a'), at_ms: i as u64, diff: "affected".into() });
             }
         }).unwrap();
         store.event("verify", Sev::Info, "verify OK".into(), None);
-        let again = Store::open(&dir, "mac", Arc::new(|_| 0)).expect("workflow state must open before services start");
+        let again = Store::open(&dir.0, "mac", Arc::new(|_| 0)).expect("workflow state must open before services start");
         assert_eq!(again.read(|d| (d.verify.verified.len(), d.verify.verified[0].at_ms)), (KEEP, 5));
         assert_eq!(*seen.lock().unwrap(), vec!["verify".to_string()]);
-        let _ = std::fs::remove_file(dir.join("state.json"));
-        let _ = std::fs::remove_dir(&dir);
     }
 
     /// The old per-module files move into the one document once, then go.

@@ -8,6 +8,7 @@
 //! Work runs on the caller, so prewarm the metadata on a background thread.
 
 use super::SystemFont;
+use relax_attr::relax;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
@@ -117,6 +118,58 @@ pub(super) fn with_faces<R>(f: impl FnOnce(&[FaceInfo]) -> R) -> R {
     f(&index.snapshot.faces)
 }
 
+pub(super) fn list_families() -> Vec<String> {
+    with_faces(|faces| {
+        let mut out = Vec::new();
+        let mut seen = HashSet::<String>::new();
+        for face in faces {
+            if !face.drawable {
+                continue;
+            }
+            if let Some(name) = face.families.first() {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with('.') && seen.insert(trimmed.to_ascii_lowercase()) {
+                    out.push(trimmed.to_string());
+                }
+            }
+        }
+        out.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()).then_with(|| a.cmp(b)));
+        out
+    })
+}
+
+pub(super) fn family_cuts(name: &str) -> Vec<super::SystemCut> {
+    with_faces(|faces| {
+        let mut cuts = Vec::new();
+        let mut seen = HashSet::<String>::new();
+        for face in faces {
+            if !face.drawable || !face.families.iter().any(|f| f.eq_ignore_ascii_case(name)) {
+                continue;
+            }
+            if face.has_wght_axis {
+                for w in [300u16, 400, 500, 600, 700, 800] {
+                    let style = super::standard_cut_label(w, face.italic);
+                    if seen.insert(style.to_ascii_lowercase()) {
+                        cuts.push(super::SystemCut { style, weight: w, italic: face.italic });
+                    }
+                }
+            } else {
+                let style = super::standard_cut_label(face.weight, face.italic);
+                if seen.insert(style.to_ascii_lowercase()) {
+                    cuts.push(super::SystemCut { style, weight: face.weight, italic: face.italic });
+                }
+            }
+        }
+        cuts.sort_by(|a, b| {
+            a.italic
+                .cmp(&b.italic)
+                .then_with(|| a.weight.cmp(&b.weight))
+                .then_with(|| a.style.to_ascii_lowercase().cmp(&b.style.to_ascii_lowercase()))
+        });
+        cuts
+    })
+}
+
 static PREWARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The index and every face's coverage, so a later fallback query on the UI
@@ -145,7 +198,7 @@ fn font_roots() -> Vec<PathBuf> {
         let windows = std::env::var_os("WINDIR").filter(|v| !v.is_empty())
             .unwrap_or_else(|| "C:\\Windows".into());
         roots.push(PathBuf::from(windows).join("Fonts"));
-    } else if cfg!(target_os = "android") {
+    } else if cfg!(any(target_os = "android", target_env = "ohos")) {
         roots.extend([PathBuf::from("/system/fonts"), PathBuf::from("/product/fonts")]);
     } else if cfg!(unix) {
         let home = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
@@ -249,6 +302,8 @@ pub(super) fn find(name: &str, weight: u16, italic: bool) -> Option<SystemFont> 
     })
 }
 
+// Whether the first matches repeat a face depends on the text, so the next run can meet one.
+#[relax(keep_reachable)]
 pub(super) fn covering(text: &str, bold: bool, limit: usize) -> Vec<SystemFont> {
     if text.is_empty() || limit == 0 {
         return Vec::new();
@@ -278,7 +333,7 @@ pub(super) fn covering(text: &str, bold: bool, limit: usize) -> Vec<SystemFont> 
                 continue;
             }
             let has = |part: &str| face.families.iter().any(|name| name.contains(part));
-            let linux_family = cfg!(all(unix, not(target_vendor = "apple"), not(target_os = "android")))
+            let linux_family = cfg!(all(unix, not(target_vendor = "apple"), not(any(target_os = "android", target_env = "ohos"))))
                 && (has("noto") || has("dejavu") || has("droid"));
             let family_kind = if has("sans") { 0 } else if has("serif") { 2 } else { 1 };
             let distance = if face.has_wght_axis { 0 } else { face.weight.abs_diff(weight) };

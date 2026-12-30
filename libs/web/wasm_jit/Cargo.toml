@@ -1,0 +1,16 @@
+[package]
+name = "makepad-web-wasm-jit"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Optional Relax native execution for Makepad WebAssembly"
+
+[dependencies]
+makepad-web-wasm = { path = "../wasm" }
+makepad-stack-budget = { path = "../../stack_budget", version = "0.1.0" }
+relax-backend = { workspace = true }
+relax-session = { workspace = true }
+
+[[bin]]
+name = "wasm-spec-jit"
+path = "src/bin/wasm_spec_jit.rs"

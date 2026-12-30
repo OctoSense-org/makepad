@@ -5,12 +5,11 @@ use crate::types::{TyKind, TypeFlags};
 use crate::program::{Program, NO_DEF};
 use std::ops::ControlFlow;
 
-/// rustc_next_trait_solver/src/coherence.rs: Compat mode (orphan.rs:29-50) lets uncovered
-/// type parameters inside rigid projections pass, behind the UNCOVERED_PARAM_IN_PROJECTION lint.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum OrphanCheckMode { Proper, Compat }
+/// rustc_next_trait_solver/src/coherence.rs `InCrate`. rustc's `OrphanCheckMode::Compat` (orphan.rs:29-50), in
+/// which an uncovered type parameter inside a rigid projection passes behind the future-compat lint
+/// `uncovered_param_in_projection`, is left out: such a projection is a type parameter (Proper mode).
 #[derive(Clone, Copy)]
-pub enum InCrate { Local { mode: OrphanCheckMode }, Remote }
+pub enum InCrate { Local, Remote }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Conflict { Upstream, Downstream }
 #[derive(Debug)]
@@ -27,7 +26,7 @@ enum OrphanCheckEarlyExit { NormalizationFailure(NoSolutionOrRerunNonErased), Un
 /// any error.
 pub fn orphan_check_trait_ref(tcx: &crate::tcx::Tcx, prog: &Program, tr: &TraitRef, local_crate:u32, in_crate:InCrate,
     lazily_normalize_ty: &mut dyn FnMut(TyId) -> (TyId, Result<TyId, NoSolutionOrRerunNonErased>)) -> Result<Result<(),OrphanCheckErr>,NoSolutionOrRerunNonErased> {
-    assert!(!tr.args.iter().any(|arg| match *arg { GenericArg::Type(t) => tcx.tys.flags(t).intersects(TypeFlags::HAS_TY_PARAM), _ => false }), "orphan check only expects inference variables");
+    assert!(!tcx.tys.list(tr.args).iter().any(|arg| match *arg { GenericArg::Type(t) => tcx.tys.flags(t).intersects(TypeFlags::HAS_TY_PARAM), _ => false }), "orphan check only expects inference variables");
     let mut checker = OrphanChecker { tcx,prog,lazily_normalize_ty,local_crate,in_crate,in_self_ty:true,search_first_local_ty:false,non_local_tys:Vec::new() };
     Ok(match checker.visit_trait_ref(tr) {
         ControlFlow::Continue(()) => Err(OrphanCheckErr::NonLocalInputType(checker.non_local_tys)),
@@ -49,7 +48,7 @@ pub fn trait_ref_is_knowable(ecx:&mut EvalCtxt<'_, '_>,env:&ParamEnvId,tr:&Trait
     };
     if orphan_check_trait_ref(tcx,prog,tr,local_crate,InCrate::Remote,&mut normalize)?.is_ok() { return Ok(Err(Conflict::Downstream)); }
     if prog.def(tr.def_id).krate==local_crate || fundamental(prog,tr.def_id) { return Ok(Ok(())); }
-    if orphan_check_trait_ref(tcx,prog,tr,local_crate,InCrate::Local { mode: OrphanCheckMode::Proper },&mut normalize)?.is_ok() { Ok(Ok(())) } else { Ok(Err(Conflict::Upstream)) }
+    if orphan_check_trait_ref(tcx,prog,tr,local_crate,InCrate::Local,&mut normalize)?.is_ok() { Ok(Ok(())) } else { Ok(Err(Conflict::Upstream)) }
 }
 fn fundamental(prog:&Program,def:DefId)->bool {
     let d=prog.def(def); let ast=&prog.files[d.file as usize].ast;
@@ -63,10 +62,10 @@ struct OrphanChecker<'a> {
 }
 impl OrphanChecker<'_> {
     fn visit_trait_ref(&mut self,tr:&TraitRef)->ControlFlow<OrphanCheckEarlyExit> {
-        for &arg in &tr.args { if let GenericArg::Type(t)=arg { self.visit_ty(t)?; } }
+        for &arg in self.tcx.tys.list(tr.args) { if let GenericArg::Type(t)=arg { self.visit_ty(t)?; } }
         ControlFlow::Continue(())
     }
-    fn def_id_is_local(&self,def:DefId)->bool { matches!(self.in_crate,InCrate::Local { .. }) && self.prog.def(def).krate==self.local_crate }
+    fn def_id_is_local(&self,def:DefId)->bool { matches!(self.in_crate,InCrate::Local) && self.prog.def(def).krate==self.local_crate }
     fn found_non_local_ty(&mut self,t:TyId)->ControlFlow<OrphanCheckEarlyExit> { self.non_local_tys.push((t,self.in_self_ty)); ControlFlow::Continue(()) }
     fn found_uncovered_ty_param(&mut self,t:TyId)->ControlFlow<OrphanCheckEarlyExit> {
         if self.search_first_local_ty { ControlFlow::Continue(()) } else { ControlFlow::Break(OrphanCheckEarlyExit::UncoveredTyParam(t)) }
@@ -82,11 +81,10 @@ impl OrphanChecker<'_> {
         let result=match tcx.tys.kind(ty) {
             TyKind::Param(_)=>panic!("orphan check expects inference variables"),
             TyKind::Placeholder(_) | TyKind::Bound(..) | TyKind::Infer(_) | TyKind::IntVar(_) | TyKind::FloatVar(_)=>match self.in_crate {
-                InCrate::Local { .. }=>self.found_uncovered_ty_param(ty), InCrate::Remote=>ControlFlow::Break(OrphanCheckEarlyExit::LocalTy(ty)),
+                InCrate::Local=>self.found_uncovered_ty_param(ty), InCrate::Remote=>ControlFlow::Break(OrphanCheckEarlyExit::LocalTy(ty)),
             },
             TyKind::Alias(_,alias) if tcx.tys.flags(ty).intersects(TypeFlags::HAS_TY_PLACEHOLDER | TypeFlags::HAS_TY_BOUND | TypeFlags::HAS_TY_INFER)=>match self.in_crate {
-                InCrate::Local { mode: OrphanCheckMode::Compat } if matches!(alias.kind, crate::types::AliasTyKind::Projection { .. })=>ControlFlow::Continue(()),
-                InCrate::Local { .. }=>self.found_uncovered_ty_param(ty), InCrate::Remote=>ControlFlow::Break(OrphanCheckEarlyExit::LocalTy(ty)),
+                InCrate::Local=>self.found_uncovered_ty_param(ty), InCrate::Remote=>ControlFlow::Break(OrphanCheckEarlyExit::LocalTy(ty)),
             },
             TyKind::Ref(_,t,_)=>self.visit_ty(*t),
             TyKind::Adt(def,args,_)=>{
@@ -105,11 +103,13 @@ impl OrphanChecker<'_> {
     }
 }
 impl crate::tcx::Tcx {
-    /// rustc_hir_analysis/src/coherence/orphan.rs:305-385 (orphan_check) in `mode`.
-    pub fn orphan_check_impl(&self,prog:&Program,imp:DefId,mode:OrphanCheckMode)->Result<(),OrphanCheckErr> {
+    /// rustc_hir_analysis/src/coherence/orphan.rs:305-385 (orphan_check) in Proper mode.
+    pub fn orphan_check_impl(&self,prog:&Program,imp:DefId)->Result<(),OrphanCheckErr> {
+        let _scratch = self.tys.enter_scratch_if_none();
         let local_crate=prog.def(imp).krate;
         let mut infcx=crate::infer::InferCtxt::for_item(self, prog, crate::tcx::TypingMode::Coherence, imp);
         infcx.coherence_crate=Some(local_crate);
+        infcx.rerun_overflow_at_twice_the_limit=false;
         let args=infcx.fresh_args_for_item(prog,imp);
         let tr=self.impl_trait_ref(prog,imp,&args);
         if prog.def(tr.def_id).krate==local_crate { return Ok(()); }
@@ -123,7 +123,7 @@ impl crate::tcx::Tcx {
             if !ocx.try_evaluate_obligations().is_empty() { return (user_ty, Ok(user_ty)); }
             (user_ty, Ok(ty))
         };
-        match orphan_check_trait_ref(self,prog,&tr,local_crate,InCrate::Local { mode },&mut normalize) {
+        match orphan_check_trait_ref(self,prog,&tr,local_crate,InCrate::Local,&mut normalize) {
             Ok(result)=>result,
             Err(_)=>unreachable!("the HIR orphan check's normalizer never fails"),
         }

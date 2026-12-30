@@ -18,6 +18,7 @@ use crate::types::{Abi, FnHeader, Safety, TyId, TyKind};
 use crate::fxhash::HashMap;
 
 pub(crate) mod probe;
+pub(crate) mod method_index;
 mod closure;
 mod writeback;
 mod opaque_types;
@@ -42,6 +43,14 @@ pub enum Res {
     /// a const generic param used as a value (`N`): index into the instance args
     ConstParam(u32),
     Err,
+}
+
+/// Name resolution diagnoses invalid pattern paths with E0532. Type-relative paths
+/// and `Self` constructors are checked against their resolved type with E0533 or E0164.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValuePathOrigin {
+    Resolved,
+    TypeRelative,
 }
 
 #[derive(Clone, Copy)]
@@ -90,6 +99,11 @@ pub const PAT_KEY: u32 = 0x4000_0000;
 /// `pat_local` key of an async fn parameter whose pattern is matched inside the body coroutine: the parameter's
 /// pattern id with this bit gives the local holding the whole argument.
 pub const ASYNC_ARG_KEY: u32 = 0x2000_0000;
+/// Adjustments key of the value a destructuring assignment gives one of its plain assignees (the
+/// assignee's id with this bit). rustc lowers `(a, b) = rhs` to `{ let (lhs0, lhs1) = rhs; a = lhs0;
+/// b = lhs1; }`, and each `a = lhs0` coerces its part to the assignee's type (`&Box<T>` to `&T`):
+/// the coercion of `lhs0` is recorded under this key, since the part has no expression of its own.
+pub const ASSIGN_VALUE_KEY: u32 = 0x1000_0000;
 
 #[derive(Clone)]
 pub struct Local {
@@ -187,7 +201,8 @@ pub struct Body {
     pub coercion_casts: SideTable<u32, ()>,
     /// type-relative value paths (`Ty::item`, `<Ty>::item`) that resolved to an item of a trait, not an inherent one; recorded only while the lint sink is on (prelude collision lints)
     pub trait_item_paths: SideTable<u32, DefId>,
-    /// The two lang-item calls of the `?` desugaring, with their inferred types.
+    /// The two lang-item calls of the `?` desugaring, with their inferred types. Under a `try`
+    /// block's id: its `Try::from_output`, `[Self]` and the `Output` its tail goes in as.
     pub try_branch: SideTable<u32, (DefId, crate::types::TyList, TyId)>,
     pub try_from_residual: SideTable<u32, (DefId, crate::types::TyList)>,
     pub locals: ThinVec<Local>,
@@ -219,6 +234,72 @@ pub struct Body {
 }
 
 impl Body {
+    /// Verifies that no transient scratch interner IDs escaped into a finished typeck `Body`.
+    pub fn assert_no_scratch(&self) {
+        let check_ty = |t: TyId, what: &str| {
+            assert!(!t.is_scratch(), "relax: scratch TyId escaped into typeck::Body.{what} for {:?}", self.def);
+        };
+        let check_list = |l: crate::types::TyList, what: &str| {
+            assert!(!l.is_scratch(), "relax: scratch TyList escaped into typeck::Body.{what} for {:?}", self.def);
+        };
+        let check_place = |p: &crate::expr_use::Place, what: &str| {
+            check_ty(p.root_ty, what);
+            for &(_, t) in &p.projections { check_ty(t, what); }
+        };
+        for &t in &self.args { check_ty(t, "args"); }
+        for (i, &t) in self.expr_ty.iter().enumerate() { if self.expr_typed.get(i) { check_ty(t, "expr_ty"); } }
+        for (i, &t) in self.pat_ty.iter().enumerate() { if self.pat_typed.get(i) { check_ty(t, "pat_ty"); } }
+        check_ty(self.ret, "ret");
+        for &t in self.hidden_types.values() { check_ty(t, "hidden_types"); }
+        for &(_, t, _) in &self.awaits { check_ty(t, "awaits"); }
+        for l in &self.locals { check_ty(l.ty, "locals"); }
+        for &l in self.res_args.values() { check_list(l, "res_args"); }
+        for m in self.methods.values() { check_list(m.args, "methods"); }
+        for m in self.binops.values() { check_list(m.args, "binops"); }
+        for &(_, l) in self.ov_index.values().chain(self.mutable_index.values()).chain(self.std_index.values()).chain(self.for_next.values()) {
+            check_list(l, "index/for_next");
+        }
+        for &(_, l, t) in self.for_into.values() { check_list(l, "for_into"); check_ty(t, "for_into"); }
+        for &(_, l, t) in self.try_branch.values() { check_list(l, "try_branch"); check_ty(t, "try_branch"); }
+        for &(_, l) in self.try_from_residual.values() { check_list(l, "try_from_residual"); }
+        for a in self.adjustments.values() {
+            for adj in a.operand.iter().chain(a.value.iter()) {
+                check_ty(adj.target, "adjustments");
+                match adj.kind {
+                    adjustments::Adjust::Deref(Some((_, l))) => check_list(l, "adjustments.deref"),
+                    adjustments::Adjust::Coerce(Coerce::ToDyn(a, b) | Coerce::Upcast(a, b)) => {
+                        check_ty(a, "adjustments.coerce"); check_ty(b, "adjustments.coerce");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for s in self.closure_sigs.values() {
+            check_ty(s.bound, "closure_sigs"); check_ty(s.liberated, "closure_sigs");
+            if let Some((a, b)) = s.annotation_eq { check_ty(a, "closure_sigs"); check_ty(b, "closure_sigs"); }
+        }
+        for c in self.call_traits.values() { check_ty(c.self_ty, "call_traits"); check_ty(c.tupled_args, "call_traits"); }
+        for &t in self.inline_const_types.values() { check_ty(t, "inline_const_types"); }
+        for cap in self.min_captures.values() {
+            for c in &cap.captures { check_place(&c.place, "min_captures"); }
+            for (p, _, _) in &cap.fake_reads { check_place(p, "min_captures.fake_reads"); }
+            if let Some(co) = &cap.coroutine {
+                for c in &co.by_move { check_place(&c.place, "min_captures.coroutine.by_move"); }
+                for c in &co.child_captures { for &(_, t) in &c.projections { check_ty(t, "min_captures.coroutine.child"); } }
+            }
+        }
+        if let Some(env) = self.param_env {
+            assert!(!env.is_scratch(), "relax: scratch ParamEnvId escaped into typeck::Body.param_env for {:?}", self.def);
+        }
+        for u in self.user_provided_types.values() {
+            assert!(!u.var_kinds.is_scratch(), "relax: scratch var_kinds escaped into typeck::Body.user_provided_types for {:?}", self.def);
+        }
+        for s in self.user_provided_sigs.values() {
+            assert!(!s.var_kinds.is_scratch(), "relax: scratch var_kinds escaped into typeck::Body.user_provided_sigs for {:?}", self.def);
+            check_ty(s.value, "user_provided_sigs");
+        }
+    }
+
     /// A body with nothing in it (compiler-generated functions lowered without source).
     pub fn empty(def: DefId, args: Vec<TyId>, file: u32, unit: TyId) -> Body {
         Body {
@@ -340,7 +421,7 @@ impl Body {
             args, expr_ty, expr_typed, pat_ty, pat_typed, field_uses, struct_updates, awaits, dependencies, locals, param_pats, closures, errors);
     }
 
-    /// Memory report (MAKEPAD_RUN_MEM_REPORT): per table (entries, heap bytes incl. nested vectors),
+    /// Memory report (RELAX_MEM_REPORT): per table (entries, heap bytes incl. nested vectors),
     /// accumulated into `acc` by name.
     /// Memory report: the bytes these contents took in the previous layout, counted as that
     /// layout's report counted them: a 1304 B struct; HashMap side tables grown by insertion
@@ -390,36 +471,43 @@ impl Body {
         fn m<K, V>(x: &SideTable<K, V>) -> usize {
             x.heap_bytes()
         }
-        let mut add = |name: &'static str, n: usize, b: usize| {
+        macro_rules! row { ($f:ident) => { (stringify!($f), self.$f.len(), m(&self.$f)) } }
+        // (one table and one loop: every insert written out was its own copy of the map code)
+        let rows: [(&'static str, usize, usize); 44] = [
+            ("struct", 1, std::mem::size_of::<Body>()),
+            ("args", self.args.len(), t(&self.args)),
+            ("expr_ty", self.expr_ty.len(), t(&self.expr_ty)),
+            ("expr_typed", self.expr_typed.len(), self.expr_typed.heap_bytes()),
+            ("pat_ty", self.pat_ty.len(), t(&self.pat_ty)),
+            ("pat_typed", self.pat_typed.len(), self.pat_typed.heap_bytes()),
+            row!(res), row!(res_args), row!(methods), row!(binops), row!(ov_index), row!(mutable_index),
+            row!(std_index), row!(for_next), row!(for_into), row!(try_branch), row!(try_from_residual), row!(pat_res),
+            row!(pat_local), row!(hidden_types), row!(field_idx), row!(call_traits), row!(pat_derefs), row!(pat_bind_ref),
+            row!(pat_discriminant_reads), row!(fmt_named), row!(closure_expected_kinds), row!(closure_sigs), row!(inline_const_types),
+            ("adjustments", self.adjustments.len(), m(&self.adjustments) + self.adjustments.values().map(|a| a.heap_bytes()).sum::<usize>()),
+            ("user_provided_types", self.user_provided_types.len(), m(&self.user_provided_types) + self.user_provided_types.values().map(|user| {
+                // (the variable kinds are an interned list: no bytes of their own)
+                std::mem::size_of_val(&**user)
+            }).sum::<usize>()),
+            ("user_provided_sigs", self.user_provided_sigs.len(), m(&self.user_provided_sigs) + self.user_provided_sigs.values().map(|sig| std::mem::size_of_val(&**sig)).sum::<usize>()),
+            ("legacy_args", self.legacy_args.len(), m(&self.legacy_args) + self.legacy_args.values().map(v).sum::<usize>()),
+            ("closure_locals", self.closure_locals.len(), m(&self.closure_locals) + self.closure_locals.values().map(v).sum::<usize>()),
+            ("struct_defaults", self.struct_defaults.len(), m(&self.struct_defaults) + self.struct_defaults.values().map(v).sum::<usize>()),
+            ("min_captures", self.min_captures.len(), m(&self.min_captures) + self.min_captures.values().map(|c| v(&c.captures) + v(&c.fake_reads) + v(&c.errors) + c.captures.iter().map(|x| v(&x.place.projections)).sum::<usize>() + c.fake_reads.iter().map(|x| v(&x.0.projections)).sum::<usize>()).sum::<usize>()),
+            ("field_uses", self.field_uses.len(), t(&self.field_uses)),
+            ("struct_updates", self.struct_updates.len(), t(&self.struct_updates)),
+            ("dependencies", self.dependencies.len(), t(&self.dependencies)),
+            ("locals", self.locals.len(), t(&self.locals)),
+            ("param_pats", self.param_pats.len(), t(&self.param_pats)),
+            ("closures", self.closures.len(), t(&self.closures)),
+            ("errors", self.errors.len(), t(&self.errors) + self.errors.iter().map(|e| e.capacity()).sum::<usize>()),
+            ("deferred_misses", self.deferred_misses.len(), t(&self.deferred_misses)),
+        ];
+        for (name, n, b) in rows {
             let e = acc.entry(name).or_default();
             e.0 += n as u64;
             e.1 += b as u64;
-        };
-        add("struct", 1, std::mem::size_of::<Body>());
-        add("args", self.args.len(), t(&self.args));
-        add("expr_ty", self.expr_ty.len(), t(&self.expr_ty));
-        add("expr_typed", self.expr_typed.len(), self.expr_typed.heap_bytes());
-        add("pat_ty", self.pat_ty.len(), t(&self.pat_ty));
-        add("pat_typed", self.pat_typed.len(), self.pat_typed.heap_bytes());
-        macro_rules! maps { ($($f:ident),*) => { $( add(stringify!($f), self.$f.len(), m(&self.$f)); )* } }
-        maps!(res, res_args, methods, binops, ov_index, mutable_index, std_index, for_next, for_into, try_branch, try_from_residual, pat_res, pat_local, hidden_types, field_idx, call_traits, pat_derefs, pat_bind_ref, pat_discriminant_reads, fmt_named, closure_expected_kinds, closure_sigs, inline_const_types);
-        add("adjustments", self.adjustments.len(), m(&self.adjustments) + self.adjustments.values().map(|a| a.heap_bytes()).sum::<usize>());
-        add("user_provided_types", self.user_provided_types.len(), m(&self.user_provided_types) + self.user_provided_types.values().map(|user| {
-            std::mem::size_of_val(&**user) + user.var_kinds.capacity() * std::mem::size_of::<crate::next_solver::canonical::CanonicalVarKind>()
-        }).sum::<usize>());
-        add("user_provided_sigs", self.user_provided_sigs.len(), m(&self.user_provided_sigs) + self.user_provided_sigs.values().map(|sig| std::mem::size_of_val(&**sig) + sig.var_kinds.capacity() * std::mem::size_of::<crate::next_solver::canonical::CanonicalVarKind>()).sum::<usize>());
-        add("legacy_args", self.legacy_args.len(), m(&self.legacy_args) + self.legacy_args.values().map(v).sum::<usize>());
-        add("closure_locals", self.closure_locals.len(), m(&self.closure_locals) + self.closure_locals.values().map(v).sum::<usize>());
-        add("struct_defaults", self.struct_defaults.len(), m(&self.struct_defaults) + self.struct_defaults.values().map(v).sum::<usize>());
-        add("min_captures", self.min_captures.len(), m(&self.min_captures) + self.min_captures.values().map(|c| v(&c.captures) + v(&c.fake_reads) + v(&c.errors) + c.captures.iter().map(|x| v(&x.place.projections)).sum::<usize>() + c.fake_reads.iter().map(|x| v(&x.0.projections)).sum::<usize>()).sum::<usize>());
-        add("field_uses", self.field_uses.len(), t(&self.field_uses));
-        add("struct_updates", self.struct_updates.len(), t(&self.struct_updates));
-        add("dependencies", self.dependencies.len(), t(&self.dependencies));
-        add("locals", self.locals.len(), t(&self.locals));
-        add("param_pats", self.param_pats.len(), t(&self.param_pats));
-        add("closures", self.closures.len(), t(&self.closures));
-        add("errors", self.errors.len(), t(&self.errors) + self.errors.iter().map(|e| e.capacity()).sum::<usize>());
-        add("deferred_misses", self.deferred_misses.len(), t(&self.deferred_misses));
+        }
     }
 }
 
@@ -427,6 +515,10 @@ struct Loop {
     /// (name, position of the label: hygiene)
     label: Option<(Sym, u32)>,
     break_ty: Option<TyId>,
+    /// a `loop`'s expected type, when it is one (not a mere hint): what each `break` value is
+    /// checked against and coerced to (rustc check_expr_loop: `expected.coercion_target_type`), its
+    /// break type once one breaks
+    target: Option<TyId>,
     kind: LoopKind,
 }
 
@@ -470,6 +562,10 @@ pub struct Fcx<'a> {
     item_blocks: Vec<(u32, usize)>,
     diverges: bool,
     ret_stack: Vec<TyId>,
+    /// the `try` blocks being checked: (the block's type, `ret_stack.len()` in it, whether a `?`
+    /// left to it, the block's output type). A `?` goes to the innermost one of its own body (not
+    /// of a closure in it).
+    try_stack: Vec<(TyId, usize, bool, TyId)>,
     closure_depth: Vec<(u32, usize)>, // (closure expr, scope depth at entry)
     /// checking a const / static initializer or an anonymous constant (no `return` outside a closure)
     in_const: bool,
@@ -492,9 +588,6 @@ pub struct Fcx<'a> {
     bind_mode: u8,
     /// nesting of check_pat (0: a pattern's root, where its bindings are checked as a set)
     pat_depth: u32,
-    /// a path pattern's resolution, made before its adjust mode is chosen (rustc pat.rs
-    /// resolve_pat_path / calc_adjust_mode): (the resolution, its type)
-    pat_path_pre: Option<(Res, TyId)>,
     /// calls whose bound-driven inference is retried after each statement
     /// calls whose Fn-bounded argument's type was still open when the call was checked
     /// (`parallel_for(tasks)` with `tasks` collected later): their Fn bounds are applied again
@@ -518,6 +611,13 @@ pub struct Fcx<'a> {
     soft: bool,
     /// position of the expression checked last (patterns have no spans of their own)
     last_lo: u32,
+    /// `Trait::item` value paths (no qualified self) by the position their predicates are
+    /// registered at: (the trait, the item). An ambiguous `_: Trait` there is rustc's E0790.
+    trait_item_paths: HashMap<u32, (DefId, DefId)>,
+    /// positions of the goals a `?` registers (rustc: spans of its desugaring), whose errors
+    /// rustc reports after the others (report_fulfillment_errors: `from_expansion` last). A goal
+    /// of the operand's own at the same position counts too.
+    desugared_spans: crate::fxhash::HashSet<u32>,
     /// traits of the body's generic bounds (and its trait), with supertraits: in scope for
     /// method calls (computed on first use)
     /// trait args of the next trait method call, fixed by a generic bound
@@ -531,7 +631,9 @@ pub struct Fcx<'a> {
     value_path_parent_regions: Vec<crate::types::RegionId>,
     /// `[x; N]` expressions whose `Copy` check waits for the end of the body (rustc
     /// deferred_repeat_expr_checks): (element, element type, the array type)
-    deferred_repeats: Vec<(ExprId, TyId, TyId)>,
+    /// per repeat expression: its operand, the operand's type, the array type and (unless `_`) its
+    /// count expression with the count as lowered, before normalization
+    deferred_repeats: Vec<(ExprId, TyId, TyId, Option<(ExprId, crate::consts::Const)>)>,
     /// goals drained as waiting for this body's coroutines (`TypeckResults::coroutine_stalled_predicates`)
     stalled_coroutine_goals: Vec<crate::next_solver::fulfill::PredicateObligation>,
     /// the probe picked a by-value method of `&U` for receiver U: autoref it
@@ -546,6 +648,9 @@ pub struct Fcx<'a> {
     deferred_dyn: Vec<(ExprId, TyId, TyId, u32)>,
     /// Reference-to-pointer casts and casts whose target pointee was open.
     deferred_casts: Vec<(ExprId, TyId, TyId)>,
+    /// The deferred casts to a raw pointer whose source was an open type at the cast: only a source
+    /// that resolved to a reference takes the deferred path, any other is the cast check's alone.
+    open_source_casts: Vec<ExprId>,
     /// every `e as T` (cast expression's position), validated after fallback (cast.rs)
     cast_checks: Vec<(ExprId, TyId, TyId, u32)>,
     /// how many patterns enclose the one being checked
@@ -553,6 +658,51 @@ pub struct Fcx<'a> {
     /// inference variables a `!` value was coerced to (rustc diverging type variables): left
     /// unconstrained, they fall back to `()` (`!` from edition 2024) at the end
     diverging: Vec<TyId>,
+}
+
+/// Check a recollected owner before handing the private front to lowering.
+/// A deferred lookup or a changed candidate universe is not a negative answer.
+/// A lookup that missed in a module the private selection skipped is one only
+/// when `settled` shows that loading that module could not bind the name: the
+/// demand front answers from its generation's record of every module's scope.
+/// A shim the backend synthesizes from the owner's declaration (e.g. the
+/// `FnMut::call_mut` of a fn item) has no body of its own to check.
+pub fn check_demand_owner(prog: &Program, tcx: &Tcx, def: DefId, body: bool, settled: &dyn Fn(u32, &str) -> bool)
+    -> Result<(), String> {
+    let epoch = tcx.candidate_universe();
+    if epoch.map(|e| e.root) != prog.codedb_generation() { return Err("mismatched CodeDB generations".into()); }
+    let Some(row) = prog.definition(def).map_err(|e| format!("missing demand owner: {e:?}"))? else {
+        return Err("missing demand owner".into());
+    };
+    if !prog.has_def(def) || body && !prog.fn_has_body(row.file.instance, prog.def(def).item) {
+        return Err("demand owner has no collected body".into());
+    }
+    let mark = crate::program::missing_mark();
+    tcx.try_fn_sig(prog, def).map_err(|e| format!("unavailable demand signature: {e:?}"))?
+        .ok_or("missing demand signature")?;
+    if let Some(error) = tcx.signature_errors(prog, def).first() { return Err(error.clone()); }
+    let mut misses = Vec::new();
+    if body {
+        let body = tcx.typeck(prog, def);
+        if let Some(error) = body.errors.first() { return Err(error.clone()); }
+        misses.extend(body.deferred_misses.iter().cloned());
+    }
+    if tcx.candidate_universe() != epoch {
+        return Err(format!("changed demand candidate universe for {}", prog.def_path(def)));
+    }
+    misses.extend(crate::program::missing_since(mark));
+    if let Some((m, name)) = misses.iter().find(|(m, name)| !settled(*m, name)) {
+        let module = prog.mods.get(*m as usize).map_or_else(|| format!("module {m}"), |md| prog.def_path(md.def));
+        let what = if name.is_empty() { "a deferred import".to_owned() } else { format!("`{name}`") };
+        return Err(format!("incomplete demand declarations for {}: {what} may be bound in unloaded {module}", prog.def_path(def)));
+    }
+    Ok(())
+}
+
+/// Check a recollected body-owning function before handing the private front
+/// to lowering, settling no miss.
+pub fn check_demand_body(prog: &Program, tcx: &Tcx, def: DefId) -> Result<(), String> {
+    check_demand_owner(prog, tcx, def, true, &|_, _| false)
 }
 
 /// Codegen shares identity bodies; lowering erases regions and normalizes on use,
@@ -575,6 +725,12 @@ pub fn try_codegen_body(prog: &Program, tcx: &Tcx, def: DefId, args: &[TyId]) ->
     let _cost_typeck = relax_codegen::fncost::phase(1);
     let _mem = crate::memstat::tag(crate::memstat::Tag::Typeck);
     let body = tcx.typeck(prog, def);
+    try_codegen_from_checked(prog, tcx, def, body, args)
+}
+
+/// A front that already holds this epoch's identity body can substitute
+/// directly. It still goes through the same fallible codegen normalization.
+pub fn try_codegen_from_checked(prog: &Program, tcx: &Tcx, def: DefId, body: std::sync::Arc<Body>, args: &[TyId]) -> Option<std::sync::Arc<Body>> {
     // an instance with the wrong number of type/const arguments (`fn main<T>()`, E0131) has no
     // body to monomorphize (instantiating it trips complete_args' assertion)
     if *body.args != *args && args.len() != tcx.generic_indices_of(prog, def).types_consts.len() {
@@ -597,6 +753,20 @@ pub fn instantiate_body(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: &Tcx, 
     try_instantiate_body(cx, prog, tcx, def, args).unwrap_or_else(|_| no_codegen_body(prog, tcx, def, args))
 }
 
+/// The body the borrow check reads for the instance `def<args>`, typed as the check types it:
+/// rustc_borrowck reads the identity body's typeck results (TypingMode::borrowck), where another
+/// fn's opaque return stays the opaque its signature names. The identity instance is the stored
+/// typeck body (as check_crate and the background checker pass it); a concrete one is normalized
+/// in the borrowck mode. `instantiate_body`'s instance is revealed (PostAnalysis, codegen's view):
+/// a call's destination there is the callee's hidden type while the check reads the callee's output
+/// as the opaque, a MIR bug (call dest mismatch) at every call of a fn returning `impl Trait`.
+pub fn borrowck_body(prog: &Program, tcx: &Tcx, def: DefId, args: &[TyId]) -> Result<std::sync::Arc<Body>, crate::next_solver::NoSolution> {
+    let body = tcx.typeck(prog, def);
+    if *body.args == *args { return Ok(body); }
+    let env = crate::tcx::TypingEnv { limit: crate::tcx::RecursionLimit::for_item(prog, def), param_env: crate::tcx::ParamEnvId::EMPTY, mode: crate::tcx::TypingMode::borrowck(tcx, prog, def) };
+    instantiate::try_normalize_body(prog, tcx, env, &body, args).map(std::sync::Arc::new)
+}
+
 static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// rustc_middle/src/ty/normalize_erasing_regions.rs:172-186: normalization failure
@@ -605,9 +775,9 @@ pub(crate) fn try_instantiate_body(cx: &crate::tcx::EvalCx<'_>, prog: &Program, 
     // Diagnostic only: sample one in N calls, including queries outside JIT scopes.
     // Keep this off for timing runs; symbolizing a backtrace is deliberately expensive.
     static SAMPLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let sample = *SAMPLE.get_or_init(|| std::env::var("MAKEPAD_RUN_TYPECK_BACKTRACE").ok().and_then(|s| s.parse().ok()).unwrap_or(0));
+    let sample = *SAMPLE.get_or_init(|| std::env::var("RELAX_TYPECK_BACKTRACE").ok().and_then(|s| s.parse().ok()).unwrap_or(0));
     if sample != 0 && CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % sample == 0 {
-        let trace = format!("makepad-run typeck-backtrace: {} def={} args={:?} origin={} time={}\n{}\nmakepad-run typeck-backtrace-end\n",
+        let trace = format!("relax typeck-backtrace: {} def={} args={:?} origin={} time={}\n{}\nrelax typeck-backtrace-end\n",
             prog.def_path(def), def.0, args, crate::clock::TYS_ORIGIN.with(|o| o.get()),
             relax_codegen::fncost::mono(), std::backtrace::Backtrace::force_capture());
         // The app may write directly to fd 2 without Rust's stderr lock. Format
@@ -644,7 +814,7 @@ pub(crate) fn check_fn(prog: &Program, tcx: &Tcx, def: DefId) -> Body {
     let state = crate::tcx::EvalState::new();
     let cx = crate::tcx::EvalCx::new(prog, &tcx, crate::tcx::TypingEnv::fully_monomorphized(&prog), &state);
     static ST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let st = *ST.get_or_init(|| std::env::var("MAKEPAD_RUN_TYSTATS").is_ok());
+    let st = *ST.get_or_init(|| std::env::var("RELAX_TYSTATS").is_ok());
     let t0 = if st { relax_session::clock::cpu_ns() } else { 0 };
     thread_local! { static NEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
     let child0 = if st { NEST.with(|c| c.get()) } else { 0 };
@@ -663,7 +833,7 @@ pub(crate) fn check_fn(prog: &Program, tcx: &Tcx, def: DefId) -> Body {
     b
 }
 
-/// MAKEPAD_RUN_LAZY_STATS: the fn defs whose bodies were type-checked (what a lazy parse would parse)
+/// RELAX_LAZY_STATS: the fn defs whose bodies were type-checked (what a lazy parse would parse)
 pub static CHECKED_DEFS: relax_session::sync::Mutex<Option<std::collections::HashSet<u32>>> = relax_session::sync::Mutex::new(None);
 
 fn check_fn_body(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: &Tcx, def: DefId, args: &[TyId]) -> Body {
@@ -673,7 +843,7 @@ fn check_fn_body(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: &Tcx, def: De
         crate::why::enter(cause)
     });
     static LAZY_STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *LAZY_STATS.get_or_init(|| std::env::var_os("MAKEPAD_RUN_LAZY_STATS").is_some()) {
+    if *LAZY_STATS.get_or_init(|| std::env::var_os("RELAX_LAZY_STATS").is_some()) {
         CHECKED_DEFS.lock().unwrap().get_or_insert_with(Default::default).insert(def.0);
     }
     let d = prog.def(def);
@@ -686,24 +856,14 @@ fn check_fn_body(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: &Tcx, def: De
             return b;
         }
     };
-    let env = tcx.item_env(prog, def);
-    let sig = match tcx.fn_sig(prog, def) {
-        Some(s) => s.clone(),
-        None => FnSigT { region_contract: Default::default(), generic_indices: Default::default(), bound_regions: 0,
-            params: Vec::new(),
-            ret: tcx.tys.unit,
-            self_kind: 0,
-            n_generics: 0,
-            n_parent_generics: 0,
-            is_const: false,
-            rustc_promotable: false,
-            rustc_intrinsic: false,
-            header: FnHeader::RUST,
-            track_caller: false,
-            target_features: Vec::new(),
-            safe_target_features: false,
-        },
-    };
+    // (the body's own lifetimes: a lazily parsed body's are resolved with it, not its signature)
+    let env = tcx.item_env_for_body(prog, def);
+    // Initializers, including anonymous array lengths, have a declared
+    // type but no function signature to fetch from CodeDB.
+    let sig = match d.kind {
+        DefKind::Const | DefKind::AssocConst | DefKind::Static | DefKind::AnonConst => None,
+        _ => tcx.fn_sig(prog, def),
+    }.cloned().unwrap_or_else(|| FnSigT::empty(tcx.tys.unit));
     let n_expr1 = ranges[1] - ranges[0];
     let n_pat1 = ranges[3] - ranges[2];
     let n_expr = (n_expr1 + ranges2.map_or(0, |r| r[1] - r[0])) as usize;
@@ -791,6 +951,7 @@ fn check_fn_body(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: &Tcx, def: De
         item_blocks: Vec::new(),
         diverges: false,
         ret_stack: Vec::new(),
+        try_stack: Vec::new(),
         closure_depth: Vec::new(),
         in_const: false,
         inline_const_floor: Vec::new(),
@@ -799,15 +960,15 @@ fn check_fn_body(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: &Tcx, def: De
         await_count: 0,
         cur_binop: 0,
         keep_literal_vars: true,
-        keep_user_types: crate::borrowck::event::user_types_wanted(prog, prog.def(def).krate),
+        keep_user_types: tcx.force_user_types || crate::borrowck::event::user_types_wanted(prog, prog.def(def).krate),
         diverging: Vec::new(),
         deferred_dyn: Vec::new(),
         deferred_casts: Vec::new(),
+        open_source_casts: Vec::new(),
         cast_checks: Vec::new(),
         pat_nest: 0,
         bind_mode: 0,
         pat_depth: 0,
-        pat_path_pre: None,
         extra_arg: None,
         pending_captures: Vec::new(),
         deferred_call_resolutions: Vec::new(),
@@ -819,6 +980,8 @@ fn check_fn_body(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: &Tcx, def: De
         async_body_expected: HashMap::default(),
         soft: false,
         last_lo: 0,
+        trait_item_paths: HashMap::default(),
+        desugared_spans: Default::default(),
         known_method_args: None,
         value_path_lifetimes: Vec::new(),
         value_path_enum_lifetimes: Vec::new(),
@@ -864,14 +1027,14 @@ fn check_fn_body(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: &Tcx, def: De
         fcx.b.ret = ct;
         fcx.ret_stack.push(ct);
         fcx.in_const = true;
-        fcx.in_anon_const = !prog.repeat_expr_counts.contains(&def);
+        fcx.in_anon_const = !prog.is_repeat_expr_count(def);
         let t = fcx.check_expr(init, Some(ct));
         fcx.coerce_or_unify(t, ct, Some(init), ast.expr(init).lo);
         fcx.finish();
         return fcx.into_body();
     }
     let (fsig, body) = match &ast.item(d.item).kind {
-        ItemKind::Fn(s, b, _) => (ast.fn_sig(*s), b.or_else(|| prog.fn_body(file, d.item).ok().flatten())),
+        ItemKind::Fn(s, b, _) => (ast.fn_sig(*s), b.get().or_else(|| prog.fn_body(file, d.item).ok().flatten())),
         ItemKind::Const(_, init) | ItemKind::Static(_, _, init) if init.is_some() => {
             let init = &prog.const_body(file, d.item).expect("body_ranges validated initializer").unwrap_or(init.get().unwrap());
             // const/static initializer: checked against the declared type
@@ -904,7 +1067,7 @@ fn check_fn_body(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: &Tcx, def: De
     }
     let mut pi = 0;
     if fsig.self_param.is_some() {
-        let mutable = matches!(fsig.self_param, Some(SelfParam::Value(true)) | Some(SelfParam::Typed(true, _)));
+        let mutable = matches!(fsig.self_param.get(), Some(SelfParam::Value(true)) | Some(SelfParam::Typed(true, _)));
         let s = prog.syms.get("self").unwrap_or(0);
         let li = fcx.b.locals.len() as u32;
         fcx.b.locals.push(Local { name: s, ty: params[0], mutable, pat: u32::MAX });
@@ -927,7 +1090,7 @@ fn check_fn_body(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: &Tcx, def: De
     let mut matched_in_coroutine: Vec<(PatId, TyId)> = Vec::new();
     for p in ast.list(fsig.params) {
         let t = if pi < params.len() { params[pi] } else { fcx.tcx.tys.error };
-        let plain = matches!(ast.pat(p.pat), Pat::Ident { by_ref: false, sub: None, .. });
+        let plain = matches!(ast.pat(p.pat), Pat::Ident { by_ref: false, sub, .. } if sub.is_none());
         if async_fn_body && !plain {
             let li = fcx.b.locals.len() as u32;
             fcx.b.locals.push(Local { name: prog.syms.get("_").or_else(|| prog.syms.get("self")).unwrap_or(0), ty: t, mutable: true, pat: u32::MAX - 1 });
@@ -988,19 +1151,56 @@ fn check_fn_body(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: &Tcx, def: De
     fcx.into_body()
 }
 
+const PREVIOUS_ERRORS: &str = "type checking failed due to previous errors";
+
+/// The text of a check that found no error of its own but knows of an earlier one: that error's
+/// place and message, and where it went.
+pub fn previous_errors_summary(prog: &Program, file: u32, d: &crate::infer::diagnostics::Diagnostic, how: crate::infer::diagnostics::Untaken) -> String {
+    use crate::infer::diagnostics::Untaken;
+    let loc = prog.error_location(file, d.cause.span);
+    let (line, col) = loc.source.line_col(loc.span.lo);
+    let how = match how {
+        Untaken::Delivered => "already shown by the session".into(),
+        Untaken::OtherThread(t) => format!("emitted on thread {t}"),
+        Untaken::EarlierCopy => "its first copy came from an earlier check on this thread".into(),
+    };
+    format!("{PREVIOUS_ERRORS}: first error: {}:{line}:{col}: {} ({how})", loc.source.path(), d.message)
+}
+
 impl<'a> Fcx<'a> {
     fn into_body(mut self) -> Body {
         if !self.b.errors.is_empty() { self.infcx.errors.note_reported_error(); }
-        let (errors, warnings) = self.infcx.errors.take_since(self.infcx.diagnostic_checkpoint);
-        for error in errors {
+        let taken = self.infcx.errors.take_since(self.infcx.diagnostic_checkpoint);
+        for error in taken.errors {
             let file = if error.cause.body_id == crate::program::NO_DEF { self.file } else { self.prog.def(error.cause.body_id).file };
             self.b.errors.push(self.prog.record_error(file, error.cause.span, "typeck", error.message));
         }
-        for warning in warnings { eprintln!("warning: {}", warning.message); }
-        if self.b.errors.is_empty() && self.infcx.tainted_by_errors() {
-            self.b.errors.push(self.prog.record_error(self.file, self.last_lo, "typeck", "type checking failed due to previous errors".into()));
+        for warning in taken.warnings { eprintln!("warning: {}", warning.message); }
+        if self.b.errors.is_empty() && (self.infcx.tainted_by_errors() || taken.drained.is_some()) {
+            use crate::infer::diagnostics::Untaken;
+            let summary = PREVIOUS_ERRORS;
+            let pointer = self.infcx.errors.first_untaken().or_else(|| taken.drained.clone().map(|d| (d, Untaken::Delivered)));
+            let message = if let Some((d, how)) = pointer {
+                let file = if d.cause.body_id == crate::program::NO_DEF { self.file } else { self.prog.def(d.cause.body_id).file };
+                previous_errors_summary(self.prog, file, &d, how)
+            } else if let Some(site) = self.infcx.first_taint() {
+                let file = site.file().replace('\\', "/");
+                let path = if let Some(i) = file.rfind("/src/") { &file[i + 1..] }
+                    else if file.starts_with("src/") { &file }
+                    else { file.rsplit('/').next().unwrap_or(&file) };
+                format!("{summary} (tainted by an error type at relax-types {path}:{})", site.line())
+            } else {
+                summary.into()
+            };
+            self.b.errors.push(self.prog.record_error(self.file, self.last_lo, "typeck", message));
+        }
+        if self.b.ret.is_scratch() {
+            let r = self.tcx.tys.erase_regions(self.b.ret);
+            self.b.ret = if r.is_scratch() { self.tcx.tys.error } else { r };
         }
         self.b.freeze();
+        #[cfg(debug_assertions)]
+        self.b.assert_no_scratch();
         self.b
     }
     fn ast(&self) -> &'a Ast {
@@ -1011,6 +1211,16 @@ impl<'a> Fcx<'a> {
         self.infcx.set_tainted_by_errors();
         if let Some(error) = self.infcx.errors.report_to_buffer(crate::next_solver::fulfill::ObligationCause { body_id: self.b.def, span: pos }, msg) {
             self.b.errors.push(self.prog.record_error(self.file, pos, "typeck", error.message));
+        }
+    }
+
+    fn uncoded_err(&mut self, pos: u32, msg: String) {
+        self.infcx.set_tainted_by_errors();
+        if let Some(error) = self.infcx.errors.report_to_buffer(
+            crate::next_solver::fulfill::ObligationCause { body_id: self.b.def, span: pos },
+            msg,
+        ) {
+            self.b.errors.push(self.prog.record_uncoded_error(self.file, pos, "typeck", error.message));
         }
     }
 
@@ -1043,14 +1253,42 @@ impl<'a> Fcx<'a> {
         self.infcx.rollback_to(snapshot.inference);
     }
     fn commit_from(&mut self, snapshot: FcxSnapshot) {
-        let obligations = self.fulfillment_cx.pending_obligations();
-        self.fulfillment_cx = self.suspended_fulfillment.pop().expect("open snapshot");
+        let local = std::mem::replace(&mut self.fulfillment_cx, self.suspended_fulfillment.pop().expect("open snapshot"));
         self.infcx.commit_from(snapshot.inference);
-        for obligation in obligations { self.fulfillment_cx.register_predicate_obligation(&self.infcx, obligation); }
+        for obligation in local.into_pending_obligations() {
+            self.fulfillment_cx.register_predicate_obligation(&self.infcx, self.prog, obligation);
+        }
+    }
+
+    // Like rustc's commit_if_ok, keep inference changes and obligations only when the probe succeeds.
+    fn commit_if_some<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        let snap = self.start_snapshot();
+        let result = f(self);
+        if result.is_some() {
+            self.commit_from(snap);
+        } else {
+            self.rollback_to(snap);
+        }
+        result
     }
 
     fn fresh(&mut self, kind: u8) -> TyId {
         match kind { 0 => self.infcx.next_ty_var(), 1 => self.infcx.next_int_var(), 2 => self.infcx.next_float_var(), _ => unreachable!() }
+    }
+
+    /// fn_ctxt/_impl.rs structurally_resolve_type: whether `t`'s outer type is known, the pending goals
+    /// settled first. A type variable still open there (a closure's parameter only a later call
+    /// names) is E0282, unless the body has an error already, and becomes `{error}`: false.
+    fn structurally_resolve(&mut self, t: TyId, lo: u32) -> bool {
+        if !matches!(self.tcx.tys.kind(self.shallow(t)), TyKind::Infer(_)) { return true; }
+        self.retry_goals(false);
+        if !matches!(self.tcx.tys.kind(self.shallow(t)), TyKind::Infer(_)) { return true; }
+        if self.b.errors.is_empty() && !self.infcx.tainted_by_errors() {
+            self.err(lo, "E0282: type annotations needed".to_string());
+        }
+        let error = self.tcx.tys.error;
+        self.eq(t, error);
+        false
     }
 
     fn shallow(&mut self, t: TyId) -> TyId {
@@ -1077,15 +1315,20 @@ impl<'a> Fcx<'a> {
             let at = self.infcx.at(self.prog, self.param_env.clone());
             let (ty, goals) = if use_lub { at.lub(b, a)? } else { (b, at.sub(a, b)?) };
             let mut engine = crate::next_solver::fulfill::FulfillmentCtxt::new(&self.infcx);
-            for goal in goals { engine.register_predicate_obligation(&self.infcx, crate::next_solver::fulfill::PredicateObligation { goal, recursion_depth: 0, cause: crate::next_solver::fulfill::ObligationCause { span: self.last_lo, body_id: self.b.def } }); }
+            for goal in goals { engine.register_predicate_obligation(&self.infcx, self.prog, crate::next_solver::fulfill::PredicateObligation { goal, recursion_depth: 0, cause: crate::next_solver::fulfill::ObligationCause { span: self.last_lo, body_id: self.b.def } }); }
             if !engine.try_evaluate_obligations(&self.infcx, self.prog).is_empty() { return Err(crate::infer::relate::TypeError::Mismatch); }
             // coercion.rs:164-211,1034-1055: only fn-item/pointer coercions
             // force the extra leak check; other relations keep their own checks.
             if force_leak_check { self.infcx.leak_check(outer_universe, Some(snapshot))?; }
-            Ok((ty, engine.pending_obligations()))
+            Ok((ty, engine))
         });
         match result {
-            Ok((ty, obligations)) => { for obligation in obligations { self.fulfillment_cx.register_predicate_obligation(&self.infcx, obligation); } Some(ty) },
+            Ok((ty, engine)) => {
+                for obligation in engine.into_pending_obligations() {
+                    self.fulfillment_cx.register_predicate_obligation(&self.infcx, self.prog, obligation);
+                }
+                Some(ty)
+            }
             Err(_) => None,
         }
     }
@@ -1173,10 +1416,10 @@ impl<'a> Fcx<'a> {
     fn type_var_is_sized(&mut self, var: TyId) -> bool {
         let Some(sized) = self.tcx.lang_items.get(crate::lang_items::LangItem::Sized) else { return true };
         let v = self.shallow(var);
-        std::iter::once(&self.fulfillment_cx).chain(self.suspended_fulfillment.iter()).any(|cx| cx.pending_obligations().iter().any(|o| {
-            matches!(&o.goal.predicate.kind, PredicateKind::Clause(crate::next_solver::ClauseKind::Trait(t))
-                if t.trait_ref.def_id == sized && matches!(t.trait_ref.args.first(), Some(crate::consts::GenericArg::Type(a)) if self.infcx.shallow_resolve(*a) == v))
-        }))
+        std::iter::once(&self.fulfillment_cx).chain(self.suspended_fulfillment.iter())
+            .flat_map(crate::next_solver::fulfill::FulfillmentCtxt::pending_obligations_iter)
+            .any(|o| matches!(&o.goal.predicate.kind, PredicateKind::Clause(crate::next_solver::ClauseKind::Trait(t))
+                if t.trait_ref.def_id == sized && matches!(self.tcx.tys.list(t.trait_ref.args).first(), Some(crate::consts::GenericArg::Type(a)) if self.infcx.shallow_resolve(*a) == v)))
     }
 
     /// Is item `d` visible from this body's module (`pub`, or private and defined in this module
@@ -1187,10 +1430,10 @@ impl<'a> Fcx<'a> {
         // rustc probe.rs keeps such candidates for diagnostics only, so an accessible trait item wins)
         if def.is_pub {
             // `pub`, `pub(super)`, `pub(in path)`: inside that module only
-            let vis = &self.prog.files[def.file as usize].ast.item(def.item).vis;
+            let vis = &self.prog.files[def.file as usize].ast.item(def.item).vis();
             // (no written visibility on a pub def: inherited -- a trait's items, a variant)
-            return match vis {
-                crate::ast::Vis::Pub | crate::ast::Vis::Private => true,
+            return match vis.kind() {
+                crate::ast::VisKind::Pub | crate::ast::VisKind::Private => true,
                 _ => match self.prog.vis_module(def.file, def.scope, vis) {
                     Some(m) => self.prog.mod_within(self.module, m),
                     None => true,
@@ -1215,6 +1458,16 @@ impl<'a> Fcx<'a> {
 
     /// rustc_hir_typeck/src/coercion.rs:1134-1164: a failed coercion returns
     /// failure without reporting. Only the demanding caller emits a diagnostic.
+    /// rustc check_expr_index: the index operand of an overloaded index is coerced to the selected
+    /// impl's index type (demand_coerce), so a reference index is reborrowed with a fresh region:
+    /// `files[name]` with `name: &String` passes `&*name`, and a closure captures `*name`, not the
+    /// local `name` (relax issue 77: an inner closure borrowed the outer closure's parameter).
+    fn reborrow_index_operand(&mut self, ti: TyId, i: ExprId) {
+        if let TyKind::Ref(m, inner, _) = self.tcx.tys.kind(self.shallow(ti)).clone() {
+            let want = self.tcx.tys.intern(TyKind::Ref(m, inner, self.fresh_region()));
+            self.try_coerce(ti, want, Some(i));
+        }
+    }
     fn try_coerce(&mut self, a: TyId, x: TyId, e: Option<ExprId>) -> bool {
         self.try_coerce_inner(a, x, e, self.last_lo, false).is_some()
     }
@@ -1247,14 +1500,14 @@ impl<'a> Fcx<'a> {
             TyKind::FnDef(d, args, regions) => {
                 let sig = self.tcx.fn_item_sig(self.prog, d).cloned()?;
                 // coercion.rs:1259-1264: intrinsics have no addressable body.
-                if sig.header.abi == Abi::RelaxIntrinsic || sig.rustc_intrinsic { return None; }
+                if sig.header.abi == Abi::RelaxIntrinsic || sig.rustc_intrinsic() { return None; }
                 // coercion.rs:1270-1282 sig_for_fn_def_coercion: a safe #[target_feature] fn is a safe
                 // signature where the body has its features
                 let mut header = sig.header;
-                if sig.safe_target_features && self.tcx.adjust_target_feature_sig(self.prog, d, self.b.def) {
+                if sig.safe_target_features() && self.tcx.adjust_target_feature_sig(self.prog, d, self.b.def) {
                     header.safety = Safety::Safe;
                 }
-                let poly = self.tcx.tys.intern(TyKind::FnPtr(self.tcx.tys.mk_list(&sig.params), sig.ret, header, sig.bound_regions));
+                let poly = self.tcx.tys.intern(TyKind::FnPtr(sig.params, sig.ret, header, sig.bound_regions));
                 let args = self.tcx.complete_args(self.prog, d, self.tcx.tys.list(args), regions);
                 Some(self.tcx.instantiate_ty(self.prog, d, &args, poly))
             }
@@ -1337,20 +1590,22 @@ impl<'a> Fcx<'a> {
     /// the pointee pair is unsized by the solver's `dyn A: Unsize<dyn B>` candidates (rustc
     /// consider_builtin_dyn_upcast_candidates); pointer shapes as for `dyn_coercion`.
     fn dyn_upcast(&mut self, ka: &TyKind, kx: &TyKind) -> Option<(TyId, TyId)> {
-        let (a, d, outer_a, outer_d) = self.unsize_pointee_pair(ka, kx, true)?;
-        let (a, d) = (self.shallow(a), self.shallow(d));
-        if a == d || !matches!(self.tcx.tys.kind(a), TyKind::Dyn(..)) || !matches!(self.tcx.tys.kind(d), TyKind::Dyn(..)) { return None; }
-        // the same object type up to lifetimes is subtyping, not an upcast
-        // (a pointer keeps the coercion: extending a trait object's lifetime must prove `'a: 'b`
-        // through the Unsize goal; a smart pointer's clone of the same type is plain subtyping)
-        if self.tcx.tys.erase_regions(a) == self.tcx.tys.erase_regions(d) && !matches!(ka, TyKind::Ref(..) | TyKind::Ptr(..)) { return None; }
-        let unsize = self.tcx.lang_items.get(crate::lang_items::LangItem::Unsize)?;
-        // through a struct tail the whole pointee pair must unsize (rustc: `S<dyn A>: Unsize<S<dyn B>>`,
-        // the last-field rule), not just the trait objects at its end
-        let (oa, od) = (self.shallow(outer_a), self.shallow(outer_d));
-        if oa != a { self.select_trait(unsize, oa, &[od]).ok()?; }
-        self.select_trait(unsize, a, &[d]).ok()?;
-        Some((a, d))
+        self.commit_if_some(|fcx| {
+            let (a, d, outer_a, outer_d) = fcx.unsize_pointee_pair(ka, kx, true)?;
+            let (a, d) = (fcx.shallow(a), fcx.shallow(d));
+            if a == d || !matches!(fcx.tcx.tys.kind(a), TyKind::Dyn(..)) || !matches!(fcx.tcx.tys.kind(d), TyKind::Dyn(..)) { return None; }
+            // the same object type up to lifetimes is subtyping, not an upcast
+            // (a pointer keeps the coercion: extending a trait object's lifetime must prove `'a: 'b`
+            // through the Unsize goal; a smart pointer's clone of the same type is plain subtyping)
+            if fcx.tcx.tys.erase_regions(a) == fcx.tcx.tys.erase_regions(d) && !matches!(ka, TyKind::Ref(..) | TyKind::Ptr(..)) { return None; }
+            let unsize = fcx.tcx.lang_items.get(crate::lang_items::LangItem::Unsize)?;
+            // through a struct tail the whole pointee pair must unsize (rustc: `S<dyn A>: Unsize<S<dyn B>>`,
+            // the last-field rule), not just the trait objects at its end
+            let (oa, od) = (fcx.shallow(outer_a), fcx.shallow(outer_d));
+            if oa != a { fcx.select_trait(unsize, oa, &[od]).ok()?; }
+            fcx.select_trait(unsize, a, &[d]).ok()?;
+            Some((a, d))
+        })
     }
 
     /// The pointee pair a pointer coercion unsizes: `&A` / `*A` / `P<..A..>` against `&B` / `*B` /
@@ -1421,19 +1676,21 @@ impl<'a> Fcx<'a> {
     }
 
     fn dyn_coercion(&mut self, ka: &TyKind, kx: &TyKind) -> Option<(TyId, TyId)> {
-        let (src, dy, _, _) = self.unsize_pointee_pair(ka, kx, false)?;
-        let src = self.shallow(src);
-        let dy = self.shallow(dy);
-        // An unresolved pointee may itself become `dyn Tr` (for example the `_`
-        // in `object_ref as *const _`). Let the deferred coercion decide after
-        // the cast resolves it; selecting Unsize now can unify it with `dy` and
-        // incorrectly record a thin-to-fat conversion for an already-fat value.
-        if !matches!(self.tcx.tys.kind(dy), TyKind::Dyn(..)) || matches!(self.tcx.tys.kind(src), TyKind::Dyn(..) | TyKind::Infer(_)) { return None; }
-        // coercion.rs:683-698: Unsize selection retains the object's binders,
-        // associated-type equalities and outlives obligations together.
-        let unsize = self.tcx.lang_items.get(crate::lang_items::LangItem::Unsize)?;
-        if self.select_trait(unsize, src, &[dy]).is_err() { return None; }
-        Some((src, dy))
+        self.commit_if_some(|fcx| {
+            let (src, dy, _, _) = fcx.unsize_pointee_pair(ka, kx, false)?;
+            let src = fcx.shallow(src);
+            let dy = fcx.shallow(dy);
+            // An unresolved pointee may itself become `dyn Tr` (for example the `_`
+            // in `object_ref as *const _`). Let the deferred coercion decide after
+            // the cast resolves it; selecting Unsize now can unify it with `dy` and
+            // incorrectly record a thin-to-fat conversion for an already-fat value.
+            if !matches!(fcx.tcx.tys.kind(dy), TyKind::Dyn(..)) || matches!(fcx.tcx.tys.kind(src), TyKind::Dyn(..) | TyKind::Infer(_)) { return None; }
+            // coercion.rs:683-698: Unsize selection retains the object's binders,
+            // associated-type equalities and outlives obligations together.
+            let unsize = fcx.tcx.lang_items.get(crate::lang_items::LangItem::Unsize)?;
+            if fcx.select_trait(unsize, src, &[dy]).is_err() { return None; }
+            Some((src, dy))
+        })
     }
 
     /// method/probe.rs:assemble_inherent_candidates_from_param: read the
@@ -1448,7 +1705,7 @@ impl<'a> Fcx<'a> {
         let mut out = Vec::new();
         for p in clauses {
             let PredicateKind::Clause(ClauseKind::Trait(c)) = &p.kind else { continue };
-            let Some(crate::consts::GenericArg::Type(self_ty)) = c.trait_ref.args.first() else { continue };
+            let Some(crate::consts::GenericArg::Type(self_ty)) = self.tcx.tys.list(c.trait_ref.args).first() else { continue };
             if !self.tcx.tys.eq_mod_regions(*self_ty, t) { continue; }
             // probe.rs WhereClauseCandidate: a higher-ranked bound's vars become fresh regions
             // (`T: for<'a> Trait<&'a ()>` then `T::f()`)
@@ -1459,7 +1716,7 @@ impl<'a> Fcx<'a> {
                 c
             };
             let mut args = Vec::new();
-            for a in &c.trait_ref.args[1..] {
+            for a in &self.tcx.tys.list(c.trait_ref.args)[1..] {
                 match a {
                     crate::consts::GenericArg::Type(t) => args.push(*t),
                     crate::consts::GenericArg::Const(c) => args.push(self.tcx.tys.intern(TyKind::Const(*c))),
@@ -1569,7 +1826,7 @@ impl<'a> Fcx<'a> {
 
     fn ty_str(&mut self, t: TyId) -> String {
         let t = self.infcx.deeply_resolve_ignoring_regions(t);
-        ty_to_string(false, self.prog, self.tcx, t)
+        ty_to_diag_string(self.prog, self.tcx, t)
     }
 
     /// rustc_hir_typeck demand_eqtype / demand_suptype: the types are the same, or E0308.
@@ -1577,7 +1834,7 @@ impl<'a> Fcx<'a> {
         if self.eq(expected, actual) { return true; }
         let (x, a) = (self.infcx.deeply_resolve_ignoring_regions(expected), self.infcx.deeply_resolve_ignoring_regions(actual));
         if self.tcx.tys.has_error(x) || self.tcx.tys.has_error(a) { return false; }
-        let (sx, sa) = (ty_to_string(false, self.prog, self.tcx, x), ty_to_string(false, self.prog, self.tcx, a));
+        let (sx, sa) = (ty_to_diag_string(self.prog, self.tcx, x), ty_to_diag_string(self.prog, self.tcx, a));
         let (sx, sa) = if sx == sa { (ty_to_string_paths(self.prog, self.tcx, x), ty_to_string_paths(self.prog, self.tcx, a)) } else { (sx, sa) };
         self.err(pos, format!("E0308: mismatched types: expected `{}`, found `{}`", sx, sa));
         false
@@ -1589,12 +1846,12 @@ impl<'a> Fcx<'a> {
         if !self.tcx.validates(self.prog, self.file) { return; }
         let mut e = a;
         loop {
-            match self.ast().expr(e).kind {
+            match self.ast().expr(e).kind() {
                 ExprKind::Paren(i) => e = i,
                 _ => break,
             }
         }
-        let ok = match &self.ast().expr(e).kind {
+        let ok = match &self.ast().expr(e).kind() {
             ExprKind::Field(..) | ExprKind::TupleField(..) | ExprKind::Index(..) | ExprKind::Unary(UnOp::Deref, _) => true,
             ExprKind::Path(_) => match self.b.res.get(&e.0) {
                 Some(Res::Local(_)) | Some(Res::Err) | None => true,
@@ -1617,6 +1874,26 @@ impl<'a> Fcx<'a> {
         let x = self.infcx.deeply_resolve_ignoring_regions(scrutinee);
         let sx = ty_to_string(false, self.prog, self.tcx, x);
         self.err(self.last_lo, format!("E0308: mismatched types: expected `{}`, found `&{}_`", sx, if m { "mut " } else { "" }));
+    }
+
+    /// The end of a body (a fn's, an async fn's, an async block's): its tail is its output. After a
+    /// diverging statement rustc still coerces the tail (`panic!(..); 7u8` defines `impl Debug` as
+    /// u8, `async { loop { x? } Ok::<(), E>(()) }` is a future of `Result<(), E>`), and an output only
+    /// a `!` reached (`todo!()`) falls back like any variable a `!` flowed into.
+    fn coerce_body_tail(&mut self, tail: TyId, out: TyId, pos: u32) {
+        if !self.diverges {
+            self.coerce_or_unify(tail, out, None, pos);
+        } else {
+            let st = self.shallow(tail);
+            if !matches!(self.tcx.tys.kind(st), TyKind::Never) {
+                let save = self.start_snapshot();
+                if !self.try_coerce(tail, out, None) { self.rollback_to(save); } else { self.commit_from(save); }
+            }
+            let so = self.shallow(out);
+            if matches!(self.tcx.tys.kind(so), TyKind::Infer(_)) {
+                self.diverging.push(so);
+            }
+        }
     }
 
     /// rustc_hir_typeck/src/demand.rs:230-270: report only after the coercion
@@ -1696,7 +1973,7 @@ impl<'a> Fcx<'a> {
                     let TyKind::FnPtr(ps, ret, mut header, bound) = self.tcx.tys.kind(pointer).clone() else { unreachable!() };
                     // coercion.rs:1270-1282: a safe #[target_feature] fn is a safe pointer only
                     // where the body has its features (else TargetFeatureCast for a safe target)
-                    if self.tcx.fn_item_sig(self.prog, *d).is_some_and(|s| s.safe_target_features)
+                    if self.tcx.fn_item_sig(self.prog, *d).is_some_and(|s| s.safe_target_features())
                         && self.tcx.adjust_target_feature_sig(self.prog, *d, self.b.def) {
                         header.safety = Safety::Safe;
                     }
@@ -1777,6 +2054,9 @@ impl<'a> Fcx<'a> {
     /// Record their borrow before capture analysis; MIR lowering reads this same
     /// adjustment instead of independently deciding whether a cast moves a reference.
     fn record_cast_borrow(&mut self, e: ExprId, source: TyId, target: TyId) {
+        // a deref coercion (`&s as &str`) already ends in the cast's own borrow, of the target's
+        // type: reborrowing the source would replace it with a borrow of the wrong type
+        if matches!(self.b.coerce(e.0), Some(Coerce::DerefRef(_))) { return; }
         let (source, target) = (self.shallow(source), self.shallow(target));
         let TyKind::Ref(sm, inner, _) = self.tcx.tys.kind(source).clone() else { return };
         match self.tcx.tys.kind(target).clone() {
@@ -1795,13 +2075,15 @@ impl<'a> Fcx<'a> {
                     } else {
                         self.rollback_to(snap);
                         // rustc check_ref_cast: &[T; N] -> *const T first coerces
-                        // to a pointer to the array, using the source mutability.
+                        // to a pointer to the array, using the source mutability
+                        // (`array_ptr_type`); the cast then goes from it to the element.
                         let inner = self.shallow(inner);
                         if let TyKind::Array(element, _) = self.tcx.tys.kind(inner).clone() {
                             let snap = self.start_snapshot();
                             if self.eq(element, pointee) {
                                 self.commit_from(snap);
-                                self.set_coerce(e.0, Coerce::RefToRaw(sm), target);
+                                let array_ptr = self.tcx.tys.intern(TyKind::Ptr(sm, inner));
+                                self.set_coerce(e.0, Coerce::RefToRaw(sm), array_ptr);
                             } else { self.rollback_to(snap); }
                         }
                     }
@@ -1867,6 +2149,19 @@ impl<'a> Fcx<'a> {
             return Some((td, tuple, inputs, ret));
         }
         None
+    }
+
+    /// A `!` branch of an `if` or `match` is `NeverToAny` to the type the branches meet at; a type
+    /// variable it reaches is diverging (rustc fn_ctxt apply_adjustments), so `match Err(e) { Ok(v)
+    /// => v, Err(e) => return Err(e) }` falls back instead of leaving `Ok`'s type unknown
+    fn never_to_any(&mut self, e: Option<ExprId>, target: TyId) {
+        if let Some(e) = e {
+            self.set_coerce(e.0, Coerce::Never, target);
+        }
+        let s = self.shallow(target);
+        if matches!(self.tcx.tys.kind(s), TyKind::Infer(_)) {
+            self.diverging.push(s);
+        }
     }
 
     /// A diverging scrutinee (`match return 1 { 2 => .. }`): rustc types it against a fresh
@@ -1969,11 +2264,11 @@ impl<'a> Fcx<'a> {
         // before fallback.
         self.try_handle_opaque_type_uses_next();
         self.retry_goals(false);
-        // diverging fallback (rustc fallback.rs): a variable only a `!` value flowed into is `()`
-        // before edition 2024 and `!` from 2024 (`f(|_| panic!())` instantiates R = ())
+        // diverging fallback (rustc fallback.rs): a variable only a `!` value flowed into is `!`, in
+        // every edition since rustc 1.100.0 (before it, `()` before edition 2024): `f(|_| panic!())`
+        // instantiates R = !
         if !self.diverging.is_empty() {
-            let ed = self.prog.crates[self.prog.def(self.b.def).krate as usize].edition;
-            let fb = if ed >= 2024 { self.tcx.tys.never } else { self.tcx.tys.unit };
+            let fb = self.tcx.tys.never;
             for v in std::mem::take(&mut self.diverging) {
                 let s = self.shallow(v);
                 if matches!(self.tcx.tys.kind(s), TyKind::Infer(_)) {
@@ -2009,7 +2304,11 @@ impl<'a> Fcx<'a> {
             order.extend(deferred.into_iter().flatten().map(|d| (Some(d), None)));
         }
         for (d, check) in order {
-            if let Some((x, xt, target)) = d { self.finish_deferred_cast(x, xt, target); }
+            if let Some((x, xt, target)) = d {
+                // an open source that resolved to anything but a reference is the cast check's alone
+                let open = self.open_source_casts.contains(&x);
+                if !open || matches!(self.tcx.tys.kind(self.shallow(xt)), TyKind::Ref(..)) { self.finish_deferred_cast(x, xt, target); }
+            }
             if let Some((x, xt, target, lo)) = check { self.check_cast_final(x, xt, target, lo); }
         }
         // pending pointer-to-dyn coercions, now that their pointees are known
@@ -2050,7 +2349,7 @@ impl<'a> Fcx<'a> {
             // rustc_hir_typeck/src/writeback.rs:152-165: scalar operators use
             // builtin lowering after their trait obligations have been checked.
             let scalar = |t: TyId| matches!(self.tcx.tys.kind(t), TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char | TyKind::Ptr(..) | TyKind::FnPtr(..) | TyKind::FnDef(..));
-            match self.ast().expr(e).kind {
+            match self.ast().expr(e).kind() {
                 ExprKind::Unary(UnOp::Neg | UnOp::Not, inner) => {
                     if scalar(self.b.ty(inner)) { self.b.binops.remove(&e.0); }
                 }
@@ -2146,7 +2445,7 @@ impl<'a> Fcx<'a> {
         // literals, which match `&str` / `&[u8]` themselves (rustc pat.rs calc_adjust_mode:
         // AdjustMode::Peel for PatKind::Expr unless the literal's type is a reference)
         let peel_lit = match ast.pat(p) {
-            Pat::Lit(e) => !matches!(ast.expr(*e).kind, ExprKind::Lit(LitKind::Str) | ExprKind::Lit(LitKind::RawStr) | ExprKind::Lit(LitKind::ByteStr) | ExprKind::Lit(LitKind::CStr)),
+            Pat::Lit(e) => !matches!(ast.expr(*e).kind(), ExprKind::Lit(LitKind::Str) | ExprKind::Lit(LitKind::RawStr) | ExprKind::Lit(LitKind::ByteStr) | ExprKind::Lit(LitKind::CStr)),
             Pat::Range(..) => true,
             _ => false,
         };
@@ -2154,16 +2453,16 @@ impl<'a> Fcx<'a> {
         // reference, `const Z: &() = ..; match &() { Z => .. }`; rustc pat.rs AdjustMode::Pass)
         // a path pattern resolves first: a const (or assoc const, `i32::C`, `Self::C`) keeps the
         // expected type as it is, an ADT constructor peels references
-        let mut pre_const = false;
-        if let Pat::Path(path) = ast.pat(p) {
-            let (r, t) = self.resolve_value_path(path, p.0 | PAT_KEY, true);
-            pre_const = matches!(r, Res::Def(d) if matches!(self.prog.def(d).kind, DefKind::Const | DefKind::AssocConst));
-            self.pat_path_pre = Some((r, t));
-        }
+        let pre_path = if let Pat::Path(path) = ast.pat(p) {
+            Some(self.resolve_value_path_with_origin(path, p.0 | PAT_KEY, true, false))
+        } else {
+            None
+        };
+        let pre_unit_ctor = matches!(pre_path, Some((Res::Def(d), _, _)) if self.is_unit_ctor_def(d));
         let structural = peel_lit
             || matches!(ast.pat(p), Pat::Tuple(_) | Pat::TupleStruct(..) | Pat::Struct(..) | Pat::Slice(_))
-            || matches!(ast.pat(p), Pat::Path(_) if !pre_const)
-            || matches!(ast.pat(p), Pat::Ident { sub: None, by_ref: false, mutbl: false, .. } if self.ident_pat_is_path(p) && !self.ident_pat_is_const(p));
+            || pre_unit_ctor
+            || matches!(ast.pat(p), Pat::Ident { sub, by_ref: false, mutbl: false, .. } if sub.is_none() && self.ident_pat_is_unit_ctor(p));
         let mut expected = expected;
         let saved_mode = self.bind_mode;
         if structural {
@@ -2186,11 +2485,12 @@ impl<'a> Fcx<'a> {
         if let Pat::Ref(..) = ast.pat(p) {
             self.bind_mode = 0;
         }
-        self.check_pat_inner(p, expected);
+        self.check_pat_inner(p, expected, pre_path);
         // rustc_hir_typeck/expr_use_visitor.rs:943-947, 1858: capture semantics
         // depend on the variant list, never on which variants are inhabited.
         // Non-exhaustiveness counts in the defining crate as well as other crates.
-        let constructor = matches!(ast.pat(p), Pat::TupleStruct(..) | Pat::Struct(..))
+        let constructor = (matches!(ast.pat(p), Pat::TupleStruct(..) | Pat::Struct(..))
+                && !matches!(self.b.pat_res.get(&p.0), Some(Res::Err)))
             || matches!(self.b.pat_res.get(&p.0), Some(Res::Def(d))
                 if matches!(self.prog.def(*d).kind, DefKind::Variant | DefKind::Struct));
         if constructor {
@@ -2235,33 +2535,22 @@ impl<'a> Fcx<'a> {
                 }
             }
         };
-        match ast.pat(p) {
-            Pat::Ident { name, sub, .. } => {
-                if !(sub.is_none() && self.ident_pat_is_path(p)) {
-                    out.push((self.sym(*name), name.lo));
-                }
-                if let Some(sp) = sub {
-                    let more = self.pat_bindings(*sp, report);
-                    add(self, &mut out, more);
-                }
+        let mut collect_sequence = |children: &[PatId], what: &str| {
+            // `..` may appear once (rustc_ast_passes check_pat)
+            let rests = children.iter().filter(|c| match ast.pat(**c) {
+                Pat::Rest => true,
+                Pat::Ident { sub, .. } if let Some(s) = &sub.get() => matches!(ast.pat(*s), Pat::Rest),
+                _ => false,
+            }).count();
+            if report && rests > 1 {
+                let lo = children.iter().find_map(|c| if let Pat::Ident { name, .. } = ast.pat(*c) { Some(name.lo) } else { None }).unwrap_or(0);
+                self.err(lo, format!("`..` can only be used once per {what} pattern"));
             }
-            Pat::TupleStruct(_, l) | Pat::Tuple(l) | Pat::Slice(l) => {
-                // `..` may appear once (rustc_ast_passes check_pat)
-                let rests = ast.list(*l).iter().filter(|c| match ast.pat(**c) {
-                    Pat::Rest => true,
-                    Pat::Ident { sub: Some(s), .. } => matches!(ast.pat(*s), Pat::Rest),
-                    _ => false,
-                }).count();
-                if report && rests > 1 {
-                    let what = match ast.pat(p) { Pat::Tuple(_) => "tuple", Pat::Slice(_) => "slice", _ => "tuple struct" };
-                    let lo = ast.list(*l).iter().find_map(|c| if let Pat::Ident { name, .. } = ast.pat(*c) { Some(name.lo) } else { None }).unwrap_or(0);
-                    self.err(lo, format!("`..` can only be used once per {what} pattern"));
-                }
-                // ast_lowering lower_pat_tuple: `binding @ ..` is only allowed in a slice pattern
-                if report && !matches!(ast.pat(p), Pat::Slice(_)) {
-                    let what = if matches!(ast.pat(p), Pat::Tuple(_)) { "tuple" } else { "tuple struct" };
-                    for &c in ast.list(*l) {
-                        if let Pat::Ident { name, sub: Some(s), .. } = ast.pat(c) {
+            // ast_lowering lower_pat_tuple: `binding @ ..` is only allowed in a slice pattern
+            if report && !matches!(ast.pat(p), Pat::Slice(_)) {
+                for &c in children {
+                    if let Pat::Ident { name, sub, .. } = ast.pat(c) {
+                        if let Some(s) = &sub.get() {
                             if matches!(ast.pat(*s), Pat::Rest) {
                                 let shown = self.prog.syms.str(self.sym(*name)).to_string();
                                 self.err(name.lo, format!("`{shown} @` is not allowed in a {what}"));
@@ -2269,13 +2558,27 @@ impl<'a> Fcx<'a> {
                         }
                     }
                 }
-                for &c in ast.list(*l) {
-                    let more = self.pat_bindings(c, report);
+            }
+            for &c in children {
+                let more = self.pat_bindings(c, report);
+                add(self, &mut out, more);
+            }
+        };
+        match ast.pat(p) {
+            Pat::Ident { by_ref, mutbl, name, sub } => {
+                if !(sub.is_none() && !*by_ref && !*mutbl && self.ident_pat_is_path(p)) {
+                    out.push((self.sym(*name), name.lo));
+                }
+                if let Some(sp) = &sub.get() {
+                    let more = self.pat_bindings(*sp, report);
                     add(self, &mut out, more);
                 }
             }
-            Pat::Struct(_, fields, _) => {
-                for fp in ast.list(*fields) {
+            Pat::TupleStruct(r) => collect_sequence(ast.list(ast.row(*r).fields), "tuple struct"),
+            Pat::Tuple(l) => collect_sequence(ast.list(*l), "tuple"),
+            Pat::Slice(l) => collect_sequence(ast.list(*l), "slice"),
+            Pat::Struct(r) => {
+                for fp in ast.list(ast.row(*r).fields()) {
                     let more = self.pat_bindings(fp.pat, report);
                     add(self, &mut out, more);
                 }
@@ -2325,28 +2628,320 @@ impl<'a> Fcx<'a> {
         self.tcx.adts.get(&adt)?.variants.get(vi).map(|v| v.shape)
     }
 
-    fn ident_pat_is_const(&self, p: PatId) -> bool {
-        if let Pat::Ident { name, .. } = self.ast().pat(p) {
-            let s = self.sym(*name);
-            if let Some(d) = self.prog.lookup_in_scope(self.module, s, false) {
-                return matches!(self.prog.def(d).kind, DefKind::Const | DefKind::AssocConst);
+    fn is_unit_ctor_def(&self, d: DefId) -> bool {
+        matches!(self.prog.def(d).kind, DefKind::Struct | DefKind::Variant)
+            && self.value_ctor_shape(d) == Some(0)
+    }
+
+    fn is_unit_or_const_pat_def(&self, d: DefId) -> bool {
+        matches!(self.prog.def(d).kind, DefKind::Const | DefKind::AssocConst)
+            || self.is_unit_ctor_def(d)
+    }
+
+    fn is_tuple_ctor_def(&self, d: DefId) -> bool {
+        matches!(self.prog.def(d).kind, DefKind::Struct | DefKind::Variant)
+            && self.value_ctor_shape(d) == Some(1)
+    }
+
+    /// Mirrors `rustc_resolve` + `rustc_ast_lowering::expr::lower_expr_assign` /
+    /// `lower_expr_to_pat`: an `ExprKind::Call(Path, _)` on the LHS of `=` lowers
+    /// to a destructuring tuple pattern only when the callee path resolves to a
+    /// tuple struct/variant constructor (`CtorKind::Fn`), a `Self` constructor
+    /// (`Res::SelfCtor`), or a type-relative path (`QPath::TypeRelative`).
+    fn is_assignee_expr(&self, a: ExprId) -> bool {
+        let ast = self.ast();
+        match &ast.expr(a).kind() {
+            ExprKind::Paren(x)
+                if matches!(ast.expr(*x).kind(), ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false)) => true,
+            ExprKind::Paren(x) => self.is_assignee_expr(*x),
+            ExprKind::Tuple(_) | ExprKind::Array(_) | ExprKind::Struct(..) | ExprKind::Underscore => true,
+            ExprKind::Call(f, _) => self.is_assignee_call(*f),
+            _ => false,
+        }
+    }
+
+    fn is_assignee_call(&self, f: ExprId) -> bool {
+        match &self.ast().expr(f).kind() {
+            ExprKind::Path(path) => self.is_assignee_call_path(path),
+            _ => false,
+        }
+    }
+
+    fn is_assignee_call_path(&self, path: &Path) -> bool {
+        let prog = self.prog;
+        let segs = crate::program::path_segs(prog, self.file, path);
+        let n = segs.len();
+        if n == 0 {
+            return false;
+        }
+        if let Some(q) = self.ast().qself(path) {
+            // `<T>::item` and `<T as Tr>::Assoc::item` are QPath::TypeRelative;
+            // `<T as Tr>::item` (1 segment) is QPath::Resolved to a trait item.
+            return n >= 2 || q.trait_path.is_none();
+        }
+        if n == 1 && !path.global() {
+            let (k, s) = segs[0];
+            if k == SegKind::SelfType {
+                return self.env.self_ty.is_some()
+                    || self.env.owner.and_then(|o| outer_impl(prog, o)).is_some();
+            }
+            if k == SegKind::SelfValue || k == SegKind::Ident {
+                let lo = self.ast().seg_name(self.ast().segs(path.segs)[0]).lo;
+                if self.lookup_local(s, lo).is_some() {
+                    return false;
+                }
+                let mut scope = self.module;
+                while let Some(parent) = prog.mods[scope as usize].lexical_parent {
+                    if let Some(d) = prog.lookup_in_module(scope, s, false, &mut Vec::new()) {
+                        return self.is_tuple_ctor_def(d);
+                    }
+                    scope = parent;
+                }
+                if self.env.consts.iter().any(|c| self.env.names.get(c.0 as usize) == Some(&s)) {
+                    return false;
+                }
+            }
+            if let Some(d) = prog.lookup_in_scope(self.module, s, false) {
+                return self.is_tuple_ctor_def(d);
+            }
+            if let Some(d) = prog.relaxed_import(self.module, s, false, self.file, path.lo) {
+                return self.is_tuple_ctor_def(d);
+            }
+            return false;
+        }
+        if n == 1 && path.global() {
+            if prog.crates[prog.mods[self.module as usize].krate as usize].edition < 2018 {
+                let krate = prog.mods[self.module as usize].krate;
+                let root = prog.mods[prog.crates[krate as usize].root_mod as usize].def;
+                return prog.lookup_in_container(root, segs[0].1, false)
+                    .is_some_and(|d| self.is_tuple_ctor_def(d));
+            }
+            return false;
+        }
+        let _quiet = crate::program::QuietLookups::begin();
+        let first_is_param = !path.global()
+            && segs[0].0 == SegKind::Ident
+            && self.env.names.iter().take(self.b.args.len()).enumerate()
+                .any(|(i, nm)| *nm == segs[0].1 && !self.env.consts.iter().any(|c| c.0 as usize == i));
+        if (segs[0].0 == SegKind::SelfType && n == 2) || first_is_param {
+            return true;
+        }
+        let parent = prog.resolve_mod_path(self.module, path.global(), &segs[..n - 1], false, false);
+        if let Some(pd) = parent {
+            match prog.def(pd).kind {
+                DefKind::Mod => {
+                    if let Some(d) = prog.lookup_in_container(pd, segs[n - 1].1, false) {
+                        return self.is_tuple_ctor_def(d);
+                    }
+                    return n == 2 && !path.global()
+                        && crate::program::PRIMS.iter().any(|(nm, _)| prog.syms.get(nm) == Some(segs[0].1));
+                }
+                DefKind::Enum => {
+                    // shape 0 (unit variant) -> ValueNS resolved -> ordinary call (E0618 + E0070).
+                    // shape 1 (tuple variant) -> ValueNS resolved -> tuple pattern.
+                    // shape 2 (struct variant) or None (inherent assoc item) -> QPath::TypeRelative -> tuple pattern (E0164).
+                    return match prog.lookup_in_container(pd, segs[n - 1].1, false) {
+                        Some(d) => self.value_ctor_shape(d) != Some(0),
+                        None => true,
+                    };
+                }
+                DefKind::Trait => {
+                    let has_val = prog.traits[prog.def(pd).sub as usize].iter().copied()
+                        .any(|it| prog.def(it).name == segs[n - 1].1 && prog.def(it).kind != DefKind::AssocTy);
+                    return !has_val;
+                }
+                // Struct, Union, TypeAlias, Prim: QPath::TypeRelative.
+                _ => return true,
+            }
+        }
+        if segs[0].0 == SegKind::SelfType || self.env.names.contains(&segs[0].1) {
+            return true;
+        }
+        let sub = Path { segs: path.segs.prefix(n - 1).without_qself(), lo: path.lo };
+        if self.tcx.resolve_type_path_def(prog, self.file, self.module, &sub).is_some() {
+            return true;
+        }
+        if n == 2 && !path.global() {
+            if crate::program::PRIMS.iter().any(|(nm, _)| prog.syms.get(nm) == Some(segs[0].1)) {
+                return true;
+            }
+            if prog.relaxed_import(self.module, segs[0].1, true, self.file, path.lo).is_some() {
+                return true;
             }
         }
         false
     }
 
-    /// An identifier pattern naming a unit struct / unit variant / const (not a binding).
+    /// An identifier pattern naming a unit struct or unit variant (peels references under match ergonomics).
+    fn ident_pat_is_unit_ctor(&self, p: PatId) -> bool {
+        if let Pat::Ident { name, .. } = self.ast().pat(p) {
+            let s = self.sym(*name);
+            if let Some(d) = self.prog.lookup_in_scope(self.module, s, false) {
+                return self.is_unit_ctor_def(d);
+            }
+        }
+        false
+    }
+
+    /// An identifier pattern naming a unit struct, unit variant, or constant (not a binding).
     fn ident_pat_is_path(&self, p: PatId) -> bool {
         if let Pat::Ident { name, .. } = self.ast().pat(p) {
             let s = self.sym(*name);
             if let Some(d) = self.prog.lookup_in_scope(self.module, s, false) {
-                return matches!(self.prog.def(d).kind, DefKind::Const | DefKind::Variant | DefKind::Struct | DefKind::AssocConst);
+                return self.is_unit_or_const_pat_def(d);
             }
         }
         false
     }
 
-    fn check_pat_inner(&mut self, p: PatId, expected: TyId) {
+    fn mark_pat_path_error(&mut self, p: PatId) {
+        self.b.pat_res.insert(p.0, Res::Err);
+        self.b.pat_derefs.remove(&p.0);
+        let pi = self.b.pat_ix(p);
+        if pi < self.b.pat_ty.len() { self.b.pat_ty[pi] = self.tcx.tys.error; }
+    }
+
+    /// A bare path accepts constants and unit constructors. Parentheses require a tuple constructor.
+    fn check_pat_path_res(&mut self, path: &Path, r: Res, origin: ValuePathOrigin) -> bool {
+        if let Res::ConstParam(_) = r {
+            let name = self.pat_path_str(path);
+            self.err(path.lo, format!("E0532: expected unit struct, unit variant or constant, found const parameter `{name}`"));
+            return false;
+        }
+        let Res::Def(d) = r else { return true };
+        if matches!(self.prog.def(d).kind, DefKind::Const | DefKind::AssocConst) {
+            return true;
+        }
+        self.check_pat_ctor_kind(path, d, origin, false)
+    }
+
+    fn check_pat_tuple_ctor_res(&mut self, path: &Path, r: Res, origin: ValuePathOrigin) -> bool {
+        match r {
+            Res::Def(d) => self.check_pat_ctor_kind(path, d, origin, true),
+            Res::ConstParam(_) => {
+                let name = crate::tcx::path_str(self.prog, self.file, path);
+                self.err(path.lo, format!("E0532: expected tuple struct or tuple variant, found const parameter `{name}`"));
+                false
+            }
+            _ => true,
+        }
+    }
+
+    /// Formats a path for pattern diagnostics (`E0532`/`E0533`/`E0164`), matching
+    /// `rustc_hir_pretty::qpath_to_string` and `rustc_resolve` trait-item printing:
+    /// - `<Role>::Viewer` -> `Role::Viewer`
+    /// - `<Holder as HasRole>::Out::Viewer` -> `<<Holder as HasRole>::Out>::Viewer`
+    /// - `<Role as Tr>::method` -> `Tr::method`
+    fn pat_path_str(&self, path: &Path) -> String {
+        let ast = self.ast();
+        let Some(q) = ast.qself(path) else {
+            return crate::tcx::path_str(self.prog, self.file, path);
+        };
+        let segs = ast.segs(path.segs);
+        if segs.len() == 1 {
+            if let Some(tp) = q.trait_path.get() {
+                return format!("{}::{}", crate::tcx::path_str(self.prog, self.file, &tp), self.text(ast.seg_name(segs[0])));
+            }
+            if let crate::ast::Ty::Path(qp) = ast.ty(q.ty) {
+                if qp.no_qself() && ast.segs(qp.segs).iter().all(|s| ast.seg_args(*s).is_none()) {
+                    return format!("{}::{}", crate::tcx::path_str(self.prog, self.file, qp), self.text(ast.seg_name(segs[0])));
+                }
+            }
+            return format!("<{}>::{}", self.ast_ty_str(q.ty), self.text(ast.seg_name(segs[0])));
+        }
+        let qself_s = self.ast_ty_str(q.ty);
+        let mut prefix = match q.trait_path.get() {
+            Some(tp) => format!("<{qself_s} as {}>", crate::tcx::path_str(self.prog, self.file, &tp)),
+            None => format!("<{qself_s}>"),
+        };
+        for seg in &segs[..segs.len() - 1] {
+            prefix.push_str("::");
+            prefix.push_str(self.text(ast.seg_name(*seg)));
+        }
+        format!("<{prefix}>::{}", self.text(ast.seg_name(segs[segs.len() - 1])))
+    }
+
+    fn ast_ty_str(&self, ty: crate::ast::TyId) -> String {
+        let ast = self.ast();
+        match ast.ty(ty) {
+            crate::ast::Ty::Path(p) => self.pat_path_str(p),
+            crate::ast::Ty::Ref(m, _, inner) => format!("&{}{}", if *m { "mut " } else { "" }, self.ast_ty_str(*inner)),
+            crate::ast::Ty::Ptr(m, inner) => format!("*{} {}", if *m { "mut" } else { "const" }, self.ast_ty_str(*inner)),
+            crate::ast::Ty::Slice(inner) => format!("[{}]", self.ast_ty_str(*inner)),
+            crate::ast::Ty::Tuple(list) => {
+                let elems: Vec<String> = ast.list(*list).iter().map(|&t| self.ast_ty_str(t)).collect();
+                if elems.len() == 1 { format!("({},)", elems[0]) } else { format!("({})", elems.join(", ")) }
+            }
+            crate::ast::Ty::Never => "!".to_string(),
+            crate::ast::Ty::Infer => "_".to_string(),
+            crate::ast::Ty::Paren(inner) => format!("({})", self.ast_ty_str(*inner)),
+            _ => "_".to_string(),
+        }
+    }
+
+    fn check_pat_ctor_kind(&mut self, path: &Path, d: DefId, origin: ValuePathOrigin, tuple: bool) -> bool {
+        let kind = self.prog.def(d).kind;
+        let shape = self.value_ctor_shape(d);
+        if matches!(kind, DefKind::Struct | DefKind::Variant) && (shape.is_none() || shape == Some(tuple as u8)) {
+            return true;
+        }
+        let expected = if tuple { "tuple struct or tuple variant" } else { "unit struct, unit variant or constant" };
+        let segs = self.ast().segs(path.segs);
+        let (at, message) = if path.no_qself() && segs.len() == 1 && self.ast().seg_kind(segs[0]) == SegKind::SelfType {
+            if tuple {
+                if kind == DefKind::Struct && shape == Some(0) {
+                    (path.lo, "E0164: expected tuple struct or tuple variant, found unit struct `Self`".to_string())
+                } else {
+                    self.uncoded_err(
+                        path.lo,
+                        "the `Self` constructor can only be used with tuple or unit structs".to_string(),
+                    );
+                    (path.lo, "E0164: expected tuple struct or tuple variant, found self constructor `Self`".to_string())
+                }
+            } else {
+                (path.lo, "E0533: expected unit struct, found self constructor `Self`".to_string())
+            }
+        } else if origin == ValuePathOrigin::Resolved
+            && (shape == Some(2)
+                || matches!(
+                    kind,
+                    DefKind::Mod
+                        | DefKind::Enum
+                        | DefKind::Union
+                        | DefKind::Trait
+                        | DefKind::TypeAlias
+                        | DefKind::Prim(_)
+                        | DefKind::ForeignTy
+                ))
+        {
+            let (at, msg) = self.prog.unresolved_name_message(self.file, self.module, path, expected);
+            (at, format!("E0532: {msg}"))
+        } else if tuple && origin == ValuePathOrigin::Resolved && matches!(kind, DefKind::Fn | DefKind::ForeignFn) {
+            (path.lo, "E0532: expected a pattern, found a function call".to_string())
+        } else {
+            let found = match (kind, shape) {
+                (DefKind::Struct, Some(0)) => "unit struct",
+                (DefKind::Struct, Some(1)) => "tuple struct",
+                (DefKind::Variant, Some(0)) => "unit variant",
+                (DefKind::Variant, Some(1)) => "tuple variant",
+                (DefKind::Variant, _) => "struct variant",
+                (DefKind::ForeignFn, _) => "function",
+                (DefKind::ForeignStatic, _) => "static",
+                _ => crate::tcx::def_kind_descr(kind),
+            };
+            let code = match origin {
+                ValuePathOrigin::Resolved => "E0532",
+                ValuePathOrigin::TypeRelative if tuple => "E0164",
+                ValuePathOrigin::TypeRelative => "E0533",
+            };
+            let name = self.pat_path_str(path);
+            (path.lo, format!("{code}: expected {expected}, found {found} `{name}`"))
+        };
+        self.err(at, message);
+        false
+    }
+
+    fn check_pat_inner(&mut self, p: PatId, expected: TyId, pre_path: Option<(Res, TyId, ValuePathOrigin)>) {
         let ast = self.ast();
         match ast.pat(p) {
             Pat::Wild | Pat::Rest => {}
@@ -2359,28 +2954,28 @@ impl<'a> Fcx<'a> {
                 if self.tcx.validates(self.prog, self.file) && !self.scopes.iter().any(|(sy, _)| *sy == s) {
                     if let Some(d) = self.prog.lookup_in_scope(self.module, s, false) {
                         let simple = sub.is_none() && !*by_ref && !*mutbl;
-                        let what = match self.prog.def(d).kind {
-                            DefKind::Struct | DefKind::Variant => match self.value_ctor_shape(d) {
-                                Some(1) => Some(if self.prog.def(d).kind == DefKind::Struct { "tuple structs" } else { "tuple variants" }),
-                                _ => None,
-                            },
-                            _ => None,
-                        };
-                        if let Some(what) = what {
-                            self.err(name.lo, format!("E0530: bindings cannot shadow {what}"));
-                        } else if simple {
-                            // an identifier pattern naming something ambiguous is an error, not a fresh binding
+                        let kind = self.prog.def(d).kind;
+                        // A bare identifier considers constants, constructors and statics before
+                        // it can introduce a binding. A hard ambiguity ends pattern resolution.
+                        if simple && matches!(kind, DefKind::Const | DefKind::AssocConst | DefKind::Struct | DefKind::Variant | DefKind::Static | DefKind::ForeignStatic) {
                             if let Some(e) = self.prog.name_ambiguity(self.module, s, false, false) {
                                 if let Some(m) = crate::lint::privacy_diag(self.prog, self.file, name.lo, &e) { self.err(name.lo, m); }
+                                if !e.lint {
+                                    self.mark_pat_path_error(p);
+                                    return;
+                                }
                             }
+                        }
+                        if self.is_tuple_ctor_def(d) {
+                            let what = if kind == DefKind::Struct { "tuple structs" } else { "tuple variants" };
+                            self.err(name.lo, format!("E0530: bindings cannot shadow {what}"));
                         }
                     }
                 }
                 // a unit struct / unit variant / const in scope is a path pattern, not a binding
                 if sub.is_none() && !*by_ref && !*mutbl {
                     if let Some(d) = self.prog.lookup_in_scope(self.module, s, false) {
-                        let k = self.prog.def(d).kind;
-                        if matches!(k, DefKind::Const | DefKind::Variant | DefKind::Struct | DefKind::AssocConst) {
+                        if self.is_unit_or_const_pat_def(d) {
                             self.b.pat_res.insert(p.0, Res::Def(d));
                             let t = self.value_def_ty(d, None, p.0 | PAT_KEY);
                             self.coerce_or_unify(t, expected, None, name.lo);
@@ -2398,7 +2993,7 @@ impl<'a> Fcx<'a> {
                             DefKind::Static | DefKind::ForeignStatic => Some("statics"),
                             // (reached only with `mut`, `ref` or `@`: otherwise the name is a path)
                             DefKind::Const | DefKind::AssocConst => Some("constants"),
-                            DefKind::Variant | DefKind::Struct => Some("unit variants or structs"),
+                            DefKind::Variant | DefKind::Struct if self.is_unit_ctor_def(d) => Some("unit variants or structs"),
                             _ => None,
                         };
                         if let Some(what) = what {
@@ -2427,7 +3022,7 @@ impl<'a> Fcx<'a> {
                 self.local_hyg.resize(li as usize + 1, (Some(Vec::new()), 0));
                 self.local_hyg[li as usize] = h;
                 self.scopes.push((s, li));
-                if let Some(sp) = sub {
+                if let Some(sp) = &sub.get() {
                     self.check_pat(*sp, expected);
                 }
             }
@@ -2438,7 +3033,7 @@ impl<'a> Fcx<'a> {
             }
             Pat::Range(a, b, _) => {
                 // rustc pat.rs check_pat_range: each end has the scrutinee's type (demand_eqtype_pat)
-                for end in [a, b].into_iter().flatten() {
+                for end in [a.get(), b.get()].iter().flatten() {
                     let t = self.check_expr(*end, Some(expected));
                     let pos = self.ast().expr(*end).lo;
                     self.demand_eq(expected, t, pos);
@@ -2447,7 +3042,22 @@ impl<'a> Fcx<'a> {
             Pat::Tuple(v) => {
                 let et = self.shallow(expected);
                 let elems = match *self.tcx.tys.kind(et) {
-                    TyKind::Tuple(x) => self.tcx.tys.list(x).to_vec(),
+                    TyKind::Tuple(x) => {
+                        // rustc pat.rs check_pat_tuple: the pattern's tuple (its own elements, or
+                        // the scrutinee's length with a `..`) equals the scrutinee's type; a
+                        // length mismatch is E0308 and the elements check against `{error}`
+                        let tys = self.tcx.tys.list(x).to_vec();
+                        let pats = self.ast().list(*v);
+                        let has_rest = pats.iter().any(|&q| is_rest_pat(self.ast(), q));
+                        let own = pats.len() - has_rest as usize;
+                        if own > tys.len() || (!has_rest && own < tys.len()) {
+                            let n = |k: usize| format!("{} element{}", k, if k == 1 { "" } else { "s" });
+                            self.err(self.last_lo, format!("E0308: mismatched types: expected a tuple with {}, found one with {}", n(tys.len()), n(own)));
+                            vec![self.tcx.tys.error; pats.len()]
+                        } else {
+                            tys
+                        }
+                    }
                     _ => {
                         let mut x = Vec::new();
                         for _ in 0..v.len() {
@@ -2546,39 +3156,47 @@ impl<'a> Fcx<'a> {
                     if let Pat::Rest = ast.pat(*x) {
                         continue;
                     }
-                    if let Pat::Ident { sub: Some(s), .. } = ast.pat(*x) {
-                        if let Pat::Rest = ast.pat(*s) {
-                            // `name @ ..`: the subslice / subarray
-                            let st = slice_ty.unwrap_or(self.tcx.tys.error);
-                            self.check_pat(*x, st);
-                            continue;
+                    if let Pat::Ident { sub, .. } = ast.pat(*x) {
+                        if let Some(s) = &sub.get() {
+                            if let Pat::Rest = ast.pat(*s) {
+                                // `name @ ..`: the subslice / subarray
+                                let st = slice_ty.unwrap_or(self.tcx.tys.error);
+                                self.check_pat(*x, st);
+                                continue;
+                            }
                         }
                     }
                     self.check_pat(*x, elem);
                 }
             }
             Pat::Path(path) => {
-                let (r, t) = match self.pat_path_pre.take() {
+                let (r, t, origin) = match pre_path {
                     Some(x) => x,
-                    None => self.resolve_value_path(path, p.0 | PAT_KEY, true),
+                    None => self.resolve_value_path_with_origin(path, p.0 | PAT_KEY, true, false),
                 };
-                self.b.pat_res.insert(p.0, r);
-                if let Res::Def(pd) = r {
-                    if self.tcx.validates(self.prog, self.file) && matches!(self.prog.def(pd).kind, DefKind::Static | DefKind::ForeignStatic) {
-                        self.err(path.lo, format!("E0532: expected unit struct, unit variant or constant, found static `{}`", crate::tcx::path_str(self.prog, self.file, path)));
-                    }
+                if r == Res::Err || !self.check_pat_path_res(path, r, origin) {
+                    self.mark_pat_path_error(p);
+                    return;
                 }
+                self.b.pat_res.insert(p.0, r);
                 self.coerce_or_unify(t, expected, None, path.lo);
             }
-            Pat::TupleStruct(path, v) => {
-                let (r, _) = self.resolve_value_path(path, p.0 | PAT_KEY, true);
+            Pat::TupleStruct(r) => {
+                let row = ast.row(*r);
+                let path = &row.path;
+                let subs = ast.list(row.fields);
+                let (r, _, origin) = self.resolve_value_path_with_origin(path, p.0 | PAT_KEY, true, false);
+                if r == Res::Err || !self.check_pat_tuple_ctor_res(path, r, origin) {
+                    self.mark_pat_path_error(p);
+                    self.check_seq_pats(subs, &[]);
+                    return;
+                }
                 self.b.pat_res.insert(p.0, r);
                 let fields = self.ctor_fields_with(r, expected, path.lo, Some(p.0 | PAT_KEY), None);
                 // check_pat_tuple_struct: the sub-patterns cover the fields exactly, or a `..`
                 // stands for the rest (E0023)
                 if let Res::Def(cd) = r {
                     let ast = self.ast();
-                    let subs = ast.list(*v);
                     let has_rest = subs.iter().any(|x| matches!(ast.pat(*x), Pat::Rest));
                     let n = subs.len() - has_rest as usize;
                     let tuple_ctor = match self.prog.def(cd).kind {
@@ -2588,11 +3206,7 @@ impl<'a> Fcx<'a> {
                     };
                     if let Some((what, adt, vi)) = tuple_ctor {
                         if let Some(variant) = self.tcx.adts.get(&adt).and_then(|a| a.variants.get(vi)) {
-                            if variant.shape != 1 && self.tcx.validates(self.prog, self.file) {
-                                let found = match (variant.shape, what) { (0, "variant") => "unit variant", (0, _) => "unit struct", (_, "variant") => "struct variant", _ => "struct" };
-                                self.err(path.lo, format!("E0532: expected tuple struct or tuple variant, found {} `{}`", found, crate::tcx::path_str(self.prog, self.file, path)));
-                            }
-                            if variant.shape == 1 && !(if has_rest { n <= variant.fields.len() } else { n == variant.fields.len() }) {
+                            if !(if has_rest { n <= variant.fields.len() } else { n == variant.fields.len() }) {
                                 let want = variant.fields.len();
                                 let msg = format!("E0023: this pattern has {} field{}, but the corresponding tuple {} has {} field{}", n, if n == 1 { "" } else { "s" }, what, want, if want == 1 { "" } else { "s" });
                                 self.err(path.lo, msg);
@@ -2600,9 +3214,11 @@ impl<'a> Fcx<'a> {
                         }
                     }
                 }
-                self.check_seq_pats(self.ast().list(*v), &fields);
+                self.check_seq_pats(subs, &fields);
             }
-            Pat::Struct(path, fields, rest) => {
+            Pat::Struct(r) => {
+                let row = ast.row(*r);
+                let path = &row.path;
                 let d = self.resolve_struct_path(path);
                 self.b.pat_res.insert(p.0, d);
                 if let Res::Def(dd) = d {
@@ -2614,7 +3230,7 @@ impl<'a> Fcx<'a> {
                     let et = self.shallow(expected);
                     let mut mentioned: Vec<u32> = Vec::new();
                     let mut bad = false;
-                    for fp in self.ast().list(*fields) {
+                    for fp in ast.list(row.fields()) {
                         let fname = self.sym(fp.name);
                         // `S { 0: a, 1: b }` (a tuple struct's fields by index)
                         let fname = if fp.name.hi > fp.name.lo && self.text(fp.name).as_bytes()[0].is_ascii_digit() {
@@ -2640,11 +3256,10 @@ impl<'a> Fcx<'a> {
                         }
                     }
                     // without `..` every field is named (rustc E0027; a union names one)
-                    if !*rest && !bad && self.prog.def(dd).kind != DefKind::Union {
+                    if !row.rest() && !bad && self.prog.def(dd).kind != DefKind::Union {
                         if let TyKind::Adt(ad, _, _) = self.tcx.tys.kind(self.shallow(et)).clone() {
                             if let Some(v) = self.tcx.adts.get(&ad).and_then(|a| a.variants.get(vi as usize).cloned()) {
-                                // (a field a live edit removed is a dead slot no code names, M10)
-                                let missing: Vec<String> = v.fields.iter().enumerate().filter(|(i, f)| !mentioned.contains(&(*i as u32)) && !(f.name & 0x8000_0000 == 0 && self.prog.syms.str(f.name).starts_with("__relax_dead_"))).map(|(_, f)| {
+                                let missing: Vec<String> = v.fields.iter().enumerate().filter(|(i, _)| !mentioned.contains(&(*i as u32))).map(|(_, f)| {
                                     if f.name & 0x8000_0000 != 0 { (f.name & 0x7fff_ffff).to_string() } else { self.prog.syms.str(f.name).to_string() }
                                 }).collect();
                                 if !missing.is_empty() {
@@ -2652,6 +3267,12 @@ impl<'a> Fcx<'a> {
                                 }
                             }
                         }
+                    }
+                } else {
+                    // pat.rs check_pat_struct: a path that does not resolve still checks its field
+                    // patterns, against the error type, so their bindings exist (no E0425 on a use)
+                    for fp in ast.list(row.fields()) {
+                        self.check_pat(fp.pat, self.tcx.tys.error);
                     }
                 }
             }
@@ -2697,8 +3318,8 @@ impl<'a> Fcx<'a> {
     /// The assignee of a destructuring assignment against the assigned type `t`.
     fn check_assignee(&mut self, a: ExprId, t: TyId, lo: u32) {
         let ast = self.ast();
-        let is_rest = |x: ExprId| matches!(ast.expr(x).kind, ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false));
-        match ast.expr(a).kind.clone() {
+        let is_rest = |x: ExprId| matches!(ast.expr(x).kind(), ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false));
+        match ast.expr(a).kind() {
             ExprKind::Paren(x) if is_rest(x) => {}
             ExprKind::Paren(x) => {
                 self.check_assignee(x, t, lo);
@@ -2756,14 +3377,25 @@ impl<'a> Fcx<'a> {
                     }
                 }
             }
-            ExprKind::Call(f, args) if matches!(ast.expr(f).kind, ExprKind::Path(_)) => {
+            ExprKind::Call(f, args) if self.is_assignee_call(f) => {
                 // `TupleStruct(x, y) = v` / `Variant(x, ..) = v`: fields by position
-                let path = match &ast.expr(f).kind {
+                let path = match &ast.expr(f).kind() {
                     ExprKind::Path(p) => p.clone(),
                     _ => return,
                 };
                 // the path resolves like a tuple-struct pattern's (aliases keep their written arguments)
-                let (r, _) = self.resolve_value_path(&path, a.0 | PAT_KEY, true);
+                let (r, _, origin) = self.resolve_value_path_with_origin(&path, a.0 | PAT_KEY, true, false);
+                if r == Res::Err || !self.check_pat_tuple_ctor_res(&path, r, origin) {
+                    self.b.res.insert(a.0, Res::Err);
+                    self.b.res.insert(f.0, Res::Err);
+                    self.set_ty(a, self.tcx.tys.error);
+                    for &x in self.ast().list(args) {
+                        if !is_rest(x) {
+                            self.check_assignee(x, self.tcx.tys.error, lo);
+                        }
+                    }
+                    return;
+                }
                 self.b.res.insert(a.0, r);
                 // the constructor path is pattern syntax: region analysis reads its resolution
                 self.b.res.insert(f.0, r);
@@ -2785,7 +3417,9 @@ impl<'a> Fcx<'a> {
                 }
             }
             ExprKind::Struct(row) => {
-                let crate::ast::StructRow { path, fields, .. } = *self.ast().row(row);
+                let row = self.ast().row(row);
+                let crate::ast::StructRow { path, .. } = *row;
+                let fields = row.fields();
                 let r = self.resolve_struct_path(&path);
                 self.b.res.insert(a.0, r);
                 if let Res::Def(d) = r {
@@ -2810,7 +3444,8 @@ impl<'a> Fcx<'a> {
             _ => {
                 let ta = self.check_expr(a, None);
                 self.check_lhs_assignable(a, false);
-                self.coerce_or_unify(t, ta, None, lo);
+                // `a = lhs0` of rustc's desugaring: the part coerces to the assignee's type
+                self.coerce_or_unify(t, ta, Some(ExprId(a.0 | ASSIGN_VALUE_KEY)), lo);
                 return;
             }
         }
@@ -2892,7 +3527,7 @@ impl<'a> Fcx<'a> {
         let resolved = self.tcx.resolve_type_path_def(self.prog, self.file, self.module, path);
         let alias = resolved.is_some_and(|d| self.prog.def(d).kind == DefKind::TypeAlias);
         if !alias {
-            if n < 2 || (s0.kind() != SegKind::SelfType && !self.env.names.contains(&self.sym(s0.name))) {
+            if n < 2 || (self.ast().seg_kind(s0) != SegKind::SelfType && !self.env.names.contains(&self.sym(self.ast().seg_name(s0)))) {
                 return None;
             }
             if resolved.is_some_and(|d| matches!(self.prog.def(d).kind, DefKind::Struct | DefKind::Union | DefKind::Variant)) {
@@ -2902,7 +3537,7 @@ impl<'a> Fcx<'a> {
         // a probe: `Self::Variant { .. }` is not a type (resolve_struct_path then finds the
         // variant), so its lowering errors are kept only when the path is a struct here. They
         // used to reach the shared error sink, where the next collection (a live edit adding
-        // items) returned them as that edit's errors: E0412 `cannot find type Self::ExpDecay`.
+        // items) returned them as that edit's errors: E0425 `cannot find type Self::ExpDecay`.
         let outer = self.tcx.begin_errors(&self.cx);
         let t = self.type_of_prefix(path, n);
         let errs = self.tcx.end_errors(&self.cx, outer);
@@ -2921,10 +3556,10 @@ impl<'a> Fcx<'a> {
     /// The lifetime arguments written on segment `i` of `path`.
     fn seg_lifetimes(&mut self, path: &Path, i: usize) -> Vec<crate::types::RegionId> {
         let mut out = Vec::new();
-        let Some(GenericArgs::Angle(v)) = self.ast().segs(path.segs).get(i).and_then(|s| self.ast().gargs(s.args())) else { return out };
-        for a in self.ast().list(*v) {
-            if let GenericArg::Lifetime(lt) = a {
-                out.push(self.env.regions.resolve(Some(&self.infcx), &self.tcx.tys, self.prog, self.file, Some(*lt)));
+        let Some(GenericArgsKind::Angle(v)) = self.ast().segs(path.segs).get(i).and_then(|s| self.ast().gargs_kind(self.ast().seg_args(*s))) else { return out };
+        for a in self.ast().list(v) {
+            if let GenericArgKind::Lifetime(lt) = a.kind() {
+                out.push(self.env.regions.resolve(Some(&self.infcx), &self.tcx.tys, self.prog, self.file, Some(lt)));
             }
         }
         out
@@ -2987,7 +3622,7 @@ impl<'a> Fcx<'a> {
             return t;
         }
         // `Self { .. }` is the impl's self type itself (not a fresh instance of the same ADT)
-        if path.segs.len() == 1 && !path.has_qself() && self.ast().segs(path.segs)[0].kind() == SegKind::SelfType {
+        if path.segs.len() == 1 && !path.has_qself() && self.ast().seg_kind(self.ast().segs(path.segs)[0]) == SegKind::SelfType {
             if let Some(st) = self.env.self_ty {
                 let st = self.shallow(st);
                 if matches!(self.tcx.tys.kind(st), TyKind::Adt(d, _, _) if matches!(self.prog.def(*d).kind, DefKind::Struct | DefKind::Union)) { return st; }
@@ -3055,15 +3690,8 @@ impl<'a> Fcx<'a> {
                 continue;
             }
             let fname = self.prog.syms.str(f.name).to_string();
-            // a dead slot of a live layout edit (M10) and the fields an edit added (the extension
-            // block gives them their Default) need no value
-            if fname.starts_with("__relax_dead_") || adt.ext_from != u32::MAX && i as u32 >= adt.ext_from {
-                continue;
-            }
             let cname = crate::parser::derive::default_const_name(&ty_name, variant.as_deref(), &fname);
-            // rustc: `#[rust(expr)]` is no declared default for a bare `..`.
-            match self.prog.syms.get(&cname).and_then(|s| self.prog.lookup_in_scope(scope, s, false))
-                .filter(|&cd| !crate::mir::transform::const_check::is_live_default(self.prog, cd)) {
+            match self.prog.syms.get(&cname).and_then(|s| self.prog.lookup_in_scope(scope, s, false)) {
                 Some(cd) => out.push((i as u32, cd)),
                 // rustc: E0063 missing field (a bare `..` fills only fields with a default value)
                 None => self.err(lo, format!("E0063: missing field `{}` in initializer of `{}`; `..` fills only fields declared with a default value (`{}: T = value`){}", fname, ty_name, fname, if adt.n_generics > 0 { "; default values of generic types are not supported yet" } else { "" })),
@@ -3088,14 +3716,10 @@ impl<'a> Fcx<'a> {
         let mut missing: Vec<String> = Vec::new();
         for (i, f) in v.fields.iter().enumerate() {
             if given.contains(&(i as u32)) { continue; }
-            let fname = self.prog.syms.str(f.name).to_string();
-            // a dead slot of a live layout edit (M10) and the fields an edit added (the extension
-            // block gives them their Default) need no value
-            if fname.starts_with("__relax_dead_") || adt.ext_from != u32::MAX && i as u32 >= adt.ext_from { continue; }
-            missing.push(fname);
+            missing.push(self.prog.syms.str(f.name).to_string());
         }
         if missing.is_empty() { return; }
-        missing.sort();
+        missing.sort_unstable();
         let len = missing.len();
         let names = match &missing[..] {
             [a] => format!("`{}`", a),
@@ -3212,7 +3836,7 @@ impl<'a> Fcx<'a> {
                 if self.tcx.validates(prog, self.file) && segs[0].0 == SegKind::Ident && !path.global() && path.no_qself() {
                     if let Some(e) = prog.name_ambiguity(self.module, segs[0].1, true, false) { if let Some(m) = crate::lint::privacy_diag(prog, self.file, path.lo, &e) { self.err(path.lo, m); } }
                 }
-                if matches!(prog.def(d).kind, DefKind::Struct | DefKind::Union) {
+                if matches!(prog.def(d).kind, DefKind::Struct | DefKind::Union | DefKind::Variant) {
                     return Res::Def(d);
                 }
                 if prog.def(d).kind == DefKind::TypeAlias {
@@ -3226,11 +3850,6 @@ impl<'a> Fcx<'a> {
                             return Res::Def(*ad);
                         }
                     }
-                }
-            }
-            if let Some(d) = prog.lookup_in_scope(self.module, segs[0].1, false) {
-                if prog.def(d).kind == DefKind::Variant {
-                    return Res::Def(d);
                 }
             }
             self.err(path.lo, format!("E0422: cannot find struct, variant or union type `{}` in this scope", crate::tcx::path_str(prog, self.file, path)));
@@ -3263,7 +3882,7 @@ impl<'a> Fcx<'a> {
                     let at = self.tcx.alias_ty(&self.cx.with_infcx(&self.infcx), prog, alias);
                     if let TyKind::Adt(ad, _, _) = self.tcx.tys.kind(at) {
                         if prog.def(*ad).kind == DefKind::Enum {
-                            if let Some(v) = prog.lookup_in_container(*ad, segs[1].1, false).filter(|v| prog.def(*v).kind == DefKind::Variant) {
+                            if let Some(v) = prog.lookup_in_container(*ad, segs[1].1, true).filter(|v| prog.def(*v).kind == DefKind::Variant) {
                                 return Res::Def(v);
                             }
                         }
@@ -3271,7 +3890,7 @@ impl<'a> Fcx<'a> {
                 }
             }
         }
-        let (r, _) = self.resolve_value_path(path, u32::MAX, false);
+        let (r, _) = self.resolve_value_path(path, u32::MAX, false, false);
         // rustc_resolve E0574: only a struct, variant or union names a struct literal / pattern
         if let Res::Def(d) = r {
             if !matches!(self.prog.def(d).kind, DefKind::Struct | DefKind::Union | DefKind::Variant) {
@@ -3293,8 +3912,10 @@ impl<'a> Fcx<'a> {
         self.b.dependencies.push(d);
         let parent_regions = std::mem::take(&mut self.value_path_parent_regions);
         let def = self.prog.def(d);
+        let pattern = key != u32::MAX && key & PAT_KEY != 0;
         let ty = match def.kind {
             DefKind::Fn | DefKind::AssocFn | DefKind::ForeignFn => {
+                if pattern { return self.tcx.tys.error; }
                 let n = self.tcx.fn_sig(self.prog, d).map_or(0, |s| s.n_generics);
                 let mut args = Vec::new();
                 match explicit {
@@ -3345,6 +3966,7 @@ impl<'a> Fcx<'a> {
                 self.tcx.tys.intern(TyKind::FnDef(d, self.tcx.tys.mk_list(&args), regions))
             }
             DefKind::Const | DefKind::Static | DefKind::AssocConst | DefKind::ForeignStatic => {
+                if pattern && matches!(def.kind, DefKind::Static | DefKind::ForeignStatic) { return self.tcx.tys.error; }
                 let t = self.tcx.const_ty(self.prog, d).unwrap_or(self.tcx.tys.error);
                 match explicit {
                     Some(mut v) => {
@@ -3364,8 +3986,14 @@ impl<'a> Fcx<'a> {
                             let full = self.tcx.complete_args(self.prog, d, &v, regions);
                             self.write_user_type_annotation_from_args(key, d, &full, user_self_ty);
                             self.apply_fn_bounds(d, &full, self.last_lo);
+                            // the type with those regions too (rustc type_of(..).instantiate(args)): an
+                            // impl's lifetime in it (`impl S<'_, ()> { const C: Self }`) is no
+                            // early-bound region of the body that names the const (relax issue 188:
+                            // "wrong generic argument kind" when that body's own arguments replaced it)
+                            self.tcx.instantiate_ty(self.prog, d, &full, t)
+                        } else {
+                            self.tcx.tys.subst(t, &v)
                         }
-                        self.tcx.tys.subst(t, &v)
                     }
                     None => t,
                 }
@@ -3380,9 +4008,11 @@ impl<'a> Fcx<'a> {
                     Some(a) => a,
                     None => return self.tcx.tys.error,
                 };
+                let v = &adt.variants[vi as usize];
+                if pattern && v.shape > 1 { return self.tcx.tys.error; }
                 let mut args = Vec::new();
                 let mut regions = Vec::new();
-                for _ in &adt.generic_indices.lifetimes { regions.push(self.fresh_region()); }
+                for _ in &adt.generic_indices().lifetimes { regions.push(self.fresh_region()); }
                 // the lifetimes written on the constructor path (`S::<'a>(..)`, `E::V::<'a>(..)`,
                 // `E::<'a>::V(..)`) instantiate the ADT's
                 let written = if !self.value_path_lifetimes.is_empty() { self.value_path_lifetimes.clone() }
@@ -3414,7 +4044,6 @@ impl<'a> Fcx<'a> {
                 self.write_user_type_annotation_from_args(key, d, &full, user_self_ty);
                 self.apply_fn_bounds(adt_def, &full, self.last_lo);
                 let inst = self.tcx.tys.intern(TyKind::Adt(adt_def, self.tcx.tys.mk_list(&args), regions));
-                let v = &adt.variants[vi as usize];
                 if v.shape == 1 && !adt.is_union {
                     // tuple ctor: a fn item of its own (rustc: FnDef with the ADT's args, which
                     // keeps the written lifetimes; it reifies to `fn(fields..) -> Adt` on demand)
@@ -3439,7 +4068,7 @@ impl<'a> Fcx<'a> {
         // resolve_fully_qualified_call looks up enum variants before probing: they win over inherent items)
         if let TyKind::Adt(ad, aargs, _) = self.tcx.tys.kind(st).clone() {
             if self.prog.def(ad).kind == DefKind::Enum {
-                if let Some(v) = self.prog.lookup_in_container(ad, name, false) {
+                if let Some(v) = self.prog.lookup_in_container(ad, name, true) {
                     if self.prog.def(v).kind == DefKind::Variant {
                         let t = self.value_def_ty(v, Some(self.tcx.tys.list(aargs).to_vec()), key);
                         return (Res::Def(v), t);
@@ -3521,6 +4150,9 @@ impl<'a> Fcx<'a> {
         if let Some(r) = self.scoped_assoc_const(st, name, key) {
             return r;
         }
+        // report_method_error, rustc_hir_typeck/src/method/suggest.rs:312-315:
+        // an error anywhere in the receiver already has its diagnostic.
+        if self.tcx.tys.has_error(self.infcx.deeply_resolve_ignoring_regions(st)) { return (Res::Err, error); }
         let ts = self.ty_str(st);
         let kind = self.ty_prefix(st);
         self.err(lo, format!("E0599: no function or associated item named `{}` found for {}`{}` in the current scope -- name the trait: `<{} as Trait>::{}`", self.prog.syms.str(name), kind, ts, ts, self.prog.syms.str(name)));
@@ -3563,15 +4195,21 @@ impl<'a> Fcx<'a> {
     }
 
     /// Resolves a value path. `key`: expr or pat id for recording generic args.
-    fn resolve_value_path(&mut self, path: &Path, key: u32, is_pat: bool) -> (Res, TyId) {
-        let r = self.resolve_value_path_inner(path, key, is_pat);
-        if let Res::Def(d) = r.0 {
+    fn resolve_value_path(&mut self, path: &Path, key: u32, is_pat: bool, is_callee: bool) -> (Res, TyId) {
+        let (r, t, _) = self.resolve_value_path_with_origin(path, key, is_pat, is_callee);
+        (r, t)
+    }
+
+    fn resolve_value_path_with_origin(&mut self, path: &Path, key: u32, is_pat: bool, is_callee: bool) -> (Res, TyId, ValuePathOrigin) {
+        let (r, t, origin) = self.resolve_value_path_inner(path, key, is_pat, is_callee);
+        if let Res::Def(d) = r {
             self.check_ctor_privacy(d, path.lo);
-            if matches!(self.prog.def(d).kind, DefKind::AssocFn | DefKind::AssocConst) {
+            let kind = self.prog.def(d).kind;
+            if kind == DefKind::AssocConst || (!is_pat && kind == DefKind::AssocFn) {
                 self.check_legal_trait_for_method_call(d, path.lo);
             }
         }
-        r
+        (r, t, origin)
     }
 
     /// A tuple struct's constructor is as private as its most private field (rustc_resolve
@@ -3597,7 +4235,7 @@ impl<'a> Fcx<'a> {
         let Some(drop) = self.tcx.lang_items.get(crate::lang_items::LangItem::Drop) else { return };
         let trait_id = match self.prog.def(parent).kind {
             DefKind::Trait => parent,
-            DefKind::Impl => match self.tcx.impl_trait.get(&parent) { Some(t) => *t, None => return },
+            DefKind::Impl => match self.tcx.impl_trait(self.prog, parent) { Some(t) => t, None => return },
             _ => return,
         };
         if trait_id == drop {
@@ -3605,7 +4243,8 @@ impl<'a> Fcx<'a> {
         }
     }
 
-    fn resolve_value_path_inner(&mut self, path: &Path, key: u32, is_pat: bool) -> (Res, TyId) {
+    fn resolve_value_path_inner(&mut self, path: &Path, key: u32, is_pat: bool, is_callee: bool) -> (Res, TyId, ValuePathOrigin) {
+        use ValuePathOrigin::{Resolved, TypeRelative};
         let prog = self.prog;
         // hir_ty_lowering/generics.rs lower_generic_args: the item's own written
         // lifetime arguments (last segment).
@@ -3613,6 +4252,16 @@ impl<'a> Fcx<'a> {
         self.value_path_enum_lifetimes = self.seg_lifetimes(path, path.segs.len().wrapping_sub(2));
         let segs = crate::program::path_segs(prog, self.file, path);
         let error = self.tcx.tys.error;
+        // PathSource::descr_expected, rustc_resolve/src/late.rs:534-554:
+        // only a call's direct callee expects a function; its arguments still expect values.
+        let expected = if !is_callee { "value" }
+            else if path.global() && segs.len() == 1 { "external crate" }
+            else {
+                let name = self.text(self.ast().seg_name(*self.ast().segs(path.segs).last().unwrap()));
+                if name.strip_prefix("r#").unwrap_or(name).chars().next().is_some_and(|c| c.is_uppercase()) {
+                    "function, tuple struct or tuple variant"
+                } else { "function" }
+            };
         // an anonymous constant cannot name a generic `Self`
         if self.in_anon_const && self.tcx.validates(prog, self.file) && segs.first().is_some_and(|s| s.0 == SegKind::SelfType) {
             if let Some(st) = self.env.self_ty {
@@ -3622,7 +4271,7 @@ impl<'a> Fcx<'a> {
                 };
                 if generic {
                     self.err(path.lo, "generic `Self` types are currently not permitted in anonymous constants".to_string());
-                    return (Res::Err, error);
+                    return (Res::Err, error, Resolved);
                 }
             }
         }
@@ -3633,19 +4282,15 @@ impl<'a> Fcx<'a> {
         }
         {
             let cx = self.cx.with_infcx(&self.infcx);
-            if self.tcx.prohibit_module_args(&cx, prog, self.file, self.module, path) { return (Res::Err, error); }
+            if self.tcx.prohibit_module_args(&cx, prog, self.file, self.module, path) { return (Res::Err, error, Resolved); }
         }
         if let Some(q) = self.ast().qself(path) {
             // `<T as Trait>::item`
             let self_t = self.lower_ty(q.ty);
-            let tp = match &q.trait_path {
-                Some(tp) => tp,
-                None => return self.resolve_qself_no_trait(self_t, segs[segs.len() - 1].1, key, path.lo, path),
-            };
-            // `<T as Trait>::Assoc::item`: the qualified part names a type (a projection),
-            // the last segment an item on it, resolved type-relatively as `<Ty>::item` (rustc
-            // resolve_qpath with a partial resolution: the unresolved segments go to
-            // hir_ty_lowering's associated-path lowering)
+            // `<T as Trait>::Assoc::item` / `<T>::Assoc::item`: the qualified part names a type
+            // (a projection), the last segment an item on it, resolved type-relatively as
+            // `<Ty>::item` (rustc resolve_qpath with a partial resolution: the unresolved segments
+            // go to hir_ty_lowering's associated-path lowering). cranelift's `<M>::I::rc_for_type`.
             if segs.len() >= 2 {
                 let sub = Path { segs: path.segs.prefix(path.segs.len() - 1), lo: path.lo };
                 let env = self.env.clone();
@@ -3654,13 +4299,21 @@ impl<'a> Fcx<'a> {
                 if self.tcx.validates(self.prog, self.file) && !self.tcx.tys.has_error(t) { self.register_wf(t, path.lo); }
                 let t = self.norm(t);
                 if matches!(self.tcx.tys.kind(t), TyKind::Error) {
-                    return (Res::Err, error);
+                    return (Res::Err, error, Resolved);
                 }
-                return self.resolve_qself_no_trait(t, segs[segs.len() - 1].1, key, path.lo, path);
+                let (r, t) = self.resolve_qself_no_trait(t, segs[segs.len() - 1].1, key, path.lo, path);
+                return (r, t, if r == Res::Err { Resolved } else { TypeRelative });
             }
+            let tp = &match q.trait_path.get() {
+                Some(tp) => tp,
+                None => {
+                    let (r, t) = self.resolve_qself_no_trait(self_t, segs[segs.len() - 1].1, key, path.lo, path);
+                    return (r, t, if r == Res::Err { Resolved } else { TypeRelative });
+                }
+            };
             let td = match self.tcx.resolve_type_path_def(prog, self.file, self.module, tp) {
                 Some(d) => d,
-                None => return (Res::Err, error),
+                None => return (Res::Err, error, Resolved),
             };
             // the trait path of `<T as a::b::Trait>::item` is privacy-checked like any path
             if self.tcx.validates(prog, self.file) && tp.segs.len() >= 2 && tp.no_qself() && tp.lo < prog.files[self.file as usize].src_len {
@@ -3671,24 +4324,41 @@ impl<'a> Fcx<'a> {
             }
             let name = segs[segs.len() - 1].1;
             let mut item = None;
+            let mut assoc_ty = false;
             for &it in &prog.traits[prog.def(td).sub as usize] {
                 if prog.def(it).name == name {
-                    item = Some(it);
+                    if prog.def(it).kind == DefKind::AssocTy {
+                        assoc_ty = true;
+                    } else {
+                        item = Some(it);
+                    }
                 }
             }
             let item = match item {
                 Some(i) => i,
+                None if assoc_ty => {
+                    let last = self.ast().segs(path.segs).last().unwrap();
+                    self.err(
+                        self.ast().seg_name(*last).lo,
+                        format!(
+                            "E0575: cannot find method or associated constant `{}` in trait `{}`",
+                            self.text(self.ast().seg_name(*last)),
+                            prog.name(td),
+                        ),
+                    );
+                    return (Res::Err, error, Resolved);
+                }
                 None => {
                     self.err(path.lo, "no such trait item".to_string());
-                    return (Res::Err, error);
+                    return (Res::Err, error, Resolved);
                 }
             };
             let env = self.env.clone();
             let explicit = self.tcx.lower_generic_args(&self.cx.with_infcx(&self.infcx), prog, self.file, self.module, &env, tp);
             // `<T as Trait<_>>`: an inferred trait argument is an inference variable
-            let written: Vec<crate::ast::TyId> = match self.ast().segs(tp.segs).last().and_then(|s| self.ast().gargs(s.args())) {
-                Some(GenericArgs::Angle(v)) => self.ast().list(*v).iter().filter_map(|g| match g {
-                    GenericArg::Type(t) => Some(*t),
+            let written: Vec<crate::ast::TyId> = match self.ast().segs(tp.segs).last().and_then(|s| self.ast().gargs_kind(self.ast().seg_args(*s))) {
+                Some(GenericArgsKind::Angle(v)) => self.ast().list(v).iter().filter_map(|g| match g.kind() {
+                    GenericArgKind::Type(t) => Some(t),
                     _ => None,
                 }).collect(),
                 _ => Vec::new(),
@@ -3703,7 +4373,7 @@ impl<'a> Fcx<'a> {
                     explicit2.push(e);
                 }
             }
-            let targs = self.tcx.fill_trait_defaults(&self.cx.with_infcx(&self.infcx), prog, td, self_t, explicit2);
+            let targs = self.tcx.fill_trait_defaults(&self.cx.with_infcx(&self.infcx), prog, td, self_t, explicit2, crate::types::RegionArgsId::EMPTY);
             let mut args = vec![self_t];
             args.extend(targs);
             // the item's own args from the path (`<S as T<123>>::l::<true>()`)
@@ -3716,24 +4386,24 @@ impl<'a> Fcx<'a> {
             let trait_regions = self.tcx.lower_region_args(Some(&self.infcx), prog, self.file, self.module, &env, tp);
             self.value_path_parent_regions = self.tcx.tys.region_args(trait_regions).to_vec();
             let t = self.value_def_ty(item, Some(args), key);
-            return (Res::Def(item), t);
+            return (Res::Def(item), t, Resolved);
         }
         if segs.len() == 1 && !path.global() {
             let (k, s) = segs[0];
             if k == SegKind::SelfValue || k == SegKind::Ident {
                 if !is_pat {
-                    if let Some(li) = self.lookup_local(s, self.ast().segs(path.segs)[0].name.lo) {
+                    if let Some(li) = self.lookup_local(s, self.ast().seg_name(self.ast().segs(path.segs)[0]).lo) {
                         // prohibit_generic_args: a local variable takes no arguments (E0109)
                         let seg = &self.ast().segs(path.segs)[0];
                         let cx = self.cx.with_infcx(&self.infcx);
-                        if self.tcx.prohibit_args_on(&cx, prog, self.file, seg, "local variable", self.text(seg.name)) { return (Res::Err, error); }
+                        if self.tcx.prohibit_args_on(&cx, prog, self.file, seg, "local variable", self.text(self.ast().seg_name(*seg))) { return (Res::Err, error, Resolved); }
                         if self.inline_const_floor.last().is_some_and(|&f| li < f) && self.tcx.validates(prog, self.file) {
                             self.err(path.lo, "E0435: attempt to use a non-constant value in a constant".to_string());
-                            return (Res::Err, error);
+                            return (Res::Err, error, Resolved);
                         }
                         self.note_capture(li, key);
                         let t = self.b.locals[li as usize].ty;
-                        return (Res::Local(li), t);
+                        return (Res::Local(li), t, Resolved);
                     }
                 }
                 // rustc_resolve/src/late.rs value ribs: block items precede
@@ -3743,7 +4413,7 @@ impl<'a> Fcx<'a> {
                     if let Some(d) = prog.lookup_in_module(scope, s, false, &mut Vec::new()) {
                         let explicit = self.explicit_args(path, d, 0);
                         let t = self.value_def_ty(d, explicit, key);
-                        return (Res::Def(d), t);
+                        return (Res::Def(d), t, Resolved);
                     }
                     scope = parent;
                 }
@@ -3751,7 +4421,7 @@ impl<'a> Fcx<'a> {
                 if let Some(&(i, cfile, cty)) = self.env.consts.iter().find(|c| self.env.names.get(c.0 as usize) == Some(&s)) {
                     let env = self.env.clone();
                     let t = self.tcx.lower_ty(&self.cx.with_infcx(&self.infcx), prog, cfile, self.module, &env, cty);
-                    return (Res::ConstParam(i), t);
+                    return (Res::ConstParam(i), t, Resolved);
                 }
             }
             if k == SegKind::SelfType {
@@ -3760,36 +4430,59 @@ impl<'a> Fcx<'a> {
                     if let TyKind::Adt(d, args, _) = self.tcx.tys.kind(st).clone() {
                         let seg = &self.ast().segs(path.segs)[0];
                         let cx = self.cx.with_infcx(&self.infcx);
-                        if self.tcx.prohibit_args_on(&cx, prog, self.file, seg, "self constructor", "Self") { return (Res::Err, error); }
+                        if self.tcx.prohibit_args_on(&cx, prog, self.file, seg, "self constructor", "Self") { return (Res::Err, error, Resolved); }
                         let t = self.value_def_ty(d, Some(self.tcx.tys.list(args).to_vec()), key);
-                        return (Res::Def(d), t);
+                        return (Res::Def(d), t, TypeRelative);
+                    }
+                    if is_pat {
+                        let seg = &self.ast().segs(path.segs)[0];
+                        let cx = self.cx.with_infcx(&self.infcx);
+                        if self.tcx.prohibit_args_on(&cx, prog, self.file, seg, "self constructor", "Self") {
+                            return (Res::Err, error, Resolved);
+                        }
+                        let parent = prog.def(self.b.def).parent;
+                        let imp = if parent != NO_DEF { parent } else { self.b.def };
+                        return (Res::Def(imp), error, TypeRelative);
                     }
                 } else if let Some(imp) = self.env.owner.and_then(|o| outer_impl(prog, o)) {
                     // Res::SelfCtor of an enclosing impl, reached from a nested item (rustc never
                     // validates it in resolve; hir_typeck fn_ctxt/_impl.rs: an error when the
                     // impl's self type has parameters, else the self_constructor_from_outer_item lint)
-                    if let Some(&st) = self.tcx.impl_self.get(&imp) {
+                    if let Some(st) = self.tcx.impl_self(self.prog, imp) {
                         if self.tcx.has_param(st) {
                             self.err(path.lo, "E0401: can't reference `Self` constructor from outer item".to_string());
-                            return (Res::Err, error);
+                            return (Res::Err, error, Resolved);
                         }
                         if let TyKind::Adt(d, args, _) = self.tcx.tys.kind(st).clone() {
                             let t = self.value_def_ty(d, Some(self.tcx.tys.list(args).to_vec()), key);
-                            return (Res::Def(d), t);
+                            return (Res::Def(d), t, TypeRelative);
                         }
+                        if is_pat { return (Res::Def(imp), error, TypeRelative); }
                     }
                 }
             }
             if let Some(d) = prog.lookup_in_scope(self.module, s, false) {
                 let explicit = self.explicit_args(path, d, 0);
                 let t = self.value_def_ty(d, explicit, key);
-                return (Res::Def(d), t);
+                return (Res::Def(d), t, Resolved);
             }
             if path.segs.len() == 1 && !path.global() {
                 if let Some(d) = prog.relaxed_import(self.module, s, false, self.file, path.lo) {
                     let explicit = self.explicit_args(path, d, 0);
                     let t = self.value_def_ty(d, explicit, key);
-                    return (Res::Def(d), t);
+                    return (Res::Def(d), t, Resolved);
+                }
+            }
+            if is_pat && matches!(k, SegKind::Ident | SegKind::SelfValue) {
+                let mut scope = self.module;
+                while let Some(parent) = prog.mods[scope as usize].lexical_parent {
+                    if let Some(d) = prog.lookup_in_module(scope, s, true, &mut Vec::new()) {
+                        return (Res::Def(d), error, Resolved);
+                    }
+                    scope = parent;
+                }
+                if let Some(d) = prog.lookup_in_scope(self.module, s, true) {
+                    return (Res::Def(d), error, Resolved);
                 }
             }
             if path.segs.len() == 1 && !path.global() && prog.syms.str(s) == "self" {
@@ -3797,11 +4490,17 @@ impl<'a> Fcx<'a> {
                 // (reported where the macro body wrote it)
                 let at = self.prog.files[self.file as usize].lint_pos(path.lo);
                 self.err(at, "E0424: expected value, found module `self`".to_string());
-                return (Res::Err, error);
+                return (Res::Err, error, Resolved);
+            }
+            // a generic parameter a constant may not name: collection reported it (Res::Err)
+            if prog.const_param_restricted(self.b.def, self.file, path.lo) {
+                self.infcx.set_tainted_by_errors();
+                return (Res::Err, error, Resolved);
             }
             let help = import_help(prog, self.module, s, false);
-            self.err(path.lo, format!("E0425: cannot find value `{}` in this scope{}", crate::tcx::path_str(prog, self.file, path), help));
-            return (Res::Err, error);
+            let (at, message) = prog.unresolved_name_message(self.file, self.module, path, expected);
+            self.err(at, format!("E0425: {message}{help}"));
+            return (Res::Err, error, Resolved);
         }
         let n = segs.len();
         // `::f` (2015: a path from the crate root)
@@ -3811,16 +4510,34 @@ impl<'a> Fcx<'a> {
             if let Some(d) = prog.lookup_in_container(root, segs[0].1, false) {
                 let explicit = self.explicit_args(path, d, 0);
                 let t = self.value_def_ty(d, explicit, key);
-                return (Res::Def(d), t);
+                return (Res::Def(d), t, Resolved);
             }
+            if is_pat {
+                if let Some(d) = prog.lookup_in_container(root, segs[0].1, true) {
+                    return (Res::Def(d), error, Resolved);
+                }
+            }
+        }
+        if n == 1 && path.global() {
+            let (at, message) = prog.unresolved_name_message(self.file, self.module, path, expected);
+            self.err(at, format!("E0425: {message}"));
+            return (Res::Err, error, Resolved);
         }
         if self.tcx.validates(prog, self.file) && path.no_qself() {
             if let Some(e) = prog.path_privacy(self.module, path.global(), &segs, Some(false), false, false).filter(|_| path.lo < prog.files[self.file as usize].src_len) {
                 if let Some(m) = crate::lint::privacy_diag(prog, self.file, path.lo, &e) { self.err(path.lo, m); }
             }
         }
-        // container path (module / enum / trait)
-        let parent = if segs[0].0 == SegKind::SelfType && n == 2 {
+        // container path (module / enum / trait). A type parameter of the item hides a module
+        // item of its name (rustc's generics rib comes before the module's items): `T::item` with
+        // a `T` in scope is type-relative even beside a trait `T` (`fn f<T>() where T: self::T`).
+        // A const parameter is in the value namespace alone: `N::item` stays the module's.
+        let first_is_param = !path.global()
+            && path.no_qself()
+            && segs[0].0 == SegKind::Ident
+            && self.env.names.iter().take(self.b.args.len()).enumerate()
+                .any(|(i, nm)| *nm == segs[0].1 && !self.env.consts.iter().any(|c| c.0 as usize == i));
+        let parent = if (segs[0].0 == SegKind::SelfType && n == 2) || first_is_param {
             None
         } else {
             prog.resolve_mod_path(self.module, path.global(), &segs[..n - 1], false, false)
@@ -3828,7 +4545,23 @@ impl<'a> Fcx<'a> {
         if let Some(pd) = parent {
             let pk = prog.def(pd).kind;
             if matches!(pk, DefKind::Mod | DefKind::Enum | DefKind::Trait) {
-                if let Some(d) = prog.lookup_in_container(pd, segs[n - 1].1, false) {
+                let mut trait_assoc_ty = false;
+                let found_item = if pk == DefKind::Trait {
+                    let mut val = None;
+                    for &it in &prog.traits[prog.def(pd).sub as usize] {
+                        if prog.def(it).name == segs[n - 1].1 {
+                            if prog.def(it).kind == DefKind::AssocTy {
+                                trait_assoc_ty = true;
+                            } else {
+                                val = Some(it);
+                            }
+                        }
+                    }
+                    val
+                } else {
+                    prog.lookup_in_container(pd, segs[n - 1].1, false)
+                };
+                if let Some(d) = found_item {
                     let offset = if pk == DefKind::Trait { self.tcx.fn_sig(self.prog, d).map_or(0, |s| s.n_parent_generics) as usize } else { 0 };
                     let last_args = self.explicit_args(path, d, offset);
                     // enum variant: generic args may sit on the enum segment
@@ -3857,16 +4590,32 @@ impl<'a> Fcx<'a> {
                     } else {
                         last_args
                     };
+                    if pk == DefKind::Trait && path.no_qself() {
+                        self.trait_item_paths.insert(self.last_lo, (pd, d));
+                    }
                     let t = self.value_def_ty(d, explicit, key);
-                    return (Res::Def(d), t);
+                    return (Res::Def(d), t, Resolved);
+                }
+                if pk == DefKind::Trait
+                    && trait_assoc_ty
+                    && prog.crates[prog.mods[self.module as usize].krate as usize].edition >= 2021
+                {
+                    self.err(path.lo, "E0782: expected a type, found a trait".to_string());
+                    return (Res::Err, error, Resolved);
                 }
                 // `str::to_owned` with a module `str` in scope (a glob of std): a first segment
                 // naming a primitive type falls back to the type when the module lacks the item
                 // (rustc_resolve late.rs resolve_qpath, "required for backward compatibility")
                 let prim_first = n == 2 && !path.global() && crate::program::PRIMS.iter().any(|(nm, _)| prog.syms.get(nm) == Some(segs[0].1));
                 if pk != DefKind::Enum && pk != DefKind::Trait && !prim_first {
-                    self.err(path.lo, format!("E0425: cannot find value `{}` in this scope", crate::tcx::path_str(prog, self.file, path)));
-                    return (Res::Err, error);
+                    if is_pat {
+                        if let Some(d) = prog.lookup_in_container(pd, segs[n - 1].1, true) {
+                            return (Res::Def(d), error, Resolved);
+                        }
+                    }
+                    let (at, message) = prog.unresolved_name_message(self.file, self.module, path, expected);
+                    self.err(at, format!("E0425: {message}"));
+                    return (Res::Err, error, Resolved);
                 }
             }
         }
@@ -3874,12 +4623,22 @@ impl<'a> Fcx<'a> {
         let self_ty = match self.type_of_prefix(path, n - 1) {
             Some(t) => t,
             None => {
-                // a missing first segment: where it exists (E0433, rustc's "failed to resolve")
-                let help = if n == 2 && !path.global() { import_help(prog, self.module, self.sym(self.ast().segs(path.segs)[0].name), true) } else { String::new() };
-                let first = crate::tcx::path_str(prog, self.file, path);
-                let first = first.rsplit_once("::").map_or(first.as_str(), |(a, _)| a).to_string();
-                self.err(path.lo, format!("E0433: failed to resolve: use of undeclared type `{}`{}", first, help));
-                return (Res::Err, error);
+                // report_path_resolution_error, rustc_resolve/src/diagnostics/impls.rs:3027-3400:
+                // identify the failed segment and its preceding scope, not the entire prefix.
+                let help = if n == 2 && !path.global() { import_help(prog, self.module, self.sym(self.ast().seg_name(self.ast().segs(path.segs)[0])), true) } else { String::new() };
+                let mut failed = n - 1;
+                let mut parent = None;
+                for k in 0..n - 1 {
+                    match prog.resolve_mod_path(self.module, path.global(), &segs[..=k], false, false) {
+                        Some(d) => parent = Some(d),
+                        None => { failed = k; break; }
+                    }
+                }
+                let written = self.ast().segs(path.segs);
+                let names: Vec<_> = written.iter().map(|s| self.text(self.ast().seg_name(*s))).collect();
+                let message = prog.path_resolution_message(self.module, path.global(), &names, failed, parent);
+                self.err(self.ast().seg_name(written[failed]).lo, format!("E0433: {message}{help}"));
+                return (Res::Err, error, Resolved);
             }
         };
         // (rustc probe_for_name / resolve_fully_qualified_call: the self type is structurally resolved --
@@ -3895,23 +4654,26 @@ impl<'a> Fcx<'a> {
         // enum variant through a type alias / Self
         if let TyKind::Adt(ad, aargs, _) = self.tcx.tys.kind(self_ty).clone() {
             if prog.def(ad).kind == DefKind::Enum {
-                if let Some(v) = prog.lookup_in_container(ad, name, false) {
+                if let Some(v) = prog.lookup_in_container(ad, name, true) {
                     let t = self.value_def_ty(v, Some(self.tcx.tys.list(aargs).to_vec()), key);
-                    return (Res::Def(v), t);
+                    return (Res::Def(v), t, TypeRelative);
                 }
             }
         }
-        // `T::item` with T a generic param (or `Self` in a trait body): resolved through the
-        // param's bounds only, as rustc does on the generic body; an inherent item of the type
-        // a given instance substitutes is never seen (`U::from(x)` with U: From<T> calls
-        // From::from even when the instance's U has an inherent `from`).
+        // `T::item` with T a generic param (or `Self` in a trait body, or in an impl whose self
+        // type is a param: `impl<T: Build<P>> Build<W<P>> for T`): resolved through the param's
+        // bounds first, as rustc's probe takes a param's where clauses as inherent candidates
+        // (assemble_inherent_candidates_from_param) ahead of the traits in scope; an inherent
+        // item of the type a given instance substitutes is never seen (`U::from(x)` with
+        // U: From<T> calls From::from even when the instance's U has an inherent `from`), and
+        // `Self::from` with T: Build<P> is Build's, not the prelude From's (relax issue 49).
         // rustc_hir_analysis hir_ty_lowering lower_assoc_path / probe_single_bound_for_assoc_item
         let prefix_is_param = n == 2
             && path.no_qself()
-            && match self.ast().segs(path.segs)[0].kind() {
-                SegKind::SelfType => self.env.trait_def.is_some(),
+            && match self.ast().seg_kind(self.ast().segs(path.segs)[0]) {
+                SegKind::SelfType => self.env.trait_def.is_some() || matches!(self.tcx.tys.kind(self_ty), TyKind::Param(_)),
                 _ => {
-                    let s0 = self.sym(self.ast().segs(path.segs)[0].name);
+                    let s0 = self.sym(self.ast().seg_name(self.ast().segs(path.segs)[0]));
                     self.env.names.iter().take(self.b.args.len()).any(|nm| *nm == s0)
                 }
             };
@@ -3928,7 +4690,7 @@ impl<'a> Fcx<'a> {
                 }
                 if crate::lint::enabled() { self.b.trait_item_paths.insert(key, item); }
                 let t = self.value_def_ty(item, Some(args), key);
-                return (Res::Def(item), t);
+                return (Res::Def(item), t, TypeRelative);
             }
         }
         match self.assemble_inherent_impl_probe(self_ty, name) {
@@ -3949,13 +4711,13 @@ impl<'a> Fcx<'a> {
                 }
                 let user_self = crate::types::user_type::UserSelfTy { impl_def_id: imp, self_ty };
                 let t = self.value_def_ty_with_self(item, Some(args), key, Some(user_self));
-                (Res::Def(item), t)
+                (Res::Def(item), t, TypeRelative)
             }
             None => {
                 // a trait method implemented for this type
                 let cands = self.extension_candidates(self_ty, name, DefKind::AssocFn);
                 if cands.iter().any(|c| self.prog.def(c.0).parent != self.prog.def(cands[0].0).parent) {
-                    self.err(path.lo, "E0034: multiple applicable items in scope".into()); return (Res::Err, error);
+                    self.err(path.lo, "E0034: multiple applicable items in scope".into()); return (Res::Err, error, Resolved);
                 }
                 if let Some(&(item, imp)) = cands.first() {
                     let offset = self.tcx.fn_sig(self.prog, item).map_or(0, |s| s.n_parent_generics) as usize;
@@ -3967,7 +4729,7 @@ impl<'a> Fcx<'a> {
                     if crate::lint::enabled() { self.b.trait_item_paths.insert(key, item); }
                     let args = self.trait_call_args(item, imp, self_ty, &la);
                     let t = self.value_def_ty(item, Some(args), key);
-                    return (Res::Def(item), t);
+                    return (Res::Def(item), t, TypeRelative);
                 }
                 // an associated const / fn of a trait: through the body's bounds (`T::ZERO` with
                 // T: Zeroable, checked as the instance type), else a trait in scope implemented
@@ -3983,15 +4745,17 @@ impl<'a> Fcx<'a> {
                         args.push(if i < la.len() { la[i] } else { self.fresh_arg(item, args.len()) });
                     }
                     let t = self.value_def_ty(item, Some(args), key);
-                    return (Res::Def(item), t);
+                    return (Res::Def(item), t, TypeRelative);
                 }
-                if let Some(r) = self.scoped_assoc_const(self_ty, name, key) {
-                    return r;
+                if let Some((r, t)) = self.scoped_assoc_const(self_ty, name, key) {
+                    return (r, t, if r == Res::Err { Resolved } else { TypeRelative });
                 }
+                // report_method_error, rustc_hir_typeck/src/method/suggest.rs:312-315.
+                if self.tcx.tys.has_error(self.infcx.deeply_resolve_ignoring_regions(self_ty)) { return (Res::Err, error, Resolved); }
                 let ts = self.ty_str(self_ty);
                 let kind = self.ty_prefix(self_ty);
                 self.err(path.lo, format!("E0599: no function or associated item named `{}` found for {}`{}` in the current scope", prog.syms.str(name), kind, ts));
-                (Res::Err, error)
+                (Res::Err, error, Resolved)
             }
         }
     }
@@ -4086,7 +4850,7 @@ impl<'a> Fcx<'a> {
         let mut traits: Vec<DefId> = self.prog.traits_in_scope(self.module).iter().copied().collect();
         let parent = self.prog.def(self.b.def).parent;
         if parent != NO_DEF && self.prog.def(parent).kind == DefKind::Impl {
-            if let Some(&td) = self.tcx.impl_trait.get(&parent) { traits.push(td); }
+            if let Some(td) = self.tcx.impl_trait(self.prog, parent) { traits.push(td); }
         }
         traits
     }
@@ -4108,7 +4872,7 @@ impl<'a> Fcx<'a> {
         if matches!(self.tcx.tys.kind(t), TyKind::Error) { return Vec::new(); }
         let mut traits = self.traits_in_scope();
         traits.extend(self.param_bound_traits(t));
-        traits.sort_by_key(|d| d.0);
+        traits.sort_unstable();
         traits.dedup();
         let mut out = Vec::new();
         for td in traits {
@@ -4138,7 +4902,7 @@ impl<'a> Fcx<'a> {
     fn dyn_method(&mut self, td: DefId, name: Sym, lo: u32) -> Result<Option<DefId>, ()> {
         if td == NO_DEF { return Ok(None); }
         let args = self.tcx.generic_indices_of(self.prog, td).identity_args(&self.tcx.tys);
-        let p = crate::next_solver::collect::trait_predicate(td, args);
+        let p = crate::next_solver::collect::trait_predicate(&self.tcx.tys, td, &args);
         let mut candidates = Vec::new();
         for p in self.tcx.supertraits(self.prog, p) {
             let PredicateKind::Clause(ClauseKind::Trait(tr)) = p.kind else { continue; };
@@ -4216,7 +4980,7 @@ impl<'a> Fcx<'a> {
             return args;
         }
         let impl_args = self.match_impl_full_args(imp, t);
-        let targs = self.tcx.impl_trait_args.get(&imp).cloned().unwrap_or_default();
+        let targs = self.tcx.impl_trait_args(self.prog, imp).to_vec();
         let mut args = vec![t];
         for ta in targs {
             args.push(self.tcx.instantiate_ty(self.prog, imp, &impl_args, ta));
@@ -4301,6 +5065,20 @@ impl<'a> Fcx<'a> {
         }
     }
 
+    /// fn_ctxt/checks.rs check_argument_types: an argument that is a closure, which a call checks
+    /// after its other arguments (an async block is not one). HIR has no parentheses, so `(|x| ..)`
+    /// is one too: peg's `call_custom_closure((|input, pos| input.ident(pos)), __input, __pos)`
+    /// learns `input` from `__input`.
+    fn is_closure_arg(&self, mut e: ExprId) -> bool {
+        loop {
+            match self.ast().expr(e).kind() {
+                ExprKind::Paren(inner) => e = inner,
+                ExprKind::Closure { .. } => return true,
+                _ => return false,
+            }
+        }
+    }
+
     /// A call with the wrong number of arguments (fn_ctxt/checks.rs check_argument_types): each
     /// argument is checked with its position's input as a hint only, and nothing is demanded of
     /// it: report_arg_errors reports the call once, as E0061, not an E0308 per shifted argument.
@@ -4312,7 +5090,7 @@ impl<'a> Fcx<'a> {
                 self.select_before_closures();
             }
             for (i, a) in args.iter().enumerate() {
-                if matches!(self.ast().expr(*a).kind, ExprKind::Closure { .. }) == check_closures {
+                if self.is_closure_arg(*a) == check_closures {
                     let hint = params.get(i).map(|&p| self.normalize_signature(p));
                     given[i] = self.check_expr(*a, hint);
                 }
@@ -4369,7 +5147,7 @@ impl<'a> Fcx<'a> {
                 for &imp in list {
                     for &it in &self.prog.impls[self.prog.def(imp).sub as usize].items {
                         let d = self.prog.def(it);
-                        if d.kind == DefKind::AssocFn && self.tcx.fn_sig(self.prog, it).map_or(false, |sg| sg.self_kind != 0) && !out.iter().any(|x| x.0 == d.name) {
+                        if d.kind == DefKind::AssocFn && self.tcx.fn_sig(self.prog, it).map_or(false, |sg| sg.self_kind() != 0) && !out.iter().any(|x| x.0 == d.name) {
                             out.push((d.name, None));
                         }
                     }
@@ -4377,10 +5155,10 @@ impl<'a> Fcx<'a> {
             }
             if let Some(list) = self.tcx.impls_by_key.get(&key) {
                 for &imp in list {
-                    let Some(&td) = self.tcx.impl_trait.get(&imp) else { continue };
+                    let Some(td) = self.tcx.impl_trait(self.prog, imp) else { continue };
                     for &it in &self.prog.traits[self.prog.def(td).sub as usize] {
                         let d = self.prog.def(it);
-                        if d.kind == DefKind::AssocFn && self.tcx.fn_sig(self.prog, it).map_or(false, |sg| sg.self_kind != 0) && !out.iter().any(|x| x.0 == d.name) {
+                        if d.kind == DefKind::AssocFn && self.tcx.fn_sig(self.prog, it).map_or(false, |sg| sg.self_kind() != 0) && !out.iter().any(|x| x.0 == d.name) {
                             out.push((d.name, Some(td)));
                         }
                     }
@@ -4425,7 +5203,7 @@ impl<'a> Fcx<'a> {
                 }
             })
             .collect();
-        close.sort();
+        close.sort_unstable();
         close.dedup();
         match close.len() {
             0 => String::new(),
@@ -4461,37 +5239,42 @@ impl<'a> Fcx<'a> {
     fn assemble_inherent_impl_probe(&mut self, ty: TyId, name: Sym) -> Option<(DefId, DefId)> {
         self.cx.state.impl_read.set(true);
         let key = ty_key(&self.tcx.tys, ty);
-        let mut found = None;
-        for &imp in self.tcx.inherent.get(&key)? {
-            if !self.prog.impls[self.prog.def(imp).sub as usize].items.iter().any(|&item| self.prog.def(item).name == name && self.item_visible(item)) { continue; }
-            let applicable = self.infcx.probe(|snapshot| {
-                let universe = self.infcx.universe();
-                let full = self.infcx.fresh_args_for_item(self.prog, imp);
-                let self_ty = self.tcx.instantiate_ty(self.prog, imp, &full, self.tcx.impl_self[&imp]);
-                let mut ocx = crate::next_solver::fulfill::ObligationCtxt::new(&self.infcx, self.prog);
-                if ocx.eq(&self.param_env, self_ty, ty).is_err() { return false; }
-                for clause in self.tcx.clauses_of(self.prog, imp) {
-                    ocx.register_obligation(Goal { param_env: self.param_env.clone(), predicate: self.tcx.instantiate_predicate(self.prog, imp, &full, &clause) });
-                }
-                // probe.rs consider_probe: the leak check (`B::<for<'a> fn(&'a ())>::f` is no
-                // item of `impl B<fn(&'static ())>`: methods/receiver-equality)
-                ocx.engine.try_evaluate_obligations(&self.infcx, self.prog).is_empty() && self.infcx.leak_check(universe, Some(snapshot)).is_ok()
-            });
-            if !applicable { continue; }
-            for &item in &self.prog.impls[self.prog.def(imp).sub as usize].items {
-                if self.prog.def(item).name == name && self.item_visible(item) {
-                    if found.is_some() { self.err(self.last_lo, "E0034: multiple applicable items in scope".into()); return None; }
-                    found = Some((item, imp));
+        let tcx = self.tcx;
+        // the items called `name` of the key's inherent impls (method_index.rs), one run per impl
+        tcx.method_index.with_inherent(tcx, self.prog, key, name, |items| {
+            let mut found = None;
+            for group in items.chunk_by(|a, b| a.imp == b.imp) {
+                let imp = group[0].imp;
+                if !group.iter().any(|e| self.item_visible(e.item)) { continue; }
+                let applicable = self.infcx.probe(|snapshot| {
+                    let universe = self.infcx.universe();
+                    let full = self.infcx.fresh_args_for_item(self.prog, imp);
+                    let self_ty = self.tcx.instantiate_ty(self.prog, imp, &full, self.tcx.impl_self(self.prog, imp).expect("collected impl"));
+                    let mut ocx = crate::next_solver::fulfill::ObligationCtxt::new(&self.infcx, self.prog);
+                    if ocx.eq(&self.param_env, self_ty, ty).is_err() { return false; }
+                    for clause in self.tcx.clauses_of(self.prog, imp) {
+                        ocx.register_obligation(Goal { param_env: self.param_env.clone(), predicate: self.tcx.instantiate_predicate(self.prog, imp, &full, &clause) });
+                    }
+                    // probe.rs consider_probe: the leak check (`B::<for<'a> fn(&'a ())>::f` is no
+                    // item of `impl B<fn(&'static ())>`: methods/receiver-equality)
+                    ocx.engine.try_evaluate_obligations(&self.infcx, self.prog).is_empty() && self.infcx.leak_check(universe, Some(snapshot)).is_ok()
+                });
+                if !applicable { continue; }
+                for e in group {
+                    if self.item_visible(e.item) {
+                        if found.is_some() { self.err(self.last_lo, "E0034: multiple applicable items in scope".into()); return None; }
+                        found = Some((e.item, imp));
+                    }
                 }
             }
-        }
-        found
+            found
+        })
     }
 
     /// Full generic args of impl `imp` (lifetimes included) such that its self type equals `t`.
     fn match_impl_full_args(&mut self, imp: DefId, t: TyId) -> Vec<crate::consts::GenericArg> {
         let full = self.infcx.fresh_args_for_item(self.prog, imp);
-        if let Some(&st) = self.tcx.impl_self.get(&imp) {
+        if let Some(st) = self.tcx.impl_self(self.prog, imp) {
             let inst = self.tcx.instantiate_ty(self.prog, imp, &full, st);
             self.eq(inst, t);
         }
@@ -4526,7 +5309,7 @@ impl<'a> Fcx<'a> {
         use crate::tcx::arg_count::ArgPosition;
         let prog = self.prog;
         // (only a crate whose errors are reported validates; a call without written arguments has nothing to count)
-        if !matches!(self.ast().gargs(args), Some(GenericArgs::Angle(_))) || !self.tcx.validates(prog, self.file) { return true; }
+        if !matches!(self.ast().gargs_kind(args), Some(GenericArgsKind::Angle(_))) || !self.tcx.validates(prog, self.file) { return true; }
         let mut def = def;
         let mut kind = prog.def(def).kind;
         if kind == DefKind::Variant { def = prog.def(def).parent; kind = prog.def(def).kind; }
@@ -4545,8 +5328,8 @@ impl<'a> Fcx<'a> {
         let ast = self.ast();
         // prohibit_explicit_late_bound_lifetimes
         if late_bound {
-            if let Some(GenericArgs::Angle(v)) = ast.gargs(args) {
-                let lts: Vec<Ident> = ast.list(*v).iter().filter_map(|a| if let GenericArg::Lifetime(l) = *a { Some(l) } else { None }).collect();
+            if let Some(GenericArgsKind::Angle(v)) = ast.gargs_kind(args) {
+                let lts: Vec<Ident> = ast.list(v).iter().filter_map(|a| if let GenericArgKind::Lifetime(l) = a.kind() { Some(l) } else { None }).collect();
                 if let Some(first) = lts.first() {
                     let msg = "cannot specify lifetime arguments explicitly if late bound lifetime parameters are present";
                     if !method && Some(lts.len()) != early {
@@ -4558,12 +5341,12 @@ impl<'a> Fcx<'a> {
             }
         }
         let counts = self.tcx.own_generic_counts(prog, def, early);
-        let errs = self.tcx.check_generic_arg_count(prog, def, ast.gargs(args), ast, counts, pos, !matches!(ast.gargs(args), Some(GenericArgs::Angle(_))), late_bound);
+        let errs = self.tcx.check_generic_arg_count(prog, def, ast.gargs(args), ast, counts, pos, !matches!(ast.gargs_kind(args), Some(GenericArgsKind::Angle(_))), late_bound);
         for e in &errs { self.err(lo, e.clone()); }
         let mut ok = errs.is_empty();
         // associated item constraints belong to trait paths only
-        if let Some(GenericArgs::Angle(v)) = ast.gargs(args) {
-            if ast.list(*v).iter().any(|a| matches!(a, GenericArg::Binding(..) | GenericArg::Constraint(..))) {
+        if let Some(GenericArgsKind::Angle(v)) = ast.gargs_kind(args) {
+            if ast.list(v).iter().any(|a| matches!(a.kind(), GenericArgKind::Binding(..) | GenericArgKind::Constraint(..))) {
                 self.err(lo, "E0229: associated item constraints are not allowed here".to_string());
                 ok = false;
             }
@@ -4573,16 +5356,16 @@ impl<'a> Fcx<'a> {
 
     fn seg_args(&mut self, path: &Path, i: usize, def: DefId, offset: usize) -> Option<Vec<TyId>> {
         let seg = self.ast().segs(path.segs).get(i)?;
-        let a = self.ast().gargs(seg.args())?;
-        let (args_id, lo) = (seg.args(), seg.name.lo);
+        let a = self.ast().gargs(self.ast().seg_args(*seg))?;
+        let (args_id, lo) = (self.ast().seg_args(*seg), self.ast().seg_name(*seg).lo);
         if !self.check_seg_arg_count(args_id, def, lo, false) { return None; }
         let mut out = Vec::new();
-        if let GenericArgs::Angle(v) = a {
+        if let GenericArgsKind::Angle(v) = a.kind() {
             // hir_ty_lowering/generics.rs: arguments beyond the declared parameters are not
             // lowered (E0107 reports them)
             let declared = self.tcx.generic_indices_of(self.prog, def).types_consts.len();
-            for g in self.ast().list(*v) {
-                if offset + out.len() >= declared && !matches!(g, GenericArg::Lifetime(_) | GenericArg::Binding(..) | GenericArg::Constraint(..)) {
+            for g in self.ast().list(v) {
+                if offset + out.len() >= declared && !matches!(g.kind(), GenericArgKind::Lifetime(_) | GenericArgKind::Binding(..) | GenericArgKind::Constraint(..)) {
                     break;
                 }
                 if let Some(lt) = self.generic_arg(g, def, offset + out.len()) {
@@ -4597,13 +5380,20 @@ impl<'a> Fcx<'a> {
     fn generic_arg(&mut self, g: &GenericArg, def: DefId, index: usize) -> Option<TyId> {
         let prog = self.prog;
         let env = self.env.clone();
-        match g {
-            GenericArg::Type(t) => {
-                if let Ty::Infer = prog.files[self.file as usize].ast.ty(*t) {
+        match g.kind() {
+            GenericArgKind::Type(t) => {
+                if let Ty::Infer = prog.files[self.file as usize].ast.ty(t) {
                     return Some(self.fresh_arg(def, index));
                 }
-                let (lt, errors) = self.tcx.with_errors(&self.cx.with_infcx(&self.infcx), ||
-                    self.tcx.type_or_const_arg(&self.cx.with_infcx(&self.infcx), prog, self.file, self.module, &env, *t));
+                // a generic parameter a constant may not name (`size_of::<T>()`, `id::<N>()` in an
+                // array length): collection reported it, and rustc lowers the argument as an error
+                let restricted = match prog.files[self.file as usize].ast.ty(t) {
+                    Ty::Path(p) => prog.const_param_restricted(self.b.def, self.file, p.lo),
+                    _ => false,
+                };
+                let (lt, errors) = if restricted { self.infcx.set_tainted_by_errors(); (self.tcx.tys.error, Vec::new()) }
+                    else { self.tcx.with_errors(&self.cx.with_infcx(&self.infcx), ||
+                        self.tcx.type_or_const_arg(&self.cx.with_infcx(&self.infcx), prog, self.file, self.module, &env, t)) };
                 let clean = errors.is_empty();
                 for error in errors { if !self.b.errors.contains(&error) { self.b.errors.push(error); } }
                 // FnCtxt::lower_ty: every explicit type argument is well formed
@@ -4617,20 +5407,22 @@ impl<'a> Fcx<'a> {
                         if self.tcx.tys.has_error(lt) { "E0747: unresolved item provided when a constant was expected" }
                         else { "E0747: type provided when a constant was expected" }
                     } else { "E0747: constant provided when a type was expected" };
-                    self.err(self.last_lo, message.into());
+                    // (generics.rs generic_arg_mismatch_err: at the argument, a path's start)
+                    let at = match prog.files[self.file as usize].ast.ty(t) { Ty::Path(p) => p.lo, _ => self.last_lo };
+                    self.err(at, message.into());
                     return Some(if expected_const { self.tcx.tys.intern(TyKind::Const(self.tcx.tys.intern_const(crate::consts::ConstKind::Error))) } else { self.tcx.tys.error });
                 }
                 Some(lt)
             }
-            GenericArg::Const(e) => {
+            GenericArgKind::Const(e) => {
                 let declaration = self.tcx.declaration_env(prog, def);
                 let Some(&(_, file, ty)) = declaration.consts.iter().find(|c| c.0 as usize == index) else {
                     self.err(self.last_lo, "E0747: constant provided when a type was expected".into());
                     return Some(self.tcx.tys.error);
                 };
                 let expected = self.tcx.lower_ty(&self.cx.with_infcx(&self.infcx), prog, file, prog.def(def).scope, &declaration, ty);
-                let ct = if crate::tcx::is_infer_len(self.ast(), *e) { self.infcx.next_const_var() }
-                    else { self.tcx.lower_const_arg(prog, self.file, &env, *e, expected) };
+                let ct = if crate::tcx::is_infer_len(self.ast(), e) { self.infcx.next_const_var() }
+                    else { self.tcx.lower_const_arg(prog, self.file, &env, e, expected) };
                 let lt = self.tcx.tys.intern(TyKind::Const(ct));
                 Some(lt)
             }
@@ -4646,7 +5438,7 @@ impl<'a> Fcx<'a> {
             return self.fresh(0);
         }
         // (errors of the annotation itself belong to this body: `let m: HashMap<..>` without the
-        // import is E0412 here, not a later "type not fully known")
+        // import is E0425 here, not a later "type not fully known")
         let (lt, errs) = self.tcx.with_errors(&self.cx.with_infcx(&self.infcx), || self.tcx.lower_ty(&self.cx.with_infcx(&self.infcx), prog, self.file, self.module, &env, t));
         let lowered_clean = errs.is_empty();
         for e in errs {
@@ -4666,15 +5458,15 @@ impl<'a> Fcx<'a> {
     /// Type named by the first `n` segments of a path (for `Type::item`).
     fn type_of_prefix(&mut self, path: &Path, n: usize) -> Option<TyId> {
         let prog = self.prog;
-        if n == 1 && self.ast().segs(path.segs)[0].kind() == SegKind::SelfType {
+        if n == 1 && self.ast().seg_kind(self.ast().segs(path.segs)[0]) == SegKind::SelfType {
             let st = self.env.self_ty?;
             return Some(st);
         }
         // generic param `T::item`
-        if n == 1 {
-            let s = self.sym(self.ast().segs(path.segs)[0].name);
+        if n == 1 && !path.global() {
+            let s = self.sym(self.ast().seg_name(self.ast().segs(path.segs)[0]));
             for (i, nm) in self.env.names.iter().enumerate() {
-                if *nm == s && i < self.b.args.len() {
+                if *nm == s && i < self.b.args.len() && !self.env.consts.iter().any(|c| c.0 as usize == i) {
                     return Some(self.b.args[i]);
                 }
             }
@@ -4682,7 +5474,7 @@ impl<'a> Fcx<'a> {
         let sub = Path { segs: path.segs.prefix(n).without_qself(), lo: path.lo };
         // `Self::Bits::EMPTY` / `T::Assoc::f`: the prefix is an associated-type projection,
         // lowered as a type path and normalized for this instance
-        if n >= 2 && (self.ast().segs(path.segs)[0].kind() == SegKind::SelfType || self.env.names.contains(&self.sym(self.ast().segs(path.segs)[0].name))) {
+        if n >= 2 && (self.ast().seg_kind(self.ast().segs(path.segs)[0]) == SegKind::SelfType || self.env.names.contains(&self.sym(self.ast().seg_name(self.ast().segs(path.segs)[0])))) {
             let env = self.env.clone();
             // (an expression path may elide a generic associated type's lifetimes: rustc
             // reports E0107 only in types)
@@ -4703,7 +5495,7 @@ impl<'a> Fcx<'a> {
         // a primitive type's name that resolves to a module (or nothing): the primitive type
         // (rustc_resolve late.rs resolve_qpath fallback)
         if n == 1 && !path.global() && d.map_or(true, |d| prog.def(d).kind == DefKind::Mod) {
-            let s = self.sym(self.ast().segs(path.segs)[0].name);
+            let s = self.sym(self.ast().seg_name(self.ast().segs(path.segs)[0]));
             if let Some((_, p)) = crate::program::PRIMS.iter().find(|(nm, _)| prog.syms.get(nm) == Some(s)) {
                 return Some(self.tcx.tys.prim(*p));
             }
@@ -4711,7 +5503,7 @@ impl<'a> Fcx<'a> {
         // relaxed imports: `HashMap::new()` with `HashMap` unique in the program
         let d = match d {
             Some(d) => d,
-            None if n == 1 && !path.global() => prog.relaxed_import(self.module, self.sym(self.ast().segs(path.segs)[0].name), true, self.file, path.lo)?,
+            None if n == 1 && !path.global() => prog.relaxed_import(self.module, self.sym(self.ast().seg_name(self.ast().segs(path.segs)[0])), true, self.file, path.lo)?,
             None => return None,
         };
         let args = self.seg_args(path, n - 1, d, 0);
@@ -4796,7 +5588,7 @@ impl<'a> Fcx<'a> {
         let st = self.shallow(ty);
         if matches!(self.tcx.tys.kind(st), TyKind::Never) { return; }
         let blk = self.ast().block(b);
-        let tail = match self.ast().list(blk.stmts).last() { Some(Stmt::Expr(e, false)) => Some(*e), _ => None };
+        let tail = match self.ast().list(blk.stmts()).last() { Some(Stmt::Expr(false, e)) => Some(*e), _ => None };
         let pos = match tail { Some(e) => self.ast().expr(e).lo, None => blk.lo };
         self.coerce_or_unify(ty, unit, tail, pos);
     }
@@ -4817,29 +5609,31 @@ impl<'a> Fcx<'a> {
             self.item_blocks.push((m, saved_scope));
         }
         let mut result = self.tcx.tys.unit;
-        let n = blk.stmts.len();
+        let n = blk.stmts().len();
         let mut diverged = false;
-        for (i, s) in self.ast().list(blk.stmts).iter().enumerate() {
+        for (i, s) in self.ast().list(blk.stmts()).iter().enumerate() {
             if i > 0 {
                 self.retry_goals(false);
             }
             match s {
                 Stmt::Let(r) => {
-                    let crate::ast::LetStmt { attrs, pat, ty, init, else_ } = self.ast().row(*r);
-                    if !self.active(*attrs) {
+                    let row = self.ast().row(*r);
+                    let crate::ast::LetStmt { pat, ty, init, else_, .. } = row;
+                    let attrs = row.attrs();
+                    if !self.active(attrs) {
                         continue;
                     }
                     // the annotation normalized in this body's inference context (rustc
                     // gather_locals: FnCtxt::lower_ty -> LoweredTy::from_raw normalizes):
                     // `&<(Wrap<?0>,) as Indirect>::Out` is `&?1` with that projection pending
-                    let decl = match ty {
+                    let decl = match &ty.get() {
                         Some(t) => {
                             let d = self.lower_let_ty_saving_user_provided_ty(*t);
                             Some(if self.tcx.tys.has_assoc(d) { self.norm(d) } else { d })
                         }
                         None => None,
                     };
-                    let t = match init {
+                    let t = match &init.get() {
                         Some(e) => {
                             let it = self.check_expr(*e, decl);
                             match decl {
@@ -4873,14 +5667,14 @@ impl<'a> Fcx<'a> {
                     if self.diverges {
                         diverged = true;
                     }
-                    if let Some(eb) = else_ {
+                    if let Some(eb) = &else_.get() {
                         let save = self.diverges;
                         self.diverges = false;
                         let et = self.check_block(*eb, None);
                         // rustc check_decl_local: the `else` block must have type `!`
                         let es = self.shallow(et);
                         if es != self.tcx.tys.never && !matches!(self.tcx.tys.kind(es), TyKind::Infer(_) | TyKind::Error) {
-                            let pos = match self.ast().stmts(*eb).last() { Some(Stmt::Expr(e, false)) => self.ast().expr(*e).lo, _ => self.ast().block(*eb).hi };
+                            let pos = match self.ast().stmts(*eb).last() { Some(Stmt::Expr(false, e)) => self.ast().expr(*e).lo, _ => self.ast().block(*eb).hi };
                             self.err(pos, "E0308: `else` clause of `let...else` does not diverge".to_string());
                         }
                         self.diverges = save;
@@ -4891,8 +5685,10 @@ impl<'a> Fcx<'a> {
                 }
                 // stripped at load (program::strip_cfg_stmts)
                 Stmt::Item(_) | Stmt::Attrs(..) => {}
-                Stmt::Expr(e, semi) => {
+                Stmt::Expr(semi, e) => {
                     let is_tail = i == n - 1 && !*semi;
+                    // (the tail's expectation is as much a hint as the block's)
+                    self.soft = is_tail && soft;
                     let t = self.check_expr(*e, if is_tail { expected } else { None });
                     if self.diverges {
                         diverged = true;
@@ -4922,6 +5718,20 @@ impl<'a> Fcx<'a> {
                                     self.coerce_or_unify(t, x, Some(*e), pos);
                                     result = x;
                                 }
+                            } else if !unsized_x && !soft && matches!(self.tcx.tys.kind(st), TyKind::Infer(_)) && !matches!(self.tcx.tys.kind(sx), TyKind::Infer(_)) {
+                                // rustc coerce_from_inference_variable: an open tail coerced to a
+                                // known type is unified with it (`!{ let r; .. r }` as an `if`
+                                // condition, objc's `msg_send!`, is a bool)
+                                let pos = self.ast().expr(*e).lo;
+                                self.coerce_or_unify(t, x, Some(*e), pos);
+                                result = x;
+                            } else if !unsized_x && !soft && matches!(self.tcx.tys.kind(st), TyKind::Never) && !matches!(self.tcx.tys.kind(sx), TyKind::Never | TyKind::Infer(_)) {
+                                // rustc check_block_with_expected: the tail is coerced to the block's
+                                // ExpectHasType type, a `!` tail by NeverToAny (coercion.rs Coerce::coerce), so
+                                // the block has that type; a place read of `!` (`fn f(n: &!) -> u32 { *n }`)
+                                // then reaches MIR as `NeverToAny(*n)`, not as `!` written to the u32
+                                self.never_to_any(Some(*e), x);
+                                result = x;
                             }
                         }
                     } else if !*semi {
@@ -4942,7 +5752,7 @@ impl<'a> Fcx<'a> {
         self.item_blocks.truncate(saved_blocks);
         if diverged {
             self.diverges = true;
-            let tail_is_expr = n > 0 && matches!(self.ast().list(blk.stmts)[n - 1], Stmt::Expr(_, false));
+            let tail_is_expr = n > 0 && matches!(self.ast().list(blk.stmts())[n - 1], Stmt::Expr(false, _));
             if !tail_is_expr {
                 return self.tcx.tys.never;
             }
@@ -4967,7 +5777,7 @@ impl<'a> Fcx<'a> {
     fn check_asm(&mut self, m: &MacCall) -> TyId {
         let ast = self.ast();
         let margs = ast.mac_arg(m.args);
-        let Some(spec) = margs.asm else { return self.tcx.tys.error };
+        let Some(spec) = margs.asm.get() else { return self.tcx.tys.error };
         let mut diverge = spec.options & ASM_NORETURN != 0;
         let ops = ast.list(spec.ops);
         // rustc_ast_lowering asm.rs: `asm_goto_with_outputs`
@@ -4983,7 +5793,7 @@ impl<'a> Fcx<'a> {
                 // rustc check_expr_asm: a label block has unit type or diverges; its divergence is
                 // not the asm's unless every path out of it diverges
                 AsmDir::Label => {
-                    let Some(x) = op.input else { continue };
+                    let Some(x) = op.input.get() else { continue };
                     let previous = self.diverges;
                     let unit = self.tcx.tys.unit;
                     let t = self.check_expr(x, Some(unit));
@@ -4994,20 +5804,20 @@ impl<'a> Fcx<'a> {
                     self.diverges = previous;
                 }
                 AsmDir::Sym | AsmDir::Const => {
-                    if let Some(x) = op.input {
+                    if let Some(x) = op.input.get() {
                         self.check_expr(x, None);
                     }
                 }
                 _ => {
-                    if let Some(x) = op.input {
+                    if let Some(x) = op.input.get() {
                         let t = self.check_expr(x, None);
-                        if let Some(y) = op.output {
+                        if let Some(y) = op.output.get() {
                             if y != x {
                                 let u = self.check_expr(y, Some(t));
                                 let _ = u;
                             }
                         }
-                    } else if let Some(y) = op.output {
+                    } else if let Some(y) = op.output.get() {
                         self.check_expr(y, None);
                     }
                 }
@@ -5017,12 +5827,18 @@ impl<'a> Fcx<'a> {
     }
 
     pub fn check_expr(&mut self, e: ExprId, expected: Option<TyId>) -> TyId {
+        self.check_expr_with_callee(e, expected, false)
+    }
+
+    /// Pass the direct call-callee context without a parent search, as `resolve_expr` does in
+    /// rustc_resolve/src/late.rs:5414-5431; arguments and nested expressions have no call parent.
+    fn check_expr_with_callee(&mut self, e: ExprId, expected: Option<TyId>, is_callee: bool) -> TyId {
         crate::preempt::point();
         let _why = crate::why::enabled().then(|| crate::why::enter(self.prog.why_expr(
             self.file, self.prog.files[self.file as usize].ast.expr(e).lo, self.b.def, "typeck-expression")));
         let save_div = self.diverges;
         self.diverges = false;
-        let t = crate::stack::ensure_sufficient_stack(|| self.check_expr_inner(e, expected));
+        let t = crate::stack::ensure_sufficient_stack(|| self.check_expr_inner(e, expected, is_callee));
         let ts = self.shallow(t);
         if ts == self.tcx.tys.never {
             self.diverges = true;
@@ -5032,7 +5848,7 @@ impl<'a> Fcx<'a> {
         t
     }
 
-    fn check_expr_inner(&mut self, e: ExprId, expected: Option<TyId>) -> TyId {
+    fn check_expr_inner(&mut self, e: ExprId, expected: Option<TyId>, is_callee: bool) -> TyId {
         let ast = self.ast();
         let ex = ast.expr(e);
         let lo = ex.lo;
@@ -5040,10 +5856,10 @@ impl<'a> Fcx<'a> {
         let unit = self.tcx.tys.unit;
         let error = self.tcx.tys.error;
         let soft = std::mem::take(&mut self.soft);
-        match &ex.kind {
+        match &ex.kind() {
             ExprKind::Lit(k) => self.check_lit(e, *k, expected),
             ExprKind::Path(path) => {
-                let (r, t) = self.resolve_value_path(path, e.0, false);
+                let (r, t) = self.resolve_value_path(path, e.0, false, is_callee);
                 self.b.res.insert(e.0, r);
                 // expr.rs check_expr_path: a struct-like variant is no value (E0533); a struct is one for resolve (E0423)
                 if let Res::Def(d) = r {
@@ -5055,11 +5871,16 @@ impl<'a> Fcx<'a> {
                 }
                 t
             }
-            ExprKind::Paren(x) => self.check_expr(*x, expected),
+            ExprKind::Paren(x) => {
+                self.soft = soft;
+                self.check_expr(*x, expected)
+            }
             ExprKind::Unary(op, x) => match op {
                 // rustc_hir_typeck/src/expr.rs check_expr_unary and op.rs:960-1080.
                 UnOp::Neg | UnOp::Not => {
                     let t = self.check_expr(*x, expected);
+                    // the operand's type is resolved structurally first (E0282 while still open)
+                    if !self.structurally_resolve(t, lo) { return error; }
                     let st = self.shallow(t);
                     let builtin = match (op, self.tcx.tys.kind(st)) {
                         (UnOp::Neg, TyKind::Int(_) | TyKind::Float(_) | TyKind::IntVar(_) | TyKind::FloatVar(_)) => true,
@@ -5076,6 +5897,7 @@ impl<'a> Fcx<'a> {
                 }
                 UnOp::Deref => {
                     let t = self.check_expr(*x, None);
+                    if !self.structurally_resolve(t, lo) { return error; }
                     // (a built-in `*` is no adjustment; an overloaded one is the operand's Deref::deref)
                     match self.deref_step_raw(t) {
                         Some((i, overloaded)) => {
@@ -5092,7 +5914,7 @@ impl<'a> Fcx<'a> {
             },
             ExprKind::Binary(op, a, b) => self.check_binary(e, *op, *a, *b, expected, lo),
             ExprKind::Assign(a, b) => {
-                if crate::lit::is_assignee_pattern(self.ast(), *a) {
+                if self.is_assignee_expr(*a) {
                     // destructuring assignment: the right side's type is matched by the
                     // assignee like a pattern (rustc lowers it to `let` + assignments)
                     let tb = self.check_expr(*b, None);
@@ -5122,10 +5944,11 @@ impl<'a> Fcx<'a> {
                 }
                 let is_shift = matches!(op, BinOp::Shl | BinOp::Shr);
                 let tb = self.check_expr(*b, if is_shift { None } else { Some(ta) });
-                // a primitive place with a non-primitive right operand is an `<Op>Assign` call
-                // (`n /= NonZero<u32>`; rustc is_builtin_binop needs both sides primitive)
+                // a primitive place with a non-primitive right operand, or a reference to one, is an
+                // `<Op>Assign` call (`n /= NonZero<u32>`, `x %= &big`; rustc is_builtin_binop needs
+                // both sides primitive)
                 let sb0 = self.shallow(tb);
-                if matches!(self.tcx.tys.kind(sb0), TyKind::Adt(..) | TyKind::Param(_) | TyKind::Alias(..)) {
+                if self.non_prim_operand(sb0) || self.ref_to_var(sb0) {
                     self.cur_binop = e.0;
                     if self.prim_lhs_op(*op, e, sa, sb0, lo, true).is_some() {
                         return unit;
@@ -5151,19 +5974,19 @@ impl<'a> Fcx<'a> {
                 // type, `u8` for `char`, `usize` for pointers and fn pointers (check_lit)
                 let mut inner = *x;
                 loop {
-                    match self.ast().expr(inner).kind {
+                    match self.ast().expr(inner).kind() {
                         ExprKind::Paren(i) | ExprKind::Unary(UnOp::Neg, i) => inner = i,
                         _ => break,
                     }
                 }
-                let hint = if matches!(self.ast().expr(inner).kind, ExprKind::Lit(LitKind::Int)) {
+                let hint = if matches!(self.ast().expr(inner).kind(), ExprKind::Lit(LitKind::Int)) {
                     match self.tcx.tys.kind(st).clone() {
                         TyKind::Int(_) => Some(st),
                         TyKind::Char => Some(self.tcx.tys.u8_),
                         TyKind::Ptr(..) | TyKind::FnDef(..) | TyKind::FnPtr(..) => Some(self.tcx.tys.usize_),
                         _ => None,
                     }
-                } else if matches!(self.ast().expr(inner).kind, ExprKind::Closure(_)) {
+                } else if matches!(self.ast().expr(inner).kind(), ExprKind::Closure(_)) {
                     // ExpectCastableToType reaches the closure's signature deduction (`to_option`):
                     // `(|_| {}) as for<'a> fn(&'a ())` is higher-ranked.
                     Some(st)
@@ -5175,6 +5998,12 @@ impl<'a> Fcx<'a> {
                 let (kx, kt) = (self.tcx.tys.kind(sx).clone(), self.tcx.tys.kind(st).clone());
                 if matches!((&kx, &kt), (TyKind::Ref(..), TyKind::Ptr(..))) {
                     self.deferred_casts.push((*x, xt, target));
+                } else if matches!((&kx, &kt), (TyKind::Infer(_), TyKind::Ptr(..))) {
+                    // an open source (`get(&s) as *const u32`, the element of `s` decided later):
+                    // rustc checks every cast at the end of typeck, where a reference source is
+                    // borrowed raw like one known here
+                    self.deferred_casts.push((*x, xt, target));
+                    self.open_source_casts.push(*x);
                 } else if let Some((src, dy)) = self.dyn_coercion(&kx, &kt) {
                     self.set_coerce(x.0, Coerce::ToDyn(src, dy), target);
                 } else if let Some((sd, dd)) = self.dyn_upcast(&kx, &kt) {
@@ -5209,6 +6038,11 @@ impl<'a> Fcx<'a> {
                 } else if matches!(kt, TyKind::FnPtr(..)) && matches!(kx, TyKind::FnDef(..) | TyKind::Closure(..) | TyKind::FnPtr(..)) {
                     // (a failed coercion is the cast check's E0605)
                     self.try_coerce(xt, target, Some(*x));
+                } else if matches!(kt, TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..)) && self.has_open_infer(st) {
+                    // `Rc::new(v) as Rc<_>`: the `_` is decided by later uses (a `collect` into
+                    // `Vec<Rc<dyn Tr>>`), not by the operand; rustc check_casts coerces at the end
+                    // of typeck, an unsizing coercion then
+                    self.deferred_casts.push((*x, xt, target));
                 } else if matches!(kt, TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..)) {
                     // no primitive cast has these targets: only a coercion (a trivial cast `Some(4u32)
                     // as Option<u32>`, `(1, 2) as (u32, u32)` types its literals); when none applies
@@ -5218,13 +6052,25 @@ impl<'a> Fcx<'a> {
                     // `z as &_`: rustc checks the cast at the end of typeck (check_casts), where
                     // try_coercion_cast's reborrow coercion decides `_` (`&mut i32 as &_`: i32)
                     self.deferred_casts.push((*x, xt, target));
+                } else if matches!((&kx, &kt), (TyKind::Ref(_, p, _), TyKind::Ref(..)) if matches!(self.tcx.tys.kind(self.shallow(*p)), TyKind::Infer(_))) {
+                    // `p.as_ref() as &Path`: the source referent is open (`AsRef<_>` with several
+                    // impls); rustc check_casts coerces at the end of typeck, which decides it
+                    self.deferred_casts.push((*x, xt, target));
+                } else if matches!((&kx, &kt), (TyKind::Ref(_, a, _), TyKind::Ref(_, b, _)) if self.has_open_infer(*a) || self.has_open_infer(*b)) {
+                    // `&w as &str` with w: Wrapper<?T>: a deref coercion now would decide `?T`
+                    // from the cast (?T = str); rustc checks every cast after typeck (check_casts),
+                    // when later uses (`let kept: Wrapper<String> = w`) have decided it
+                    self.deferred_casts.push((*x, xt, target));
                 } else if let (TyKind::Ref(m1, a, _), TyKind::Ref(m2, bt, _)) = (&kx, &kt) {
                     // a cast is first a coercion when one applies (rustc cast.rs
                     // try_coercion_cast): `&s as &str` is a deref coercion of &String
                     let (sa, sb) = (self.shallow(*a), self.shallow(*bt));
                     if (*m1 || !*m2) && sa != sb && !matches!(self.tcx.tys.kind(sb), TyKind::Infer(_) | TyKind::Dyn(..)) {
                         if let Some(derefs) = self.deref_coercion(sa, sb) {
-                            self.set_deref_ref(x.0, derefs, None);
+                            // the derefs are borrowed again as the target, as coerce_to_ref's deref
+                            // coercion ends (`&s as &str`: Deref, Deref(String: Deref), Borrow to `&str`),
+                            // and that borrow is the cast's: no reborrow of the source after it
+                            self.set_deref_ref(x.0, derefs, Some((*m2, target)));
                         }
                     }
                 }
@@ -5234,7 +6080,7 @@ impl<'a> Fcx<'a> {
             ExprKind::Block(b, label) => {
                 if label.is_some() {
                     let l = label.map(|x| self.sym_lifetime(x));
-                    self.loops.push(Loop { label: l, break_ty: expected, kind: LoopKind::Block });
+                    self.loops.push(Loop { label: l, break_ty: expected, target: None, kind: LoopKind::Block });
                     let t = self.check_block_soft(*b, expected, soft);
                     let lp = self.loops.pop().unwrap();
                     if let Some(bt) = lp.break_ty {
@@ -5251,6 +6097,7 @@ impl<'a> Fcx<'a> {
                 self.check_block_soft(*b, expected, soft)
             }
             ExprKind::Unsafe(b) => self.check_block_soft(*b, expected, soft),
+            ExprKind::TryBlock(b) => self.check_try_block(e, *b, if soft { None } else { expected }),
             ExprKind::ConstBlock(b) => {
                 self.inline_const_floor.push(self.b.locals.len() as u32);
                 let t = self.check_block(*b, expected);
@@ -5278,7 +6125,7 @@ impl<'a> Fcx<'a> {
                         if !then_div {
                             let s = self.shallow(tt);
                             if s != unit && s != self.tcx.tys.never {
-                                let pos = match self.ast().stmts(*then).last() { Some(crate::ast::Stmt::Expr(t2, false)) => self.ast().expr(*t2).lo, _ => lo };
+                                let pos = match self.ast().stmts(*then).last() { Some(crate::ast::Stmt::Expr(false, t2)) => self.ast().expr(*t2).lo, _ => lo };
                                 self.demand_eq(unit, s, pos);
                             }
                         }
@@ -5297,21 +6144,22 @@ impl<'a> Fcx<'a> {
                         let es = self.shallow(et);
                         if ts == self.tcx.tys.never {
                             // the `!` then-branch is `NeverToAny` to the else type
-                            if let Some(crate::ast::Stmt::Expr(t2, false)) = self.ast().stmts(*then).last() { self.set_coerce(t2.0, Coerce::Never, et); }
+                            let tail = match self.ast().stmts(*then).last() { Some(crate::ast::Stmt::Expr(false, t2)) => Some(*t2), _ => None };
+                            self.never_to_any(tail, et);
                             return et;
                         }
                         if es == self.tcx.tys.never {
-                            self.set_coerce(x.0, Coerce::Never, tt);
+                            self.never_to_any(Some(*x), tt);
                             return tt;
                         }
                         // the then-branch's value is its block's tail expression
                         let tail = match self.ast().stmts(*then).last() {
-                            Some(crate::ast::Stmt::Expr(t2, false)) => vec![*t2],
+                            Some(crate::ast::Stmt::Expr(false, t2)) => vec![*t2],
                             _ => Vec::new(),
                         };
                         // (the error is at the else branch's value: its block's tail, rustc if_cause)
-                        let at = match self.ast().expr(*x).kind {
-                            ExprKind::Block(b, _) => match self.ast().stmts(b).last() { Some(crate::ast::Stmt::Expr(t2, false)) => self.ast().expr(*t2).lo, _ => self.ast().expr(*x).lo },
+                        let at = match self.ast().expr(*x).kind() {
+                            ExprKind::Block(b, _) => match self.ast().stmts(b).last() { Some(crate::ast::Stmt::Expr(false, t2)) => self.ast().expr(*t2).lo, _ => self.ast().expr(*x).lo },
                             _ => self.ast().expr(*x).lo,
                         };
                         self.coerce_many(&tail, tt, *x, et, at)
@@ -5374,7 +6222,7 @@ impl<'a> Fcx<'a> {
                     }
                     let saved = self.scopes.len();
                     self.scopes.extend(arm_bindings[arm_index].iter().copied());
-                    if let Some(g) = arm.guard {
+                    if let Some(g) = arm.guard.get() {
                         let bool_ = self.tcx.tys.bool_;
                         self.check_expr(g, Some(bool_));
                     }
@@ -5409,7 +6257,7 @@ impl<'a> Fcx<'a> {
                 self.diverges = all_div;
                 // coercion.rs CoerceMany: a `!` arm is `NeverToAny` to the match's type
                 if let (true, Some(r)) = (any_value, result) {
-                    for body in never_arms { self.set_coerce(body.0, Coerce::Never, r); }
+                    for body in never_arms { self.never_to_any(Some(body), r); }
                 }
                 match result {
                     Some(r) if any_value => r,
@@ -5419,12 +6267,11 @@ impl<'a> Fcx<'a> {
             ExprKind::While(row) => {
                 let crate::ast::WhileRow { cond: c, body: b, label } = &self.ast().row(*row).clone();
                 let (c, b) = (c, b);
-                let label = &crate::ast::OptIdent::from(*label);
                 let bool_ = self.tcx.tys.bool_;
                 let saved = self.scopes.len();
                 let l = label.map(|x| self.sym_lifetime(x));
                 // rustc_ast_lowering puts both the condition and body in the loop scope.
-                self.loops.push(Loop { label: l, break_ty: None, kind: LoopKind::While });
+                self.loops.push(Loop { label: l, break_ty: None, target: None, kind: LoopKind::While });
                 let was_in_condition = std::mem::replace(&mut self.in_loop_condition, true);
                 let ct = self.check_expr(*c, Some(bool_));
                 let cpos = self.ast().expr(*c).lo;
@@ -5440,7 +6287,7 @@ impl<'a> Fcx<'a> {
             }
             ExprKind::Loop(b, label) => {
                 let l = label.map(|x| self.sym_lifetime(x));
-                self.loops.push(Loop { label: l, break_ty: None, kind: LoopKind::Loop });
+                self.loops.push(Loop { label: l, break_ty: None, target: if soft { None } else { expected }, kind: LoopKind::Loop });
                 let was_in_condition = std::mem::replace(&mut self.in_loop_condition, false);
                 // a loop body has type `()`: an open tail type is unit (`for _ in r { zeroed() }`)
                 self.check_block_no_value(*b);
@@ -5469,7 +6316,7 @@ impl<'a> Fcx<'a> {
                 let item = self.check_for_iter(*it, lo);
                 self.check_pat(*p, item);
                 let l = label.map(|x| self.sym_lifetime(x));
-                self.loops.push(Loop { label: l, break_ty: None, kind: LoopKind::For });
+                self.loops.push(Loop { label: l, break_ty: None, target: None, kind: LoopKind::For });
                 let was_in_condition = std::mem::replace(&mut self.in_loop_condition, false);
                 // a loop body has type `()`: an open tail type is unit (`for _ in r { zeroed() }`)
                 self.check_block_no_value(*b);
@@ -5503,7 +6350,7 @@ impl<'a> Fcx<'a> {
                     Some(v) => {
                         let target = self.loop_index(l);
                         let exp = match target {
-                            Some(i) => self.loops[i].break_ty,
+                            Some(i) => self.loops[i].break_ty.or(self.loops[i].target),
                             None => None,
                         };
                         let vt = self.check_expr(*v, exp);
@@ -5538,9 +6385,21 @@ impl<'a> Fcx<'a> {
                             Some(prev) => {
                                 // rustc check_expr_break: every `break` coerces to the loop's type
                                 let bpos = match x.get() { Some(v) => self.ast().expr(v).lo, None => lo };
-                                self.demand_eq(prev, bt, bpos);
+                                match (self.loops[i].target, x.get()) {
+                                    (Some(_), Some(v)) => { self.coerce_or_unify(bt, prev, Some(v), bpos); }
+                                    _ => { self.demand_eq(prev, bt, bpos); }
+                                }
                             }
-                            None => self.loops[i].break_ty = Some(bt),
+                            // the first `break` of a `loop` with an expected type coerces to it
+                            // (ec4rs: `break Some((key, val))`, key a `&String`, into `Option<(&str, _)>`)
+                            None => match (self.loops[i].target, x.get()) {
+                                (Some(tt), Some(v)) => {
+                                    let bpos = self.ast().expr(v).lo;
+                                    self.coerce_or_unify(bt, tt, Some(v), bpos);
+                                    self.loops[i].break_ty = Some(tt);
+                                }
+                                _ => self.loops[i].break_ty = Some(bt),
+                            },
                         }
                     }
                 } else if let Some((_, _)) = l {
@@ -5574,8 +6433,12 @@ impl<'a> Fcx<'a> {
                 self.tcx.tys.never
             }
             ExprKind::Return(x) => {
+                // expr.rs check_expr_return: outside a fn body there is no return type; the value
+                // is still type-checked (#86188), against nothing
                 if self.in_const && self.closure_depth.is_empty() {
                     self.err(lo, "E0572: return statement outside of function body".to_string());
+                    if let Some(v) = x.get() { self.check_expr(v, None); }
+                    return self.tcx.tys.never;
                 }
                 let rt = *self.ret_stack.last().unwrap();
                 match &x.get() {
@@ -5706,19 +6569,23 @@ impl<'a> Fcx<'a> {
                     let arr = self.tcx.tys.mk_array(t, self.infcx.next_const_var());
                     // expr.rs:1775: the array type is well formed
                     self.register_wf(arr, lo);
-                    self.deferred_repeats.push((*x, t, arr));
+                    self.deferred_repeats.push((*x, t, arr, None));
                     return arr;
                 }
                 let usize_ = self.tcx.tys.usize_;
-                self.check_expr(*n, Some(usize_));
+                // the count is a body of type `usize` (rustc type-checks it as an anonymous constant
+                // and coerces its value to that type): `16 * 16 * 4` is a usize product, its literals
+                // too, though a binary operator's left operand takes no expectation
+                let tn = self.check_expr(*n, Some(usize_));
+                self.coerce_or_unify(tn, usize_, Some(*n), self.ast().expr(*n).lo);
                 // hir_ty_lowering/mod.rs:2390: retain the repeat body's identity;
                 // fulfillment evaluates it through the same query as array types.
-                let len = self.tcx.lower_const_arg(self.prog, self.file, &self.env, *n, usize_);
-                let len = self.tcx.tys.intern(TyKind::Const(len));
+                let lowered = self.tcx.lower_const_arg(self.prog, self.file, &self.env, *n, usize_);
+                let len = self.tcx.tys.intern(TyKind::Const(lowered));
                 let len = self.normalize_body_type(len);
                 let arr = self.tcx.tys.mk_array(t, self.tcx.tys.expect_const(len));
                 self.register_wf(arr, lo);
-                self.deferred_repeats.push((*x, t, arr));
+                self.deferred_repeats.push((*x, t, arr, Some((*n, lowered))));
                 arr
             }
             ExprKind::Field(x, name) => self.check_field(e, *x, *name, lo),
@@ -5730,10 +6597,12 @@ impl<'a> Fcx<'a> {
                     // field access autoderef never goes through a raw pointer (Autoderef without include_raw_pointers)
                     if matches!(self.tcx.tys.kind(cur), TyKind::Ptr(..)) { break; }
                     match self.tcx.tys.kind(cur).clone() {
+                        // expr.rs check_expr_field: a tuple without that field is no match (E0609 below)
                         TyKind::Tuple(v) => {
+                            let Some(&field) = self.tcx.tys.list(v).get(*idx as usize) else { break };
                             self.b.field_idx.insert(e.0, (derefs as u32, *idx));
                             self.set_operand_derefs(e.0, derefs);
-                            return self.tcx.tys.list(v).get(*idx as usize).copied().unwrap_or(error);
+                            return field;
                         }
                         TyKind::Adt(d, args, regions) => {
                             let adt = self.tcx.adts.get(&d);
@@ -5809,12 +6678,17 @@ impl<'a> Fcx<'a> {
                             // unsizes to (rustc method/probe.rs lookup_indexing: unsize step)
                             // (a generic index of a polymorphic body -- `I: SliceIndex<[T]>` --
                             // goes through std's `impl<T, I: SliceIndex<[T]>> Index<I> for [T]`:
-                            // the result is `<I as SliceIndex<[T]>>::Output`; a pair of bounds,
-                            // `(Bound<usize>, Bound<usize>)`, is an index of that impl too)
+                            // the result is `<I as SliceIndex<[T]>>::Output`)
+                            // only a usize (or a still-open integer) and the std range structs
+                            // index builtin; every other index type selects `Index` (rustc
+                            // lookup_indexing), std's `(Bound<usize>, Bound<usize>)` included
+                            // (rustc try_index_step: an open index type -- a closure parameter its call
+                            // types later -- selects `Index<?I>` too, its output a projection that type
+                            // settles: `|range| &stamp[range]` called with `2..5usize`, relax issue 200)
                             let std_range = match self.tcx.tys.kind(tis) {
                                 TyKind::Adt(..) => idx_is_range,
-                                TyKind::Param(_) | TyKind::Tuple(_) | TyKind::Alias(_, AliasTy { kind: AliasTyKind::Projection { .. }, .. }) => false,
-                                _ => true,
+                                TyKind::Int(_) | TyKind::IntVar(_) | TyKind::Never | TyKind::Error => true,
+                                _ => false,
                             };
                             if !std_range {
                                 if let Some(td) = self.lang_item(&["ops", "Index"]) {
@@ -5823,6 +6697,7 @@ impl<'a> Fcx<'a> {
                                     for st in [cur, slice] {
                                         let ds = self.infcx.deeply_resolve_ignoring_regions(st);
                                         if !matches!(self.select_trait(td, ds, &[ti2]), Err(_)) {
+                                            self.reborrow_index_operand(ti, *i);
                                             let m = self.trait_fn(td, "index").unwrap();
                                             self.b.ov_index.insert(e.0, (m, self.tcx.tys.mk_list(&[ds, ti2])));
                                             let out = self.tcx.trait_assoc(self.prog, td, self.prog.syms.get("Output").unwrap()).unwrap();
@@ -5872,7 +6747,7 @@ impl<'a> Fcx<'a> {
                                     let wild = self.fresh(0);
                                     if let Ok(Some(selected)) = self.select_trait(td, dc, &[wild]) {
                                         let (imp, iargs) = match selected { ImplSource::UserDefined { impl_def_id, args, .. } => (impl_def_id, args), _ => (NO_DEF, Vec::new()) };
-                                        if let Some(&ia) = self.tcx.impl_trait_args.get(&imp).and_then(|v| v.first()) {
+                                        if let Some(&ia) = self.tcx.impl_trait_args(self.prog, imp).first() {
                                             let want = self.tcx.instantiate_ty(self.prog, imp, &iargs, ia);
                                             let snap = self.start_snapshot();
                                             if !self.tcx.has_param(want) && self.try_coerce(ti, want, Some(*i)) {
@@ -5886,6 +6761,9 @@ impl<'a> Fcx<'a> {
                                     }
                                 }
                                 if !matches!(found, Err(_)) {
+                                    if coerced_idx.is_none() {
+                                        self.reborrow_index_operand(ti, *i);
+                                    }
                                     self.set_operand_derefs(e.0, derefs);
                                     let m = self.trait_fn(td, "index").unwrap();
                                     let index = coerced_idx.unwrap_or(ti2);
@@ -5929,7 +6807,7 @@ impl<'a> Fcx<'a> {
                     Some(i) => {
                         let si = self.shallow(i);
                         let unsized_ref = matches!(self.tcx.tys.kind(si), TyKind::Str | TyKind::Dyn(..) | TyKind::Slice(..));
-                        let operand = &self.ast().expr(*x).kind;
+                        let operand = &self.ast().expr(*x).kind();
                         let value_operand = !matches!(operand, ExprKind::Path(_) | ExprKind::Field(..) | ExprKind::TupleField(..) | ExprKind::Index(..) | ExprKind::Unary(UnOp::Deref, _) | ExprKind::Paren(_) | ExprKind::Array(..) | ExprKind::Repeat(..));
                         // a closure still deduces its signature from the hint (rustc closure.rs
                         // check_expr_closure: `expected.to_option()` includes RvalueLikeUnsized)
@@ -5938,7 +6816,31 @@ impl<'a> Fcx<'a> {
                     }
                     None => None,
                 };
+                // (the operand's expectation is as much a hint as the `&`'s)
+                self.soft = soft;
                 let t = self.check_expr(*x, exp_inner);
+                // A sized referent is ExpectHasType for a value operand, and a `?` is a match
+                // whose Continue arm coerces to it (_match.rs CoerceMany). So the `?`'s value must
+                // coerce to the referent itself, even where the `&` would deref-coerce at the
+                // enclosing site (`Vec::clone(&rc_result?)` is E0308). check_try takes its
+                // expectation as a hint (relax hints binary operands, rustc does not), so the `&`
+                // demands the coercion here. A soft expectation demands nothing.
+                let mut operand = *x;
+                while let ExprKind::Paren(i) = self.ast().expr(operand).kind() {
+                    operand = i;
+                }
+                let t = match exp_inner {
+                    Some(i) if !soft && matches!(self.ast().expr(operand).kind(), ExprKind::Try(_)) => {
+                        let si = self.shallow(i);
+                        if matches!(self.tcx.tys.kind(si), TyKind::Infer(_) | TyKind::Error) || si == unit || self.is_unsized_ty(si) {
+                            t
+                        } else {
+                            self.coerce_or_unify(t, i, Some(operand), self.ast().expr(operand).lo);
+                            i
+                        }
+                    }
+                    _ => t,
+                };
                 if *raw {
                     // expr.rs check_named_place_expr: `&raw const <temporary>` (E0745)
                     if self.tcx.validates(self.prog, self.file) && !self.is_named_place(*x) {
@@ -5951,12 +6853,16 @@ impl<'a> Fcx<'a> {
             }
             ExprKind::Call(f, args) => self.check_call(e, *f, self.ast().list(*args), expected, lo),
             ExprKind::MethodCall(recv, row) => {
-                let crate::ast::MethodCallRow { name, turbofish, args } = self.ast().row(*row);
+                let ast = self.ast();
+                let crate::ast::MethodCallRow { seg, args } = *ast.row(*row);
                 self.method_expected = expected;
-                self.check_method(e, *recv, *name, *turbofish, self.ast().list(*args), lo)
+                self.check_method(e, *recv, ast.seg_name(seg), ast.seg_args(seg), ast.list(args), lo)
             }
             ExprKind::Struct(row) => {
-                let crate::ast::StructRow { path, fields, base, rest } = self.ast().row(*row);
+                let row = self.ast().row(*row);
+                let crate::ast::StructRow { path, base, .. } = row;
+                let fields = row.fields();
+                let rest = row.rest();
                 let r = self.resolve_struct_path(path);
                 self.b.res.insert(e.0, r);
                 let d = match r {
@@ -5970,6 +6876,16 @@ impl<'a> Fcx<'a> {
                 // N:rustc_hir_typeck/src/expr.rs:1823 and fn_ctxt/_impl.rs:1293-1301:
                 // obligations belong to the instantiated path, including explicit args.
                 self.register_wf(adt_ty, lo);
+                // fn_ctxt/mod.rs check_struct_path, add_required_obligations_for_hir: the ADT's own
+                // predicates on the path's arguments, `S: Sized` of `Kind<S>` among them. A pending
+                // `?S: Sized` is what lets the closure in `Kind { get: |s| s }` unsize `&mut ?S` to
+                // `&mut dyn Tr` once `?S` is known, instead of taking `?S = dyn Tr` (relax issue 201).
+                if let TyKind::Adt(ad, args, regions) = self.tcx.tys.kind(self.shallow(adt_ty)).clone() {
+                    if crate::wfcheck::obligations::arity_ok(self.tcx, self.prog, adt_ty) {
+                        let full = self.tcx.complete_args(self.prog, ad, &self.tcx.tys.list(args).to_vec(), regions);
+                        self.apply_fn_bounds(ad, &full, lo);
+                    }
+                }
                 // an unsized expectation (`Wrap<dyn Debug>` for `Box::new(Wrap { .. })`) is no
                 // type to check against (rustc only_has_type of ExpectRvalueLikeUnsized)
                 if let Some(x) = expected {
@@ -5979,7 +6895,7 @@ impl<'a> Fcx<'a> {
                 }
                 let base = base.get();
                 let mut given: Vec<u32> = Vec::new();
-                for fe in self.ast().list(*fields).iter() {
+                for fe in self.ast().list(fields).iter() {
                     let fname = self.sym(fe.name);
                     let fname = if fe.name.hi > fe.name.lo && self.text(fe.name).as_bytes()[0].is_ascii_digit() {
                         crate::ast::tuple_index(self.text(fe.name)).map_or(u32::MAX - 1, |n| n | 0x8000_0000)
@@ -6039,10 +6955,10 @@ impl<'a> Fcx<'a> {
                         }
                     }
                 }
-                if *rest {
+                if rest {
                     self.struct_defaults(e, d, adt_ty, vi, &given, lo);
                 } else if base.is_none() {
-                    let n = self.ast().list(*fields).len();
+                    let n = self.ast().list(fields).len();
                     self.missing_fields(adt_ty, vi, &given, n, lo);
                 }
                 adt_ty
@@ -6087,7 +7003,7 @@ impl<'a> Fcx<'a> {
                     }
                 }
             }
-            ExprKind::Closure(row) => { let crate::ast::ClosureRow { params, ret, body, .. } = self.ast().row(*row); self.check_closure(e, self.ast().list(*params), *ret, *body, expected) }
+            ExprKind::Closure(row) => { let crate::ast::ClosureRow { params, ret, body, .. } = self.ast().row(*row); self.check_closure(e, self.ast().list(*params), ret.get(), *body, expected) }
             ExprKind::Mac(m) => self.check_mac(e, self.ast().row(*m), expected, lo),
             ExprKind::Try(x) => self.check_try(e, *x, expected, lo),
             ExprKind::Async(mode, b) => self.check_async_block(e, *mode, *b),
@@ -6138,10 +7054,10 @@ impl<'a> Fcx<'a> {
         let ast = self.ast();
         let blk = ast.block(b);
         let mut found = false;
-        for s in ast.list(blk.stmts) {
+        for s in ast.list(blk.stmts()) {
             match s {
-                Stmt::Expr(e, _) => found = found || self.expr_has_break(*e, 0, label),
-                Stmt::Let(r) => if let Some(e) = &ast.row(*r).init { found = found || self.expr_has_break(*e, 0, label) },
+                Stmt::Expr(_, e) => found = found || self.expr_has_break(*e, 0, label),
+                Stmt::Let(r) => if let Some(e) = &ast.row(*r).init.get() { found = found || self.expr_has_break(*e, 0, label) },
                 _ => {}
             }
         }
@@ -6150,7 +7066,7 @@ impl<'a> Fcx<'a> {
 
     fn expr_has_break(&self, e: ExprId, depth: u32, label: Option<(Sym, u32)>) -> bool {
         let ast = self.ast();
-        match &ast.expr(e).kind {
+        match &ast.expr(e).kind() {
             ExprKind::Break(l, x) => {
                 let target_ok = match &l.get() {
                     None => depth == 0,
@@ -6161,7 +7077,7 @@ impl<'a> Fcx<'a> {
             ExprKind::Loop(b, _) => self.block_has_break(*b, depth + 1, label),
             ExprKind::While(row) => self.block_has_break(self.ast().row(*row).body, depth + 1, label),
             ExprKind::For(row) => self.block_has_break(self.ast().row(*row).body, depth + 1, label),
-            ExprKind::Block(b, _) | ExprKind::Unsafe(b) => self.block_has_break(*b, depth, label),
+            ExprKind::Block(b, _) | ExprKind::Unsafe(b) | ExprKind::TryBlock(b) => self.block_has_break(*b, depth, label),
             ExprKind::If(c, t, el) => {
                 self.expr_has_break(*c, depth, label) || self.block_has_break(*t, depth, label) || el.map_or(false, |x| self.expr_has_break(x, depth, label))
             }
@@ -6181,7 +7097,7 @@ impl<'a> Fcx<'a> {
         let ast = self.ast();
         for s in ast.stmts(b) {
             let r = match s {
-                Stmt::Expr(e, _) => self.expr_has_break(*e, depth, label),
+                Stmt::Expr(_, e) => self.expr_has_break(*e, depth, label),
                 Stmt::Let(r) => ast.row(*r).init.map_or(false, |e| self.expr_has_break(e, depth, label)),
                 _ => false,
             };
@@ -6208,6 +7124,7 @@ impl<'a> Fcx<'a> {
         let sig = self.tcx.fn_sig(self.prog, branch).unwrap().clone();
         let (ps, flow) = self.instantiate_call_signature(branch, &full, &sig);
         self.coerce_or_unify(t, ps[0], Some(x), lo);
+        self.desugared_spans.extend([lo, self.last_lo]);
         self.register_method_obligation(branch, &full);
         self.apply_fn_bounds(branch, &full, lo);
         let flow = self.normalize_signature(flow);
@@ -6224,10 +7141,19 @@ impl<'a> Fcx<'a> {
             self.diverging.push(so);
         }
         let residual = self.tcx.instantiate_ty(self.prog, def, &flow_full, residual);
-        let ret = *self.ret_stack.last().unwrap_or(&self.tcx.tys.error);
+        // the innermost `try` block of this body takes the residual, else the body's return
+        let depth = self.ret_stack.len();
+        let block = self.try_stack.last_mut().filter(|t| t.1 == depth).map(|t| { t.2 = true; (t.0, t.3) });
+        let ret = block.map_or_else(|| *self.ret_stack.last().unwrap_or(&self.tcx.tys.error), |b| b.0);
         let full = self.infer_item_args(from_residual, &[ret, residual]);
-        self.register_method_obligation(from_residual, &full);
-        self.apply_fn_bounds(from_residual, &full, lo);
+        match block {
+            Some((_, block_output)) => self.try_block_residual(ret, residual, block_output, lo),
+            None => {
+                self.desugared_spans.extend([lo, self.last_lo]);
+                self.register_method_obligation(from_residual, &full);
+                self.apply_fn_bounds(from_residual, &full, lo);
+            }
+        }
         self.b.dependencies.push(branch);
         self.b.dependencies.push(from_residual);
         self.b.try_branch.insert(e.0, (branch, self.tcx.tys.mk_list(&[t]), flow));
@@ -6256,6 +7182,78 @@ impl<'a> Fcx<'a> {
             }
         }
         output
+    }
+
+    /// A `?` in a `try` block (rustc_ast_lowering lower_expr_try, a homogeneous block): it breaks
+    /// out with `residual_into_try_type::<R, O>(r)`, of type `<R as Residual<O>>::TryType` for the
+    /// block's output O. The residual decides the block's type, not the context: a `?` on a
+    /// `Result<_, E>` makes it `Result<O, E>`, and an expected `Result<O, F>` is a mismatch. That
+    /// fn only calls `FromResidual::from_residual` into the type, so the typed AST keeps the
+    /// `from_residual` call (check_try) for the lowering.
+    fn try_block_residual(&mut self, block: TyId, residual: TyId, block_output: TyId, lo: u32) {
+        use crate::lang_items::LangItem;
+        let Some(into) = self.tcx.lang_items.get(LangItem::ResidualIntoTryType) else {
+            self.err(lo, "missing `into_try_type` lang item".into()); return;
+        };
+        let full = self.infer_item_args(into, &[residual, block_output]);
+        let sig = self.tcx.fn_sig(self.prog, into).unwrap().clone();
+        let (_, try_type) = self.instantiate_call_signature(into, &full, &sig);
+        self.apply_fn_bounds(into, &full, lo);
+        let try_type = self.normalize_signature(try_type);
+        self.coerce_or_unify(try_type, block, None, lo);
+        self.b.dependencies.push(into);
+    }
+
+    /// `try { stmts; tail }` (feature `try_blocks`; rustc_ast_lowering lower_expr_try_block): a
+    /// block the `?`s inside break out of (check_try, try_block_residual), whose tail is
+    /// `Try::from_output(tail)` (`from_output(())` without one). Every exit has the block's type:
+    /// the expected one, or a variable the `?`s and the tail decide. The typed AST records the
+    /// `from_output` call in `try_branch` under the block's id.
+    fn check_try_block(&mut self, e: ExprId, b: BlockId, expected: Option<TyId>) -> TyId {
+        use crate::lang_items::LangItem;
+        let lo = self.ast().expr(e).lo;
+        let Some(from_output) = self.tcx.lang_items.get(LangItem::TryTraitFromOutput) else {
+            self.err(lo, "missing `from_output` lang item".into()); return self.tcx.tys.error;
+        };
+        let t = match expected {
+            Some(x) => x,
+            None => self.fresh(0),
+        };
+        let full = self.infer_item_args(from_output, &[t]);
+        let sig = self.tcx.fn_sig(self.prog, from_output).unwrap().clone();
+        let (ps, _) = self.instantiate_call_signature(from_output, &full, &sig);
+        let output = self.normalize_signature(ps[0]);
+        self.register_method_obligation(from_output, &full);
+        self.apply_fn_bounds(from_output, &full, lo);
+        self.b.dependencies.push(from_output);
+        let prev = self.diverges;
+        self.try_stack.push((t, self.ret_stack.len(), false, output));
+        // (no expectation: the output is not a coercion site for the tail, see below; even a
+        // soft one would deref-coerce `&s` to `&str`)
+        let bt = self.check_block(b, None);
+        let (_, _, left, _) = self.try_stack.pop().unwrap();
+        let blk = *self.ast().block(b);
+        // The tail is `from_output`'s argument, whose type is the projection `<T as Try>::Output`:
+        // rustc coerces it to that projection's variable, which only unifies, and the projection
+        // then has to hold (E0271). A `&String` tail is no `&str` output; a diverging one is any.
+        let (tail, x, pos) = match self.ast().stmts(b).last() {
+            Some(Stmt::Expr(false, x)) => (bt, Some(*x), self.ast().expr(*x).lo),
+            // (`()` at the block's end, reached or not)
+            _ => (self.tcx.tys.unit, None, blk.hi),
+        };
+        let tail_s = self.shallow(tail);
+        if matches!(self.tcx.tys.kind(tail_s), TyKind::Never) {
+            self.coerce_or_unify(tail, output, x, pos);
+        } else if !self.unify_raw(tail, output, false) {
+            let (ts, os) = (self.ty_str(t), self.ty_str(tail));
+            self.err(pos, format!("E0271: type mismatch resolving `<{} as Try>::Output == {}`", ts, os));
+        }
+        // a `?` that leaves the block makes its end reachable (rustc check_block: may_break)
+        if left {
+            self.diverges = prev;
+        }
+        self.b.try_branch.insert(e.0, (from_output, self.tcx.tys.mk_list(&[t]), output));
+        t
     }
 
     pub fn lang_item(&self, path: &[&str]) -> Option<DefId> {
@@ -6303,8 +7301,8 @@ impl<'a> Fcx<'a> {
 
     fn check_lit(&mut self, e: ExprId, k: LitKind, expected: Option<TyId>) -> TyId {
         let f = &self.prog.files[self.file as usize];
-        let ex = f.ast.expr(e);
-        let text = std::str::from_utf8(f.bytes(ex.lo, ex.hi)).unwrap_or("");
+        let (lo, hi) = f.ast.expr_span(e);
+        let text = std::str::from_utf8(f.bytes(lo, hi)).unwrap_or("");
         match k {
             LitKind::Int | LitKind::Float => {
                 if let Some(suf) = crate::const_fold::int_suffix(text) {
@@ -6358,10 +7356,23 @@ impl<'a> Fcx<'a> {
     /// `(if c { &a } else { &b }) * 2` the arms stay `&u16` and `&u16: Mul<u16>` applies.
     fn operand_hint(&self, a: ExprId, hint: Option<TyId>) -> Option<TyId> {
         let mut x = a;
+        let mut negated = false;
         loop {
-            match self.ast().expr(x).kind {
+            match self.ast().expr(x).kind() {
                 ExprKind::Paren(i) => x = i,
-                ExprKind::Match(..) | ExprKind::If(..) | ExprKind::Block(..) | ExprKind::Unsafe(_) => return None,
+                // An unsuffixed numeric literal, negated or not, takes the hint's type in check_lit,
+                // where rustc gives it none (op.rs check_overloaded_binop checks the left operand
+                // with no expectation). When both operands are scalars the built-in operator makes
+                // the literal the right operand's type and the result's anyway; otherwise the
+                // operator is `<{float} as Mul<?R>>` until `?R` is known, and the literal may fall
+                // back to f64: `0.75 * sign` with an unannotated closure parameter `sign` stored
+                // into an f32 is E0271 in rustc, which the hint made an f32 product.
+                ExprKind::Unary(UnOp::Neg, i) => {
+                    negated = true;
+                    x = i;
+                }
+                ExprKind::Lit(LitKind::Int | LitKind::Float) => return None,
+                ExprKind::Match(..) | ExprKind::If(..) | ExprKind::Block(..) | ExprKind::Unsafe(_) | ExprKind::TryBlock(_) if !negated => return None,
                 _ => return hint,
             }
         }
@@ -6407,12 +7418,20 @@ impl<'a> Fcx<'a> {
                 // builtin path only when neither operand is a type variable, and check_overloaded_binop
                 // records the method for `?T: PartialEq<?R>` while it is ambiguous. Typing it as a
                 // built-in comparison unified both sides and made the capture analysis of
-                // `|p| *p == path` (p: &?T) consume `path` (a false E0382 in Scope's code_graph).
-                if !prim_ref && matches!(self.tcx.tys.kind(sa), TyKind::Adt(..) | TyKind::Ref(..) | TyKind::Tuple(..) | TyKind::Array(..) | TyKind::Slice(_) | TyKind::Str | TyKind::Dyn(..) | TyKind::Param(_) | TyKind::Infer(_) | TyKind::Alias(_, AliasTy { kind: AliasTyKind::Projection { .. }, .. })) {
+                // `|p| *p == path` (p: &?T) consume `path` (a false E0382 in an app's code_graph).
+                // Every alias is one too, an opaque type (`impl PartialEq` another fn returns)
+                // included, whatever its hidden type: a built-in comparison of an aggregate hidden
+                // type found two different values equal (an app's `structure(&a) != structure(&b)`
+                // over a tuple of maps, relax PR 152)
+                if !prim_ref && matches!(self.tcx.tys.kind(sa), TyKind::Adt(..) | TyKind::Ref(..) | TyKind::Tuple(..) | TyKind::Array(..) | TyKind::Slice(_) | TyKind::Str | TyKind::Dyn(..) | TyKind::Param(_) | TyKind::Infer(_) | TyKind::Alias(..)) {
                     if let Some(r) = self.check_cmp_trait(e, op, sa, b, lo, None) {
                         return r;
                     }
                 }
+                // a reference's type is only a hint: rustc gives the right operand a fresh
+                // variable, which the impls for `&A` (`PartialEq<&B>`, `<&mut B>`) leave open
+                // (`&n == &code?` with i32: PartialEq<Code>)
+                self.soft = prim_ref;
                 let tb = self.check_expr(b, Some(ta));
                 // A scalar left operand can implement a comparison against a local
                 // non-scalar right operand (for example `impl PartialEq<Code> for u16`).
@@ -6474,7 +7493,28 @@ impl<'a> Fcx<'a> {
                     self.cur_binop = e.0;
                     return self.check_op_trait(op, sa, b, lo, false);
                 }
-                self.check_expr(b, None);
+                // a non-primitive right operand, or a reference to one, is an operator trait call
+                // too (`256u32 >> &big` with `impl Shr<&Big> for u32`; rustc is_builtin_binop needs
+                // both operands integral): built in, the shift took the reference's address
+                // A type-variable right operand is one as well (rustc op.rs check_expr_binop: the
+                // builtin types apply only when neither operand is a type variable): `a >> n` with
+                // an unannotated closure parameter `n` is `<u8 as Shr<?N>>::Output` until `?N` is
+                // known, so integer fallback can make `1` in `(a >> n) & 1` an i32 (E0277). The
+                // operand's type is resolved with the pending obligations first, as rustc's
+                // resolve_vars_with_obligations does.
+                let tb0 = self.check_expr(b, None);
+                let sb0 = self.shallow(tb0);
+                let sb0 = if matches!(self.tcx.tys.kind(sb0), TyKind::Infer(_)) { self.retry_goals(false); self.shallow(sb0) } else { sb0 };
+                let non_prim = self.non_prim_operand(sb0);
+                if non_prim || self.ref_to_var(sb0) || matches!(self.tcx.tys.kind(sb0), TyKind::Infer(_)) {
+                    if let Some(r) = self.prim_lhs_op(op, e, sa, sb0, lo, false) {
+                        return r;
+                    }
+                    if non_prim {
+                        let (x, y) = (self.ty_str(sa), self.ty_str(sb0));
+                        self.err(lo, format!("E0277: {}", binop_unimplemented(op, &x, &y)));
+                    }
+                }
                 ta
             }
             _ => {
@@ -6513,7 +7553,7 @@ impl<'a> Fcx<'a> {
                 // a primitive left operand with a non-primitive right one is an operator trait
                 // call too (`3u32 * duration`: `impl Mul<Duration> for u32`; rustc is_builtin_binop
                 // needs both sides primitive)
-                if matches!(self.tcx.tys.kind(sb0), TyKind::Adt(..) | TyKind::Param(_) | TyKind::Alias(..) | TyKind::Infer(_)) {
+                if self.non_prim_operand(sb0) || self.ref_to_var(sb0) || matches!(self.tcx.tys.kind(sb0), TyKind::Infer(_)) {
                     let sa = self.shallow(ta);
                     if let Some(r) = self.prim_lhs_op(op, e, sa, sb0, lo, false) {
                         return r;
@@ -6645,7 +7685,7 @@ impl<'a> Fcx<'a> {
             return;
         }
         let what = match def.kind {
-            DefKind::AssocFn if self.tcx.fn_sig(self.prog, item).map_or(false, |s| s.self_kind != 0) => "method",
+            DefKind::AssocFn if self.tcx.fn_sig(self.prog, item).map_or(false, |s| s.self_kind() != 0) => "method",
             DefKind::AssocFn => "associated function",
             DefKind::AssocConst => "associated constant",
             _ => "associated item",
@@ -6707,13 +7747,14 @@ impl<'a> Fcx<'a> {
             self.b.res.insert(f.0, Res::Def(split.callee));
             self.set_ty(f, ty);
             ty
-        } else { self.check_expr(f, None) };
+        } else { self.check_expr_with_callee(f, None, true) };
         let mut fs = self.deeply_resolve_ignoring_regions_with_obligations(ft);
         // rustc_ast_lowering/src/expr.rs:594-679: collection already resolved
         // the callee and published the const/value argument split.
         let args = if let Some(split) = &legacy {
             if split.invalid {
-                self.err(lo, "invalid legacy const generic argument".into());
+                // (collection reported it: the call is an error expression, as rustc lowers it)
+                self.infcx.set_tainted_by_errors();
                 return self.tcx.tys.error;
             }
             if let TyKind::FnDef(d, gargs, _) = self.tcx.tys.kind(fs).clone() {
@@ -6765,7 +7806,7 @@ impl<'a> Fcx<'a> {
         let mut variadic = false;
         let (params, ret) = match self.tcx.tys.kind(fs).clone() {
             TyKind::FnDef(d, gargs, regions) => match self.tcx.fn_item_sig(self.prog, d).cloned() {
-                Some(sig) if sig.params.iter().any(|p| self.tcx.tys.has_error(*p)) || self.tcx.tys.has_error(sig.ret) => {
+                Some(sig) if sig.params(&self.tcx.tys).iter().any(|p| self.tcx.tys.has_error(*p)) || self.tcx.tys.has_error(sig.ret) => {
                     let n = self.prog.def_path(d);
                     self.err(lo, format!("`{}` has unresolved types in its signature -- fix its signature errors first", n));
                     for a in args {
@@ -6839,7 +7880,7 @@ impl<'a> Fcx<'a> {
                 self.select_before_closures();
             }
             for (i, a) in args.iter().enumerate() {
-                if matches!(self.ast().expr(*a).kind, ExprKind::Closure { .. }) != check_closures {
+                if self.is_closure_arg(*a) != check_closures {
                     continue;
                 }
                 if variadic && i >= params.len() {
@@ -6885,27 +7926,6 @@ impl<'a> Fcx<'a> {
         self.normalize_signature(ret)
     }
 
-    /// rustc check_return_or_body_tail, for fn, async fn and async block bodies: the tail is
-    /// coerced to the return type even after a diverging statement, so `panic!(); Ok(())` still
-    /// types the output and `panic!(); MyStruct` defines `impl MyTrait` as MyStruct. A body that
-    /// only diverges (`async { todo!() }`, `fn f() -> impl Sized { todo!() }`) leaves the return
-    /// type's still-open variable to fall back like any variable a `!` flowed into.
-    fn coerce_body_tail(&mut self, t: TyId, ret: TyId, pos: u32) {
-        if !self.diverges {
-            self.coerce_or_unify(t, ret, None, pos);
-            return;
-        }
-        let st = self.shallow(t);
-        if !matches!(self.tcx.tys.kind(st), TyKind::Never) {
-            let save = self.start_snapshot();
-            if !self.try_coerce(t, ret, None) { self.rollback_to(save); } else { self.commit_from(save); }
-        }
-        let sr = self.shallow(ret);
-        if matches!(self.tcx.tys.kind(sr), TyKind::Infer(_)) {
-            self.diverging.push(sr);
-        }
-    }
-
     /// `async [move] { .. }`: a coroutine -- a closure type with no parameters whose state
     /// holds the captures and a frame word, and which implements Future<Output = the block's
     /// type> (rustc lowers async blocks to coroutines; captures as for closures).
@@ -6938,7 +7958,7 @@ impl<'a> Fcx<'a> {
         let mut is_move = is_move;
         if mode == crate::ast::ASYNC_CLOSURE_BODY {
             if let Some(&(parent, _)) = self.closure_depth.last() {
-                if let ExprKind::Closure(prow) = self.ast().expr(ExprId(parent)).kind {
+                if let ExprKind::Closure(prow) = self.ast().expr(ExprId(parent)).kind() {
                     let parent_move = self.ast().row(prow).is_move;
                     force_move_if_consumes = parent_move;
                     is_move |= parent_move && self.expected_closure_kinds.get(&parent) == Some(&crate::upvar::ClosureKind::FnOnce);
@@ -7086,8 +8106,13 @@ impl<'a> Fcx<'a> {
         self.loops = save_loops;
         self.in_loop_condition = save_condition;
         self.coerce_or_unify(bt, rt, Some(body), self.ast().expr(body).lo);
-        // a coerced body keeps its own type: lowering converts it to the return type
-        if !self.b.coerce(body.0).is_some() {
+        // a coerced body keeps its own type: lowering converts it to the return type. So does a
+        // reborrowed one (`|| f()` with `f` returning `&mut T` for a `&T` return type: typed as the
+        // return type, the call would write a `&mut T` into a `&T` place), and one whose
+        // pointer-to-dyn coercion waits for its pointee (`|s| s` returning `&mut dyn Tr` for a
+        // `&mut ?S`): typed as the return type, its thin value was lowered as a fat one (relax
+        // issue 202).
+        if self.b.coerce(body.0).is_none() && self.b.reborrow(body.0).is_none() && !self.deferred_dyn.iter().any(|&(x, ..)| x.0 == body.0) {
             self.set_ty(body, rt);
         }
         self.ret_stack.pop();
@@ -7098,7 +8123,7 @@ impl<'a> Fcx<'a> {
         self.diverges = false;
         self.b.closures.push(e.0);
         let sig = self.async_closure_bound_signature(e);
-        let is_move = matches!(self.ast().expr(e).kind, ExprKind::Closure(row) if self.ast().row(row).is_move);
+        let is_move = matches!(self.ast().expr(e).kind(), ExprKind::Closure(row) if self.ast().row(row).is_move);
         let up = self.fresh(0);
         let kind = match self.expected_closure_kinds.get(&e.0).copied() {
             Some(kind) => self.tcx.tys.from_closure_kind(kind),
@@ -7118,12 +8143,12 @@ impl<'a> Fcx<'a> {
     /// make another repeat's count known); `Copy` is required unless the count is 0 or 1.
     fn check_repeat_exprs(&mut self) {
         let mut todo = Vec::new();
-        for (x, et, arr) in std::mem::take(&mut self.deferred_repeats) {
+        for (x, et, arr, written) in std::mem::take(&mut self.deferred_repeats) {
             let mut y = x;
-            while let ExprKind::Paren(i) = self.ast().expr(y).kind.clone() {
+            while let ExprKind::Paren(i) = self.ast().expr(y).kind() {
                 y = i;
             }
-            if matches!(self.ast().expr(y).kind, ExprKind::ConstBlock(..)) {
+            if matches!(self.ast().expr(y).kind(), ExprKind::ConstBlock(..)) {
                 continue;
             }
             if matches!(self.b.res.get(&y.0), Some(Res::Def(d)) if matches!(self.prog.def(*d).kind, DefKind::Const | DefKind::AssocConst)) {
@@ -7141,12 +8166,25 @@ impl<'a> Fcx<'a> {
             let count = self.deeply_resolve_ignoring_regions_with_obligations(count);
             let count = self.tcx.tys.expect_const(count);
             if matches!(self.tcx.tys.const_kind(count), crate::consts::ConstKind::Infer(_)) {
-                if self.b.errors.is_empty() { self.err(self.ast().expr(x).lo, "E0282: type annotations needed".into()); }
+                if self.b.errors.is_empty() {
+                    match written {
+                        // a count whose constant mentions a generic parameter does not evaluate:
+                        // rustc's error for the array type's ConstEvaluatable obligation
+                        // (NotConstEvaluatable::MentionsParam; `const_evaluatable_unchecked`)
+                        Some((n, lowered)) if matches!(self.tcx.tys.const_kind(lowered), crate::consts::ConstKind::Alias(..))
+                            && self.tcx.has_param(self.tcx.tys.intern(TyKind::Const(lowered))) =>
+                            self.err(self.ast().expr(n).lo, "error: constant expression depends on a generic parameter".into()),
+                        _ => self.err(self.ast().expr(x).lo, "E0282: type annotations needed".into()),
+                    }
+                }
                 continue;
             }
             if matches!(self.tcx.tys.const_kind(count), crate::consts::ConstKind::Error) || self.tcx.tys.has_error(self.tcx.tys.intern(TyKind::Const(count))) { continue; }
             todo.push((et, count));
         }
+        // A lookup into a deferred marker module is itself a demand. Only
+        // repetitions with an element to check need the Copy language item.
+        if todo.is_empty() { return; }
         let Some(td) = self.lang_item(&["marker", "Copy"]) else { return };
         // checks.rs:164-185: a value count of 0 or 1 copies nothing; a parameter or an
         // unevaluated (rigid) count may be > 1 after monomorphization
@@ -7181,9 +8219,13 @@ impl<'a> Fcx<'a> {
         let pick = match self.pick_all_method(e, rt, s, lo) {
             Ok(Some(pick)) => pick,
             Ok(None) => {
-                let ts = self.ty_str(rt);
-                let help = self.method_help(rt, s);
-                self.err(lo, format!("E0599: no method named `{}` found for `{}` in the current scope{}", self.prog.syms.str(s), ts, help));
+                // report_method_error, rustc_hir_typeck/src/method/suggest.rs:312-315:
+                // check through inference variables and generic arguments, not just TyKind::Error.
+                if !self.tcx.tys.has_error(self.infcx.deeply_resolve_ignoring_regions(rt)) {
+                    let ts = self.ty_str(rt);
+                    let help = self.method_help(rt, s);
+                    self.err(lo, format!("E0599: no method named `{}` found for `{}` in the current scope{}", self.prog.syms.str(s), ts, help));
+                }
                 for a in args { self.check_expr(*a, None); }
                 return error;
             }
@@ -7204,8 +8246,8 @@ impl<'a> Fcx<'a> {
         let own = sig.n_generics - sig.n_parent_generics;
         let mut tf = Vec::new();
         let turbofish_ok = self.check_seg_arg_count(turbofish, item, lo, true);
-        if let (true, Some(GenericArgs::Angle(v))) = (turbofish_ok, self.ast().gargs(turbofish)) {
-            for g in self.ast().list(*v) {
+        if let (true, Some(GenericArgsKind::Angle(v))) = (turbofish_ok, self.ast().gargs_kind(turbofish)) {
+            for g in self.ast().list(v) {
                 if let Some(lt) = self.generic_arg(g, item, self.tcx.fn_sig(self.prog, item).unwrap().n_parent_generics as usize + tf.len()) {
                     tf.push(lt);
                 }
@@ -7218,10 +8260,10 @@ impl<'a> Fcx<'a> {
             if let Some(&explicit) = tf.get(i) { self.eq(ty, explicit); }
             gargs.push(ty);
         }
-        let autoref = self.forced_autoref.take().unwrap_or(match sig.self_kind { 2 => 1, 3 => 2, _ => 0 });
+        let autoref = self.forced_autoref.take().unwrap_or(match sig.self_kind() { 2 => 1, 3 => 2, _ => 0 });
         self.b.dependencies.push(item);
         self.b.methods.insert(e.0, MethodRes { def: item, derefs: derefs as u32, autoref, args: self.tcx.tys.mk_list(&gargs) });
-        if sig.self_kind == 0 {
+        if sig.self_kind() == 0 {
             self.err(lo, format!("`{}` is an associated function, not a method", self.prog.syms.str(s)));
             return error;
         }
@@ -7230,7 +8272,7 @@ impl<'a> Fcx<'a> {
         // lifetimes are fresh.
         let mut full = self.infer_item_args(item, &gargs);
         full[..impl_full.len()].copy_from_slice(&impl_full);
-        self.write_method_user_type(e.0, item, &full);
+        self.write_method_user_type(e.0, item, &full, &tf);
         let (ps, ret) = self.instantiate_call_signature(item, &full, &sig);
         // method/confirm.rs:150-160 (add_obligations): registered once with the
         // instantiated args, before the arguments are checked.
@@ -7297,18 +8339,19 @@ impl<'a> Fcx<'a> {
         // Some(10)`, one impl); several impls (`&A: PartialEq<&B>` / `<&mut B>`, String's) leave
         // it open, as rustc's fresh variable does -- `x == &Unicode(y.as_ref())` with x:
         // &Unicode<CowStr> is `Unicode<&str>`, not `Unicode<CowStr>` (op.rs check_overloaded_binop)
-        let hint = if self.tcx.has_param(da) {
-            None
+        // `open`: the impls leave `L: Cmp<?R>` open, so rustc's ?R takes the right operand's own type
+        let (hint, open) = if self.tcx.has_param(da) {
+            (None, false)
         } else {
             let rhs = self.fresh(0);
             let mark = self.start_snapshot();
             let hint = match self.select_trait(td, da, &[rhs]) {
                 Ok(Some(_)) => {
                     let h = self.infcx.deeply_resolve_ignoring_regions(rhs);
-                    if self.tcx.tys.has_infer(h) { None } else { Some(h) }
+                    if self.tcx.tys.has_infer(h) { (None, true) } else { (Some(h), false) }
                 }
-                Ok(None) => None,
-                Err(_) => Some(ta),
+                Ok(None) => (None, true),
+                Err(_) => (Some(ta), false),
             };
             self.rollback_to(mark);
             hint
@@ -7322,6 +8365,19 @@ impl<'a> Fcx<'a> {
         let selection = self.select_trait(td, da, &[db]);
         let rhs = if selection.is_ok() {
             db
+        } else if checked_b.is_some() && open {
+            // a right operand checked as written is not coerced: rustc coerces it to ?R, which
+            // the impls left open (`&A: PartialEq<&B>` and `<&mut B>`), so ?R is its own type and
+            // `L: Cmp<R>` is unmet (op.rs check_overloaded_binop; relax issue 87: `&usize ==
+            // &&usize` compiled). The error names the innermost pair the impls for references
+            // reach: can't compare `usize` with `&usize`.
+            let (mut x, mut y) = (da, db);
+            while let (TyKind::Ref(_, i, _), TyKind::Ref(_, j, _)) = (self.tcx.tys.kind(x).clone(), self.tcx.tys.kind(y).clone()) {
+                (x, y) = (i, j);
+            }
+            let (x, y) = (self.ty_str(x), self.ty_str(y));
+            self.err(lo, format!("E0277: {}", binop_unimplemented(op, &x, &y)));
+            return Some(self.tcx.tys.bool_);
         } else if !matches!(self.select_trait(td, da, &[da]), Err(_)) {
             self.coerce_or_unify(tb, ta, Some(b), lo);
             da
@@ -7423,6 +8479,32 @@ impl<'a> Fcx<'a> {
         self.norm(r)
     }
 
+    /// A right operand no primitive operator takes: a non-primitive type, or a reference to one
+    /// (`x %= &big` with `impl RemAssign<&BigUint> for u32`). rustc is_builtin_binop needs both
+    /// operands primitive; core's forward-ref operator impls take references to primitives only.
+    fn non_prim_operand(&mut self, sb: TyId) -> bool {
+        let non_prim = |k: &TyKind| matches!(k, TyKind::Adt(..) | TyKind::Param(_) | TyKind::Alias(..));
+        if non_prim(self.tcx.tys.kind(sb)) {
+            return true;
+        }
+        if let TyKind::Ref(_, inner, _) = self.tcx.tys.kind(sb).clone() {
+            let si = self.shallow(inner);
+            return non_prim(self.tcx.tys.kind(si));
+        }
+        false
+    }
+
+    /// A reference to a type not known yet (`|t| x - t` where `t: &?V` comes from a map whose value
+    /// type a later `insert` gives): rustc's overloaded path, where `f64: Sub<&?V>` selects core's
+    /// `Sub<&f64> for f64`; the built-in one would unify `f64` with `&?V` (E0308).
+    fn ref_to_var(&mut self, sb: TyId) -> bool {
+        if let TyKind::Ref(_, inner, _) = self.tcx.tys.kind(sb).clone() {
+            let si = self.shallow(inner);
+            return matches!(self.tcx.tys.kind(si), TyKind::Infer(_));
+        }
+        false
+    }
+
     /// `prim op adt`: the operator trait impl of the primitive for the right type. A literal
     /// left operand takes the type of the single primitive impl with that right type.
     /// With `assign`, `prim op= adt` through the `<Op>Assign` impl (`n /= NonZero<u32>`).
@@ -7436,6 +8518,8 @@ impl<'a> Fcx<'a> {
             (BinOp::BitAnd, true) => ("BitAndAssign", "bitand_assign"),
             (BinOp::BitOr, true) => ("BitOrAssign", "bitor_assign"),
             (BinOp::BitXor, true) => ("BitXorAssign", "bitxor_assign"),
+            (BinOp::Shl, true) => ("ShlAssign", "shl_assign"),
+            (BinOp::Shr, true) => ("ShrAssign", "shr_assign"),
             (_, true) => return None,
             (op, false) => match op {
                 BinOp::Add => ("Add", "add"),
@@ -7446,6 +8530,8 @@ impl<'a> Fcx<'a> {
                 BinOp::BitAnd => ("BitAnd", "bitand"),
                 BinOp::BitOr => ("BitOr", "bitor"),
                 BinOp::BitXor => ("BitXor", "bitxor"),
+                BinOp::Shl => ("Shl", "shl"),
+                BinOp::Shr => ("Shr", "shr"),
                 _ => return None,
             },
         };
@@ -7479,7 +8565,7 @@ impl<'a> Fcx<'a> {
                 self.select_before_closures();
             }
             for (i, a) in args.iter().enumerate() {
-                if matches!(self.ast().expr(*a).kind, ExprKind::Closure { .. }) != check_closures {
+                if self.is_closure_arg(*a) != check_closures {
                     continue;
                 }
                 let pt = if i + 1 < ps.len() { ps[i + 1] } else { error };
@@ -7489,7 +8575,7 @@ impl<'a> Fcx<'a> {
                     // (`.filter(|(_, c)| ..)` into `Filter<_, fn(&(usize, &str)) -> bool>`)
                     let ei = self.deeply_resolve_ignoring_regions_with_obligations(ei);
                     let to_fn_ptr = matches!(self.tcx.tys.kind(self.shallow(ei)), TyKind::FnPtr(..));
-                    if to_fn_ptr || !matches!(self.ast().expr(*a).kind, ExprKind::Closure { .. }) {
+                    if to_fn_ptr || !self.is_closure_arg(*a) {
                         let t = self.check_expr(*a, Some(ei));
                         let ei = self.deeply_resolve_ignoring_regions_with_obligations(ei);
                         let pt = self.deeply_resolve_ignoring_regions_with_obligations(pt);
@@ -7515,8 +8601,8 @@ impl<'a> Fcx<'a> {
         let error = self.tcx.tys.error;
         let mut tf = Vec::new();
         let turbofish_ok = self.check_seg_arg_count(turbofish, item, lo, true);
-        if let (true, Some(GenericArgs::Angle(v))) = (turbofish_ok, self.ast().gargs(turbofish)) {
-            for g in self.ast().list(*v) {
+        if let (true, Some(GenericArgsKind::Angle(v))) = (turbofish_ok, self.ast().gargs_kind(turbofish)) {
+            for g in self.ast().list(v) {
                 if let Some(lt) = self.generic_arg(g, item, self.tcx.fn_sig(self.prog, item).unwrap().n_parent_generics as usize + tf.len()) {
                     tf.push(lt);
                 }
@@ -7534,7 +8620,7 @@ impl<'a> Fcx<'a> {
         let sig = self.tcx.fn_sig(self.prog, item).cloned().unwrap();
         let autoref = match self.forced_autoref.take() {
             Some(a) => a,
-            None => match sig.self_kind {
+            None => match sig.self_kind() {
                 2 => 1,
                 3 => 2,
                 _ => 0,
@@ -7548,7 +8634,7 @@ impl<'a> Fcx<'a> {
                 if matches!(known, crate::consts::GenericArg::Lifetime(_)) { *arg = known; }
             }
         }
-        self.write_method_user_type(e.0, item, &full);
+        self.write_method_user_type(e.0, item, &full, &tf);
         let (ps, r) = self.instantiate_call_signature(item, &full, &sig);
         // A probe only establishes that the trait may hold, even when it found
         // one impl. Confirm the pick by retaining its trait obligation (nightly
@@ -7605,7 +8691,7 @@ impl<'a> Fcx<'a> {
         if self.prog.def(td).kind != DefKind::Trait { return; }
         let indices = self.tcx.generic_indices_of(self.prog, td);
         let n = indices.types_consts.len() + indices.lifetimes.len();
-        let predicate = crate::next_solver::collect::trait_predicate(td, full[..n].to_vec());
+        let predicate = crate::next_solver::collect::trait_predicate(&self.tcx.tys, td, &full[..n]);
         self.register_goal(Goal { param_env: self.param_env.clone(), predicate }, self.last_lo);
     }
 
@@ -7654,7 +8740,7 @@ impl<'a> Fcx<'a> {
     fn trait_goal(&self, td: DefId, ty: TyId, args: &[TyId]) -> Goal {
         let mut compact = vec![ty]; compact.extend_from_slice(args);
         let args = self.infer_item_args(td, &compact);
-        Goal { param_env: self.param_env.clone(), predicate: crate::next_solver::collect::trait_predicate(td, args) }
+        Goal { param_env: self.param_env.clone(), predicate: crate::next_solver::collect::trait_predicate(&self.tcx.tys, td, &args) }
     }
 
     fn select_unspecified_trait(&mut self, td: DefId, ty: TyId) -> Result<Option<ImplSource>, crate::next_solver::NoSolution> {
@@ -7699,10 +8785,16 @@ impl<'a> Fcx<'a> {
         let mut goals = Vec::new();
         for obligation in std::mem::take(&mut self.stalled_coroutine_goals) {
             let predicate = crate::next_solver::fold::fold_predicate(&self.tcx.tys, &obligation.goal.predicate, &mut resolver);
+            if predicate.flags(&self.tcx.tys) & crate::types::TypeFlags::HAS_NON_REGION_INFER.bits() != 0 { continue; }
             let predicate = crate::next_solver::fold::fold_predicate(&self.tcx.tys, &predicate, &mut EraseFreeRegions);
+            debug_assert!(!obligation.goal.param_env.is_scratch(), "relax: scratch ParamEnvId in stalled coroutine goal");
             goals.push((Goal { param_env: obligation.goal.param_env, predicate }, obligation.cause.span));
         }
-        self.tcx.coroutine_stalled_predicates.lock().unwrap_or_else(|e| e.into_inner()).insert(self.b.def, goals);
+        if goals.is_empty() {
+            self.tcx.coroutine_stalled_predicates.remove(&self.b.def);
+        } else {
+            self.tcx.coroutine_stalled_predicates.insert(self.b.def, goals);
+        }
     }
 
     /// writeback.rs visit_potentially_region_dependent_goals: the goals recorded while type-checking, resolved and
@@ -7721,21 +8813,77 @@ impl<'a> Fcx<'a> {
             let goal = Goal { param_env: obligation.goal.param_env, predicate };
             if seen.insert(goal.clone()) { goals.push((goal, obligation.cause.span)); }
         }
-        self.tcx.potentially_region_dependent_goals.lock().unwrap_or_else(|e| e.into_inner()).insert(self.b.def, goals);
+        if goals.is_empty() {
+            self.tcx.potentially_region_dependent_goals.remove(&self.b.def);
+        } else {
+            self.tcx.potentially_region_dependent_goals.insert(self.b.def, goals);
+        }
     }
 
     fn register_goal(&mut self, goal: Goal, lo: u32) {
-        self.fulfillment_cx.register_predicate_obligation(&self.infcx, crate::next_solver::fulfill::PredicateObligation { goal, recursion_depth: 0, cause: crate::next_solver::fulfill::ObligationCause { span: lo, body_id: self.b.def } });
+        self.fulfillment_cx.register_predicate_obligation(&self.infcx, self.prog, crate::next_solver::fulfill::PredicateObligation { goal, recursion_depth: 0, cause: crate::next_solver::fulfill::ObligationCause { span: lo, body_id: self.b.def } });
     }
 
     fn retry_goals(&mut self, final_: bool) {
         use crate::next_solver::fulfill::NextSolverError;
-        let errors = if final_ { self.fulfillment_cx.evaluate_obligations_error_on_ambiguity(&self.infcx, self.prog) }
+        let mut errors = if final_ { self.fulfillment_cx.evaluate_obligations_error_on_ambiguity(&self.infcx, self.prog) }
             else { self.fulfillment_cx.try_evaluate_obligations(&self.infcx, self.prog) };
-        for error in errors {
+        // rustc_trait_selection error_reporting/traits/mod.rs report_fulfillment_errors: `T: Sized`,
+        // `T: MetaSized`, `T: PointeeSized`, coercion and `WF` errors come last, so the first error
+        // reported carries the most type information (an ambiguity only the first); and the errors
+        // of desugarings (`?`) are reported after all others (its `from_expansion` pass)
+        let sizedness = [crate::lang_items::LangItem::Sized, crate::lang_items::LangItem::MetaSized, crate::lang_items::LangItem::PointeeSized]
+            .map(|l| self.tcx.lang_items.get(l));
+        errors.sort_by_key(|e| {
+            let o = match e { NextSolverError::TrueError(o) | NextSolverError::Ambiguity(o) | NextSolverError::Overflow(o) => o };
+            (self.desugared_spans.contains(&o.cause.span), match &o.goal.predicate.kind {
+                PredicateKind::Clause(crate::next_solver::ClauseKind::Trait(p)) if sizedness.iter().any(|s| *s == Some(p.trait_ref.def_id)) =>
+                    1 + sizedness.iter().position(|s| *s == Some(p.trait_ref.def_id)).unwrap_or(0),
+                PredicateKind::Coerce(_) => 4,
+                PredicateKind::Clause(crate::next_solver::ClauseKind::WellFormed(_)) => 5,
+                _ => 0,
+            })
+        });
+        // report_fulfillment_errors' covered_by_trait_error (fulfillment_errors.rs
+        // trait_error_implies_projection_error): a failing trait goal also fails every projection
+        // goal resting on it, and such a projection at the same span is not reported again
+        let covered: Vec<bool> = {
+            use crate::next_solver::ClauseKind;
+            let tys = &self.tcx.tys;
+            let resolved = |o: &crate::next_solver::fulfill::PredicateObligation| {
+                let mut r = crate::infer::resolve::DeepVariableResolver::new(&self.infcx);
+                crate::next_solver::fold::fold_predicate(tys, &o.goal.predicate, &mut r)
+            };
+            let failed: Vec<_> = errors.iter().filter_map(|e| match e {
+                NextSolverError::TrueError(o) => match resolved(o).kind {
+                    PredicateKind::Clause(ClauseKind::Trait(p)) => Some((o.cause.span, o.goal.param_env, p.trait_ref.def_id,
+                        tys.list(p.trait_ref.args).iter().filter_map(|a| match a { crate::consts::GenericArg::Type(t) => Some(*t), _ => None }).collect::<Vec<_>>())),
+                    _ => None,
+                },
+                _ => None,
+            }).collect();
+            errors.iter().map(|e| {
+                let NextSolverError::TrueError(o) = e else { return false };
+                let PredicateKind::Clause(ClauseKind::Projection(c)) = resolved(o).kind else { return false };
+                let crate::next_solver::AliasTerm::Ty(t) = c.projection_term else { return false };
+                let crate::types::TyKind::Alias(_, a) = *tys.kind(t) else { return false };
+                let crate::types::AliasTyKind::Projection { def_id } = a.kind else { return false };
+                let (trait_def, args) = (self.prog.def(def_id).parent, tys.list(a.args));
+                failed.iter().any(|(span, env, d, targs)| *span == o.cause.span && *env == o.goal.param_env && *d == trait_def && args.starts_with(targs))
+            }).collect()
+        };
+        for (i, error) in errors.into_iter().enumerate() {
+            if covered[i] { continue; }
             let (code, obligation) = match error {
                 NextSolverError::TrueError(o) => ("E0277", o),
-                NextSolverError::Ambiguity(o) => { if !self.b.errors.is_empty() { continue; } ("E0283", o) },
+                NextSolverError::Ambiguity(o) => {
+                    if !self.b.errors.is_empty() { continue; }
+                    // ambiguity.rs maybe_report_ambiguity: an ambiguity other than a trait goal's is
+                    // fallout of an error already reported (one of collection's, or a deduplicated one)
+                    // when the inference context is tainted
+                    if self.infcx.tainted_by_errors() && !matches!(o.goal.predicate.kind, PredicateKind::Clause(crate::next_solver::ClauseKind::Trait(_))) { continue; }
+                    ("E0283", o)
+                }
                 NextSolverError::Overflow(o) => ("E0275", o),
             };
             let predicate = &obligation.goal.predicate;
@@ -7743,6 +8891,24 @@ impl<'a> Fcx<'a> {
             // rustc's wording (rustc_trait_selection report_selection_error and core's
             // #[rustc_on_unimplemented] messages) for an unmet trait bound
             if let PredicateKind::Clause(crate::next_solver::ClauseKind::Trait(p)) = &predicate.kind {
+                // ambiguity.rs maybe_report_ambiguity: an ambiguous `_: Sized` (or `MetaSized`) is
+                // an inference failure (E0282); one at a `Trait::item` path whose trait is the
+                // predicate's is E0790 (the item named without the type that implements it)
+                if code == "E0283" {
+                    if sizedness[..2].iter().any(|s| *s == Some(p.trait_ref.def_id)) {
+                        self.err(obligation.cause.span, "E0282: type annotations needed".to_string());
+                        continue;
+                    }
+                    if let Some(&(_, item)) = self.trait_item_paths.get(&obligation.cause.span).filter(|(t, _)| *t == p.trait_ref.def_id) {
+                        let (verb, noun) = match self.prog.def(item).kind {
+                            DefKind::AssocFn => ("call", "function"),
+                            DefKind::AssocConst => ("refer to the", "constant"),
+                            _ => ("refer to the", "type"),
+                        };
+                        self.err(obligation.cause.span, format!("E0790: cannot {verb} associated {noun} on trait without specifying the corresponding `impl` type"));
+                        continue;
+                    }
+                }
                 let (prog, tcx) = (self.prog, self.tcx);
                 let p = normalize_clause_for_diagnostics(&self.infcx, prog, &obligation.goal.param_env, p);
                 let mut msg = trait_error_message(prog, tcx, code, &p, &mut |t| self.ty_str(t));
@@ -7841,7 +9007,7 @@ impl<'a> Fcx<'a> {
     /// rustc_hir `Expr::is_place_expr` with `check_named_place_expr`'s projection rule: a place based on a local or
     /// static, or containing a dereference.
     fn is_named_place(&self, e: ExprId) -> bool {
-        match self.ast().expr(e).kind {
+        match self.ast().expr(e).kind() {
             ExprKind::Paren(x) => self.is_named_place(x),
             ExprKind::Path(_) => match self.b.res.get(&e.0) {
                 Some(Res::Local(_)) | Some(Res::Err) | None => true,
@@ -7855,10 +9021,60 @@ impl<'a> Fcx<'a> {
         }
     }
 
+    /// A call no macro resolved (the parser keeps it without arguments): rustc's resolve error. A
+    /// path's is E0433 at its first segment that names nothing, the macro's own included
+    /// (rustc_resolve finalize_macro_resolutions, FailedToResolve: `not_a_dependency::log!`,
+    /// `dependency::no_such_macro!`, `not_a_crate::vec!`); a name's is "cannot find macro" in this
+    /// scope, uncoded. A built-in the parser reads in place, by its name or through a std crate's
+    /// path, whose arguments did not parse keeps the dialect's message.
+    fn unresolved_macro(&mut self, path: &crate::ast::Path, name: &str, lo: u32) {
+        let prog = self.prog;
+        let segs = crate::program::path_segs(prog, self.file, path);
+        let written = self.ast().segs(path.segs);
+        let n = segs.len();
+        let in_place = crate::parser::args_in_place(name.as_bytes());
+        if n == 1 && !path.global() {
+            if in_place {
+                self.err(lo, format!("macro `{}!` is not supported", name));
+                return;
+            }
+            let (at, message) = prog.unresolved_name_message(self.file, self.module, path, "macro");
+            self.err(at, format!("{}{message}", relax_front::diagnostics::UNCODED_PREFIX));
+            return;
+        }
+        let mut parent = None;
+        let mut failed = n - 1;
+        for k in 0..n - 1 {
+            let _quiet = crate::program::QuietLookups::begin();
+            match prog.resolve_mod_path(self.module, path.global(), &segs[..=k], false, false) {
+                Some(d) => parent = Some(d),
+                None => { failed = k; break; }
+            }
+        }
+        if failed == n - 1 && self.tcx.validates(prog, self.file) && path.no_qself() {
+            if let Some(e) = prog.path_privacy(self.module, path.global(), &segs[..n - 1], Some(true), false, false)
+                .filter(|_| path.lo < prog.files[self.file as usize].src_len)
+            {
+                if let Some(m) = crate::lint::privacy_diag(prog, self.file, path.lo, &e) {
+                    self.err(path.lo, m);
+                    return;
+                }
+            }
+        }
+        let std_module = parent.is_some_and(|d| matches!(prog.syms.str(prog.crates[prog.def(d).krate as usize].name), "core" | "std" | "alloc"));
+        if failed == n - 1 && in_place && std_module {
+            self.err(lo, format!("macro `{}!` is not supported", name));
+            return;
+        }
+        let names: Vec<_> = written.iter().map(|s| self.text(self.ast().seg_name(*s))).collect();
+        let message = prog.path_resolution_message(self.module, path.global(), &names, failed, parent);
+        self.err(self.ast().seg_name(written[failed]).lo, format!("E0433: {message}"));
+    }
+
     fn check_mac(&mut self, e: ExprId, m: &MacCall, expected: Option<TyId>, lo: u32) -> TyId {
         let ast = self.ast();
         let name = match ast.segs(m.path.segs).last() {
-            Some(s) => self.text(s.name),
+            Some(s) => self.text(self.ast().seg_name(*s)),
             None => "",
         };
         let unit = self.tcx.tys.unit;
@@ -7907,7 +9123,7 @@ impl<'a> Fcx<'a> {
             return never;
         }
         if m.args == NO_MAC_ARGS {
-            self.err(lo, format!("macro `{}!` is not supported", name));
+            self.unresolved_macro(&m.path, name, lo);
             return self.tcx.tys.error;
         }
         let margs = ast.mac_arg(m.args);
@@ -7944,11 +9160,11 @@ impl<'a> Fcx<'a> {
                 never
             }
             "matches" | "assert_matches" | "debug_assert_matches" => {
-                if let (Some(&x), Some(p)) = (mexprs.first(), margs.pat) {
+                if let (Some(&x), Some(p)) = (mexprs.first(), margs.pat.get()) {
                     let t = self.check_expr(x, None);
                     let saved = self.scopes.len();
                     self.check_pat(p, t);
-                    if let Some(g) = margs.guard {
+                    if let Some(g) = margs.guard.get() {
                         self.check_expr(g, Some(bool_));
                     }
                     self.scopes.truncate(saved);
@@ -7981,8 +9197,8 @@ impl<'a> Fcx<'a> {
         let first = exprs[0];
         let f = &self.prog.files[self.file as usize];
         let fe = ast.expr(first);
-        if let ExprKind::Lit(LitKind::Str) | ExprKind::Lit(LitKind::RawStr) = fe.kind {
-            let text = std::str::from_utf8(f.bytes(fe.lo, fe.hi)).unwrap_or("");
+        if let ExprKind::Lit(LitKind::Str) | ExprKind::Lit(LitKind::RawStr) = fe.kind() {
+            let text = std::str::from_utf8(f.bytes(fe.lo, ast.expr_hi(first))).unwrap_or("");
             let s = crate::lit::unescape_str(text);
             let pieces = crate::lit::parse_fmt(&s);
             for p in &pieces {
@@ -8038,14 +9254,16 @@ impl crate::types::fold::TypeFolder for EraseFreeRegions {
 fn normalize_clause_for_diagnostics(infcx: &crate::infer::InferCtxt<'_>, prog: &Program, env: &crate::next_solver::ParamEnvId, p: &crate::next_solver::TraitClause) -> crate::next_solver::TraitClause {
     use crate::types::TypeFlags;
     let tys = &infcx.tcx.tys;
-    let mut p = p.clone();
-    for arg in p.trait_ref.args.iter_mut() {
+    let mut p = *p;
+    let mut args = tys.list(p.trait_ref.args).to_vec();
+    for arg in args.iter_mut() {
         let crate::consts::GenericArg::Type(t) = arg else { continue };
         let resolved = infcx.deeply_resolve_ignoring_regions(*t);
         if !tys.flags(resolved).intersects(TypeFlags::HAS_ALIAS) { continue; }
         let normalized = infcx.probe(|_| crate::next_solver::fulfill::ObligationCtxt::new(infcx, prog).deeply_normalize_ty(env, resolved).ok());
         if let Some(n) = normalized.filter(|&n| !tys.flags(n).intersects(TypeFlags::HAS_NON_REGION_INFER)) { *t = n; }
     }
+    p.trait_ref.args = tys.mk_list(&args);
     p
 }
 
@@ -8075,10 +9293,10 @@ pub fn const_str(prog: &Program, tcx: &Tcx, c: crate::consts::Const) -> String {
 
 fn alias_const_str(prog: &Program, d: DefId) -> String {
     if prog.def(d).kind == DefKind::AnonConst {
-        if let Some((file, relax_front::def_collector::NodeId::AnonConst(e))) = prog.def_id_to_node_id.get(&d) {
-            let pf = &prog.files[*file as usize];
-            let ex = pf.ast.expr(*e);
-            if let Ok(text) = std::str::from_utf8(pf.bytes(ex.lo, ex.hi)) { return text.to_string(); }
+        if let Some((file, relax_front::def_collector::NodeId::AnonConst(e))) = prog.def_node(d) {
+            let pf = &prog.files[file as usize];
+            let (lo, hi) = pf.ast.expr_span(e);
+            if let Ok(text) = std::str::from_utf8(pf.bytes(lo, hi)) { return text.to_string(); }
         }
     }
     prog.def_path(d)
@@ -8097,7 +9315,7 @@ fn term_str(prog: &Program, tcx: &Tcx, t: &Term, ty_str: &mut dyn FnMut(TyId) ->
 }
 
 fn alias_term_str(prog: &Program, a: &AliasTerm, ty_str: &mut dyn FnMut(TyId) -> String) -> String {
-    match a { AliasTerm::Ty(t) => ty_str(*t), AliasTerm::Const(c) => alias_const_str(prog, c.kind.def_id()) }
+    match a { AliasTerm::Ty(t) => ty_str(*t), AliasTerm::Const { def_id, .. } => alias_const_str(prog, *def_id) }
 }
 
 /// A predicate as rustc's Display writes one (`T: Trait`, `<T as Trait>::A == U`, `a <: b`,
@@ -8105,7 +9323,7 @@ fn alias_term_str(prog: &Program, a: &AliasTerm, ty_str: &mut dyn FnMut(TyId) ->
 pub fn predicate_str(prog: &Program, tcx: &Tcx, p: &Predicate, ty_str: &mut dyn FnMut(TyId) -> String) -> String {
     match &p.kind {
         PredicateKind::Clause(ClauseKind::Trait(t)) => {
-            let args: Vec<String> = t.trait_ref.args.iter().map(|a| generic_arg_str(prog, tcx, a, ty_str)).collect();
+            let args: Vec<String> = tcx.tys.list(t.trait_ref.args).iter().map(|a| generic_arg_str(prog, tcx, a, ty_str)).collect();
             let name = prog.name(t.trait_ref.def_id);
             let tr = if args.len() > 1 { format!("{}<{}>", name, args[1..].join(", ")) } else { name.to_string() };
             format!("{}: {}", args.first().cloned().unwrap_or_default(), tr)
@@ -8149,7 +9367,7 @@ pub(crate) fn obligation_message(prog: &Program, tcx: &Tcx, code: &str, predicat
 
 pub(crate) fn trait_error_message(prog: &Program, tcx: &Tcx, code: &str, p: &crate::next_solver::TraitClause, ty_str: &mut dyn FnMut(TyId) -> String) -> String {
     let mut args = Vec::new();
-    for arg in &p.trait_ref.args {
+    for arg in tcx.tys.list(p.trait_ref.args) {
         args.push(generic_arg_str(prog, tcx, arg, ty_str));
     }
     let td = p.trait_ref.def_id;
@@ -8157,6 +9375,10 @@ pub(crate) fn trait_error_message(prog: &Program, tcx: &Tcx, code: &str, p: &cra
     let core = Some(prog.def(td).krate) == prog.prelude_crate || matches!(prog.syms.str(prog.crates[prog.def(td).krate as usize].name), "core" | "alloc" | "std");
     let self_ty = args.first().cloned().unwrap_or_default();
     let tr = if args.len() > 1 { format!("{}<{}>", name, args[1..].join(", ")) } else { name.clone() };
+    // an operator trait call whose operand types fallback decided (`u8: BitAnd<i32>`)
+    if let ("E0277", true, [_, rhs]) = (code, core, &args[..]) {
+        if let Some(msg) = op_trait_on_unimplemented(&name, &self_ty, rhs) { return msg; }
+    }
     match code {
         "E0277" if tcx.lang_items.get(crate::lang_items::LangItem::Sized) == Some(td) => format!("the size for values of type `{}` cannot be known at compilation time", self_ty),
         "E0277" if core && name == "Send" => format!("`{}` cannot be sent between threads safely", self_ty),
@@ -8164,7 +9386,7 @@ pub(crate) fn trait_error_message(prog: &Program, tcx: &Tcx, code: &str, p: &cra
         "E0277" if core && name == "Iterator" => format!("`{}` is not an iterator", self_ty),
         // core's FromIterator #[rustc_on_unimplemented] (library/core/src/iter/traits/collect.rs)
         "E0277" if core && name == "FromIterator" && args.len() == 2 => {
-            let self_kind = match p.trait_ref.args.first() { Some(crate::consts::GenericArg::Type(t)) => Some(tcx.tys.kind(*t)), _ => None };
+            let self_kind = match tcx.tys.list(p.trait_ref.args).first() { Some(crate::consts::GenericArg::Type(t)) => Some(tcx.tys.kind(*t)), _ => None };
             match self_kind {
                 Some(TyKind::Ref(_, inner, _)) if matches!(tcx.tys.kind(*inner), TyKind::Slice(_)) => format!("a slice of type `{}` cannot be built since we need to store the elements somewhere", self_ty),
                 Some(TyKind::Slice(_)) => format!("a slice of type `{}` cannot be built since `{}` has no definite size", self_ty, self_ty),
@@ -8238,8 +9460,12 @@ pub fn type_name(prog: &Program, tcx: &Tcx, t: TyId) -> String {
     match tcx.tys.kind(t) {
         TyKind::Adt(d, args, _) => {
             let mut s = type_path(prog, tcx, *d);
-            if !args.is_empty() {
-                s.push_str(&format!("<{}>", list(tcx.tys.list(*args))));
+            // the trailing arguments that are their parameter's default are left out, as rustc's
+            // printer leaves them (`Vec<u8>` for `Vec<u8, Global>`)
+            let args = tcx.tys.list(*args);
+            let shown = tcx.shown_args(prog, *d, args);
+            if shown > 0 {
+                s.push_str(&format!("<{}>", list(&args[..shown])));
             }
             s
         }
@@ -8292,15 +9518,17 @@ pub fn type_name(prog: &Program, tcx: &Tcx, t: TyId) -> String {
             if *e & crate::tcx::ASYNC_FN_BODY == 0 {
                 if let (Some(d), Some(pf)) = (owner_def, prog.files.get(*file as usize)) {
                     let it = pf.ast.item(prog.def(d).item);
-                    let me = pf.ast.expr(crate::ast::ExprId(*e));
+                    let (me_lo, me_hi) = pf.ast.expr_span(crate::ast::ExprId(*e));
                     let _ = it;
                     for i in prog.item_expr_ranges(*file, prog.def(d).item).into_iter().flat_map(|(a, b)| a..b) {
                         if i == *e || !pf.ast.has_expr(crate::ast::ExprId(i)) {
                             continue;
                         }
-                        let x = pf.ast.expr(crate::ast::ExprId(i));
-                        if matches!(x.kind, crate::ast::ExprKind::Closure { .. } | crate::ast::ExprKind::Async(..)) && x.lo <= me.lo && me.hi <= x.hi && (x.lo, x.hi) != (me.lo, me.hi) {
-                            depth += 1;
+                        let id = crate::ast::ExprId(i);
+                        let x = pf.ast.expr(id);
+                        if matches!(x.kind(), crate::ast::ExprKind::Closure { .. } | crate::ast::ExprKind::Async(..)) && x.lo <= me_lo {
+                            let hi = pf.ast.expr_hi(id);
+                            if me_hi <= hi && (x.lo, hi) != (me_lo, me_hi) { depth += 1; }
                         }
                     }
                 }
@@ -8355,7 +9583,7 @@ pub fn type_name(prog: &Program, tcx: &Tcx, t: TyId) -> String {
 fn dyn_trait_names(d: DefId, autos: &[DefId], path: impl Fn(DefId) -> String) -> (String, Vec<String>) {
     let auto_only = autos.contains(&d);
     let mut names: Vec<String> = autos.iter().filter(|a| auto_only || **a != d).map(|a| path(*a)).collect();
-    names.sort();
+    names.sort_unstable();
     let head = if auto_only { names.remove(0) } else { path(d) };
     (head, names)
 }
@@ -8388,7 +9616,7 @@ pub fn item_path(prog: &Program, tcx: &Tcx, d: DefId) -> String {
     }
     let parent = def.parent;
     if parent != crate::program::NO_DEF && prog.def(parent).kind == DefKind::Impl {
-        if let Some(&st) = tcx.impl_self.get(&parent) {
+        if let Some(st) = tcx.impl_self(prog, parent) {
             if let TyKind::Adt(sd, args, _) = tcx.tys.kind(st) {
                 let mut s = item_path(prog, tcx, *sd);
                 if !args.is_empty() {
@@ -8407,7 +9635,23 @@ pub fn item_path(prog: &Program, tcx: &Tcx, d: DefId) -> String {
 }
 
 pub fn ty_to_string(stable_closures: bool, prog: &Program, tcx: &Tcx, t: TyId) -> String {
+    ty_string(stable_closures, false, prog, tcx, t)
+}
+
+/// A type as rustc's diagnostics print it: an ADT's trailing arguments that equal their
+/// parameter's default are left out (`Vec<u8>` for `Vec<u8, Global>`, rustc_middle
+/// ty/print/pretty.rs `generic_args_to_print`). For messages only: it lowers the defaults, so
+/// keys and names keep `ty_to_string`.
+pub fn ty_to_diag_string(prog: &Program, tcx: &Tcx, t: TyId) -> String {
+    ty_string(false, true, prog, tcx, t)
+}
+
+fn ty_string(stable_closures: bool, elide: bool, prog: &Program, tcx: &Tcx, t: TyId) -> String {
     match tcx.tys.kind(t) {
+        TyKind::Shape(id) => {
+            let a = tcx.tys.shape_words(*id);
+            format!("shape<{}, {}>", a[1], a[2])
+        }
         TyKind::Bool => "bool".to_string(),
         TyKind::Char => "char".to_string(),
         TyKind::Str => "str".to_string(),
@@ -8420,7 +9664,7 @@ pub fn ty_to_string(stable_closures: bool, prog: &Program, tcx: &Tcx, t: TyId) -
                 if i > 0 {
                     s.push_str(", ");
                 }
-                s.push_str(&ty_to_string(stable_closures, prog, tcx, *x));
+                s.push_str(&ty_string(stable_closures, elide, prog, tcx, *x));
             }
             if tcx.tys.list(*v).len() == 1 {
                 s.push(',');
@@ -8428,20 +9672,22 @@ pub fn ty_to_string(stable_closures: bool, prog: &Program, tcx: &Tcx, t: TyId) -
             s.push(')');
             s
         }
-        TyKind::Array(e, n) => format!("[{}; {}]", ty_to_string(stable_closures, prog, tcx, *e), const_str(prog, tcx, *n)),
+        TyKind::Array(e, n) => format!("[{}; {}]", ty_string(stable_closures, elide, prog, tcx, *e), const_str(prog, tcx, *n)),
         TyKind::Const(v) => const_str(prog, tcx, *v),
-        TyKind::Slice(e) => format!("[{}]", ty_to_string(stable_closures, prog, tcx, *e)),
-        TyKind::Ref(m, e, _) => format!("&{}{}", if *m { "mut " } else { "" }, ty_to_string(stable_closures, prog, tcx, *e)),
-        TyKind::Ptr(m, e) => format!("*{} {}", if *m { "mut" } else { "const" }, ty_to_string(stable_closures, prog, tcx, *e)),
+        TyKind::Slice(e) => format!("[{}]", ty_string(stable_closures, elide, prog, tcx, *e)),
+        TyKind::Ref(m, e, _) => format!("&{}{}", if *m { "mut " } else { "" }, ty_string(stable_closures, elide, prog, tcx, *e)),
+        TyKind::Ptr(m, e) => format!("*{} {}", if *m { "mut" } else { "const" }, ty_string(stable_closures, elide, prog, tcx, *e)),
         TyKind::Adt(d, args, _) => {
             let mut s = prog.name(*d).to_string();
+            let args = tcx.tys.list(*args);
+            let args = if elide { &args[..tcx.shown_args(prog, *d, args)] } else { args };
             if !args.is_empty() {
                 s.push('<');
-                for (i, x) in tcx.tys.list(*args).iter().enumerate() {
+                for (i, x) in args.iter().enumerate() {
                     if i > 0 {
                         s.push_str(", ");
                     }
-                    s.push_str(&ty_to_string(stable_closures, prog, tcx, *x));
+                    s.push_str(&ty_string(stable_closures, elide, prog, tcx, *x));
                 }
                 s.push('>');
             }
@@ -8453,17 +9699,18 @@ pub fn ty_to_string(stable_closures: bool, prog: &Program, tcx: &Tcx, t: TyId) -
                 if i > 0 {
                     s.push_str(", ");
                 }
-                s.push_str(&ty_to_string(stable_closures, prog, tcx, *x));
+                s.push_str(&ty_string(stable_closures, elide, prog, tcx, *x));
             }
             s.push_str(") -> ");
-            s.push_str(&ty_to_string(stable_closures, prog, tcx, *r));
+            s.push_str(&ty_string(stable_closures, elide, prog, tcx, *r));
             s
         }
         TyKind::FnDef(d, _, _) => format!("fn item {}", prog.def_path(*d)),
         TyKind::Param(i) => format!("T{}", i),
-        TyKind::Infer(v) => format!("?{}", v),
-        TyKind::IntVar(v) => format!("?I{}", v),
-        TyKind::FloatVar(v) => format!("?F{}", v),
+        // rustc_type_ir/src/ty_kind.rs `impl Display for InferTy`: messages name no variable
+        TyKind::Infer(_) => "_".to_string(),
+        TyKind::IntVar(_) => "{integer}".to_string(),
+        TyKind::FloatVar(_) => "{float}".to_string(),
         TyKind::Bound(d, b) => format!("^{}.{}:{:?}", d, b.var.0, b.kind),
         TyKind::Placeholder(p) => format!("!U{}.{}", p.universe.0, p.bound.0),
         TyKind::Closure(f, e, crate::types::ClosureArgs { parent_args: owner, .. }) => {
@@ -8486,7 +9733,7 @@ pub fn ty_to_string(stable_closures: bool, prog: &Program, tcx: &Tcx, t: TyId) -
                     if i > 0 {
                         s.push_str(", ");
                     }
-                    s.push_str(&ty_to_string(stable_closures, prog, tcx, *a));
+                    s.push_str(&ty_string(stable_closures, elide, prog, tcx, *a));
                 }
                 s.push('>');
             }
@@ -8498,7 +9745,7 @@ pub fn ty_to_string(stable_closures: bool, prog: &Program, tcx: &Tcx, t: TyId) -
         }
         TyKind::Alias(_, AliasTy { kind: AliasTyKind::Projection { def_id: d }, args, regions: _ }) => {
             let st = match tcx.tys.list(*args).first() {
-                Some(t) => ty_to_string(stable_closures, prog, tcx, *t),
+                Some(t) => ty_string(stable_closures, elide, prog, tcx, *t),
                 None => "?".to_string(),
             };
             format!("<{} as {}>::{}", st, prog.name(prog.def(*d).parent), prog.name(*d))
@@ -8515,7 +9762,7 @@ pub fn ty_to_string(stable_closures: bool, prog: &Program, tcx: &Tcx, t: TyId) -
             }
             s
         }
-        TyKind::Alias(_, alias) => format!("{}<{}>", prog.name(alias.kind.def_id()), tcx.tys.list(alias.args).iter().map(|ty| ty_to_string(stable_closures, prog, tcx, *ty)).collect::<Vec<_>>().join(", ")),
+        TyKind::Alias(_, alias) => format!("{}<{}>", prog.name(alias.kind.def_id()), tcx.tys.list(alias.args).iter().map(|ty| ty_string(stable_closures, elide, prog, tcx, *ty)).collect::<Vec<_>>().join(", ")),
         TyKind::Error => "{error}".to_string(),
     }
 }
@@ -8537,7 +9784,7 @@ pub fn prim_of(tcx: &Tcx, t: TyId) -> Option<Prim> {
 pub fn is_rest_pat(ast: &Ast, p: PatId) -> bool {
     match ast.pat(p) {
         Pat::Rest => true,
-        Pat::Ident { sub: Some(s), .. } => matches!(ast.pat(*s), Pat::Rest),
+        Pat::Ident { sub, .. } if let Some(s) = &sub.get() => matches!(ast.pat(*s), Pat::Rest),
         _ => false,
     }
 }
@@ -8585,6 +9832,28 @@ fn binop_unimplemented(op: crate::ast::BinOp, x: &str, y: &str) -> String {
         Lt | Le | Gt | Ge => format!("can't compare `{}` with `{}`", x, y),
         And | Or => format!("mismatched types: expected `bool`, found `{}`", y),
     }
+}
+
+/// core's `#[rustc_on_unimplemented]` message of an operator trait by its name, `x` its `Self` and
+/// `y` its `Rhs` (library/core/src/ops/arith.rs, bit.rs); None for any other trait.
+fn op_trait_on_unimplemented(name: &str, x: &str, y: &str) -> Option<String> {
+    use crate::ast::BinOp::*;
+    let op = match name {
+        "Add" => Add, "Sub" => Sub, "Mul" => Mul, "Div" => Div, "Rem" => Rem,
+        "BitAnd" => BitAnd, "BitOr" => BitOr, "BitXor" => BitXor, "Shl" => Shl, "Shr" => Shr,
+        "AddAssign" => return Some(format!("cannot add-assign `{y}` to `{x}`")),
+        "SubAssign" => return Some(format!("cannot subtract-assign `{y}` from `{x}`")),
+        "MulAssign" => return Some(format!("cannot multiply-assign `{x}` by `{y}`")),
+        "DivAssign" => return Some(format!("cannot divide-assign `{x}` by `{y}`")),
+        "RemAssign" => return Some(format!("cannot calculate and assign the remainder of `{x}` divided by `{y}`")),
+        "BitAndAssign" => return Some(format!("no implementation for `{x} &= {y}`")),
+        "BitOrAssign" => return Some(format!("no implementation for `{x} |= {y}`")),
+        "BitXorAssign" => return Some(format!("no implementation for `{x} ^= {y}`")),
+        "ShlAssign" => return Some(format!("no implementation for `{x} <<= {y}`")),
+        "ShrAssign" => return Some(format!("no implementation for `{x} >>= {y}`")),
+        _ => return None,
+    };
+    Some(binop_unimplemented(op, x, y))
 }
 
 /// An operator trait with no impl for the operands (rustc op.rs report_binop_failure): E0368

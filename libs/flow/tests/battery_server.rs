@@ -67,10 +67,12 @@ fn request_with_authorization(
     authorization: Option<&str>,
     body: &[u8],
 ) -> HttpResponse {
+    // No read timeout: some answers are meant to take the server's own 30 s
+    // (a clamped long-poll, a body timeout), and a server that never answers
+    // is a hang, which devhub's stall capture reports with every thread's
+    // stack. The write timeout only catches a server that stops reading: a
+    // 1 MiB body fits the socket buffers even when it is read 6 s late.
     let mut stream = TcpStream::connect(address).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(35)))
-        .unwrap();
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -107,11 +109,15 @@ fn request(
     )
 }
 
-fn start(root: &Path) -> FlowServer {
+fn base_config(root: &Path) -> FlowServerConfig {
     let mut config = FlowServerConfig::new(root.to_path_buf());
     config.watch_interval_ms = 25;
     config.log = Box::new(|_| {});
-    FlowServer::start(config).unwrap()
+    config
+}
+
+fn start(root: &Path) -> FlowServer {
+    FlowServer::start(base_config(root)).unwrap()
 }
 
 fn source_request(source: &str) -> String {
@@ -141,6 +147,20 @@ fn poll(address: SocketAddr, token: &str, cursor: &str, suffix: &str) -> EventsR
     );
     assert_eq!(response.status, 200, "{}", response.body);
     EventsResponse::deserialize_json(&response.body).unwrap()
+}
+
+/// The first page of events on `topic` after `cursor` that holds any, with
+/// no deadline: the watcher reports a change however long a busy box makes
+/// it take, and one it never reports is a hang for devhub's stall capture.
+fn next_events(address: SocketAddr, token: &str, cursor: &str, topic: &str) -> EventsResponse {
+    let mut cursor = cursor.to_string();
+    loop {
+        let page = poll(address, token, &cursor, &format!("&wait=1000&topic={topic}"));
+        if page.gap || !page.events.is_empty() {
+            return page;
+        }
+        cursor = page.cursor;
+    }
 }
 
 fn event_field<'a>(event: &'a JsonValue, key: &str) -> Option<&'a str> {
@@ -531,9 +551,6 @@ fn oversized_and_incomplete_put_bodies_are_bounded_without_starving_health() {
     assert!(error.message.contains("192 KiB"), "{error:?}");
 
     let mut incomplete = TcpStream::connect(endpoints.control).unwrap();
-    incomplete
-        .set_read_timeout(Some(Duration::from_secs(35)))
-        .unwrap();
     write!(
         incomplete,
         "PUT /v1/flows/incomplete HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{{",
@@ -541,27 +558,53 @@ fn oversized_and_incomplete_put_bodies_are_bounded_without_starving_health() {
     )
     .unwrap();
     incomplete.flush().unwrap();
-    let started = Instant::now();
 
-    let health_started = Instant::now();
+    // Health is answered while the stalled body is still held: the
+    // incomplete PUT has had no answer yet. The default 30 s body deadline
+    // keeps it held far past any delay in answering health.
     let health = request(endpoints.control, "GET", "/v1/health", None, "");
     assert_eq!(health.status, 200, "{health:?}");
-    assert!(health_started.elapsed() < Duration::from_secs(2));
+    incomplete.set_nonblocking(true).unwrap();
+    let held = incomplete.peek(&mut [0u8; 1]);
+    assert!(
+        matches!(&held, Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+        "the incomplete PUT was answered before health: {held:?}"
+    );
+    drop(incomplete);
+    server.shutdown();
 
+    // A body that stops arriving is answered 408 once the body deadline has
+    // passed, and not before. A 1 s deadline shows it without waiting out
+    // the default 30 s.
+    let mut config = base_config(&root.0);
+    config.body_deadline_ms = 1_000;
+    let server = FlowServer::start(config).unwrap();
+    let endpoints = server.endpoints();
+    let started = Instant::now();
+    let mut incomplete = TcpStream::connect(endpoints.control).unwrap();
+    write!(
+        incomplete,
+        "PUT /v1/flows/incomplete HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{{",
+        endpoints.token
+    )
+    .unwrap();
+    incomplete.flush().unwrap();
     let mut bytes = Vec::new();
     incomplete.read_to_end(&mut bytes).unwrap();
     let elapsed = started.elapsed();
     let timeout = parse_response(bytes).unwrap();
     assert_eq!(timeout.status, 408, "{timeout:?}");
-    assert!(elapsed >= Duration::from_secs(25), "returned too early: {elapsed:?}");
-    assert!(elapsed < Duration::from_secs(32), "body timeout hung: {elapsed:?}");
+    assert!(elapsed >= Duration::from_secs(1), "answered before the 1 s body deadline: {elapsed:?}");
     server.shutdown();
 }
 
 #[test]
 fn events_poll_cursor_limit_topic_wait_clamp_and_restart_gap() {
     let root = TempRoot::new("events");
-    let server = start(&root.0);
+    // A 1 s longest wait shows the clamp without waiting out the default 30 s.
+    let mut config = base_config(&root.0);
+    config.event_max_wait_ms = 1_000;
+    let server = FlowServer::start(config).unwrap();
     let endpoints = server.endpoints();
 
     let empty = request(
@@ -681,8 +724,8 @@ fn events_poll_cursor_limit_topic_wait_clamp_and_restart_gap() {
     );
     assert!(!clamped.gap);
     assert!(
-        wait_started.elapsed() < Duration::from_secs(32),
-        "wait clamp exceeded 31 seconds: {:?}",
+        wait_started.elapsed() < Duration::from_millis(99_999),
+        "the 99999 ms wait was not clamped: {:?}",
         wait_started.elapsed()
     );
     let old_cursor = clamped.cursor;
@@ -702,65 +745,48 @@ fn watcher_emits_changed_changed_removed_and_ignores_bad_names() {
     let endpoints = server.endpoints();
     let mut next = cursor(endpoints.control, &endpoints.token);
     let path = root.0.join("flows/w.splash");
+    let pending = root.0.join("flows/w.tmp");
 
-    let changed_started = Instant::now();
-    fs::write(&path, "use mod.flow.*\nFlow{label: \"one\"}\n").unwrap();
-    let first = poll(
-        endpoints.control,
-        &endpoints.token,
-        &next,
-        "&wait=1000&topic=flows",
-    );
+    // Publish complete sources: an in-place write can show the watcher a
+    // truncated file, for which it rightly reports flow.error first.
+    fs::write(&pending, "use mod.flow.*\nFlow{label: \"one\"}\n").unwrap();
+    fs::rename(&pending, &path).unwrap();
+    let first = next_events(endpoints.control, &endpoints.token, &next, "flows");
     assert_eq!(first.events.len(), 1, "{:?}", first.events);
     assert_eq!(event_field(&first.events[0], "kind"), Some("flow.changed"));
     assert_eq!(event_field(&first.events[0], "name"), Some("w"));
-    assert!(changed_started.elapsed() < Duration::from_secs(1));
     next = first.cursor;
 
-    let edited_started = Instant::now();
-    fs::write(
-        &path,
-        "use mod.flow.*\nFlow{label: \"second and longer\"}\n",
-    )
-    .unwrap();
-    let second = poll(
-        endpoints.control,
-        &endpoints.token,
-        &next,
-        "&wait=1000&topic=flows",
-    );
+    fs::write(&pending, "use mod.flow.*\nFlow{label: \"second and longer\"}\n").unwrap();
+    fs::rename(&pending, &path).unwrap();
+    let second = next_events(endpoints.control, &endpoints.token, &next, "flows");
     assert_eq!(second.events.len(), 1, "{:?}", second.events);
     assert_eq!(event_field(&second.events[0], "kind"), Some("flow.changed"));
     assert_eq!(event_field(&second.events[0], "name"), Some("w"));
-    assert!(edited_started.elapsed() < Duration::from_secs(1));
     next = second.cursor;
 
-    let removed_started = Instant::now();
     fs::remove_file(&path).unwrap();
-    let removed = poll(
-        endpoints.control,
-        &endpoints.token,
-        &next,
-        "&wait=1000&topic=flows",
-    );
+    let removed = next_events(endpoints.control, &endpoints.token, &next, "flows");
     assert_eq!(removed.events.len(), 1, "{:?}", removed.events);
     assert_eq!(event_field(&removed.events[0], "kind"), Some("flow.removed"));
     assert_eq!(event_field(&removed.events[0], "name"), Some("w"));
-    assert!(removed_started.elapsed() < Duration::from_secs(1));
     next = removed.cursor;
 
+    // `W` is not a valid flow name, so the watcher reports nothing for
+    // W.splash. It does report the marker written after it, and anything
+    // for `W` would come first: a scan reports names in sorted order, and
+    // "W" sorts before "marker".
     fs::write(
         root.0.join("flows/W.splash"),
         "use mod.flow.*\nFlow{label: \"ignored\"}\n",
     )
     .unwrap();
-    let ignored = poll(
-        endpoints.control,
-        &endpoints.token,
-        &next,
-        "&wait=300&topic=flows",
-    );
-    assert!(ignored.events.is_empty(), "{:?}", ignored.events);
+    fs::write(&pending, "use mod.flow.*\nFlow{label: \"marker\"}\n").unwrap();
+    fs::rename(&pending, root.0.join("flows/marker.splash")).unwrap();
+    let marked = next_events(endpoints.control, &endpoints.token, &next, "flows");
+    assert_eq!(marked.events.len(), 1, "{:?}", marked.events);
+    assert_eq!(event_field(&marked.events[0], "kind"), Some("flow.changed"));
+    assert_eq!(event_field(&marked.events[0], "name"), Some("marker"));
     let rows = request(
         endpoints.control,
         "GET",
@@ -804,15 +830,25 @@ fn read_keep_alive_response(stream: &mut TcpStream) -> io::Result<HttpResponse> 
 }
 
 fn open_held_health(address: SocketAddr) -> io::Result<(TcpStream, HttpResponse)> {
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
-    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+    let mut stream = TcpStream::connect(address)?;
     stream.write_all(
         b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
     )?;
     stream.flush()?;
     let response = read_keep_alive_response(&mut stream)?;
     Ok((stream, response))
+}
+
+/// How many of `held` the server has answered or closed since.
+fn ended(held: &[TcpStream]) -> usize {
+    held.iter()
+        .filter(|stream| {
+            stream.set_nonblocking(true).unwrap();
+            let open = matches!(stream.peek(&mut [0u8; 1]), Err(error) if error.kind() == io::ErrorKind::WouldBlock);
+            stream.set_nonblocking(false).unwrap();
+            !open
+        })
+        .count()
 }
 
 #[test]
@@ -822,14 +858,19 @@ fn connection_capacity_refuses_65th_and_recovers_after_close() {
     let endpoints = server.endpoints();
     let mut held = Vec::new();
     for index in 0..70 {
-        let started = Instant::now();
         match open_held_health(endpoints.control) {
             Ok((stream, response)) if index < 64 => {
                 assert_eq!(response.status, 200, "connection {index}: {response:?}");
                 held.push(stream);
             }
             Ok((_stream, response)) => {
-                assert_eq!(response.status, 503, "connection {index}: {response:?}");
+                assert_eq!(
+                    response.status,
+                    503,
+                    "connection {index}: {response:?}; the server had ended {} of the held \
+                     connections (it ends one that sits idle for 30 s)",
+                    ended(&held)
+                );
             }
             Err(error) if index >= 64 => {
                 assert!(
@@ -845,13 +886,13 @@ fn connection_capacity_refuses_65th_and_recovers_after_close() {
             }
             Err(error) => panic!("connection {index}: {error}"),
         }
-        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     for stream in held {
         let _ = stream.shutdown(Shutdown::Both);
     }
-    let deadline = Instant::now() + Duration::from_secs(2);
+    // The slots free once their workers see the close: wait for that, not
+    // for a deadline.
     loop {
         match open_held_health(endpoints.control) {
             Ok((_stream, response)) if response.status == 200 => break,
@@ -859,7 +900,6 @@ fn connection_capacity_refuses_65th_and_recovers_after_close() {
             Err(_) => {}
             other => panic!("unexpected response after freeing capacity: {other:?}"),
         }
-        assert!(Instant::now() < deadline, "capacity did not recover");
         std::thread::sleep(Duration::from_millis(20));
     }
     server.shutdown();

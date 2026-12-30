@@ -1,9 +1,10 @@
 //! Compiled path-package inputs and provided library identities, shared with build scripts.
 //! Compiled inputs are Cargo.toml, Rust files throughout the package, and literal
-//! include!/include_str!/include_bytes! targets, following include! .rs targets transitively.
+//! include!/include_str!/include_bytes! and #[path = "..."] targets, following include! and
+//! #[path] targets transitively regardless of their suffix.
 //! Walks skip hidden entries, target, nested packages and top-level tests/benches/examples.
 //! Library identity retains its narrower src/ Rust files, Cargo.toml and optional build.rs
-//! (only src/ Rust files and included .rs targets are scanned for includes). Unreferenced
+//! (only src/ Rust files, build.rs and Rust source targets are scanned for includes). Unreferenced
 //! scripts, assets and documentation do not count. Registry/git identities use name@version.
 //! Features retain Cargo host-side and host-shims normalization. The loader embeds the hash
 //! and a per-file manifest; a registered crate mismatch identifies the inputs of a loader update.
@@ -21,7 +22,8 @@ pub struct SrcPkg {
 }
 
 /// Features that select the shim file only (`host-shims`): the loader's build enables them,
-/// a program never does, and they change no code a program calls.
+/// a program never does, and they change no code a program calls. A dependency only they bring in
+/// is the loader's alone ([`reached_by`]).
 const IGNORED_FEATURES: &[&str] = &["host-shims"];
 
 struct H(u64);
@@ -164,19 +166,276 @@ fn tokens(source: &str) -> Vec<Token> {
     out
 }
 
-/// Literal include targets and whether they come from include! (rather than a data include).
-pub fn includes(source: &str) -> Vec<(String, bool)> {
-    let ts = tokens(source);
-    let mut out = Vec::new();
-    for (i, t) in ts.iter().enumerate() {
-        let Token::Ident(name) = t else { continue };
-        if !matches!(name.as_str(), "include" | "include_str" | "include_bytes") { continue; }
-        let Some([Token::Punct(b'!'), Token::Punct(open), Token::String(path), rest @ ..]) = ts.get(i + 1..) else { continue };
-        let close = match open { b'(' => b')', b'[' => b']', b'{' => b'}', _ => continue };
-        let rest = if matches!(rest.first(), Some(Token::Punct(b','))) { &rest[1..] } else { rest };
-        if matches!(rest.first(), Some(Token::Punct(c)) if *c == close) { out.push((path.clone(), name == "include")); }
+fn preceded_by(source: &str, mut j: usize, byte: u8) -> Option<usize> {
+    let b = source.as_bytes();
+    let mut saw_nl = false;
+    while j > 0 && b[j - 1].is_ascii_whitespace() {
+        saw_nl |= b[j - 1] == b'\n';
+        j -= 1;
     }
-    out
+    if j > 0 && b[j - 1] == byte { return Some(j - 1); }
+    if (j >= 2 && &b[j - 2..j] == b"*/")
+        || (saw_nl && source[..j].rsplit('\n').next().is_some_and(|l| l.contains("//"))) {
+        return Some(usize::MAX);
+    }
+    None
+}
+
+// Fast pre-filter before lexing: skip files containing neither `include` nor a candidate `#[path = ...]` / `#[cfg_attr(..., path = ...)]`.
+fn may_include(source: &str) -> bool {
+    if source.contains("include") { return true; }
+    let b = source.as_bytes();
+    let mut at = 0;
+    while let Some(i) = source[at..].find("path") {
+        let pos = at + i;
+        at = pos + 4;
+        if pos > 0 && (b[pos - 1].is_ascii_alphanumeric() || b[pos - 1] == b'_') { continue; }
+        if b.get(at).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') { continue; }
+        let mut k = at;
+        while k < b.len() && b[k].is_ascii_whitespace() { k += 1; }
+        if !(b.get(k) == Some(&b'=') || b[k..].starts_with(b"/*") || b[k..].starts_with(b"//")) { continue; }
+        if source.contains("cfg_attr") { return true; }
+        match preceded_by(source, pos, b'[') {
+            Some(usize::MAX) => return true,
+            Some(bracket) if preceded_by(source, bracket, b'#').is_some() => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// A resolved include target from `include!`, `include_str!`, `include_bytes!`, or `#[path = ...]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncludeTarget {
+    pub path: String,
+    pub recurse: bool,
+    pub from_manifest: bool,
+}
+
+/// Result of scanning a Rust source file for include targets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IncludeScan {
+    pub targets: Vec<IncludeTarget>,
+    /// True when an `include*!` or `#[path = ...]` target could not be resolved statically.
+    pub unresolved: bool,
+}
+
+fn matching_close(open: u8) -> Option<u8> {
+    match open { b'(' => Some(b')'), b'[' => Some(b']'), b'{' => Some(b'}'), _ => None }
+}
+
+/// Given `ts` starting right AFTER `open`, returns `(inner_tokens, total_consumed_including_close)`.
+fn balanced_group(ts: &[Token], open: u8) -> Option<(&[Token], usize)> {
+    let close = matching_close(open)?;
+    let mut stack = vec![close];
+    for (idx, tok) in ts.iter().enumerate() {
+        if let Token::Punct(b) = *tok {
+            if let Some(c) = matching_close(b) {
+                stack.push(c);
+            } else if stack.last() == Some(&b) {
+                stack.pop();
+                if stack.is_empty() {
+                    return Some((&ts[..idx], idx + 1));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn strip_std_prefix<'a>(mut ts: &'a [Token]) -> &'a [Token] {
+    if matches!(ts, [Token::Punct(b':'), Token::Punct(b':'), ..]) { ts = &ts[2..]; }
+    if matches!(ts, [Token::Ident(c), Token::Punct(b':'), Token::Punct(b':'), ..] if c == "core" || c == "std") {
+        ts = &ts[3..];
+    }
+    ts
+}
+
+fn split_top_level_commas(ts: &[Token]) -> Option<Vec<&[Token]>> {
+    let mut parts = Vec::new();
+    let mut stack = Vec::new();
+    let mut start = 0;
+    for (idx, tok) in ts.iter().enumerate() {
+        if let Token::Punct(b) = *tok {
+            if let Some(c) = matching_close(b) {
+                stack.push(c);
+            } else if stack.last() == Some(&b) {
+                stack.pop();
+            } else if b == b',' && stack.is_empty() {
+                parts.push(&ts[start..idx]);
+                start = idx + 1;
+            }
+        }
+    }
+    if !stack.is_empty() { return None; }
+    if start < ts.len() { parts.push(&ts[start..]); }
+    Some(parts)
+}
+
+enum ConcatPart {
+    Literal(String),
+    ManifestDir(String),
+}
+
+fn eval_concat_part(mut ts: &[Token]) -> Option<ConcatPart> {
+    if matches!(ts.last(), Some(Token::Punct(b','))) { ts = &ts[..ts.len() - 1]; }
+    if let [Token::String(path)] = ts {
+        return Some(ConcatPart::Literal(path.clone()));
+    }
+    let stripped = strip_std_prefix(ts);
+    let [Token::Ident(mac), Token::Punct(b'!'), Token::Punct(open), rest @ ..] = stripped else {
+        return None;
+    };
+    let (inner, consumed) = balanced_group(rest, *open)?;
+    if consumed != rest.len() { return None; }
+    if mac == "env" {
+        let mut inner = inner;
+        if matches!(inner.last(), Some(Token::Punct(b','))) { inner = &inner[..inner.len() - 1]; }
+        return match inner {
+            [Token::String(var)] if var == "CARGO_MANIFEST_DIR" => Some(ConcatPart::ManifestDir(String::new())),
+            _ => None,
+        };
+    }
+    if mac == "concat" {
+        let args = split_top_level_commas(inner)?;
+        let mut acc = ConcatPart::Literal(String::new());
+        for arg in args {
+            if arg.is_empty() { return None; }
+            let part = eval_concat_part(arg)?;
+            acc = match (acc, part) {
+                (ConcatPart::Literal(mut a), ConcatPart::Literal(b)) => { a.push_str(&b); ConcatPart::Literal(a) }
+                (ConcatPart::Literal(a), ConcatPart::ManifestDir(b)) if a.is_empty() => ConcatPart::ManifestDir(b),
+                (ConcatPart::ManifestDir(mut a), ConcatPart::Literal(b)) => { a.push_str(&b); ConcatPart::ManifestDir(a) }
+                _ => return None,
+            };
+        }
+        return Some(acc);
+    }
+    None
+}
+
+/// Build script outputs can change independently of the script's source. Only literals
+/// and paths computed from the manifest directory have a verifiable target here.
+fn eval_path_expr(ts: &[Token], recurse: bool) -> Option<IncludeTarget> {
+    let (path, from_manifest) = match eval_concat_part(ts)? {
+        ConcatPart::Literal(path) => (path, false),
+        ConcatPart::ManifestDir(path) => (path, true),
+    };
+    Some(IncludeTarget { path, from_manifest, recurse })
+}
+
+fn scan_attr_item(attr: &[Token], scan: &mut IncludeScan) {
+    let attr = strip_std_prefix(attr);
+    match attr {
+        [Token::Ident(name), Token::Punct(b'='), expr @ ..] if name == "path" => {
+            if let Some(target) = eval_path_expr(expr, true) {
+                scan.targets.push(target);
+            } else {
+                scan.unresolved = true;
+            }
+        }
+        [Token::Ident(name), Token::Punct(open), rest @ ..] if name == "cfg_attr" && matching_close(*open).is_some() => {
+            if let Some((inner, consumed)) = balanced_group(rest, *open) {
+                if consumed == rest.len() {
+                    if let Some(parts) = split_top_level_commas(inner) {
+                        for sub in parts.into_iter().skip(1) {
+                            if !sub.is_empty() {
+                                scan_attr_item(sub, scan);
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+            scan.unresolved = true;
+        }
+        _ => {}
+    }
+}
+
+// A path attribute on an inline module changes where its child modules are found.
+fn inline_mod_has_submodule(mut ts: &[Token]) -> bool {
+    while let [Token::Punct(b'#'), Token::Punct(b'['), rest @ ..] = ts {
+        let Some((_, used)) = balanced_group(rest, b'[') else { return true };
+        ts = &rest[used..];
+    }
+    if matches!(ts.first(), Some(Token::Ident(vis)) if vis == "pub") {
+        ts = &ts[1..];
+        if let [Token::Punct(b'('), rest @ ..] = ts {
+            let Some((_, used)) = balanced_group(rest, b'(') else { return true };
+            ts = &rest[used..];
+        }
+    }
+    if matches!(ts.first(), Some(Token::Ident(word)) if word == "unsafe") { ts = &ts[1..]; }
+    let [Token::Ident(word), Token::Ident(name), rest @ ..] = ts else { return false };
+    if word != "mod" { return false; }
+    ts = rest;
+    // The tokenizer keeps the `r#` prefix of a raw module name as separate tokens.
+    if name == "r" && matches!(ts, [Token::Punct(b'#'), Token::Ident(_), ..]) { ts = &ts[2..]; }
+    let [Token::Punct(b'{'), body @ ..] = ts else { return false };
+    balanced_group(body, b'{').is_none_or(|(inner, _)| {
+        inner.iter().any(|t| matches!(t, Token::Ident(word) if word == "mod") || matches!(t, Token::Punct(b'!')))
+    })
+}
+
+/// Scans `include!`, `include_str!`, `include_bytes!`, `#[path = ...]`, and
+/// `#[cfg_attr(..., path = ...)]` targets, resolving literal and `concat!` /
+/// `CARGO_MANIFEST_DIR` forms and flagging unresolved targets.
+pub fn scan_includes(source: &str) -> IncludeScan {
+    if !may_include(source) { return IncludeScan::default(); }
+    let ts = tokens(source);
+    let mut scan = IncludeScan::default();
+    let mut i = 0;
+    let mut brace_depth = 0usize;
+    while i < ts.len() {
+        match &ts[i] {
+            Token::Punct(b'{') => brace_depth += 1,
+            Token::Punct(b'}') => brace_depth = brace_depth.saturating_sub(1),
+            Token::Ident(name) if matches!(name.as_str(), "include" | "include_str" | "include_bytes") => {
+                if let Some([Token::Punct(b'!'), Token::Punct(open), rest @ ..]) = ts.get(i + 1..) {
+                    if matching_close(*open).is_some() {
+                        if let Some((inner, consumed)) = balanced_group(rest, *open) {
+                            match eval_path_expr(inner, name == "include") {
+                                Some(target) => scan.targets.push(target),
+                                None => scan.unresolved = true,
+                            }
+                            i += 3 + consumed;
+                            continue;
+                        }
+                        scan.unresolved = true;
+                    }
+                }
+            }
+            Token::Punct(b'#') => {
+                if let Some([Token::Punct(b'['), rest @ ..]) = ts.get(i + 1..) {
+                    if let Some((inner, consumed)) = balanced_group(rest, b'[') {
+                        let is_direct_path = matches!(
+                            strip_std_prefix(inner),
+                            [Token::Ident(attr), Token::Punct(b'='), ..] if attr == "path"
+                        );
+                        let before = scan.targets.len();
+                        scan_attr_item(inner, &mut scan);
+                        if scan.targets.len() > before && (brace_depth > 0 || inline_mod_has_submodule(&rest[consumed..])) {
+                            scan.unresolved = true;
+                        }
+                        if is_direct_path {
+                            i += 2 + consumed;
+                            continue;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    scan
+}
+
+/// Literal/statically resolved include (`include!`, `include_str!`, `include_bytes!`) and
+/// `#[path = "..."]` targets, and whether they name Rust source to scan transitively.
+pub fn includes(source: &str) -> Vec<(String, bool)> {
+    scan_includes(source).targets.into_iter().map(|t| (t.path, t.recurse)).collect()
 }
 
 // Lexical normalization works for VFS paths too; canonicalize would require disk files.
@@ -203,7 +462,8 @@ fn relative(root: &std::path::Path, path: &std::path::Path) -> String {
     rel.to_string_lossy().replace('\\', "/")
 }
 
-// The starting tree differs for compiled inputs and provided library identities.
+// The starting tree differs for compiled inputs and provided library identities. A `.rs` entry
+// that is no file (a dangling link) is dropped where its read fails (follow_includes).
 fn rust_files(dir: &std::path::Path, package_root: bool, paths: &mut Vec<std::path::PathBuf>) {
     if let Ok(entries) = super::vfs::read_dir(dir) {
         for (name, is_dir) in entries {
@@ -212,32 +472,52 @@ fn rust_files(dir: &std::path::Path, package_root: bool, paths: &mut Vec<std::pa
             if is_dir {
                 if name == "target" || super::vfs::is_file(p.join("Cargo.toml")) || (package_root && matches!(name.as_str(), "tests" | "benches" | "examples")) { continue; }
                 rust_files(&p, false, paths);
-            } else if name.ends_with(".rs") && super::vfs::is_file(&p) { paths.push(p); }
+            } else if name.ends_with(".rs") { paths.push(p); }
         }
     }
 }
 
 // Keep only the caller's value per file, not asset contents. A file first seen as data can
 // later be reached as Rust; scan it then, without adding or hashing it twice.
-fn follow_includes<T>(mut pending: Vec<(std::path::PathBuf, bool)>, mut value: impl FnMut(&std::path::Path, Option<&[u8]>) -> T) -> std::collections::BTreeMap<std::path::PathBuf, T> {
+// A Rust file is read without a probe first (a probe of a packed tree's file reads its pack
+// entry too); only a failed read asks whether the file is there.
+fn follow_includes<T>(root: &std::path::Path, mut pending: Vec<(std::path::PathBuf, bool)>,
+                      mut visit: impl FnMut(&std::path::Path),
+                      mut on_unresolved: impl FnMut(&std::path::Path),
+                      mut value: impl FnMut(&std::path::Path, Option<&[u8]>) -> T) -> std::collections::BTreeMap<std::path::PathBuf, T> {
     use std::collections::{BTreeMap, BTreeSet};
     let mut contents = BTreeMap::new();
     let mut scanned = BTreeSet::new();
     while let Some((path, rust)) = pending.pop() {
         let path = normalize(&path);
-        // A missing literal target is absent in the manifest, so deletion is reported as removed.
-        if !super::vfs::is_file(&path) { continue; }
+        visit(&path);
         if contents.contains_key(&path) && (!rust || scanned.contains(&path)) { continue; }
-        let bytes = rust.then(|| super::vfs::read(&path).unwrap_or_else(|e| panic!("source identity {}: {e}", path.display())));
+        // A missing literal target is absent in the manifest, so deletion is reported as removed.
+        let bytes = if rust {
+            match super::vfs::read(&path) {
+                Ok(bytes) => Some(bytes),
+                Err(_) if !super::vfs::is_file(&path) => continue,
+                Err(e) => panic!("source identity {}: {e}", path.display()),
+            }
+        } else if super::vfs::is_file(&path) {
+            None
+        } else {
+            continue;
+        };
         contents.entry(path.clone()).or_insert_with(|| value(&path, bytes.as_deref()));
         if let Some(bytes) = bytes.filter(|_| scanned.insert(path.clone())) {
-            // `include!`, `include_str!` and `include_bytes!` are identifier tokens: a file that
-            // does not contain the bytes has none (invalid UTF-8 takes the lexer as before)
-            if std::str::from_utf8(&bytes).is_ok_and(|s| !s.contains("include")) { continue; }
-            for (name, recurse) in includes(&String::from_utf8_lossy(&bytes)) {
-                let target = normalize(&path.parent().unwrap().join(name));
-                let rust = recurse && target.extension().is_some_and(|x| x == "rs");
-                pending.push((target, rust));
+            let scan = scan_includes(&String::from_utf8_lossy(&bytes));
+            if scan.unresolved { on_unresolved(&path); }
+            for t in scan.targets {
+                let target = if t.from_manifest {
+                    // Preserve Rust's literal concatenation semantics for `concat!(env!("CARGO_MANIFEST_DIR"), suffix)`.
+                    let mut full = if root.as_os_str().is_empty() { ".".into() } else { root.as_os_str().to_os_string() };
+                    full.push(&t.path);
+                    normalize(&std::path::PathBuf::from(full))
+                } else {
+                    normalize(&path.parent().unwrap().join(t.path))
+                };
+                pending.push((target, t.recurse));
             }
         }
     }
@@ -251,25 +531,80 @@ pub fn compiled_files(dir: &std::path::Path) -> Vec<(String, std::path::PathBuf)
     rust_files(if root.as_os_str().is_empty() { std::path::Path::new(".") } else { &root }, true, &mut paths);
     let mut pending: Vec<_> = paths.into_iter().map(|p| (p, true)).collect();
     pending.push((root.join("Cargo.toml"), false));
-    let mut out: Vec<_> = follow_includes(pending, |_, _| ()).into_keys().map(|p| (relative(&root, &p), p)).collect();
+    let mut out: Vec<_> = follow_includes(&root, pending, |_| {}, |_| {}, |_, _| ()).into_keys().map(|p| (relative(&root, &p), p)).collect();
     out.sort();
     out
+}
+
+/// The files the crate root `file` of the package `dir` compiles: itself, the files its `include*!`
+/// and `#[path]` reach, and Cargo.toml. None: its text does not name them all (a module in the
+/// default place, a computed target), so any file of the package may be one (compiled_files).
+pub fn root_files(dir: &std::path::Path, file: &std::path::Path) -> Option<Vec<std::path::PathBuf>> {
+    let root = normalize(dir);
+    let mut named = true;
+    let found = follow_includes(&root, vec![(file.to_path_buf(), true), (root.join("Cargo.toml"), false)], |_| {}, |_| named = false,
+        |_, bytes| bytes.is_none_or(|bytes| !has_default_module(&String::from_utf8_lossy(bytes))));
+    (named && found.values().all(|&ok| ok)).then(|| found.into_keys().collect())
+}
+
+/// Whether `source` may declare a module whose file no `#[path = ..]` right before it names.
+fn has_default_module(source: &str) -> bool {
+    if !source.contains("mod") { return false; }
+    let ts = tokens(source);
+    let mut placed = false; // the attributes before this token name a path
+    let mut i = 0;
+    while i < ts.len() {
+        if let [Token::Punct(b'#'), Token::Punct(b'['), rest @ ..] = &ts[i..] {
+            if let Some((attr, used)) = balanced_group(rest, b'[') {
+                placed |= matches!(strip_std_prefix(attr), [Token::Ident(name), Token::Punct(b'='), ..] if name == "path");
+                i += 2 + used;
+                continue;
+            }
+        }
+        match &ts[i] {
+            Token::Ident(word) if word == "mod" => {
+                if !placed && !matches!(ts.get(i + 1..i + 3), Some([Token::Ident(_), Token::Punct(b'{')])) { return true; }
+                placed = false;
+            }
+            // (`pub`, `pub(crate)`, `unsafe` stand between the attributes and the module)
+            Token::Ident(word) if matches!(word.as_str(), "pub" | "crate" | "super" | "self" | "in" | "unsafe") => {}
+            Token::Punct(b'(' | b')') => {}
+            _ => placed = false,
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Library identity inputs and hashes, including transitive includes. Retain hashes, not
 /// asset contents; only the current file needs to stay in memory.
 pub fn identity_files(dir: &std::path::Path) -> Vec<(String, u64)> {
+    identity_files_checked(dir, |_| {}).0
+}
+
+/// Report each normalized input path, including missing targets that could appear on a later run.
+pub fn identity_files_visiting(dir: &std::path::Path, visit: impl FnMut(&std::path::Path)) -> Vec<(String, u64)> {
+    identity_files_checked(dir, visit).0
+}
+
+/// Like `identity_files_visiting`, also reporting whether every `include*!` / `#[path]` target
+/// in the package could be established statically (`complete == false` when any computed target
+/// could not be resolved).
+pub fn identity_files_checked(dir: &std::path::Path, visit: impl FnMut(&std::path::Path)) -> (Vec<(String, u64)>, bool) {
     let root = normalize(dir);
     let mut paths = Vec::new();
     rust_files(&root.join("src"), false, &mut paths);
     let mut pending: Vec<_> = paths.into_iter().map(|p| (p, true)).collect();
     pending.push((root.join("Cargo.toml"), false));
-    if super::vfs::is_file(root.join("build.rs")) { pending.push((root.join("build.rs"), false)); }
-    follow_includes(pending, |path, bytes| {
+    if super::vfs::is_file(root.join("build.rs")) { pending.push((root.join("build.rs"), true)); }
+    let mut complete = true;
+    let mut out: Vec<_> = follow_includes(&root, pending, visit, |_| complete = false, |path, bytes| {
         let bytes = bytes.map(std::borrow::Cow::Borrowed).unwrap_or_else(|| std::borrow::Cow::Owned(
             super::vfs::read(path).unwrap_or_else(|e| panic!("source identity {}: {e}", path.display()))));
         let mut h = H(0x5eed); h.bytes(&bytes); h.0
-    }).into_iter().map(|(p, hash)| (relative(&root, &p), hash)).collect()
+    }).into_iter().map(|(p, hash)| (relative(&root, &p), hash)).collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    (out, complete)
 }
 
 /// Sorted data records: (package including host role and version, relative file or metadata,
@@ -370,6 +705,24 @@ pub fn decode_manifest(mut bytes: &[u8]) -> Result<Manifest, String> {
     Ok(out)
 }
 
+/// A package's name in a manifest key: no host role, no version.
+fn key_name(package: &str) -> &str {
+    let package = package.strip_prefix("host:").unwrap_or(package);
+    package.rsplit_once('@').map_or(package, |(name, _)| name)
+}
+
+/// `built` (a provided crate's closure as the loader's build resolved it) without the packages
+/// the program's closure of that crate (`current`) does not reach, by name. A package leaves a
+/// closure only by a dependency that features or the target select, and every such change shows
+/// in the entries both closures keep (a manifest's bytes, a package's features or version) but
+/// one: a dependency that only an ignored feature brings in (relax-api's relax-api-phase,
+/// optional behind host-shims), which the loader's build links and a program's graph never does.
+/// Another version of a package keeps its name, so it still counts.
+pub fn reached_by(built: &Manifest, current: &Manifest) -> Manifest {
+    let names: std::collections::HashSet<&str> = current.keys().map(|(package, _)| key_name(package)).collect();
+    built.iter().filter(|((package, _), _)| names.contains(key_name(package))).map(|(key, value)| (key.clone(), value.clone())).collect()
+}
+
 /// Every changed manifest entry, including added/removed files and metadata. Shared by the
 /// diagnostic and the loader's typed update offer; presentation limits never limit the diff.
 pub fn diff_entries<'a>(built: &'a Manifest, current: &'a Manifest) -> impl Iterator<Item = &'a (String, String)> {
@@ -378,7 +731,7 @@ pub fn diff_entries<'a>(built: &'a Manifest, current: &'a Manifest) -> impl Iter
 }
 
 /// Bound diagnostic output, not the work or the identity: every input still counts.
-pub fn diff_message(name: &str, built: &Manifest, current: &Manifest) -> String {
+pub fn diff_message(name: &str, built: &Manifest, current: &Manifest, tool: &str) -> String {
     let mut files = Vec::new();
     let mut metadata = Vec::new();
     for key @ (package, path) in diff_entries(built, current) {
@@ -390,24 +743,28 @@ pub fn diff_message(name: &str, built: &Manifest, current: &Manifest) -> String 
             files.push(format!("  {kind} {package}: {path}"));
         }
     }
-    let mut message = format!("provided crate {name} differs from the library built into makepad:\n");
+    let mut message = format!("provided crate {name} differs from the library built into {tool}:\n");
     for line in files.iter().take(20).chain(metadata.iter()) { message.push_str(line); message.push('\n'); }
     if files.len() > 20 { message.push_str(&format!("  {} more files\n", files.len() - 20)); }
-    message.push_str(&rebuild_hint());
+    message.push_str(&rebuild_hint(tool));
     message
 }
 
 /// How to fix a `makepad` binary older than the checkout's provided crates: run it through cargo,
 /// which rebuilds it first, with this process's own arguments.
-pub fn rebuild_hint() -> String {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    format!("rebuild makepad by starting it through cargo: {}", rebuild_command(&args))
+pub fn rebuild_hint(tool: &str) -> String {
+    format!("rebuild {tool} by starting it through cargo: {}", rebuild_command(&args_lossy()))
 }
 
-/// `cargo run --release -p makepad-run --bin makepad -- <args>` (arguments with spaces or quotes
+/// This process's arguments after its executable, for a message (they need not be Unicode).
+pub fn args_lossy() -> Vec<String> {
+    std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect()
+}
+
+/// `cargo run --profile host -p makepad-run --bin makepad -- <args>` (arguments with spaces or quotes
 /// single-quoted); `run <package>` when there are none.
 pub fn rebuild_command(args: &[String]) -> String {
-    let mut command = "cargo run --release -p makepad-run --bin makepad --".to_string();
+    let mut command = "cargo run --profile host -p makepad-run --bin makepad --".to_string();
     if args.is_empty() { command.push_str(" run <package>"); }
     for arg in args {
         command.push(' ');
@@ -454,7 +811,7 @@ mod tests {
         dir.write("src/lib.rs", r####"
             const TEXT: &str = include_str!("../assets/text.txt");
             const BYTES: &[u8] = include_bytes! { r#"../assets/blob"# };
-            include!("../generated/one.rs");
+            include!("../generated/one.inc");
             // include_str!("../scripts/ignored.hal")
             /* nested /* comment */ include!("../tests/ignored.rs") */
             const DECOY: &str = "include_str!(\"../docs/ignored.md\")";
@@ -470,18 +827,73 @@ mod tests {
         dir.write("src/fuzz/fuzz_targets/one.rs", "fn main() {}");
         dir.write("src/notes.txt", "ignored");
         dir.write("src/artifacts/crash-1", "ignored");
-        dir.write("generated/one.rs", "include!(\"two.rs\");");
-        dir.write("generated/two.rs", "include!(\"one.rs\"); const X: &str = include_str!(\"../assets/more.txt\");");
+        dir.write("generated/one.inc", "include!(\"two.in\");");
+        dir.write("generated/two.in", "include!(\"one.inc\"); const X: &str = include_str!(\"../assets/more.txt\");");
         for name in ["assets/text.txt", "assets/blob", "assets/more.txt", "scripts/ignored.hal", "tests/ignored.rs", "docs/ignored.md", "examples/ignored.rs", "benches/ignored.rs", "target/ignored", "README.md"] { dir.write(name, "initial"); }
         let files = identity_files(&dir.0);
         let names: Vec<_> = files.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["Cargo.toml", "assets/blob", "assets/more.txt", "assets/text.txt", "build.rs", "generated/one.rs", "generated/two.rs", "src/lib.rs", "src/nested/mod.rs"]);
+        assert_eq!(names, ["Cargo.toml", "assets/blob", "assets/more.txt", "assets/text.txt", "build.rs", "generated/one.inc", "generated/two.in", "src/lib.rs", "src/nested/mod.rs"]);
         let pkgs = [dir.package()];
         let before = closure_hash(&pkgs, 0);
         for name in ["scripts/ignored.hal", "tests/ignored.rs", "docs/ignored.md", "examples/ignored.rs", "benches/ignored.rs", "README.md", "src/fuzz/Cargo.lock", "src/notes.txt", "src/.hidden", "src/fuzz/fuzz_targets/one.rs"] { dir.write(name, "changed"); }
         assert_eq!(before, closure_hash(&pkgs, 0));
         dir.write("assets/text.txt", "changed");
         assert_ne!(before, closure_hash(&pkgs, 0));
+    }
+
+    #[test]
+    fn identity_follows_build_script_includes() {
+        let dir = Temp::new();
+        let pkg = dir.0.join("pkg");
+        dir.write("pkg/Cargo.toml", "[package]\nname = 'fixture'\nversion = '1.0.0'\n");
+        dir.write("pkg/src/lib.rs", "");
+        dir.write("pkg/build.rs", "include!(\"../shared_build.rs\");\n// include!(\"../ignored.rs\");\n");
+        let script = r#"include!("shared_helper.rs"); const D: &str = include_str!("shared_data.txt"); fn main() {}"#;
+        dir.write("shared_build.rs", script);
+        dir.write("shared_helper.rs", "const N: u8 = 1;");
+        dir.write("shared_data.txt", "initial");
+        dir.write("ignored.rs", "// ignored");
+
+        let names: Vec<_> = identity_files(&pkg).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["../shared_build.rs", "../shared_data.txt", "../shared_helper.rs", "Cargo.toml", "build.rs", "src/lib.rs"]);
+        assert_eq!(names, compiled_files(&pkg).into_iter().map(|(name, _)| name).collect::<Vec<_>>());
+
+        let pkgs = [SrcPkg { dir: pkg.to_string_lossy().into_owned(), ..dir.package() }];
+        let built = closure_manifest(&pkgs, 0);
+        let before = manifest_hash(&built);
+        dir.write("ignored.rs", "// changed");
+        assert_eq!(before, closure_hash(&pkgs, 0), "commented include affected the identity");
+        dir.write("shared_build.rs", &format!("{script}\n"));
+        let after_script = closure_hash(&pkgs, 0);
+        assert_ne!(before, after_script, "shared build script edit was missed");
+        let message = diff_message("fixture", &built, &closure_manifest(&pkgs, 0), crate::tool_name());
+        assert!(message.contains("changed fixture@1.0: ../shared_build.rs"), "{message}");
+        dir.write("shared_helper.rs", "const N: u8 = 2;");
+        let after_helper = closure_hash(&pkgs, 0);
+        assert_ne!(after_script, after_helper, "nested Rust include edit was missed");
+        dir.write("shared_data.txt", "changed");
+        assert_ne!(after_helper, closure_hash(&pkgs, 0), "nested data include edit was missed");
+    }
+
+    #[test]
+    fn a_crate_root_names_its_files_or_none() {
+        let dir = Temp::new();
+        dir.write("Cargo.toml", "");
+        dir.write("src/lib.rs", "");
+        dir.write("gen.rs", "pub const T: &str = include_str!(\"t.txt\"); mod inline { pub fn f() {} }");
+        dir.write("t.txt", "");
+        let files = |text: &str| {
+            dir.write("build.rs", text);
+            root_files(&dir.0, &dir.0.join("build.rs")).map(|v| v.iter().map(|p| relative(&dir.0, p)).collect::<Vec<_>>())
+        };
+        assert_eq!(files("fn main() {}").unwrap(), ["Cargo.toml", "build.rs"]);
+        assert_eq!(files("#[path = \"gen.rs\"] #[allow(unused)] pub(crate) mod gen; fn main() {}").unwrap(), ["Cargo.toml", "build.rs", "gen.rs", "t.txt"]);
+        assert_eq!(files("include!(\"gen.rs\"); fn main() {}").unwrap(), ["Cargo.toml", "build.rs", "gen.rs", "t.txt"]);
+        for text in ["mod gen;", "mod gen { mod inner; }", "#[path = \"gen.rs\"] mod gen; mod other;", "#[cfg_attr(unix, path = \"gen.rs\")] mod gen;",
+            "macro_rules! m { ($n:ident) => { mod $n; } }", "include!(concat!(env!(\"OUT_DIR\"), \"/a.rs\"));", "#[path = \"src/nested.rs\"] mod nested;"] {
+            dir.write("src/nested.rs", "mod child;");
+            assert_eq!(files(text), None, "{text}");
+        }
     }
 
     #[test]
@@ -494,6 +906,61 @@ mod tests {
             include_bytes!("../binary");
             include!("not-literal.rs" + suffix);
         "####), vec![("a.rs".into(), true), ("../data.txt".into(), false), ("../binary".into(), false)]);
+    }
+
+    #[test]
+    fn path_attribute_tokens() {
+        let found = r####"
+            #[macro_use]
+            #[path = "../../print_vfs.rs"] mod _print;
+            #[ /* c */ path = r#"../a.rs"# ] mod a;
+            #[path = "b\u{2e}rs"] mod b;
+            # // c
+             [path = "c.rs"] mod c;
+        "####;
+        assert!(!found.contains("include"));
+        assert_eq!(includes(found), vec![("../../print_vfs.rs".into(), true), ("../a.rs".into(), true), ("b.rs".into(), true), ("c.rs".into(), true)]);
+        for one in ["#[path = \"../../print_vfs.rs\"] mod _print;", "#[ /* c */ path = r#\"../a.rs\"# ]", "# // c\n [path = \"c.rs\"]"] {
+            assert_eq!(includes(one).len(), 1, "{one}");
+        }
+        for ignored in [
+            "// #[path = \"../x.rs\"]", "/* #[path = \"../x.rs\"] */", "const S: &str = \"#[path = \\\"../x.rs\\\"]\";",
+            "const R: &str = r#\"#[path = \"../x.rs\"]\"#;", "#[serde(path = \"../x.rs\")]", "#![path = \"../x.rs\"]", "let path = \"../x.rs\";",
+        ] {
+            assert_eq!(includes(ignored), Vec::new(), "{ignored}");
+            assert_eq!(includes(&format!("include_str!(\"d.txt\");\n{ignored}")), vec![("d.txt".into(), false)], "{ignored}");
+        }
+    }
+
+    #[test]
+    fn identity_and_compiled_files_follow_path_attributes() {
+        let dir = Temp::new();
+        let pkg = dir.0.join("pkg");
+        dir.write("pkg/Cargo.toml", "[package]\nname = 'fixture'\nversion = '1.0.0'\n");
+        dir.write("pkg/src/lib.rs", "#[macro_use]\n#[path = \"../../print_vfs.rs\"]\nmod _print;\n#[path = \"../dir_only\"]\nmod inline {}\n");
+        dir.write("pkg/build.rs", "#[path = \"../shared_helper.rs\"] mod h;");
+        dir.write("shared_helper.rs", "#[path = \"nested.rs\"] mod n;");
+        dir.write("nested.rs", "pub const N: u8 = 1;");
+        dir.write("print_vfs.rs", "macro_rules! eprintln { () => {} }");
+        std::fs::create_dir(pkg.join("dir_only")).unwrap();
+        // read without a probe first: a `.rs` entry that is no file is still no input
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.0.join("gone.rs"), pkg.join("src/dangling.rs")).unwrap();
+
+        let (files, complete) = identity_files_checked(&pkg, |_| {});
+        assert!(complete, "the empty inline module has no child module to resolve");
+        let names: Vec<_> = files.into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["../nested.rs", "../print_vfs.rs", "../shared_helper.rs", "Cargo.toml", "build.rs", "src/lib.rs"]);
+        assert_eq!(names, compiled_files(&pkg).into_iter().map(|(name, _)| name).collect::<Vec<_>>());
+
+        let pkgs = [SrcPkg { dir: pkg.to_string_lossy().into_owned(), ..dir.package() }];
+        for (name, text) in [("print_vfs.rs", "macro_rules! eprintln { () => { () } }"), ("nested.rs", "pub const N: u8 = 2;")] {
+            let built = closure_manifest(&pkgs, 0);
+            dir.write(name, text);
+            assert_ne!(manifest_hash(&built), closure_hash(&pkgs, 0), "{name} edit was missed");
+            let message = diff_message("fixture", &built, &closure_manifest(&pkgs, 0), crate::tool_name());
+            assert!(message.contains(&format!("changed fixture@1.0: ../{name}")), "{message}");
+        }
     }
 
     #[test]
@@ -511,16 +978,16 @@ mod tests {
         std::fs::remove_file(dir.0.join("src/removed.rs")).unwrap();
         pkgs[0].features.push("extra".into());
         let current = closure_manifest(&pkgs, 0);
-        let message = diff_message("fixture", &built, &current);
+        let message = diff_message("fixture", &built, &current, crate::tool_name());
         assert!(message.contains("provided crate fixture"));
         for line in ["changed fixture@1.0: src/lib.rs", "added fixture@1.0: src/added.rs", "removed fixture@1.0: src/removed.rs", "fixture@1.0 features:  -> extra"] { assert!(message.contains(line), "{message}"); }
-        assert!(message.contains("rebuild makepad by starting it through cargo: cargo run --release -p makepad-run --bin makepad --"), "{message}");
+        assert!(message.contains("rebuild relax by starting it through cargo: cargo run --profile host -p makepad-run --bin makepad --"), "{message}");
         pkgs[0].version = "2.0".into();
-        let message = diff_message("fixture", &built, &closure_manifest(&pkgs, 0));
+        let message = diff_message("fixture", &built, &closure_manifest(&pkgs, 0), crate::tool_name());
         assert!(message.contains("version: 1.0 -> <absent>"));
         assert!(message.contains("version: <absent> -> 2.0"));
         for i in 0..25 { dir.write(&format!("src/new{i}.rs"), "new"); }
-        let message = diff_message("fixture", &Manifest::new(), &closure_manifest(&pkgs, 0));
+        let message = diff_message("fixture", &Manifest::new(), &closure_manifest(&pkgs, 0), crate::tool_name());
         assert_eq!(message.lines().filter(|l| l.starts_with("  added ")).count(), 20);
         assert!(message.contains("8 more files"), "{message}");
     }
@@ -539,7 +1006,7 @@ mod tests {
         pkgs[0].features.push("host-shims".into());
         assert_eq!(built, closure_manifest(&pkgs, 0));
         pkgs[1].features.push("enabled".into());
-        assert!(diff_message("fixture", &built, &closure_manifest(&pkgs, 0)).contains("dep@1 features:  -> enabled"));
+        assert!(diff_message("fixture", &built, &closure_manifest(&pkgs, 0), crate::tool_name()).contains("dep@1 features:  -> enabled"));
         pkgs[1].proc_macro = true;
         let host = closure_manifest(&pkgs, 0);
         pkgs[1].features.clear();
@@ -547,10 +1014,62 @@ mod tests {
     }
 
     #[test]
+    fn computed_includes_resolve_concat_and_flag_unresolved() {
+        let dir = Temp::new();
+        let pkg = dir.0.join("pkg");
+        dir.write("pkg/Cargo.toml", "[package]\nname = 'fixture'\nversion = '1.0.0'\n");
+        dir.write("pkg/data/a.txt", "hello");
+        dir.write("pkg/src/b.txt", "world");
+        dir.write("pkg-assets/data.txt", "sibling");
+        dir.write("alt.rs", "pub const ALT: u32 = 1;");
+        dir.write("pkg/src/lib.rs", concat!(
+            "const A: &str = include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/data/\", \"a.txt\"));\n",
+            "const B: &str = include_str!(concat!(\"b\", \".txt\"));\n",
+            "const C: &str = include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"-assets/data.txt\"));\n",
+            "#[cfg_attr(target_os = \"linux\", allow(dead_code), path = \"../../alt.rs\")] mod alt;\n",
+            "fn cmp(include: u32, x: u32) -> bool { include != x }\n",
+        ));
+        let (files, complete) = identity_files_checked(&pkg, |_| {});
+        assert!(complete, "literal concatenation, manifest paths, cfg_attr path and `include != x` must resolve completely");
+        let names: Vec<_> = files.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["../alt.rs", "../pkg-assets/data.txt", "Cargo.toml", "data/a.txt", "src/b.txt", "src/lib.rs"]);
+
+        // A manifest directory normalized from "." still produces relative include paths.
+        let mut visited = Vec::new();
+        follow_includes(std::path::Path::new(""), vec![(pkg.join("src/lib.rs"), true)],
+            |p| visited.push(p.to_owned()), |_| {}, |_, _| ());
+        assert!(visited.contains(&PathBuf::from("data/a.txt")));
+
+        // Pure cfg_attr path file without any `include` substring must still pass the prefilter.
+        dir.write("pkg/src/lib.rs", "#[cfg_attr(target_os = \"linux\", path = \"../../alt.rs\")] mod alt;\n");
+        let (files, complete) = identity_files_checked(&pkg, |_| {});
+        assert!(complete);
+        let names: Vec<_> = files.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["../alt.rs", "Cargo.toml", "src/lib.rs"]);
+
+        for bad in [
+            "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));",
+            "mod inner { #[cfg_attr(target_os = \"linux\", path = \"bar.rs\")] mod bar; }",
+            "mod inner { #[path = \"bar.rs\"] mod bar; }",
+            "#[path = \"../dir\"] mod outer { mod nested; }",
+            "#[cfg_attr(foo, path = \"../dir\")] #[allow(dead_code)] pub(crate) unsafe mod r#outer { mod nested; }",
+            "const G: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/../escape.rs\"));\n",
+            "const G: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"-sibling/x.rs\"));\n",
+            "const G: &str = include_str!(env!(\"OTHER_ENV\"));\n",
+            "#[path = some_macro!()] mod m;\n",
+            "#[cfg_attr(foo, path = bad!())] mod m;\n",
+        ] {
+            dir.write("pkg/src/lib.rs", bad);
+            let (_, complete) = identity_files_checked(&pkg, |_| {});
+            assert!(!complete, "target cannot be statically established: {bad}");
+        }
+    }
+
+    #[test]
     fn the_refusal_says_the_cargo_run_that_rebuilds_makepad() {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(rebuild_command(&args(&["run", "makepad-example-counter"])), "cargo run --release -p makepad-run --bin makepad -- run makepad-example-counter");
-        assert_eq!(rebuild_command(&args(&["run", "x", "--", "a b", "it's"])), "cargo run --release -p makepad-run --bin makepad -- run x -- 'a b' 'it'\\''s'");
-        assert_eq!(rebuild_command(&[]), "cargo run --release -p makepad-run --bin makepad -- run <package>");
+        assert_eq!(rebuild_command(&args(&["run", "makepad-example-counter"])), "cargo run --profile host -p makepad-run --bin makepad -- run makepad-example-counter");
+        assert_eq!(rebuild_command(&args(&["run", "x", "--", "a b", "it's"])), "cargo run --profile host -p makepad-run --bin makepad -- run x -- 'a b' 'it'\\''s'");
+        assert_eq!(rebuild_command(&[]), "cargo run --profile host -p makepad-run --bin makepad -- run <package>");
     }
 }

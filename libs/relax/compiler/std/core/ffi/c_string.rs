@@ -183,26 +183,7 @@ impl From<&CStr> for CString {
     }
 }
 
-// alloc/src/ffi/c_str.rs: the conversions with `Cow<CStr>` (objc2 names a class's ivars with
-// `Cow<'static, CStr>` values built by `CString::new(..).unwrap().into()`).
-impl<'a> From<CString> for crate::borrow::Cow<'a, CStr> {
-    fn from(s: CString) -> crate::borrow::Cow<'a, CStr> {
-        crate::borrow::Cow::Owned(s)
-    }
-}
-
-impl<'a> From<&'a CStr> for crate::borrow::Cow<'a, CStr> {
-    fn from(s: &'a CStr) -> crate::borrow::Cow<'a, CStr> {
-        crate::borrow::Cow::Borrowed(s)
-    }
-}
-
-impl<'a> From<&'a CString> for crate::borrow::Cow<'a, CStr> {
-    fn from(s: &'a CString) -> crate::borrow::Cow<'a, CStr> {
-        crate::borrow::Cow::Borrowed(s.as_c_str())
-    }
-}
-
+// alloc/src/ffi/c_str.rs: back from a `Cow<CStr>`, the fourth of the conversions with it.
 impl<'a> From<crate::borrow::Cow<'a, CStr>> for CString {
     fn from(s: crate::borrow::Cow<'a, CStr>) -> CString {
         s.into_owned()
@@ -213,6 +194,24 @@ impl crate::borrow::ToOwned for CStr {
     type Owned = CString;
     fn to_owned(&self) -> CString {
         CString { inner: self.to_bytes_with_nul().into() }
+    }
+}
+
+impl<'a> From<&'a CStr> for crate::borrow::Cow<'a, CStr> {
+    fn from(s: &'a CStr) -> crate::borrow::Cow<'a, CStr> {
+        crate::borrow::Cow::Borrowed(s)
+    }
+}
+
+impl<'a> From<CString> for crate::borrow::Cow<'a, CStr> {
+    fn from(s: CString) -> crate::borrow::Cow<'a, CStr> {
+        crate::borrow::Cow::Owned(s)
+    }
+}
+
+impl<'a> From<&'a CString> for crate::borrow::Cow<'a, CStr> {
+    fn from(s: &'a CString) -> crate::borrow::Cow<'a, CStr> {
+        crate::borrow::Cow::Borrowed(s.as_c_str())
     }
 }
 
@@ -276,14 +275,23 @@ impl From<&CStr> for Box<CStr> {
     }
 }
 
+impl Clone for Box<CStr> {
+    fn clone(&self) -> Self {
+        (**self).into()
+    }
+}
+
 impl From<CString> for Box<CStr> {
     fn from(s: CString) -> Box<CStr> {
         s.into_boxed_c_str()
     }
 }
 
-impl Clone for Box<CStr> {
-    fn clone(&self) -> Box<CStr> {
-        CString::from(&**self).into_boxed_c_str()
+impl CStr {
+    /// rustc 1.20.0 (into_boxed_c_str): converts a boxed C string into a CString without copying it.
+    #[must_use = "`self` will be dropped if the result is not used"]
+    pub fn into_c_string(self: Box<Self>) -> CString {
+        let raw = Box::into_raw(self) as *mut [u8];
+        CString { inner: unsafe { Box::from_raw(raw) } }
     }
 }

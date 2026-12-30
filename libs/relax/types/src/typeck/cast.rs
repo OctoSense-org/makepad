@@ -67,7 +67,7 @@ impl Fcx<'_> {
 
     fn type_is_sized_modulo_regions(&mut self, ty: TyId) -> bool {
         let Some(sized) = self.tcx.lang_items.get(crate::lang_items::LangItem::Sized) else { return true };
-        let goal = Goal { param_env: self.param_env.clone(), predicate: trait_predicate(sized, vec![GenericArg::Type(ty)]) };
+        let goal = Goal { param_env: self.param_env.clone(), predicate: trait_predicate(&self.tcx.tys, sized, &[GenericArg::Type(ty)]) };
         self.infcx.evaluate_obligation(self.prog, goal).must_apply_modulo_regions()
     }
 
@@ -133,7 +133,7 @@ impl Fcx<'_> {
         };
         let (a, d) = (self.shallow(a), self.shallow(d));
         let (TyKind::Dyn(_, _, _, _, _, _, sautos), TyKind::Dyn(td, _, _, _, _, _, tautos)) = (self.tcx.tys.kind(a).clone(), self.tcx.tys.kind(d).clone()) else { return false };
-        crate::next_solver::eval_ctxt::trait_is_auto(self.prog, td) && self.tcx.tys.list(tautos).iter().all(|t| self.tcx.tys.list(sautos).contains(t))
+        self.tcx.trait_is_auto(self.prog, td) && self.tcx.tys.list(tautos).iter().all(|t| self.tcx.tys.list(sautos).contains(t))
     }
 
     pub(super) fn can_eq(&mut self, a: TyId, b: TyId) -> bool {
@@ -154,11 +154,14 @@ impl Fcx<'_> {
                 if source_mut || !target_mut {
                     // cast.rs check_ref_cast: the referent is structurally resolved (an alias of an array)
                     let inner = self.norm(inner);
-                    if let TyKind::Array(element, _) = self.tcx.tys.kind(self.shallow(inner)).clone() {
+                    let inner = self.shallow(inner);
+                    if let TyKind::Array(element, _) = self.tcx.tys.kind(inner).clone() {
                         let snapshot = self.start_snapshot();
                         if self.eq(element, pointee) {
                             self.commit_from(snapshot);
-                            self.set_coerce(x.0, Coerce::RefToRaw(source_mut), target);
+                            // the coercion is to the pointer to the array (`array_ptr_type`), not to the element
+                            let array_ptr = self.tcx.tys.intern(TyKind::Ptr(source_mut, inner));
+                            self.set_coerce(x.0, Coerce::RefToRaw(source_mut), array_ptr);
                             // (no reborrow besides: `&mut [T; N] as *const T` is `&raw mut *x`)
                             return;
                         } else { self.rollback_to(snapshot); }
@@ -216,7 +219,7 @@ impl Fcx<'_> {
             CastError::UnknownCastPtrKind | CastError::UnknownExprPtrKind => self.err(lo, "E0641: cannot cast to a pointer of an unknown kind".to_string()),
             CastError::PtrPtrAddingAutoTrait(added) => {
                 let mut names: Vec<String> = added.iter().map(|d| self.prog.def_path(*d)).collect();
-                names.sort();
+                names.sort_unstable();
                 self.err(lo, format!("E0804: cannot add {} to dyn bound via pointer cast", names.join(", ")));
             }
         }
@@ -267,9 +270,17 @@ impl Fcx<'_> {
                 let hit = self.tcx.adts.get(&d).is_some_and(|a| a.variants.iter().any(|v| {
                     let vd = self.prog.def(v.def);
                     let ast = &self.prog.files[vd.file as usize].ast;
-                    // (a struct's own attributes are its variant's)
-                    let attrs = if vd.kind == DefKind::Variant { ast.list(ast.item(vd.item).attrs).to_vec() } else { ast.list(ast.item(self.prog.def(d).item).attrs).to_vec() };
-                    crate::lang_items::has_attr(self.prog, vd.file, &attrs, "non_exhaustive")
+                    // A variant's item is its enclosing enum. The enum's non_exhaustive
+                    // permits new variants; only the variant's own attribute permits fields.
+                    let attrs = if vd.kind == DefKind::Variant {
+                        let parent = self.prog.def(vd.parent);
+                        let Some(en) = ast.as_enum(&ast.item(parent.item).kind) else { return false };
+                        ast.list(ast.list(en.variants)[vd.sub as usize].attrs)
+                    } else {
+                        // A struct's own attributes are its variant's.
+                        ast.list(ast.item(vd.item).attrs)
+                    };
+                    crate::lang_items::has_attr(self.prog, vd.file, attrs, "non_exhaustive")
                 }));
                 if hit { return Err(CastError::ForeignNonExhaustiveAdt); }
             }
@@ -332,8 +343,8 @@ impl Fcx<'_> {
             (PointerKind::VTable(src_obj), PointerKind::VTable(dst_obj)) => {
                 let (TyKind::Dyn(std_, sargs, sbinds, srs, _, sbound, sautos), TyKind::Dyn(dtd, dargs, dbinds, drs, _, dbound, dautos)) =
                     (self.tcx.tys.kind(src_obj).clone(), self.tcx.tys.kind(dst_obj).clone()) else { return Err(CastError::Reported) };
-                let src_principal = !crate::next_solver::eval_ctxt::trait_is_auto(self.prog, std_);
-                let dst_principal = !crate::next_solver::eval_ctxt::trait_is_auto(self.prog, dtd);
+                let src_principal = !self.tcx.trait_is_auto(self.prog, std_);
+                let dst_principal = !self.tcx.trait_is_auto(self.prog, dtd);
                 match (src_principal, dst_principal) {
                     (true, true) => {
                         // the same principal, generic arguments and projections
@@ -344,10 +355,10 @@ impl Fcx<'_> {
                         if !self.can_eq(s, d) { return Err(CastError::DifferingKinds); }
                         // SrcAuto (and the auto traits its principal implies) is a superset of DstAuto
                         let mut src_auto: Vec<DefId> = self.tcx.tys.list(sautos).to_vec();
-                        let pred = trait_predicate(std_, self.tcx.generic_indices_of(self.prog, std_).identity_args(&self.tcx.tys));
+                        let pred = trait_predicate(&self.tcx.tys, std_, &self.tcx.generic_indices_of(self.prog, std_).identity_args(&self.tcx.tys));
                         for p in self.tcx.supertraits(self.prog, pred) {
                             if let PredicateKind::Clause(ClauseKind::Trait(t)) = &p.kind {
-                                if crate::next_solver::eval_ctxt::trait_is_auto(self.prog, t.trait_ref.def_id) { src_auto.push(t.trait_ref.def_id); }
+                                if self.tcx.trait_is_auto(self.prog, t.trait_ref.def_id) { src_auto.push(t.trait_ref.def_id); }
                             }
                         }
                         let added: Vec<DefId> = self.tcx.tys.list(dautos).iter().copied().filter(|t| !src_auto.contains(t)).collect();

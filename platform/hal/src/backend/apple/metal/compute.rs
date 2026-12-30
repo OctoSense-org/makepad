@@ -25,7 +25,7 @@ impl Metal {
         for pass in passes.iter().filter(|p| p.kind == pass_kind::COMPUTE) {
             let Some(dispatches) = compute::records::<Dispatch>(view.arena, pass.dispatches) else { return false; };
             for d in dispatches {
-                let Some(p) = self.compute.get(&(sid, d.pipeline.index)).filter(|p| p.gen == d.pipeline.gen) else { return false; };
+                let Some(p) = self.compute.get(sid, d.pipeline.index).filter(|p| p.gen == d.pipeline.gen) else { return false; };
                 if !matches!(p.state.0.get(), Some(Ok(_))) { return false; }
             }
         }
@@ -34,12 +34,19 @@ impl Metal {
 
     pub(super) fn create_compute(&mut self, s: &mut Session, id: Id, blob: &PipelineBlob) -> PipeStatus {
         let layout = match KernelLayout::parse(blob) { Ok(l) => l, Err(e) => return PipeStatus::Failed(e) };
+        // the argument table a kernel binds into: 31 buffers (its own and the params) and 31 textures
+        if layout.buffers.iter().any(|b| b.index >= 31) || (layout.desc.push_size != 0 && layout.desc.param_binding >= 31)
+            || layout.textures.iter().any(|t| t.index >= 31) || layout.sampled.iter().any(|t| t.index >= 31) {
+            return PipeStatus::Failed("Metal compute permits 31 buffer and 31 texture slots".into());
+        }
         if let Err(e) = layout.validate_device(&self.info) { return PipeStatus::Failed(e); }
         let source = match std::str::from_utf8(blob.code) { Ok(s) => s.to_owned(), Err(e) => return PipeStatus::Failed(e.to_string()) };
         let precise = layout.desc.precise_math != 0;
         let invocations = layout.desc.workgroup.iter().map(|n| *n as u64).product::<u64>();
+        // the kernel's name on its pipeline: what Metal's validation and GPU tools report
+        let label = s.string(blob.desc.name).unwrap_or("compute").to_string();
         let state = Arc::new(State(OnceLock::new()));
-        self.compute.insert((s.id, id.index), Pipe { gen: id.gen, layout, state: state.clone(), announced: false });
+        self.compute.insert(s.id, id.index, Pipe { gen: id.gen, layout, state: state.clone(), announced: false });
         let device = RcObjcId::from_unowned(NonNull::new(self.dev.device).unwrap());
         let mailbox = self.dev.mailbox.clone();
         let sid = s.id;
@@ -69,7 +76,7 @@ impl Metal {
                 let answer = answer.clone();
                 // the function, held until its pipeline is made
                 let kept = function.clone();
-                let made = objc_block!(move |pipe: ObjcId, error: ObjcId| {
+                let made = objc_block!(move |pipe: ObjcId, _reflection: ObjcId, error: ObjcId| {
                     let _ = &kept;
                     let result = match NonNull::new(pipe) {
                         None => Err(super::pipeline::describe_error(error, "no compute pipeline")),
@@ -81,7 +88,13 @@ impl Metal {
                     };
                     answer(result);
                 });
-                unsafe { let _: () = msg_send![callback_device.as_id(), newComputePipelineStateWithFunction: function.as_id() completionHandler: &made]; }
+                unsafe {
+                    let descriptor = RcObjcId::from_owned(NonNull::new(msg_send![class!(MTLComputePipelineDescriptor), new]).expect("compute pipeline descriptor"));
+                    let _: () = msg_send![descriptor.as_id(), setComputeFunction: function.as_id()];
+                    let _: () = msg_send![descriptor.as_id(), setLabel: str_to_nsstring(&label)];
+                    // MTLPipelineOptionNone
+                    let _: () = msg_send![callback_device.as_id(), newComputePipelineStateWithDescriptor: descriptor.as_id() options: 0u64 completionHandler: &made];
+                }
             });
             unsafe { let _: () = msg_send![device.as_id(), newLibraryWithSource: str_to_nsstring(&source) options: options.as_id() completionHandler: &completion]; }
         }));
@@ -92,7 +105,7 @@ impl Metal {
         let dispatches = compute::records::<Dispatch>(view.arena, pass.dispatches).ok_or("invalid dispatch records")?;
         // Preflight the whole pass: never run only a prefix while a later kernel compiles.
         for d in &dispatches {
-            let p = self.compute.get(&(s.id, d.pipeline.index)).filter(|p| p.gen == d.pipeline.gen).ok_or("stale compute pipeline")?;
+            let p = self.compute.get(s.id, d.pipeline.index).filter(|p| p.gen == d.pipeline.gen).ok_or("stale compute pipeline")?;
             match p.state.0.get() { Some(Ok(_)) => {}, Some(Err(e)) => return Err(e.clone()), None => { self.pending_draws += 1; return Err("compute pipeline pending".into()); } }
         }
         let mut indices = Vec::new();
@@ -153,7 +166,7 @@ impl Metal {
         let result = (|| {
             unsafe { let _: () = msg_send![encoder, setLabel: str_to_nsstring(s.string(pass.name).unwrap_or("compute"))]; }
             for d in std::iter::once(dispatch) {
-                let p = &self.compute[&(s.id, d.pipeline.index)];
+                let p = self.compute.get(s.id, d.pipeline.index).expect("validated compute pipeline");
                 let pipeline = p.state.0.get().unwrap().as_ref().unwrap();
                 p.layout.validate_dispatch(s, d, view.arena)?;
                 let params = compute::bytes(view.arena, d.params).ok_or("invalid compute params")?;
@@ -162,16 +175,23 @@ impl Metal {
                 if params.len() != p.layout.desc.push_size as usize || buffers.len() != p.layout.buffers.len() || textures.len() != p.layout.textures.len() { return Err("compute binding count mismatch".into()); }
                 unsafe { let _: () = msg_send![encoder, setComputePipelineState: pipeline.as_id()]; }
                 for (id, binding) in buffers.iter().zip(&p.layout.buffers) {
-                    let b = self.buf.get_mut(&(s.id, id.index)).filter(|b| b.gen == id.gen).ok_or("stale compute buffer")?;
+                    let b = self.buf.get_mut(s.id, id.index).filter(|b| b.gen == id.gen).ok_or("stale compute buffer")?;
                     b.last_bound = seq;
                     unsafe { let _: () = msg_send![encoder, setBuffer: b.buffer.as_id() offset: 0u64 atIndex: binding.index as u64]; }
                 }
                 for (id, binding) in textures.iter().zip(&p.layout.textures) {
                     let desc = &s.textures.get(s.id, *id).map_err(|_| "stale storage texture")?.val;
                     if desc.usage & usage::STORAGE == 0 || desc.format != binding.format { return Err("storage image format/usage mismatch".into()); }
-                    let t = self.tex.get_mut(&(s.id, id.index)).filter(|t| t.gen == id.gen).ok_or("missing storage image")?;
+                    let t = self.tex.get_mut(s.id, id.index).filter(|t| t.gen == id.gen).ok_or("missing storage image")?;
                     t.last_bound = seq;
                     unsafe { let _: () = msg_send![encoder, setTexture: t.obj.as_id() atIndex: binding.index as u64]; }
+                }
+                // sampled textures after the storage images, resolved as a draw's are (storage a
+                // transient target gave back is made again); the kernel declares its samplers
+                let sampled = compute::ids(view.arena, d.sampled).ok_or("invalid compute sampled textures")?;
+                for (id, binding) in sampled.iter().zip(&p.layout.sampled) {
+                    let obj = super::frame::texture_obj(&mut self.tex, self.dev.device, s, *id, seq).ok_or("missing sampled texture")?;
+                    unsafe { let _: () = msg_send![encoder, setTexture: obj atIndex: binding.index as u64]; }
                 }
                 if !params.is_empty() { unsafe { let _: () = msg_send![encoder, setBytes: params.as_ptr() as *const std::ffi::c_void length: params.len() as u64 atIndex: p.layout.desc.param_binding as u64]; } }
                 let [x, y, z] = p.layout.desc.workgroup;
@@ -181,7 +201,7 @@ impl Metal {
                     let groups = MTLSize { width: x as u64, height: y as u64, depth: z as u64 };
                     unsafe { let _: () = msg_send![encoder, dispatchThreadgroups: groups threadsPerThreadgroup: threads]; }
                 } else {
-                    let b = self.buf.get_mut(&(s.id, d.indirect_buffer.index)).filter(|b| b.gen == d.indirect_buffer.gen).ok_or("stale indirect buffer")?;
+                    let b = self.buf.get_mut(s.id, d.indirect_buffer.index).filter(|b| b.gen == d.indirect_buffer.gen).ok_or("stale indirect buffer")?;
                     if d.indirect_offset % 4 != 0 || d.indirect_offset.checked_add(12).is_none_or(|end| end > b.size) { return Err("invalid indirect offset".into()); }
                     b.last_bound = seq;
                     unsafe { let _: () = msg_send![encoder, dispatchThreadgroupsWithIndirectBuffer: b.buffer.as_id() indirectBufferOffset: d.indirect_offset threadsPerThreadgroup: threads]; }
@@ -205,7 +225,7 @@ impl Metal {
             let dev = &self.dev;
             let mut reads = Vec::with_capacity(ranges.len());
             for (order, range) in ranges.iter().enumerate() {
-                let source = self.buf.get(&(s.id, range.id.index)).filter(|b| b.gen == range.id.gen).ok_or("stale buffer")?.buffer.clone();
+                let source = self.buf.get(s.id, range.id.index).filter(|b| b.gen == range.id.gen).ok_or("stale buffer")?.buffer.clone();
                 // macOS blits require four-byte offsets and sizes. Keep the padding in
                 // the lease allocation, and expose only the requested byte range.
                 let prefix = range.offset % 4;
@@ -220,7 +240,7 @@ impl Metal {
                 reads.push((source, range.offset - prefix, block, offset, copy_len, lease));
             }
             let (cb, seq) = self.ensure_batch();
-            for range in ranges { self.buf.get_mut(&(s.id, range.id.index)).unwrap().last_bound = seq; }
+            for range in ranges { self.buf.get_mut(s.id, range.id.index).unwrap().last_bound = seq; }
             self.flush_uploads();
             unsafe {
                 let encoder: ObjcId = msg_send![cb, blitCommandEncoder];
@@ -235,9 +255,13 @@ impl Metal {
             let incarnation = s.font_frames.clone();
             unsafe { let _: () = msg_send![cb, addCompletedHandler: &objc_block!(move |cb: ObjcId| {
                 if let Some(reads) = resources.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    let status: u64 = unsafe { msg_send![cb, status] };
-                    let leases = if status == 4 { reads.into_iter().map(|(_, _, _, _, _, lease)| lease).collect() } else { Vec::new() };
-                    mailbox.push(Done::BufferLeases { sid, incarnation: incarnation.clone(), req, status: if status == 4 { readback::OK } else { readback::DEVICE_LOST }, leases });
+                    let status = match super::timing::command_buffer_failure(cb) {
+                        None => readback::OK,
+                        Some(super::timing::Failure::Work) => readback::FAILED,
+                        Some(super::timing::Failure::Device) => readback::DEVICE_LOST,
+                    };
+                    let leases = if status == readback::OK { reads.into_iter().map(|(_, _, _, _, _, lease)| lease).collect() } else { Vec::new() };
+                    mailbox.push(Done::BufferLeases { sid, incarnation: incarnation.clone(), req, status, leases });
                 }
             })]; }
             Ok::<_, String>(())

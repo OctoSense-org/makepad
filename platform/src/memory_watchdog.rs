@@ -168,7 +168,7 @@ pub fn start_stdin_orphan_watchdog() {
                     "stdin-loop host is gone (reparented to init) — exiting orphaned app instance"
                 );
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                std::process::exit(0);
+                makepad_core_util::process_end::end(0);
             }
         })
         .ok();
@@ -190,7 +190,7 @@ fn watchdog_main(limits: MemoryLimits) {
                 "memory watchdog: stdin-loop host is gone (orphaned) — exiting to avoid a zombie app instance"
             );
             std::thread::sleep(std::time::Duration::from_millis(200));
-            std::process::exit(0);
+            makepad_core_util::process_end::end(0);
         }
         // Host-silence guard: parent may outlive us (studio spawns apps
         // directly), so also exit when the studio websocket goes quiet.
@@ -201,7 +201,7 @@ fn watchdog_main(limits: MemoryLimits) {
                 STDIN_HOST_SILENCE_LIMIT_S
             );
             std::thread::sleep(std::time::Duration::from_millis(200));
-            std::process::exit(0);
+            makepad_core_util::process_end::end(0);
         }
         let Some(footprint) = process_footprint_bytes() else {
             return;
@@ -291,7 +291,7 @@ pub fn process_footprint_bytes() -> Option<u64> {
         }
         None
     }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_env = "ohos"))]
     {
         let status = std::fs::read_to_string("/proc/self/status").ok()?;
         for line in status.lines() {
@@ -307,9 +307,110 @@ pub fn process_footprint_bytes() -> Option<u64> {
         target_os = "ios",
         target_os = "tvos",
         target_os = "linux",
-        target_os = "android"
+        target_os = "android", target_env = "ohos"
     )))]
     {
         None
+    }
+}
+
+/// Bytes currently handed out by malloc, excluding free pages retained for reuse.
+/// A leak grows this value; retained free memory grows only the footprint.
+pub fn heap_in_use_bytes() -> Option<u64> {
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct MallocStatistics {
+            _blocks_in_use: u32,
+            size_in_use: usize,
+            _max_size_in_use: usize,
+            _size_allocated: usize,
+        }
+        extern "C" {
+            fn malloc_zone_statistics(zone: *mut std::ffi::c_void, stats: *mut MallocStatistics);
+        }
+        let mut stats = MallocStatistics::default();
+        // A null zone sums every zone.
+        unsafe { malloc_zone_statistics(std::ptr::null_mut(), &mut stats) };
+        Some(stats.size_in_use as u64)
+    }
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), target_env = "gnu"))]
+    {
+        #[repr(C)]
+        struct Mallinfo2 {
+            _arena: usize,
+            _ordblks: usize,
+            _smblks: usize,
+            _hblks: usize,
+            hblkhd: usize,
+            _usmblks: usize,
+            _fsmblks: usize,
+            uordblks: usize,
+            _fordblks: usize,
+            _keepcost: usize,
+        }
+        extern "C" {
+            fn mallinfo2() -> Mallinfo2;
+        }
+        let m = unsafe { mallinfo2() };
+        Some((m.uordblks + m.hblkhd) as u64)
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        all(target_os = "linux", not(target_env = "ohos"), target_env = "gnu")
+    )))]
+    {
+        None
+    }
+}
+
+/// Gives the allocator's free pages back to the system after a burst of frees: glibc trims
+/// its arenas, Apple's malloc relieves every zone. Elsewhere (musl, Android, Windows, wasm)
+/// it does nothing. Never call on the UI thread: this walks allocator arenas or zones.
+pub fn release_unused_heap_pages() {
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: glibc declares `int malloc_trim(size_t pad)`; it reads no caller memory, takes
+        // the arena locks itself and may run on any thread at any time. A pad of 0 keeps no slack.
+        unsafe { malloc_trim(0) };
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+    {
+        extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: libmalloc declares `size_t malloc_zone_pressure_relief(malloc_zone_t *zone,
+        // size_t goal)`; a null zone means every registered zone, which libmalloc owns and locks
+        // itself, and a goal of 0 means as much as it can. No caller memory is touched.
+        unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+    }
+}
+
+/// [`release_unused_heap_pages`], under the name existing callers use.
+pub fn release_free_memory() {
+    release_unused_heap_pages();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn platform_release_unused_heap_pages_is_safe_and_idempotent() {
+        let buffers: Vec<Vec<u8>> = (0..32u8).map(|i| vec![i; 256 << 10]).collect();
+        assert!(buffers.iter().enumerate().all(|(i, b)| b.len() == 256 << 10 && b[b.len() - 1] == i as u8));
+        drop(buffers);
+        release_unused_heap_pages();
+        release_unused_heap_pages();
+        release_free_memory();
+        // The allocator still hands out working memory after giving pages back.
+        let again = vec![7u8; 1 << 20];
+        assert!(again.iter().all(|&b| b == 7));
     }
 }

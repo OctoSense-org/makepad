@@ -141,7 +141,7 @@ impl ImpliedBounds {
             }
             TyKind::Adt(d, args, rs) => {
                 if let Some(adt) = tcx.adts.get(d) {
-                    self.nominal(tcx,&adt.region_contract,tcx.tys.list(*args),&tcx.tys.region_args(adt.region_params),*rs);
+                    self.nominal(tcx,adt.region_contract(),tcx.tys.list(*args),&tcx.tys.region_args(adt.region_params),*rs);
                     // The ADT is only well-formed where its fields' types are (RFC 2093): `struct S<'a, T>(&'a T)`
                     // implies `T: 'a` wherever an `S<'a, T>` is.
                     let inferred = self.inferred_outlives_of(tcx,prog,*d,&mut vec![]);
@@ -164,14 +164,15 @@ impl ImpliedBounds {
             TyKind::FnPtr(ts,out,_,_) => wf_args.extend(tcx.tys.list(*ts).iter().chain([out]).copied()),
             TyKind::FnDef(d,args,rs) => {
                 if let Some(sig) = tcx.fn_item_sig(prog, *d) {
-                    let params: Vec<_> = sig.generic_indices.lifetimes.iter()
+                    let params: Vec<_> = sig.generic_indices().lifetimes.iter()
                         .map(|&i| tcx.tys.intern_region(RegionKind::ReEarlyParam(i))).collect();
-                    self.nominal(tcx,&sig.region_contract,tcx.tys.list(*args),&params,*rs);
+                    self.nominal(tcx,sig.region_contract(),tcx.tys.list(*args),&params,*rs);
                     let OutlivesPredicate::Type(output,_) = instantiate(tcx,OutlivesPredicate::Type(sig.ret,RegionId::ERASED),tcx.tys.list(*args),&params,&tcx.tys.region_args(*rs)) else { unreachable!() };
                     wf_args.push(output);
                 }
                 wf_args.extend(tcx.tys.list(*args));
             }
+            // An alias here stayed rigid (the walk gets normalized types): its arguments and where-clauses count.
             TyKind::Alias(_, AliasTy { kind: AliasTyKind::Projection { def_id: d }, args, regions: rs }) => {
                 if let Some(contract) = tcx.nominal_region_contracts.get(d) {
                     let params: Vec<_> = contract.regions.iter().map(|p| p.1).collect();
@@ -192,9 +193,9 @@ impl ImpliedBounds {
             TyKind::Closure(_, _, crate::types::ClosureArgs { parent_args: owner, tupled_upvars_ty: upvars, .. }) => {
                 if let TyKind::FnDef(d,args,rs) = tcx.tys.kind(*owner) {
                     if let Some(sig) = tcx.fn_item_sig(prog, *d) {
-                        let params: Vec<_> = sig.generic_indices.lifetimes.iter()
+                        let params: Vec<_> = sig.generic_indices().lifetimes.iter()
                             .map(|&i| tcx.tys.intern_region(RegionKind::ReEarlyParam(i))).collect();
-                        self.nominal(tcx,&sig.region_contract,tcx.tys.list(*args),&params,*rs);
+                        self.nominal(tcx,sig.region_contract(),tcx.tys.list(*args),&params,*rs);
                     }
                 }
                 wf_args.push(*upvars);
@@ -256,6 +257,9 @@ impl ImpliedBounds {
             TyKind::Adt(d, args, _) => {
                 if tcx.adts.get(&d).is_some() && !self.inferred.contains_key(&d) && tcx.inferred_outlives.get(&d).is_none() && !out.contains(&d) { out.push(d); }
                 for t in tys.list(args).to_vec() { self.adt_refs(tcx, t, out); }
+            }
+            TyKind::Alias(_, alias) => {
+                for &t in tys.list(alias.args) { self.adt_refs(tcx, t, out); }
             }
             TyKind::Ref(_, inner, r) => {
                 if matches!(tys.region_kind(r), RegionKind::ReBound(..)) || tys.has_vars_bound_at_or_above(inner, 0) { return; }
@@ -371,7 +375,7 @@ impl ImpliedBounds {
             TyKind::Adt(d, args, rs) => {
                 if let Some(adt) = tcx.adts.get(&d) {
                     let params = tys.region_args(adt.region_params);
-                    let explicit = adt.region_contract.predicates.clone();
+                    let explicit = adt.region_contract().predicates.clone();
                     // a member of the component being solved: its current set
                     let inferred = match self.provisional.get(&d) { Some(p) => p.clone(), None => self.inferred_outlives_of(tcx, prog, d, visiting) };
                     for p in explicit.into_iter().chain(inferred) {
@@ -391,6 +395,29 @@ impl ImpliedBounds {
                     }
                 }
                 for t in tys.list(args).to_vec() { self.required_to_be_wf(tcx, prog, t, visiting, out); }
+            }
+            // rustc's implicit_infer.rs walks alias arguments and checks the parent trait's explicit predicates for projections.
+            TyKind::Alias(_, alias) => {
+                use crate::next_solver::{ClauseKind, PredicateKind};
+                if let AliasTyKind::Projection { def_id } = alias.kind {
+                    let trait_def = prog.def(def_id).parent;
+                    let args = tcx.complete_args(prog, def_id, tys.list(alias.args), alias.regions);
+                    for p in tcx.own_clauses_of(prog, trait_def) {
+                        if !p.bound_vars.is_empty() || !matches!(p.kind, PredicateKind::Clause(ClauseKind::TypeOutlives(..) | ClauseKind::RegionOutlives(..))) { continue; }
+                        match tcx.instantiate_predicate(prog, def_id, &args, p).kind {
+                            PredicateKind::Clause(ClauseKind::TypeOutlives(t, r)) => {
+                                if tys.has_vars_bound_at_or_above(t, 0) { continue; }
+                                let mut components = ImpliedBounds::default();
+                                components.components(tcx, t, r);
+                                for (a, b) in components.outlives { push(OutlivesPredicate::Region(a, b), out); }
+                                for (t, r) in components.type_outlives { push(OutlivesPredicate::Type(t, r), out); }
+                            }
+                            PredicateKind::Clause(ClauseKind::RegionOutlives(a, b)) => push(OutlivesPredicate::Region(a, b), out),
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+                for &t in tys.list(alias.args) { self.required_to_be_wf(tcx, prog, t, visiting, out); }
             }
             TyKind::Ref(_, inner, r) => {
                 // `&'r T` requires `T: 'r`: the components of T each outlive 'r.
@@ -428,15 +455,6 @@ impl ImpliedBounds {
         });
     }
 
-    // rustc_trait_selection::traits::implied_outlives_bounds @8d1a764.
-    pub fn consider_implied_bounds_compat(&mut self, tcx: &Tcx, prog: &crate::program::Program,
-        ty: TyId, registered_since_snapshot: &[OutlivesPredicate]) {
-        if !contains_bevy_param_set(tcx, prog, ty) { return; }
-        for &p in registered_since_snapshot {
-            if matches!(p,OutlivesPredicate::Type(..)) { self.assume(tcx,p); }
-        }
-    }
-
     /// Apply external query substitutions first, then discard residual placeholders.
     pub fn instantiate_query_bounds(&mut self, tcx: &Tcx, replacements: &[(RegionId,RegionId)]) {
         let region = |r| replacements.iter().find(|p| p.0 == r).map_or(r,|p| p.1);
@@ -455,37 +473,6 @@ impl ImpliedBounds {
             if has_placeholder.get() || contains_type_placeholder(tcx,t) { None } else { Some((t,r)) }
         }).collect();
     }
-}
-/// `ContainsBevyParamSet`: `ParamSet<T>` of crate `bevy_ecs`, or a reference to one (references only; the
-/// arguments of other types are not searched).
-pub(crate) fn contains_bevy_param_set(tcx: &Tcx, prog: &crate::program::Program, mut ty: TyId) -> bool {
-    loop {
-        match tcx.tys.kind(ty) {
-            TyKind::Ref(_,inner,_) => ty = *inner,
-            TyKind::Adt(d,_,_) => {
-                let def = prog.def(*d);
-                return prog.name(*d) == "ParamSet" && prog.crates[def.krate as usize].crate_name(prog) == "bevy_ecs";
-            }
-            _ => return false,
-        }
-    }
-}
-
-/// The search of `compute_implied_outlives_bounds` through `ty`'s well-formedness: every WF obligation is
-/// deeply normalized (which selects impls and registers their outlives obligations), and each WF predicate it
-/// yields is searched in turn. Only the registered region obligations matter to the bevy compatibility rule.
-fn normalize_wf_obligations(infcx: &crate::infer::InferCtxt<'_>, ocx: &mut crate::next_solver::fulfill::ObligationCtxt<'_, '_>, prog: &Program, param_env: &crate::next_solver::ParamEnvId, tys: &[TyId]) -> Result<(), crate::next_solver::NoSolution> {
-    use crate::next_solver::{ClauseKind, PredicateKind, Term};
-    let mut checked: crate::fxhash::HashSet<Term> = Default::default();
-    let mut wf_args: Vec<Term> = tys.iter().map(|&t| Term::Ty(t)).collect();
-    while let Some(arg) = wf_args.pop() {
-        if !checked.insert(arg) { continue; }
-        for goal in crate::next_solver::wf::unnormalized_obligations(infcx, prog, param_env, arg)?.into_iter().flatten() {
-            let pred = ocx.deeply_normalize_predicate(param_env, &goal.predicate)?;
-            if let PredicateKind::Clause(ClauseKind::WellFormed(term)) = pred.kind { wf_args.push(term); }
-        }
-    }
-    Ok(())
 }
 fn contains_type_placeholder(tcx: &Tcx, t: TyId) -> bool {
     tcx.tys.flags(t).intersects(crate::types::TypeFlags::HAS_TY_PLACEHOLDER)
@@ -536,35 +523,54 @@ pub fn mir_borrowck_implied_outlives_bounds(
     tcx: &Tcx, prog: &crate::program::Program, owner: crate::program::DefId, body_typing_mode: crate::tcx::TypingMode, param_env: &crate::next_solver::ParamEnvId,
     nested: bool, predicates: &[OutlivesPredicate], inputs_and_output: &[TyId], assumed_wf: &[TyId],
 ) -> Result<(ImpliedBounds, Vec<TyId>), crate::next_solver::NoSolution> {
+    // A signature without an alias, an opaque type or an inference variable is its own normalization:
+    // no inference context and no fulfillment are made for it, and of its types only those that can
+    // imply a bound are walked (`implies_nothing`).
+    let to_normalize = crate::types::TypeFlags::HAS_ALIAS | crate::types::TypeFlags::HAS_TY_OPAQUE | crate::types::TypeFlags::HAS_NON_REGION_INFER;
+    if !inputs_and_output.iter().chain(assumed_wf).any(|&ty| tcx.tys.flags(ty).intersects(to_normalize)) {
+        let mut bounds = if predicates.is_empty() { ImpliedBounds::default() } else { ImpliedBounds::create(tcx,prog,predicates,&[],&[],vec![]) };
+        for &ty in inputs_and_output.iter().chain(assumed_wf) {
+            if !implies_nothing(tcx, ty, 0) { bounds.implied_wf_args(tcx,prog,vec![ty]); }
+        }
+        return Ok((bounds, inputs_and_output.to_vec()));
+    }
     let typing_mode = if nested { body_typing_mode } else { crate::tcx::TypingMode::non_body_analysis() };
     let infcx = crate::infer::InferCtxt::for_item(tcx, prog, typing_mode, owner);
 
     let mut ocx = crate::next_solver::fulfill::ObligationCtxt::new(&infcx, prog);
-    let erase_vars = |ty: TyId| tcx.tys.map_regions(ty, &|r, _| if matches!(tcx.tys.region_kind(r), RegionKind::ReVar(_)) { RegionId::ERASED } else { r }, 0);
-    let registered_since = |snapshot: usize| -> Vec<OutlivesPredicate> {
-        infcx.inner.borrow().region_obligations()[snapshot..].iter().map(|&(t, r, _)| OutlivesPredicate::Type(erase_vars(t), if matches!(tcx.tys.region_kind(r), RegionKind::ReVar(_)) { RegionId::ERASED } else { r })).collect()
-    };
     let mut bounds = ImpliedBounds::create(tcx,prog,predicates,&[],&[],vec![]);
     let mut normalized_inputs_and_output = vec![];
     let failed = std::cell::Cell::new(false);
     for &ty in inputs_and_output {
-        let snapshot = infcx.inner.borrow().region_obligations().len();
         let normalized_ty = crate::type_queries::place_types::with_foreign_region_vars(&infcx, ty, |ty| crate::type_queries::place_types::in_signature_binder(&tcx.tys, ty, |ty| ocx.deeply_normalize_ty(param_env, ty).map_err(|_| failed.set(true)).ok())).unwrap_or(ty);
         if failed.get() { return Err(crate::next_solver::NoSolution); }
-        bounds.implied_wf_args(tcx,prog,vec![ty,normalized_ty]);
-        if contains_bevy_param_set(tcx, prog, ty) && normalize_wf_obligations(&infcx, &mut ocx, prog, param_env, &[ty, normalized_ty]).is_err() { return Err(crate::next_solver::NoSolution); }
-        bounds.consider_implied_bounds_compat(tcx,prog,normalized_ty,&registered_since(snapshot));
+        bounds.implied_wf_args(tcx,prog,vec![normalized_ty]);
         normalized_inputs_and_output.push(normalized_ty);
     }
     for &ty in assumed_wf {
         let normalized_ty = crate::type_queries::place_types::with_foreign_region_vars(&infcx, ty, |ty| crate::type_queries::place_types::in_signature_binder(&tcx.tys, ty, |ty| ocx.deeply_normalize_ty(param_env, ty).map_err(|_| failed.set(true)).ok())).unwrap_or(ty);
         if failed.get() { return Err(crate::next_solver::NoSolution); }
-        // Impl-header normalization obligations do not enter the compatibility rule.
-        let snapshot = infcx.inner.borrow().region_obligations().len();
         bounds.implied(tcx,prog,normalized_ty);
-        bounds.consider_implied_bounds_compat(tcx,prog,normalized_ty,&registered_since(snapshot));
     }
     Ok((bounds,normalized_inputs_and_output))
+}
+
+/// Types whose well-formedness implies no outlives bound: no region, parameter or placeholder to bound, and
+/// no declaration (a fn item's or closure's signature, a generic ADT's contract) that `implied_wf_arg` reads.
+/// Primitives, an ADT without generic arguments or declared outlives predicates, and tuples, arrays, slices
+/// and raw pointers of those.
+fn implies_nothing(tcx: &Tcx, ty: TyId, depth: u32) -> bool {
+    use crate::types::TypeFlags as F;
+    let tys = &tcx.tys;
+    if depth > 8 || tys.flags(ty).intersects(F::HAS_REGIONS | F::HAS_PARAM | F::HAS_PLACEHOLDER) { return false; }
+    match tys.kind(ty) {
+        TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::Str | TyKind::Never => true,
+        TyKind::Tuple(ts) => tys.list(*ts).iter().all(|&t| implies_nothing(tcx, t, depth + 1)),
+        TyKind::Array(t, _) | TyKind::Slice(t) | TyKind::Ptr(_, t) => implies_nothing(tcx, *t, depth + 1),
+        TyKind::Adt(d, args, rs) => tys.list(*args).is_empty() && tys.region_args(*rs).is_empty()
+            && tcx.adts.get(d).is_some_and(|adt| adt.region_contract().predicates.is_empty()),
+        _ => false,
+    }
 }
 
 /// free_region_relations.rs:523-529: the query failed -- a delayed bug (an error must

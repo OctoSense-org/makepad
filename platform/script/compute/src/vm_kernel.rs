@@ -203,10 +203,10 @@ impl KernelProgram {
             return Ok(kernel.clone());
         }
         // (the memo stays for the process, past the run whose document asked: not in the run's heap)
-        match makepad_relax_api::process_heap(|| kernel::compile_items_impl(self.items.clone(), self.end, "", layouts, backend, modules, None)) {
+        match relax_api::process_heap(|| kernel::compile_items_impl(self.items.clone(), self.end, "", layouts, backend, modules, None)) {
             Ok(kernel) => {
                 let kernel = KernelRef::from_arc(kernel);
-                COMPILED.lock().unwrap_or_else(|e| e.into_inner()).insert(key, kernel.clone());
+                relax_api::process_heap(|| COMPILED.lock().unwrap_or_else(|e| e.into_inner()).insert(key, kernel.clone()));
                 Ok(kernel)
             }
             Err(errors) => Err(errors.into_iter().map(|e| {
@@ -244,7 +244,7 @@ impl KernelProgram {
             let _ = write!(h, "\u{0}{}\u{0}{}", m.path, m.source);
         }
         // the vector code's lanes are part of what a compile makes (native_vec::with_lanes)
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        #[cfg(all(feature = "native-jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
         let _ = write!(h, "\u{0}x{:?}", crate::native_vec::install_lanes());
         h.0
     }
@@ -252,7 +252,7 @@ impl KernelProgram {
 
 /// The kernels compiled in this process, by [`KernelProgram::key`] (every compile runs inside
 /// the compiler: the `kernel_compile` op).
-static COMPILED: makepad_relax_api::sync::Mutex<std::collections::BTreeMap<u64, KernelRef>> = makepad_relax_api::sync::Mutex::new(std::collections::BTreeMap::new());
+static COMPILED: relax_api::sync::Mutex<std::collections::BTreeMap<u64, KernelRef>> = relax_api::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// A constant a kernel can hold, from a document value.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -471,14 +471,16 @@ fn kernel_tokens(vm: &ScriptVm, f: &ScriptFnTokens, base: usize) -> Result<(Vec<
             St::CloseRound => push(&mut out, Tk::Punct(")"), start, end, t.newline),
             St::OpenSquare => push(&mut out, Tk::Punct("["), start, end, t.newline),
             St::CloseSquare => push(&mut out, Tk::Punct("]"), start, end, t.newline),
-            St::U40(v) => push(&mut out, Tk::Num(v as f64, true), start, end, t.newline),
+            St::U40(v) | St::AbstractU64(v) => push(&mut out, Tk::Num(v as f64, true), start, end, t.newline),
             St::F64(v) => push(&mut out, Tk::Num(v, false), start, end, t.newline),
             St::Color(c) => push(&mut out, Tk::Color(c), start, end, t.newline),
             St::String(v) => {
                 let s = vm.heap().string_with(v, |_, s| s.to_string()).unwrap_or_default();
                 push(&mut out, Tk::Str(s), start, end, t.newline)
             }
-            St::F32(_) | St::U32(_) | St::I32(_) | St::F16(_) => return Err(at("a typed number literal: kernels read plain numbers".into())),
+            St::F32(_) | St::U32(_) | St::I32(_) | St::F16(_) | St::U8(_) | St::I8(_) | St::U16(_) | St::I16(_)
+            | St::U64(_) | St::I64(_) | St::NegMinInt(_) => return Err(at("a typed number literal: kernels read plain numbers".into())),
+            St::InvalidNumber(kind) => return Err(at(kind.message().into())),
             St::RustValue(_) => return Err(at("a value injected from Rust: kernels read document values".into())),
             St::StringUnfinished | St::End | St::StreamEnd => return Err(at("unclosed or overlong string".into())),
         }
@@ -609,7 +611,7 @@ fn free_names(f: &FnDecl) -> Vec<(String, Span, bool)> {
                     }
                 }
                 ExprKind::Lambda(f) => self.fn_decl(f),
-                ExprKind::Num(..) | ExprKind::Bool(_) | ExprKind::Unreadable(_) => {}
+                ExprKind::Num(..) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Unreadable(_) => {}
             }
         }
     }

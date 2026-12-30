@@ -1,11 +1,11 @@
 //! The shipped shader library: every document compiles, audits clean with
-//! `check`, renders the same bits natively and interpreted, and does its
-//! technique better than the native voice it replaces or extends
-//! (tuning, aliasing), with CPU numbers.
+//! `check`, and meets tuning and aliasing targets. That it plays
+//! the same bits on every backend is tested with the examples, in the
+//! audio shader crate's tests.
 
 use makepad_audio_synth::recipe::{Recipe, RecipeVoice};
-use makepad_script_audio_aot::{compile_with, Backend, Instance, Kind};
-use makepad_score_player::shader::{check, library, ShaderInst, LIBRARY};
+use makepad_script_audio_aot::{compile_with, Backend, Instance};
+use makepad_score_player::shader::{check, check_with, library, AudioBindings, SampleView, ShaderInst, LIBRARY};
 use std::f32::consts::TAU;
 
 const RATE: f32 = 48000.0;
@@ -13,36 +13,29 @@ const RATE: f32 = 48000.0;
 #[test]
 fn every_library_shader_checks_clean() {
     for (name, code) in LIBRARY {
-        let report = check(code).unwrap_or_else(|e| {
+        let report = if *name == "convolver" {
+            // A room's broadband decay gives a representative reverb level when the audition plays music through it.
+            let frames = (1.5 * RATE) as u32;
+            let mut seed = 1u32;
+            let mut noise = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 9) as f32 / 4194304.0 - 1.0
+            };
+            let room: Vec<f32> = (0..frames).flat_map(|i| {
+                let decay = 0.001_f32.powf(i as f32 / frames as f32);
+                [decay * noise(), decay * noise()]
+            }).collect();
+            let ir = SampleView { name: "ir", frames, channels: 2, data: &room };
+            check_with(code, &AudioBindings { samples: &[ir], ..Default::default() })
+        } else {
+            check(code)
+        }.unwrap_or_else(|e| {
             let (line, col) = e[0].line_col(code);
             panic!("{} {}:{}: {}", name, line, col, e[0].message)
         });
-        eprintln!("{:12} {:?} peak {:.2} rms {:.3} {:>8.1} ops/frame tail {:?} {:?}", name, report.kind, report.peak, report.rms, report.ops_per_frame, report.tail_secs, report.warnings);
+        eprintln!("{:12} {:?} peak {:.4} rms {:.4} ops/frame {:.2} mean {:.2} peak tail {:?} {:?}",
+            name, report.kind, report.peak, report.rms, report.ops_per_frame, report.peak_ops_per_block, report.tail_secs, report.warnings);
         assert!(report.warnings.is_empty(), "{}: {:?}", name, report.warnings);
-    }
-}
-
-#[test]
-fn library_backends_agree_bit_for_bit() {
-    for (name, code) in LIBRARY {
-        let native = compile_with(code, Backend::Native).unwrap();
-        let interp = compile_with(code, Backend::Interp).unwrap();
-        let render = |s: &makepad_script_audio_aot::AudioShaderRef| {
-            let mut i = Instance::new(s.clone(), RATE);
-            let n = 12000;
-            let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
-            if s.kind == Kind::Effect {
-                let x: Vec<f32> = (0..n).map(|k| ((k as f32 * 0.021).sin() + if k % 3000 == 0 { 0.8 } else { 0.0 }) * 0.5).collect();
-                i.process(&x, &x, &mut l, &mut r);
-            } else {
-                i.note_on(50.0, 0.9, 3);
-                i.render(&mut l[..8000], &mut r[..8000]);
-                i.note_off();
-                i.render(&mut l[8000..], &mut r[8000..]);
-            }
-            l.iter().chain(&r).map(|x| x.to_bits()).collect::<Vec<_>>()
-        };
-        assert!(render(&native) == render(&interp), "{}: native and interpreter differ", name);
     }
 }
 
@@ -111,36 +104,33 @@ fn alias_db(x: &[f32], f0: f32) -> f32 {
 }
 
 #[test]
-fn oversampled_drive_aliases_less_than_the_native_drive() {
+fn oversampled_drives_alias_less_than_single_rate_saturation() {
+    use makepad_audio_synth::dsp::{soft_clip, OnePole};
+    use makepad_score_player::{fx::FxState, FxKind};
+
     let n = 8192;
     let f0 = 4987.0;
     let x: Vec<f32> = (0..n).map(|i| (TAU * f0 * i as f32 / RATE).sin() * 0.8).collect();
-    // The native Score Drive's algorithm (soft clip at 1x, then its tone
-    // low-pass), at the same drive.
     let gain = 1.0 + 0.8 * 24.0;
-    let soft = |x: f32| {
-        let x = x.clamp(-3.0, 3.0);
-        x * (27.0 + x * x) / (27.0 + 9.0 * x * x)
-    };
-    let norm = 1.0 / soft(gain);
-    let k = 1.0 - (-TAU * 18000.0 / RATE).exp();
-    let mut lp = 0.0f32;
-    let native: Vec<f32> = x
-        .iter()
-        .map(|v| {
-            lp += (soft(v * gain) * norm - lp) * k;
-            lp
-        })
-        .collect();
+    let norm = 1.0 / soft_clip(gain);
+    let mut tone = OnePole::new(18000.0, RATE);
+    let direct: Vec<f32> = x.iter().map(|v| tone.lp(soft_clip(v * gain) * norm)).collect();
+    let mut native = x.clone();
+    let mut fx = FxState::new(FxKind::Drive, RATE);
+    let mut p = FxKind::Drive.defaults();
+    p[0] = 0.8;
+    p[2] = 18000.0;
+    fx.process(FxKind::Drive, &p, &mut native, &mut x.clone(), RATE, 0.5, 0.0, None);
     let shader = compile_with(library("drive").unwrap(), Backend::Native).unwrap();
     let mut i = Instance::new(shader, RATE);
     i.set_param("amount", 0.9);
     i.set_param("tone", 18000.0);
     let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
     i.process(&x, &x, &mut l, &mut r);
-    let (a_native, a_shader) = (alias_db(&native[1024..], f0), alias_db(&l[1024..], f0));
-    eprintln!("alias energy: native 1x drive {:.1} dB, shader 4x drive {:.1} dB", a_native, a_shader);
-    assert!(a_shader < a_native - 15.0, "4x drive {:.1} dB vs 1x {:.1} dB", a_shader, a_native);
+    let [base, native, shader] = [&direct, &native, &l].map(|signal| alias_db(&signal[1024..], f0));
+    eprintln!("alias energy: 1x {base:.1} dB, native 4x {native:.1} dB, shader 4x {shader:.1} dB");
+    assert!(shader < base - 15.0, "4x shader {shader:.1} dB vs 1x {base:.1} dB");
+    assert!(native < base - 12.0, "4x native {native:.1} dB vs 1x {base:.1} dB");
 }
 
 #[test]
@@ -148,9 +138,9 @@ fn acid_slides_without_retriggering() {
     let shader = compile_with(library("acid").unwrap(), Backend::Native).unwrap();
     let mut inst = ShaderInst::new(shader, RATE);
     let (mut l, mut r) = (vec![0.0f32; 24000], vec![0.0f32; 24000]);
-    inst.note_on(36.0, 0.7, 0);
+    inst.note_on(36.0, 0.7, 0, 1);
     inst.render(&mut l[..12000], &mut r[..12000]);
-    inst.legato(48.0, 0.7, 0);
+    inst.legato(48.0, 0.7, 0, 1);
     inst.render(&mut l[12000..], &mut r[12000..]);
     // No new attack: the level right after the slide stays under the
     // level at the first note's start (the filter envelope kept decaying).
@@ -168,7 +158,7 @@ fn acid_slides_without_retriggering() {
 fn echo_lands_on_the_beat_division() {
     let shader = compile_with(library("echo").unwrap(), Backend::Native).unwrap();
     let mut i = Instance::new(shader, RATE);
-    i.set_param("bpm", 125.0);
+    i.set_time(125.0, 0.0, 0, 125.0 / 60.0 / RATE as f64, 4.0, true);
     i.set_param("division", 0.5);
     i.set_param("side_ms", 0.0);
     i.set_param("wet", 1.0);

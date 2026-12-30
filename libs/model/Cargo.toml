@@ -5,16 +5,22 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Worker-owned editable model documents and transactional polygon operations"
 
+[package.metadata.commercial]
+include = ["../../widgets/resources/IBMPlexSans-Text.ttf", "../../widgets/resources/IBMPlexSans-SemiBold.ttf", "../../widgets/resources/IBMPlexSans-Italic.ttf", "../../widgets/resources/IBMPlexSans-BoldItalic.ttf", "../../widgets/resources/Inter.ttf", "../../widgets/resources/RobotoFlex.ttf"]
+
 [dependencies]
+makepad-font-core = { path = "../font_core" }
 makepad-mesh-edit = { path = "../mesh_edit" }
 makepad-core-util = { path = "../core_util" }
+makepad-fast-inflate = { path = "../fast_inflate" }
 makepad-gltf = { path = "../gltf" }
 makepad-zune-png = { path = "../zune/zune-png" }
 makepad-strict-json = { path = "../strict_json" }
 makepad-csg-math = { path = "../csg/csg_math" }
 makepad-csg-mesh = { path = "../csg/csg_mesh" }
 makepad-csg-boolean = { path = "../csg/csg_boolean", default-features = false }
-makepad-remesh = { path = "../remesh" }
+# Simplification (automatic LODs) and the remesh op; not the xatlas UV unwrap.
+makepad-remesh = { path = "../remesh", default-features = false }
 makepad-soft-body = { path = "../soft_body" }
 
 [dev-dependencies]

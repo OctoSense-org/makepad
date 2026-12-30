@@ -54,6 +54,12 @@ impl Part {
     pub fn new(name: &str) -> Self { Self { name: name.into(), positions: Vec::new(), weights: Vec::new(), colors: Vec::new(), polys: Vec::new(), crease: std::f64::consts::PI } }
     pub fn hard(mut self, degrees: f64) -> Self { self.crease = degrees.to_radians(); self }
     pub fn vertex(&mut self, p: [f64; 3], w: W) -> u32 { self.positions.push(p); self.weights.push(w); self.colors.push([1.; 4]); (self.positions.len() - 1) as u32 }
+    pub fn posed(&self, i: usize, bind: &[Vector3], world: &[Matrix4]) -> Vector3 {
+        self.weights[i].iter().fold([0.; 3], |p, w| {
+            let j = w.joint as usize;
+            add(p, mul(transform_point(world[j], sub(self.positions[i], bind[j])), w.weight))
+        })
+    }
     pub fn poly(&mut self, v: Vec<u32>, uvs: Vec<[f64; 2]>, material: u32) {
         if v.len() < 3 { return; }
         // Drop faces collapsed to a line (pole fans can produce them).
@@ -81,59 +87,131 @@ impl Part {
     pub fn is_empty(&self) -> bool { self.polys.is_empty() }
     /// Several parts as one editable object; each part keeps its own
     /// crease rule for normals.
-    pub fn export_merged(name: &str, parts: &[Part], limits: &crate::Limits) -> Result<(Operation, Vec<Operation>)> {
+    /// Optional source-to-document mapping for authored shape keys. Unused
+    /// vertices (for example beneath a garment) have no document ID.
+    pub fn export_merged_indexed(name: &str, parts: &[Part], limits: &crate::Limits,
+        ids: Option<&mut Vec<Option<mesh::VertexId>>>) -> Result<(Operation, Vec<Operation>)> {
         let mut all = Part::new(name);
         let mut normals: Vec<[f64; 3]> = Vec::new();
         for p in parts.iter().filter(|p| !p.is_empty()) {
+            mesh::pace();
             let base = all.positions.len() as u32;
             normals.extend(p.corner_normals());
-            all.positions.extend_from_slice(&p.positions); all.weights.extend(p.weights.iter().cloned()); all.colors.extend_from_slice(&p.colors);
-            all.polys.extend(p.polys.iter().map(|q| mesh::Polygon { vertices: q.vertices.iter().map(|v| v + base).collect(), uvs: q.uvs.clone(), material: q.material }));
+            all.positions.extend_from_slice(&p.positions);
+            for weights in p.weights.chunks(512) { mesh::pace(); all.weights.extend(weights.iter().cloned()); }
+            all.colors.extend_from_slice(&p.colors);
+            for polys in p.polys.chunks(256) {
+                mesh::pace();
+                all.polys.extend(polys.iter().map(|q| mesh::Polygon { vertices: q.vertices.iter().map(|v| v + base).collect(), uvs: q.uvs.clone(), material: q.material }));
+            }
         }
-        all.export_with(Some(normals), limits)
+        all.export_indexed(Some(normals), limits, ids)
     }
-    /// Area-weighted corner normals, split at the crease angle, in polygon order.
-    pub fn corner_normals(&self) -> Vec<[f64; 3]> {
-        let face_n: Vec<[f64; 3]> = self.polys.iter().map(|p| { let q: Vec<[f64; 3]> = p.vertices.iter().map(|&i| self.positions[i as usize]).collect(); let mut n = [0.; 3]; for i in 1..q.len() - 1 { n = add(n, cross(sub(q[i], q[0]), sub(q[i + 1], q[0]))); } n }).collect();
-        let mut adjacent: Vec<Vec<usize>> = vec![Vec::new(); self.positions.len()];
-        for (f, p) in self.polys.iter().enumerate() { for &v in &p.vertices { adjacent[v as usize].push(f); } }
-        let cos = self.crease.pcos();
+    /// Weight the tangent planes by their corner angles. A wide cheek
+    /// should not pull the normals off a narrow eyelid or a crease.
+    pub fn corner_normals(&self) -> Vec<Vector3> {
         let smooth = self.crease >= std::f64::consts::PI - 1e-6;
-        let mut out = Vec::new();
-        for (f, p) in self.polys.iter().enumerate() {
-            let own = norm(face_n[f]);
-            for &v in &p.vertices {
-                let mut n = [0.; 3];
-                for &g in &adjacent[v as usize] { if g == f || smooth || dot(norm(face_n[g]), own) >= cos { n = add(n, face_n[g]); } }
-                out.push(if length(n) < 1e-14 { own } else { norm(n) });
+        let mut sums = vec![[0.; 3]; self.positions.len()];
+        let mut neighbors = if smooth { Vec::new() } else { vec![Vec::new(); sums.len()] };
+        let mut normals = Vec::with_capacity(self.polys.len());
+        let mut corners = 0;
+        for (i, face) in self.polys.iter().enumerate() {
+            if i % 256 == 0 { mesh::pace(); }
+            let ids = &face.vertices;
+            let n = ids.len();
+            let at = |i: usize| self.positions[ids[i % n] as usize];
+            let mut area = [0.; 3];
+            for j in 1..n - 1 {
+                area = add(area, cross(sub(at(j), at(0)), sub(at(j + 1), at(0))));
+            }
+            let normal = norm(area);
+            normals.push(normal);
+            corners += n;
+            for (j, &id) in ids.iter().enumerate() {
+                let (a, b) = (sub(at(j + n - 1), at(j)), sub(at(j + 1), at(j)));
+                let angle = length(cross(a, b)).patan2(dot(a, b));
+                let contribution = mul(normal, angle);
+                if smooth { sums[id as usize] = add(sums[id as usize], contribution); }
+                else { neighbors[id as usize].push((i, contribution)); }
+            }
+        }
+        let cos = self.crease.pcos();
+        let mut out = Vec::with_capacity(corners);
+        for (i, face) in self.polys.iter().enumerate() {
+            if i % 256 == 0 { mesh::pace(); }
+            let own = normals[i];
+            for &id in &face.vertices {
+                let mut n = sums[id as usize];
+                if !smooth {
+                    for &(j, contribution) in &neighbors[id as usize] {
+                        if i == j || dot(normals[j], own) >= cos { n = add(n, contribution); }
+                    }
+                }
+                out.push(if length(n) < 1e-12 { own } else { norm(n) });
             }
         }
         out
     }
     /// An unskinned object (every vertex unbound).
     pub fn export_static(&self, limits: &crate::Limits) -> Result<(Operation, Vec<Operation>)> { self.export_with(None, limits) }
+    /// Split after smoothing, so corners sharing a vertex across the cut keep
+    /// exactly the same normal. Each export compacts its own vertices and paint.
+    pub fn export_split(mut self, name: &str, selected: &[bool], limits: &crate::Limits) -> Result<[(Operation, Vec<Operation>); 2]> {
+        assert_eq!(self.polys.len(), selected.len());
+        let mut normals = self.corner_normals().into_iter();
+        let mut groups = [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
+        for (i, (poly, &second)) in self.polys.drain(..).zip(selected).enumerate() {
+            if i % 256 == 0 { mesh::pace(); }
+            let (faces, corners) = &mut groups[usize::from(second)];
+            corners.extend(normals.by_ref().take(poly.vertices.len()));
+            faces.push(poly);
+        }
+        drop(normals);
+        let [(first, first_normals), (second, second_normals)] = groups;
+        self.polys = first;
+        let first = self.export_with(Some(first_normals), limits)?;
+        self.name = name.into();
+        self.polys = second;
+        Ok([first, self.export_with(Some(second_normals), limits)?])
+    }
     /// The editable mesh plus the vertex-paint ops that carry `colors`.
     fn export_with(&self, normals: Option<Vec<[f64; 3]>>, limits: &crate::Limits) -> Result<(Operation, Vec<Operation>)> {
+        self.export_indexed(normals, limits, None)
+    }
+    fn export_indexed(&self, normals: Option<Vec<[f64; 3]>>, limits: &crate::Limits,
+        remap: Option<&mut Vec<Option<mesh::VertexId>>>) -> Result<(Operation, Vec<Operation>)> {
+        mesh::pace();
         if self.polys.is_empty() { return Err(Error::Invalid("character part has no faces")); }
         // Only referenced vertices are exported; unreferenced ones would
         // be loose points in the editable mesh.
         let mut used = vec![u32::MAX; self.positions.len()];
         let (mut positions, mut weights, mut colors) = (Vec::new(), Vec::new(), Vec::new());
-        for p in &self.polys { for &v in &p.vertices { if used[v as usize] == u32::MAX { used[v as usize] = positions.len() as u32; positions.push(self.positions[v as usize]); weights.push(self.weights[v as usize].clone()); colors.push(self.colors[v as usize]); } } }
-        let polys: Vec<mesh::Polygon> = self.polys.iter().map(|p| mesh::Polygon { vertices: p.vertices.iter().map(|&v| used[v as usize]).collect(), uvs: p.uvs.clone(), material: p.material }).collect();
+        for (i, p) in self.polys.iter().enumerate() {
+            if i % 256 == 0 { mesh::pace(); }
+            for &v in &p.vertices { if used[v as usize] == u32::MAX { used[v as usize] = positions.len() as u32; positions.push(self.positions[v as usize]); weights.push(self.weights[v as usize].clone()); colors.push(self.colors[v as usize]); } }
+        }
+        let polys: Vec<mesh::Polygon> = self.polys.iter().enumerate().map(|(i, p)| {
+            if i % 256 == 0 { mesh::pace(); }
+            mesh::Polygon { vertices: p.vertices.iter().map(|&v| used[v as usize]).collect(), uvs: p.uvs.clone(), material: p.material }
+        }).collect();
         let corner_normals = normals.unwrap_or_else(|| self.corner_normals());
-        let mut ctx = mesh::Context::new(limits.mesh.clone(), None);
+        // the part's own new mesh: its construction paces (no shared state, no lock)
+        let mut ctx = mesh::Context::new(limits.mesh.clone(), None).pacing();
         let mut m = mesh::Mesh::from_weighted_polygons(&positions, &weights, &polys, &mut ctx)?;
         let values: Vec<_> = m.corners().iter().zip(&corner_normals).map(|(c, n)| (c.id, Some(*n))).collect();
         m.set_corner_normals_bulk(&values, &mut ctx)?;
         // Vertex IDs are assigned in input order starting at 1.
         let ids: Vec<u64> = m.vertices().iter().map(|v| v.id.0).collect();
+        if let Some(map) = remap {
+            map.extend(used.iter().map(|&index| ids.get(index as usize).copied().map(mesh::VertexId)));
+        }
         // One bulk colour op for every vertex, white ones included: a paint
         // op per distinct colour cost ~25 ms each on the document, and a
         // vertex without an entry is later filled in by a closest-point
         // search at compile (seconds for a character).
         let (mut vids, mut cols) = (Vec::new(), Vec::new());
         for (i, c) in colors.iter().enumerate() {
+            if i % 1024 == 0 { mesh::pace(); }
             vids.push(mesh::VertexId(ids[i]));
             cols.push(c.map(|v| v.clamp(0., 1.)));
         }
@@ -199,6 +277,7 @@ pub(crate) fn tube(part: &mut Part, rings: &[Ring], segments: usize, start: Cap,
     let n = segments.max(3);
     let mut grid = Vec::with_capacity(rings.len());
     for (i, r) in rings.iter().enumerate() {
+        mesh::pace();
         grid.push((0..n).map(|k| { let p = r.point(theta0 + TAU * k as f64 / n as f64); let w = weight_fn.map_or_else(|| r.w.clone(), |f| f(p, i)); part.vertex(p, w) }).collect::<Vec<u32>>());
     }
     // Metre UVs: u around (average perimeter), v along the centre line.
@@ -214,6 +293,7 @@ pub(crate) fn tube(part: &mut Part, rings: &[Ring], segments: usize, start: Cap,
     let flip = score > 0.;
     let uv = |k: usize, i: usize| [perim * k as f64 / n as f64 * uv_scale, vs[i] * uv_scale];
     for i in 0..rings.len() - 1 {
+        mesh::pace();
         for k in 0..n {
             let k1 = k + 1;
             let theta = theta0 + TAU * (k as f64 + 0.5) / n as f64;
@@ -258,6 +338,7 @@ pub(crate) fn blob(part: &mut Part, centre: [f64; 3], axis: [f64; 3], side: [f64
     let south = f(mul(a, -1.)); let north = f(a);
     let s_i = part.vertex(south, wf(south));
     for r in 1..rings {
+        mesh::pace();
         let phi = std::f64::consts::PI * r as f64 / rings as f64;
         grid.push((0..n).map(|k| { let p = f(dir(phi, TAU * k as f64 / n as f64)); part.vertex(p, wf(p)) }).collect());
     }
@@ -282,7 +363,10 @@ pub(crate) fn blob(part: &mut Part, centre: [f64; 3], axis: [f64; 3], side: [f64
     let (p0, p1, p2) = (part.positions[grid[mid][0] as usize], part.positions[grid[mid][1] as usize], part.positions[grid[(mid + 1).min(grid.len() - 1)][0] as usize]);
     let c = mul(add(south, north), 0.5);
     let flip = dot(cross(sub(p1, p0), sub(p2, p0)), sub(p0, c)) < 0.;
-    for (mut v, mut t, m) in faces { if flip { v.reverse(); t.reverse(); } part.poly(v, t, m); }
+    for (i, (mut v, mut t, m)) in faces.into_iter().enumerate() {
+        if i % 256 == 0 { mesh::pace(); }
+        if flip { v.reverse(); t.reverse(); } part.poly(v, t, m);
+    }
     let mut all = vec![vec![s_i]]; all.extend(grid); all.push(vec![n_i]);
     all
 }

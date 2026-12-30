@@ -16,7 +16,7 @@ use super::{age, git, snapshot, stamp, Ctx};
 use crate::lease::Kind;
 use crate::proto::{wall_ms, Sev};
 use crate::state::{Asked, Blame, Failure, Leg, Pair, Run, Tip};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -44,11 +44,20 @@ pub struct LegDef {
     /// its verdict is reported, never the run's: a failure or a missing verdict is an event and the
     /// leg's state, and the run counts it as passed (a leg on its way to gating)
     pub report_only: bool,
+    /// its command prints no marker line (a plain argv, as a Windows box runs one): its exit code
+    /// is the verdict ([`exit_verdict`])
+    pub exit_verdict: bool,
 }
 
 impl LegDef {
     pub fn new(name: &str, kind: Kind, needs: &str, marker: &str, argv: &[&str]) -> LegDef {
-        LegDef { name: name.into(), kind, needs: needs.into(), marker: marker.into(), argv: argv.iter().map(|a| a.to_string()).collect(), node: None, report_only: false }
+        LegDef { name: name.into(), kind, needs: needs.into(), marker: marker.into(), argv: argv.iter().map(|a| a.to_string()).collect(), node: None, report_only: false, exit_verdict: false }
+    }
+
+    /// The leg's exit code is its verdict: a command without a shell to print a marker line.
+    pub fn exit_decides(mut self) -> LegDef {
+        self.exit_verdict = true;
+        self
     }
 
     /// The leg reports its verdict without deciding the run's (`report_only`).
@@ -76,6 +85,11 @@ pub(crate) fn legs(arm: bool) -> Vec<LegDef> {
         // Mac: diff_fast's nocodegen tier, agree.sh, app boots. Report-only until the Macs'
         // toolchains agree (agree's rustc-side q_object_default_type_relative on rustc 1.97)
         LegDef::new("nocodegen", Kind::Test, "arch=arm64,os=macos,rustc=1.97", "NOCODEGEN", &["bash", "tools/run/fixture/nocodegen_leg.sh"]).report_only(),
+        // the JIT's Windows leg: the codegen and backend crates' tests (the arm64 leg's cargo step) on a
+        // Windows x64 box, as plain argv; the exit code is the verdict. Report-only until the Windows
+        // box has passed it for a while (a gating leg makes devhub route JIT work there: lease/native.rs
+        // jit_runs counts only gating legs)
+        LegDef::new("windows", Kind::Test, "arch=x64,os=windows", "WINJIT", &["cargo", "test", "--release", "-p", "relax-codegen", "-p", "relax-backend", "--no-fail-fast"]).exit_decides().report_only(),
     ];
     legs.retain(|d| arm || !d.needs.contains("arch=arm64,os=macos"));
     legs
@@ -107,6 +121,18 @@ pub fn leg_verdict(_name: &str, marker: &str, text: &str, exit: Option<i32>) -> 
         Some(_) => Verdict::Incomplete,
     };
     (v, summary)
+}
+
+/// The verdict of a leg whose command prints no marker line: a marker line still decides when one is
+/// there, else the exit code (0 passes, another code fails, none: the run's exit was lost).
+pub fn exit_verdict(marker: &str, text: &str, exit: Option<i32>) -> (Verdict, String) {
+    let said = leg_verdict("", marker, text, exit);
+    if text.lines().any(|l| l.starts_with(&format!("{marker}-"))) { return said; }
+    match exit {
+        Some(0) => (Verdict::Ok, format!("{marker}-OK exit 0")),
+        Some(c) => (Verdict::Fail, format!("{marker}-FAIL exit {c}")),
+        None => (Verdict::Incomplete, "no verdict (exit lost)".to_string()),
+    }
 }
 
 /// The first-parent commits after `base` up to `tip`, oldest first.
@@ -479,7 +505,7 @@ impl Verifier {
                     None => def.needs.clone(),
                 };
                 let spec = Spec { since_ms: None, lane: format!("verify-{}", def.name), agent: "devhub-verify".into(), kind: def.kind, needs, prio: leg_prio, rev: pair.rev(), repo_dir: ctx.repo.to_string_lossy().into_owned(), node: def.node.clone() };
-                let v = run_leg(&ctx, &spec, &pair, &def, &env, &log, Some(leg));
+                let v = run_leg(&ctx, &spec, &pair, &def, &env, &log, Some(leg), None);
                 results.lock().unwrap().push(v);
             }));
         }
@@ -617,8 +643,18 @@ fn active_leg<'a>(d: &'a mut crate::state::Doc, job: &str, pair: &Pair, name: &s
 }
 
 /// One leg: lease, check the tree is at the pair, run, verdict; its state as it goes. `back`: a
-/// previous master's run of it, on the lease this master took back, is followed instead.
-pub(crate) fn run_leg(ctx: &Ctx, spec: &Spec, pair: &Pair, def: &LegDef, env: &[String], log: &Path, mut back: Option<Leg>) -> Verdict {
+/// previous master's run of it, on the lease this master took back, is followed instead. A run
+/// whose exit was lost ([`super::leg::exit_lost`]) is no verdict: the leg runs again.
+/// `then_timed`: the needs of a timed leg its run asks as this one ends (`Req::then_timed`).
+pub(crate) fn run_leg(ctx: &Ctx, spec: &Spec, pair: &Pair, def: &LegDef, env: &[String], log: &Path, back: Option<Leg>, then_timed: Option<&str>) -> Verdict {
+    run_leg_with(ctx, spec, pair, def, env, log, back, then_timed, Held::acquire_with, super::job::pause_again)
+}
+
+fn run_leg_with(
+    ctx: &Ctx, spec: &Spec, pair: &Pair, def: &LegDef, env: &[String], log: &Path, mut back: Option<Leg>, then_timed: Option<&str>,
+    mut acquire: impl FnMut(&Spec, &dyn Fn(&mut crate::lease::sched::Req), &mut dyn FnMut(&str), &dyn Fn() -> bool) -> Result<Held, String>,
+    mut pause_again: impl FnMut(u32, &dyn Fn() -> bool) -> bool,
+) -> Verdict {
     let (name, marker) = (def.name.as_str(), def.marker.as_str());
     let job = if spec.agent == "devhub-jitlegs" { "jitlegs" } else { "verify" };
     back = back.and_then(|mut l| {
@@ -651,7 +687,18 @@ pub(crate) fn run_leg(ctx: &Ctx, spec: &Spec, pair: &Pair, def: &LegDef, env: &[
             }
         }).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() })
     };
-    // a background leg: preempted by lane work, it asks again (a fresh log)
+    // a background leg: preempted by lane work, it asks again (a fresh log); a run whose exit was
+    // lost runs again too, as a job whose box was lost is placed again: however often, after a
+    // pause that grows ([`super::job::again_after`]); a skipped verify waits no more
+    let mut lost: Vec<String> = Vec::new();
+    let mut again = |r: &Result<i32, String>| -> bool {
+        let Some(e) = r.as_ref().err().filter(|e| super::leg::exit_lost(e)) else { return false };
+        lost.push(e.clone());
+        let pause = super::job::again_after(lost.len() as u32).as_secs();
+        ctx.store.event(job, Sev::Info, format!("{job} leg {name} of {}: its exit was lost ({e}); it runs again in {pause} s", pair.short()), None);
+        set("wait", "", "", &format!("its exit was lost ({e}); asks again in {pause} s"));
+        pause_again(lost.len() as u32, &|| job == "verify" && SKIP.load(std::sync::atomic::Ordering::Acquire))
+    };
     let (r, exit) = loop {
         if let Some(l) = back.take() {
             let off = std::fs::metadata(log).map_or(0, |m| m.len());
@@ -671,6 +718,7 @@ pub(crate) fn run_leg(ctx: &Ctx, spec: &Spec, pair: &Pair, def: &LegDef, env: &[
                 set("wait", "", "", "preempted by lane work; asks again");
                 continue;
             }
+            if again(&r) { continue; }
             break (r, exit);
         }
         let mut file = match std::fs::File::create(log) {
@@ -680,8 +728,15 @@ pub(crate) fn run_leg(ctx: &Ctx, spec: &Spec, pair: &Pair, def: &LegDef, env: &[
                 return Verdict::Incomplete;
             }
         };
-        let held = match Held::acquire(spec, &mut |l| set("wait", "", "", l), &|| job == "verify" && SKIP.load(std::sync::atomic::Ordering::Acquire)) {
+        let configure = |r: &mut crate::lease::sched::Req| {
+            r.class = format!("leg:{}", spec.lane);
+            r.then_timed = then_timed.map(crate::lease::sched::parse_needs);
+            let abs = crate::lease::client::abs_keep_path(&log.with_extension("keep"), &std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
+            if let Some(s) = abs.to_str().filter(|p| !p.chars().any(char::is_control)) { r.keep_dir = Some(s.to_owned()); }
+        };
+        let held = match acquire(spec, &configure, &mut |l| set("wait", "", "", l), &|| job == "verify" && SKIP.load(std::sync::atomic::Ordering::Acquire)) {
             Ok(h) => h,
+            Err(e) if again(&Err(e.clone())) => continue,
             Err(e) => {
                 set("incomplete", "", "", &e);
                 return Verdict::Incomplete;
@@ -727,12 +782,14 @@ pub(crate) fn run_leg(ctx: &Ctx, spec: &Spec, pair: &Pair, def: &LegDef, env: &[
             set("wait", "", "", "preempted by lane work; asks again");
             continue;
         }
+        if again(&r) { continue; }
         break (r, exit);
     };
     let text = std::fs::read_to_string(log).unwrap_or_default();
-    let (v, mut summary) = leg_verdict(name, marker, &text, exit);
+    let (v, mut summary) = if def.exit_verdict { exit_verdict(marker, &text, exit) } else { leg_verdict(name, marker, &text, exit) };
     if let Err(e) = r {
         summary = format!("{summary}; {e}");
+        if super::leg::exit_lost(&e) && lost.len() > 1 { summary = format!("{summary} (its exit was lost on all {} runs)", lost.len()); }
     }
     let state = match v {
         Verdict::Ok => "ok",
@@ -844,8 +901,56 @@ pub fn render(v: &makepad_strict_json::Value) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn verify_run_leg_retries_acquire_exit_lost_and_stops_on_denied() {
+        let dir = makepad_git::test_support::tempdir().unwrap();
+        let home = dir.path();
+        let ctx = Ctx {
+            store: crate::state::Store::open(home, "test", Arc::new(|_| 0)).unwrap(),
+            leases: Arc::new(crate::lease::master::LeaseMaster::new("test", home.into(), Arc::new(|_, _, _| panic!("unexpected node call")), Arc::new(|_| {}), Arc::new(|| 1), None, true)),
+            monitor: crate::monitor::Monitor::start(&[]), machine: "test".into(), repo: home.into(), home: home.into(),
+        };
+        let pair = Pair::new("work", "main");
+        let def = LegDef::new("leg", Kind::Test, "", "TEST", &[]);
+        let spec = Spec {
+            lane: "verify-leg".into(), agent: "devhub-verify".into(), kind: def.kind, needs: String::new(),
+            prio: PRIO, rev: pair.rev(), repo_dir: home.display().to_string(), node: None, since_ms: None,
+        };
+        for (errors, pauses) in [
+            (&["beat: no answer", "L1 ended (denied): denied"][..], &[1][..]),
+            (&["L2 ended (cancelled): cancelled"][..], &[][..]),
+        ] {
+            let leg = Leg { name: def.name.clone(), ..Leg::default() };
+            ctx.store.update(|d| d.verify.run = Some(Run { pair: pair.clone(), legs: vec![leg], ..Run::default() })).unwrap();
+            let mut answers = errors.iter();
+            let mut waited = Vec::new();
+            let verdict = run_leg_with(&ctx, &spec, &pair, &def, &[], &home.join("leg.log"), None, None,
+                |_, _, _, _| Err(answers.next().expect("retried a terminal acquire error").to_string()),
+                |losses, _| { waited.push(losses); true },
+            );
+            assert_eq!(answers.len(), 0, "stopped before acquiring again after a loss");
+            assert_eq!(waited, pauses, "only a lost acquire pauses");
+            assert_eq!(verdict, Verdict::Incomplete);
+            ctx.store.read(|d| {
+                let leg = &d.verify.run.as_ref().unwrap().legs[0];
+                assert_eq!(leg.state, "incomplete");
+                assert_eq!(leg.summary, *errors.last().unwrap());
+            });
+        }
+    }
+
     /// A leg whose verdict is a time runs where nothing else does: a timed lease (a bench box,
     /// exclusive); the shared legs take none of its steps, and the three halves are full's steps.
+    #[test]
+    fn the_windows_leg_is_plain_argv_decided_by_its_exit_and_reports_only() {
+        let leg = legs(false).into_iter().find(|d| d.needs.contains("os=windows")).expect("a Windows leg");
+        assert!(leg.exit_verdict && leg.report_only && leg.argv[0] == "cargo", "{leg:?}");
+        assert_eq!(exit_verdict("WINJIT", "test result: ok\n", Some(0)), (Verdict::Ok, "WINJIT-OK exit 0".to_string()));
+        assert_eq!(exit_verdict("WINJIT", "x\n", Some(101)), (Verdict::Fail, "WINJIT-FAIL exit 101".to_string()));
+        assert_eq!(exit_verdict("WINJIT", "", None).0, Verdict::Incomplete);
+        assert_eq!(exit_verdict("WINJIT", "WINJIT-FAIL: x\n", Some(0)).0, Verdict::Fail, "a marker line still decides");
+    }
+
     #[test]
     fn the_legs_whose_verdicts_are_times_run_timed() {
         let defs = legs(false);
@@ -855,9 +960,15 @@ mod tests {
         let gate = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/run/fixture/land_gate.sh")).unwrap();
         let steps = |name: &str| gate.lines().find_map(|l| l.strip_prefix(&format!("{name}=\""))).map(|s| s.trim_end_matches('"').split_whitespace().map(str::to_string).collect::<Vec<_>>()).unwrap_or_else(|| panic!("no {name}"));
         let (a, b, t) = (steps("STEPS_A"), steps("STEPS_B"), steps("STEPS_T"));
-        for timed in ["step_warm_app_edit", "step_warm_zero", "step_warm_hal", "step_inspect_cold", "step_relaunch"] {
+        for timed in ["step_warm_app_edit", "step_warm_zero", "step_warm_hal", "step_inspect_cold", "step_relaunch", "step_rt_lock_copies"] {
             assert!(t.iter().any(|s| s == timed) && !a.iter().chain(&b).any(|s| s == timed), "{timed} runs timed only");
         }
+        // the real-time case's three copies (a verdict on its thread's longest call) run in their timed step alone; its
+        // single copy stays in the shared checks' live cases, which run every case not marked `timed`
+        let body = |f: &str| gate.split(&format!("\n{f}() {{\n")).nth(1).and_then(|r| r.split("\n}\n").next()).unwrap_or_else(|| panic!("no {f}"));
+        assert!(body("step_rt_lock_copies").contains("--only rt_lock --copies 3") && !body("step_checks").contains("--copies"), "the copies run only timed");
+        assert!(body("step_checks").contains("tests/live/run_cases.py --makepad \"$jit\" > \"$log/live-cases\""), "the shared checks keep the live cases");
+        assert!(!Path::new(env!("CARGO_MANIFEST_DIR")).join("../relax/compiler/tests/live/rt_lock/timed").exists(), "and with them rt_lock's single copy");
         let mut split: Vec<String> = a.into_iter().chain(b).chain(t).collect();
         let mut full = steps("STEPS_FULL");
         split.sort();

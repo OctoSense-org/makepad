@@ -1,5 +1,5 @@
 //! Client processes and the app-launching model, behavior read from
-//! omarchy's source (local/agent_state/wm/omarchy-launch-model.md):
+//! omarchy's source:
 //!
 //! - the terminal is ALWAYS a fresh instance, opened in the cwd of the
 //!   focused terminal (omarchy-launch-terminal + omarchy-cmd-terminal-cwd;
@@ -8,9 +8,9 @@
 //!   against window class OR title focuses an existing window, else spawns
 //!   (bin/omarchy-launch-or-focus).
 //!
-//! Children are Makepad apps launched with `--stdin-loop` and
-//! `STUDIO_HOST`/`STUDIO_BUILD` pointing at the in-process hub, exactly
-//! like studio launches run targets.
+//! On Linux, each app asks the WM socket for its window. Its pid identifies the
+//! launch slot on the hub. Elsewhere, apps connect to the hub as `--stdin-loop`
+//! children using `STUDIO_HOST` and `STUDIO_BUILD`.
 //!
 //! **wm compiles nothing behind the person's back.** A child is always an
 //! existing binary: out of a checkout the release binary
@@ -31,7 +31,8 @@ use crate::host;
 use makepad_widgets::makepad_platform::thread::{SignalToUI, TaskPool, ThreadSpawner, ThreadOptions};
 
 use makepad_app_host::ClientId;
-use makepad_app_registry::{AppLaunch, BuildPolicy, LaunchEvent, LaunchKind, ProcessOutput, Runner};
+use makepad_app_registry::{AppEntry, AppLaunch, BuildPolicy, ChildMode, LaunchEvent, LaunchKind, ProcessOutput, Runner};
+use makepad_app_registry::machine::{Launcher, LAUNCHED_BY_ENV};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaunchPolicy {
@@ -117,6 +118,13 @@ impl AppDef {
         }
     }
 
+    /// The arguments of a launch as a domain, in [`AppLaunch`]'s order: the registry's, the WM's
+    /// own, then the launch's `extra`.
+    pub fn domain_args(&self, extra: &[String]) -> Vec<String> {
+        let registry = makepad_app_registry::find(&self.id).map_or(&[][..], |entry| entry.args);
+        registry.iter().map(|arg| arg.to_string()).chain(self.args.iter().chain(extra).cloned()).collect()
+    }
+
     /// True when this app can actually be started right now — the honest
     /// filter behind the menu (no row that cannot run). Out of a checkout
     /// that includes a deck app that is not built yet: opening it builds it.
@@ -130,7 +138,7 @@ impl AppDef {
 
 /// A shared registry entry as the WM launches it: its launch model plus the
 /// WM's own runtime defaults on top.
-fn registry_app(entry: &makepad_app_registry::AppEntry) -> AppDef {
+fn registry_app(entry: &AppEntry) -> AppDef {
     let policy = match entry.policy {
         makepad_app_registry::LaunchPolicy::AlwaysNew => LaunchPolicy::AlwaysNew,
         makepad_app_registry::LaunchPolicy::OrFocus => LaunchPolicy::OrFocus,
@@ -171,13 +179,45 @@ pub const HUB_SERVICE_APP: &str = "aihub";
 /// only (no launcher row, no dock item); its off slot in the tray area starts it after its Quit.
 pub const DEVHUB_SERVICE_APP: &str = "devhub";
 
+/// Whether a source image mounted at `root` holds `entry`: at its checkout folder, or where the
+/// image's catalog mounts it (the scope's app comes in the commercial pack).
+#[cfg(any(makepad_os, test))]
+fn in_image(entry: &AppEntry, root: &Path) -> bool {
+    makepad_app_registry::has_sources(&entry.target(), root)
+        || makepad_os_abi::jit_prewarm::find_prewarm_app(entry.package)
+            .and_then(|spec| spec.manifest_path.strip_prefix("/src/"))
+            .is_some_and(|manifest| root.join(manifest).exists())
+}
+
+#[cfg(any(makepad_os, test))]
+fn image_clients(entries: &[AppEntry], root: &Path) -> Vec<AppEntry> {
+    entries.iter()
+        .filter(|entry| entry.wm_launchable && in_image(entry, root))
+        .copied()
+        .collect()
+}
+
+/// Domain hosting treats registry apps as linked. MakepadOS can start only the
+/// packages in its mounted source image. Check once for both menus and id lookups.
+fn client_entries() -> impl Iterator<Item = &'static AppEntry> {
+    #[cfg(makepad_os)]
+    {
+        static IMAGE: OnceLock<Vec<AppEntry>> = OnceLock::new();
+        IMAGE.get_or_init(|| {
+            let root = repo_root().unwrap_or_else(|| PathBuf::from("/src"));
+            image_clients(makepad_app_registry::apps(), &root)
+        }).iter()
+    }
+    #[cfg(not(makepad_os))]
+    makepad_app_registry::apps().iter().filter(|entry| entry.wm_launchable)
+}
+
 /// The curated applications, in menu order: the menu rows of the shared
 /// registry (`libs/app_registry/apps.json`). Every one of these is a real
 /// window we host; servers and headless tools are deliberately absent.
 fn curated() -> Vec<AppDef> {
-    makepad_app_registry::apps()
-        .iter()
-        .filter(|entry| entry.menu_visible && entry.wm_launchable)
+    client_entries()
+        .filter(|entry| entry.menu_visible)
         .map(registry_app)
         .collect()
 }
@@ -231,8 +271,8 @@ pub fn find_app(id: &str) -> Option<AppDef> {
     // which the WM seats in the pane slot through its own path, never
     // `launch_app` (AlwaysNew keeps launch-or-focus from "focusing" a
     // pane). Runner-only entries are not WM clients.
-    makepad_app_registry::find(id)
-        .filter(|entry| entry.wm_launchable && !entry.menu_visible)
+    client_entries()
+        .find(|entry| !entry.menu_visible && entry.id == id)
         .map(registry_app)
 }
 
@@ -292,11 +332,11 @@ pub fn repo_root() -> Option<PathBuf> {
     makepad_app_registry::repo_root()
 }
 
-/// The binary that starts `app` without compiling anything
-/// (`makepad_app_registry::built_binary`: the
-/// checkout's release build, or an installed sibling). None: not built.
+/// The binary that starts `app` without compiling anything: what the WM's launch of it
+/// ([`makepad_app_registry::launched_binary`]: an installed sibling, or the release build in
+/// the checkout's own target/, which that launch's cargo builds) starts. None: not built.
 pub fn built_binary(app: &AppDef, root: Option<&Path>) -> Option<PathBuf> {
-    makepad_app_registry::built_binary(&app.target(), root)
+    makepad_app_registry::launched_binary(&app.target(), root, std::env::var_os("CARGO_TARGET_DIR").as_deref())
 }
 
 /// Newer than every file in the dep-info cargo writes beside it
@@ -619,6 +659,15 @@ impl WarmPool {
     }
 }
 
+/// Whether the WM's shutdown asks an app to close (`CloseRequested`, then the protocol's Kill):
+/// every app when the WM closes them; when it leaves them waiting (`adopt::leaves_apps`), only the
+/// WM's own: a warm standby instance (`warm`) or the AI pane's child (`pane`), never the person's,
+/// which its next WM starts again as it needs. (A pane's child left waiting came back to the next
+/// WM as an app of its own beside that WM's own pane, and took the keyboard, 11-22.)
+pub fn closes_at_shutdown(leave: bool, warm: bool, pane: bool) -> bool {
+    !leave || warm || pane
+}
+
 pub struct ClientSlot {
     #[allow(dead_code)]
     pub id: ClientId,
@@ -630,7 +679,8 @@ pub struct ClientSlot {
     pub ground: Option<makepad_widgets::Vec4f>,
     pub child: Option<Child>,
     task_pool: Option<TaskPool>,
-    pub sender: Option<Sender<Vec<u8>>>,
+    pub sender: Option<Sender<makepad_app_host::hub::WebSocketOut>>,
+    pub input_peer: Option<makepad_app_host::hub::InputPeer>,
     pub socket: Option<u64>,
     /// The child's main window id in the studio protocol (0 until
     /// CreateWindow says otherwise).
@@ -694,9 +744,19 @@ pub struct ClientSlot {
     /// title says `TEST: lane <name>`, and it is never the dock's instance of its app (a dock
     /// launch neither focuses it nor counts it as running).
     pub test_lane: Option<String>,
+    /// Started under the JIT although this WM is an installed one, whose apps run their compiled
+    /// builds: none of this app is beside it. The WM says so once (`say_jit_fallbacks`).
+    pub jit_note: Option<String>,
 }
 
 impl ClientSlot {
+    /// Writes a forwarded batch using the version of this socket.
+    pub fn send_input_batch(&self, messages: Vec<makepad_studio_protocol::StudioToApp>) {
+        if let Some(sender) = &self.sender {
+            makepad_app_host::hub::InputPeer::send(self.input_peer.as_ref(), sender, messages);
+        }
+    }
+
     /// The slot of an IN-PROCESS module instance (aicontrol §3): a window
     /// in the layout like any other — the bar, alt-tab and the `os` service
     /// see it — with no process behind it: no child, no socket, no build.
@@ -709,6 +769,7 @@ impl ClientSlot {
             child: None,
             task_pool: None,
             sender: None,
+            input_peer: None,
             socket: None,
             window_id: 0,
             ready: true,
@@ -731,6 +792,7 @@ impl ClientSlot {
             parent: None,
             service: false,
             test_lane: None,
+            jit_note: None,
         }
     }
 
@@ -739,6 +801,7 @@ impl ClientSlot {
     pub fn later_window(id: ClientId, parent: ClientId, owner: &ClientSlot, window_id: usize) -> ClientSlot {
         let mut slot = ClientSlot::module(id, &owner.app, owner.display_title());
         slot.sender = owner.sender.clone();
+        slot.input_peer = owner.input_peer.clone();
         slot.window_id = window_id;
         slot.ground = owner.ground;
         slot.parent = Some(parent);
@@ -827,14 +890,202 @@ fn pump<R: std::io::Read + Send + 'static>(
     Ok(())
 }
 
+/// Client `id`'s log at `path`, made anew with who opened it (`by`) as its first line, as the
+/// child's own stdout and stderr: both append to it, and the tile follows it from the returned
+/// offset ([`follow`]). None where a child's end cannot be told without reaping it
+/// ([`child_exited`]), or when the log cannot be made: the caller pipes both streams instead.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn child_log(path: &Path, by: Option<&Launcher>) -> Option<(std::fs::File, std::fs::File, u64)> {
+    use std::io::Write;
+    let mut head = std::fs::File::create(path).ok()?;
+    if let Some(by) = by {
+        writeln!(head, "{}", by.line()).ok()?;
+    }
+    let start = head.metadata().ok()?.len();
+    drop(head);
+    let out = std::fs::OpenOptions::new().append(true).open(path).ok()?;
+    let err = out.try_clone().ok()?;
+    Some((out, err, start))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn child_log(_path: &Path, _by: Option<&Launcher>) -> Option<(std::fs::File, std::fs::File, u64)> {
+    None
+}
+
+/// The tile's lines of client `client`, from its log at `path` past `start`, as its process `pid`
+/// writes them ([`Follow`]), on a thread of its own as [`pump`]'s are. The log stands for both
+/// streams: a build's launch waits for two closed ones before it asks for the exit.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn follow(spawner: &ThreadSpawner, client: ClientId, path: &Path, start: u64, pid: u32, lines: Sender<ClientLine>) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).map_err(|e| format!("client output {}: {e}", path.display()))?;
+    file.seek(SeekFrom::Start(start)).map_err(|e| format!("client output {}: {e}", path.display()))?;
+    let submitted = spawner.spawn_worker(ThreadOptions {
+        name: Some(format!("wm-client-{client}-output").into()),
+        ..Default::default()
+    }, move || {
+        let mut closed = false;
+        makepad_app_registry::read_output(Follow::new(file, pid), None, |output| {
+            closed |= matches!(output, ProcessOutput::Closed);
+            if lines.send(ClientLine { client, output }).is_err() {
+                return false;
+            }
+            SignalToUI::set_ui_signal();
+            true
+        });
+        if closed && lines.send(ClientLine { client, output: ProcessOutput::Closed }).is_ok() {
+            SignalToUI::set_ui_signal();
+        }
+    });
+    submitted.map_err(|error| format!("client output: {error}"))?.detach();
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn follow(_spawner: &ThreadSpawner, _client: ClientId, _path: &Path, _start: u64, _pid: u32, _lines: Sender<ClientLine>) -> Result<(), String> {
+    Err("no client log to follow here".into())
+}
+
+/// A child's log, read as a stream that ends with the child: a read at its end waits for more
+/// while the process runs, pausing longer the longer it stays quiet (a busy log, cargo's progress,
+/// is read within a few ms; an idle app's costs a read a second at most), and once the process
+/// has exited it takes what was written last and ends.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Follow {
+    file: std::fs::File,
+    pid: u32,
+    ended: bool,
+    pause: std::time::Duration,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Follow {
+    const QUICK: std::time::Duration = std::time::Duration::from_millis(20);
+    const QUIET: std::time::Duration = std::time::Duration::from_millis(640);
+
+    fn new(file: std::fs::File, pid: u32) -> Self {
+        Follow { file, pid, ended: false, pause: Self::QUICK }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl std::io::Read for Follow {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let n = self.file.read(buf)?;
+            if n > 0 || self.ended {
+                self.pause = Self::QUICK;
+                return Ok(n);
+            }
+            // nothing new: once the process has exited, one more read takes its last words
+            if child_exited(self.pid) {
+                self.ended = true;
+                continue;
+            }
+            std::thread::sleep(self.pause);
+            self.pause = (self.pause * 2).min(Self::QUIET);
+        }
+    }
+}
+
+/// Whether child process `pid` of this process has exited, without reaping it (`waitid` with
+/// `WNOWAIT`): its `Child` is still waited on by its owner, and a build's launch reaps it only
+/// after its output has closed. True too when it is no child here any more (reaped).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn child_exited(pid: u32) -> bool {
+    extern "C" {
+        fn waitid(idtype: i32, id: u32, info: *mut u64, options: i32) -> i32;
+    }
+    const P_PID: i32 = 1;
+    const WNOHANG: i32 = 1;
+    const WEXITED: i32 = 4;
+    #[cfg(target_os = "linux")]
+    const WNOWAIT: i32 = 0x0100_0000;
+    #[cfg(target_os = "macos")]
+    const WNOWAIT: i32 = 0x20;
+    loop {
+        // siginfo_t (128 bytes); its first field, si_signo, stays 0 while the child runs
+        let mut info = [0u64; 16];
+        if unsafe { waitid(P_PID, pid, info.as_mut_ptr(), WEXITED | WNOHANG | WNOWAIT) } == 0 {
+            return unsafe { *(info.as_ptr() as *const i32) } != 0;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return true;
+        }
+    }
+}
+
 /// The log of client `id`'s process, or of its build.
 pub fn client_log(id: ClientId, build: bool) -> PathBuf {
     host::homeless_root().join(format!("wm-client-{}{}.log", id, if build { "-build" } else { "" }))
 }
 
+/// Who opened each client the WM starts a process for ([`note_launcher`]): its process's log
+/// starts with that line, and an agent's launch carries its mark in the process's environment
+/// (`makepad_app_registry::machine::Launcher`), for devhub to tell a person's app from an agent's.
+static LAUNCHERS: std::sync::Mutex<Vec<(ClientId, Launcher)>> = std::sync::Mutex::new(Vec::new());
+
+/// Client `id`'s process is opened by `by`: its log says so, and an agent's carries the mark.
+pub fn note_launcher(id: ClientId, by: Launcher) {
+    let mut list = LAUNCHERS.lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|(c, _)| *c != id);
+    list.push((id, by));
+}
+
+/// A warm instance (`client`) opened by `by`: a later line of its log names who opened it.
+pub fn note_opened(client: ClientId, by: Launcher) {
+    use std::io::Write;
+    note_launcher(client, by.clone());
+    if let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(client_log(client, false)) {
+        let _ = writeln!(log, "{}", by.line());
+    }
+}
+
+/// Client `id` is gone: its launcher with it.
+pub fn forget_launcher(id: ClientId) {
+    LAUNCHERS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(c, _)| *c != id);
+}
+
+fn launcher_of(id: ClientId) -> Option<Launcher> {
+    LAUNCHERS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(c, _)| *c == id).map(|(_, by)| by.clone())
+}
+
 /// The nice level of every client process and build the WM starts.
 #[cfg(unix)]
-const CHILD_NICE: i32 = 10;
+const CHILD_NICE: i32 = 5;
+
+#[cfg(any(target_os = "linux", test))]
+fn wm_app_cpu_weight_for(cores: u32) -> u32 {
+    cores.max(1).saturating_mul(100).clamp(100, 10_000)
+}
+
+#[cfg(target_os = "linux")]
+fn wm_app_cpu_weight() -> u32 {
+    wm_app_cpu_weight_for(std::thread::available_parallelism().map_or(1, |n| n.get() as u32))
+}
+
+#[cfg(target_os = "linux")]
+fn app_scope(epoch: &str, id: ClientId) -> String {
+    format!("makepad-wm-app-{epoch}-{id}")
+}
+
+#[cfg(target_os = "linux")]
+fn scoped_command(command: Command, unit: &str) -> Command {
+    let mut scoped = Command::new(crate::hub_app::SYSTEMD_RUN);
+    scoped.args(["--user", "--scope", "--quiet", "--collect", "-p"]).arg(format!("CPUWeight={}", wm_app_cpu_weight()))
+        .arg(format!("--unit={unit}")).arg(command.get_program()).args(command.get_args());
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => scoped.env(key, value),
+            None => scoped.env_remove(key),
+        };
+    }
+    if let Some(dir) = command.get_current_dir() {
+        scoped.current_dir(dir);
+    }
+    scoped
+}
 
 /// Start `program` as client `id`'s process: hidden, stdin closed, both
 /// output streams into `log` and onto its tile.
@@ -842,44 +1093,87 @@ fn spawn_process(
     pool: &TaskPool,
     spawner: &ThreadSpawner,
     id: ClientId,
-    log_path: PathBuf,
+    kind: LaunchKind,
     mut cmd: Command,
     what: &str,
     lines: Sender<ClientLine>,
 ) -> Result<Child, String> {
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    let scope = crate::adopt::KEEP_APPS.get().and_then(Option::as_deref)
+        .filter(|_| kind != LaunchKind::Build).map(|epoch| app_scope(epoch, id));
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    if let Some(unit) = &scope {
+        cmd = scoped_command(cmd, unit);
+    }
     // Give the process its own group (unix), so `kill_child_group` reaches
     // whatever it starts (a build's rustc). Windows: cargo holds its
     // children in a job object of its own; killing cargo ends them.
-    // (`configure` did that for an app; a build gets it here.)
     #[cfg(unix)]
     makepad_app_host::launch::own_process_group(&mut cmd);
     // apps and their builds below the WM: its compositing and Desk Link stream keep the CPU
     #[cfg(unix)]
     makepad_app_host::launch::lower_priority(&mut cmd, CHILD_NICE);
     host::no_console_window(&mut cmd);
-    // Both streams are piped so a reader thread can put the newest line on
-    // the tile — cargo talks on stderr.
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    // A client (or its build) never outlives the WM: it ends when the WM's UI thread, the one
-    // spawning it, goes (quit, crash or kill), as app_host's hosted children do.
-    #[cfg(target_os = "linux")]
-    makepad_app_host::launch::exit_with_parent(&mut cmd);
-    let mut child = cmd.spawn().map_err(|e| format!("spawn {what}: {e}"))?;
+    // Separate builds and unscoped clients end when the WM's spawning thread goes.
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    if scope.is_none() {
+        makepad_app_host::launch::exit_with_parent(&mut cmd);
+    }
+    let by = launcher_of(id);
+    if let Some(agent @ Launcher::Agent(_)) = &by {
+        cmd.env(LAUNCHED_BY_ENV, agent.env_value());
+    }
+    // Child output goes to a per-client log (silent children are undebuggable), and its newest
+    // line reaches the tile: cargo talks on stderr. Where it can ([`child_log`]) the child writes
+    // the log itself, both streams, and the tile follows the file: no pipe to the WM is left for a
+    // write to break once the WM is gone (`eprintln!` panics on EPIPE, cargo and rustc die of
+    // SIGPIPE), the first thing an app that outlives a WM restart needs. Elsewhere both streams
+    // are piped to the WM, which writes the log.
+    let log_path = client_log(id, kind == LaunchKind::Build);
+    let follow_from = child_log(&log_path, by.as_ref()).map(|(out, err, start)| {
+        cmd.stdin(Stdio::null()).stdout(out).stderr(err);
+        start
+    });
+    if follow_from.is_none() {
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    let spawned = if kind == LaunchKind::Build {
+        cmd.spawn()
+    } else {
+        crate::adopt::spawn_expected(id, || cmd.spawn())
+    };
+    #[cfg(any(not(target_os = "linux"), makepad_os))]
+    let spawned = cmd.spawn();
+    let mut child = spawned.map_err(|e| format!("spawn {what}: {e}"))?;
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    if let Some(unit) = scope {
+        crate::adopt::record_scope(format!("{unit}.scope"));
+    }
     #[cfg(windows)]
     makepad_app_host::launch::exit_with_parent(&child);
-    // Child output goes to a per-client log — silent children are
-    // undebuggable — and every line also reaches the UI.
-    let log = std::fs::File::create(&log_path).ok();
-    let result = (|| {
-        if let Some(out) = child.stdout.take() {
-            pump(spawner, id, out, log.as_ref().and_then(|file| file.try_clone().ok()), lines.clone())?;
-        }
-        if let Some(err) = child.stderr.take() {
-            pump(spawner, id, err, log, lines)?;
-        }
-        Ok::<(), String>(())
-    })();
+    let result = match follow_from {
+        Some(start) => follow(spawner, id, &log_path, start, child.id(), lines),
+        None => (|| {
+            let log = std::fs::File::create(&log_path).ok();
+            if let (Some(mut file), Some(by)) = (log.as_ref(), &by) {
+                use std::io::Write;
+                let _ = writeln!(file, "{}", by.line());
+            }
+            if let Some(out) = child.stdout.take() {
+                pump(spawner, id, out, log.as_ref().and_then(|file| file.try_clone().ok()), lines.clone())?;
+            }
+            if let Some(err) = child.stderr.take() {
+                pump(spawner, id, err, log, lines)?;
+            }
+            Ok::<(), String>(())
+        })(),
+    };
     if let Err(error) = result {
+        #[cfg(all(target_os = "linux", not(makepad_os)))]
+        if kind != LaunchKind::Build {
+            crate::adopt::forget(id);
+        }
         makepad_app_host::launch::reap_child_group(child, makepad_app_host::launch::GROUP_KILL_GRACE, pool);
         return Err(error);
     }
@@ -895,6 +1189,7 @@ fn client_slot(pool: &TaskPool, id: ClientId, app: &AppDef, child: Child, warm: 
         child: Some(child),
         task_pool: Some(pool.clone()),
         sender: None,
+        input_peer: None,
         socket: None,
         window_id: 0,
         ready: false,
@@ -919,8 +1214,11 @@ fn client_slot(pool: &TaskPool, id: ClientId, app: &AppDef, child: Child, warm: 
         parent: None,
         service: false,
         test_lane: None,
+        jit_note: None,
     }
 }
+
+const WM_CHILD_MODE: ChildMode = if cfg!(target_os = "linux") { ChildMode::Window } else { ChildMode::Wire };
 
 /// Start a registry app through the shared build/launch state machine.
 /// The WM supplies its hub, environment, log streams and stale-source policy.
@@ -946,20 +1244,28 @@ pub fn spawn_client(
     lines: Sender<ClientLine>,
 ) -> Result<ClientSlot, String> {
     let entry = makepad_app_registry::find(&app.id).ok_or_else(|| format!("unknown app: {}", app.id))?;
+    // without a checkout or the JIT's tool, an installed build runs as itself
+    let runner = runner.available(entry, repo_root().as_deref());
+    // An installed WM runs its apps' compiled builds (bundles beside its own); an app with none
+    // there still starts, under the JIT from the checkout, and the WM says so rather than
+    // silently (a warm instance once it is adopted).
+    let jit_note = (runner == Runner::Jit).then(makepad_app_registry::installed_folder).flatten().map(|folder| {
+        format!("{} has no compiled build in {}: it runs under the JIT from the checkout", app.label, folder.display())
+    });
     let mut extra: Vec<String> = app.args.iter().chain(extra_args).cloned().collect();
-    // Under the JIT the app's own arguments follow `run <package> --`: the terminal's start
-    // folder is one of them (a native launch appends it to the command itself).
+    // Under the JIT the terminal's start folder belongs after the tool's `--`.
     if let (Runner::Jit, Some(cwd)) = (runner, cwd) {
         extra.push("--cwd".to_string());
         extra.push(cwd.to_string_lossy().into_owned());
     }
-    let (launch, child) = AppLaunch::start(entry, runner, repo_root(), extra, policy, false, |cmd, kind| {
+    let (launch, child) = AppLaunch::start(entry, runner, WM_CHILD_MODE, repo_root(), extra, policy, false, |cmd, kind| {
         spawn_for_client(pool, spawner, id, &app.bin, cwd, term_colors, warm, hub_port, runner, cmd, kind, lines.clone())
     })?;
     let mut slot = client_slot(pool, id, app, child, warm);
     slot.status = launch.status().to_string();
     slot.launch = Some(launch);
     slot.launch_cwd = cwd.cloned();
+    slot.jit_note = jit_note;
     Ok(slot)
 }
 
@@ -978,40 +1284,57 @@ fn spawn_for_client(
     kind: LaunchKind,
     lines: Sender<ClientLine>,
 ) -> Result<Child, String> {
-    if kind == LaunchKind::Build {
-        return spawn_process(pool, spawner, id, client_log(id, true), cmd, bin, lines);
+    if kind != LaunchKind::Build {
+        configure_client(&mut cmd, id, bin, cwd, term_colors, warm, hub_port, runner, kind);
     }
-    if runner == Runner::Jit {
-        return spawn_jit(pool, spawner, id, bin, term_colors, hub_port, cmd, lines);
+    spawn_process(pool, spawner, id, kind, cmd, bin, lines)
+}
+
+/// Configure an app or its checkout run. The Linux shell gets its hub identity from the
+/// WM socket when the process asks for its window.
+fn configure_client(
+    cmd: &mut Command,
+    id: ClientId,
+    bin: &str,
+    cwd: Option<&PathBuf>,
+    term_colors: Option<&str>,
+    warm: bool,
+    hub_port: u16,
+    runner: Runner,
+    kind: LaunchKind,
+) {
+    if WM_CHILD_MODE == ChildMode::Wire {
+        makepad_app_host::launch::configure(cmd, hub_port, id, bin);
+    } else {
+        // Per-app and JIT settings are applied after the registry scrubs the parent's identity.
+        for key in makepad_app_registry::child_env::HOSTED_IDENTITY_ENV {
+            cmd.env_remove(key);
+        }
     }
-    // The app, or `cargo run` of it (cargo's progress on the tile, then the app): the
-    // app's environment either way.
-    // The hub environment, and the child as its own process group.
-    makepad_app_host::launch::configure(&mut cmd, hub_port, id, bin);
     // The app owns any controls it embeds in its caption. Keep that content
     // inside the tile; the WM still supplies the outer window decorations.
     cmd.env("MAKEPAD_WM_CAPTION_CONTENT", "1");
-    // The WM draws the app's file and folder pickers (shell/file_picker.rs): a hosted
-    // app on Linux has no display of its own to open a system one on. Elsewhere the
-    // app keeps its system dialogs.
-    #[cfg(target_os = "linux")]
-    cmd.env(makepad_widgets::makepad_platform::hosted_relay::HOST_FILE_DIALOGS_ENV, "1");
+    terminal_env(cmd, term_colors);
+    if runner == Runner::Jit && WM_CHILD_MODE == ChildMode::Wire {
+        // The wire-hosted JIT runs in its checkout, with --cwd among its app arguments.
+        return;
+    }
     if let Some(cwd) = cwd {
         // The terminal's Omarchy behavior: open where the focused one is. A `cargo run` stays in
         // the checkout: cargo reads the workspace's .cargo/config.toml (its rustflags) from its
         // working directory, and from elsewhere it builds the whole app again with other flags.
-        cmd.arg("--cwd").arg(cwd);
+        if runner == Runner::Native {
+            cmd.arg("--cwd").arg(cwd);
+        }
         if kind == LaunchKind::App {
             cmd.current_dir(cwd);
         }
     }
-    terminal_env(&mut cmd, term_colors);
     // MAKEPAD_WIDGET_STYLE is inherited at spawn; makepad_style events
     // deliver live changes to the WM's system stylesheet.
     if warm {
         cmd.env(WARM_ENV.0, WARM_ENV.1);
     }
-    spawn_process(pool, spawner, id, client_log(id, false), cmd, bin, lines)
 }
 
 /// The terminal's colours and translucency, from the WM's theme.
@@ -1026,37 +1349,6 @@ fn terminal_env(cmd: &mut Command, term_colors: Option<&str>) {
             .unwrap_or_else(|_| "0.78 0.70".to_string());
         cmd.env("MAKEPAD_TERMINAL_OPACITY", opacity);
     }
-}
-
-/// A JIT run: `cargo run --profile host -p makepad-run --bin makepad -- run <package>` in the
-/// checkout, the registry's one launch of an app (its environment, this machine's jit.env and
-/// app settings included: `makepad_app_registry::machine`). On Linux it is not a `--stdin-loop`
-/// child and gets no hub identity: its HAL asks the WM's socket for its window
-/// (`MAKEPAD_WM_SOCKET`, which passes), and the socket admits it as THIS client because its pid
-/// is the one recorded here (`adopt::expect`). `cargo run` execs the tool, so the pid cargo
-/// starts with is the tool's. It stays in the checkout: cargo reads the workspace's config from
-/// its working directory (a terminal's start folder is an argument of the app's).
-fn spawn_jit(
-    pool: &TaskPool,
-    spawner: &ThreadSpawner,
-    id: ClientId,
-    bin: &str,
-    term_colors: Option<&str>,
-    hub_port: u16,
-    mut cmd: Command,
-    lines: Sender<ClientLine>,
-) -> Result<Child, String> {
-    // Elsewhere there is no such socket: a `--stdin-loop` child, with the hub environment of one.
-    #[cfg(not(target_os = "linux"))]
-    makepad_app_host::launch::configure(&mut cmd, hub_port, id, bin);
-    #[cfg(target_os = "linux")]
-    let _ = hub_port;
-    cmd.env("MAKEPAD_WM_CAPTION_CONTENT", "1");
-    terminal_env(&mut cmd, term_colors);
-    let child = spawn_process(pool, spawner, id, client_log(id, false), cmd, bin, lines)?;
-    #[cfg(target_os = "linux")]
-    crate::adopt::expect(child.id(), id);
-    Ok(child)
 }
 
 impl ClientSlot {
@@ -1100,6 +1392,43 @@ mod tests {
         assert!(cargo_progress(" --> /a/checkout/src/main.rs:2").is_none());
         assert!(cargo_progress("app: first frame").is_none());
         assert_eq!(cargo_progress("error[E0308]: type mismatch"), Some(("build failed — see the app log".into(), false)));
+        // the lines reach the tile from the client's log, which the child writes itself, both
+        // streams and no pipe: its writes outlive the WM's reader. The follow ends with the child
+        // and leaves it unreaped, for the launch's own wait.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let path = std::env::temp_dir().join(format!("wm-client-follow-{}.log", std::process::id()));
+            let (out, err, start) = child_log(&path, Some(&Launcher::Person("at the WM".into()))).unwrap();
+            let mut child = Command::new("sh").args(["-c", "printf '   Compiling makepad-app-photos v0.1.0\\n'; printf 'error: oops\\n' >&2"]).stdin(Stdio::null()).stdout(out).stderr(err).spawn().unwrap();
+            let mut file = std::fs::File::open(&path).unwrap();
+            std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start)).unwrap();
+            let mut seen = Vec::new();
+            makepad_app_registry::read_output(Follow::new(file, child.id()), None, |o| {
+                seen.push(match o { ProcessOutput::Line(l) => l, ProcessOutput::Closed => "(closed)".into() });
+                true
+            });
+            assert_eq!(seen, ["Compiling makepad-app-photos v0.1.0", "error: oops", "(closed)"], "both streams, past the launcher's line, then the end");
+            assert!(child.try_wait().unwrap().is_some_and(|s| s.success()), "the child is left for its owner to reap");
+            assert!(std::fs::read_to_string(&path).unwrap().starts_with("wm: launched by person: at the WM\n"), "the log names who opened it first");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn wm_child_nice_and_scope_weight_stay_above_background_tests() {
+        #[cfg(unix)]
+        {
+            assert_eq!(CHILD_NICE, 5);
+            assert!(CHILD_NICE > 0 && CHILD_NICE < 10);
+        }
+        assert_eq!(wm_app_cpu_weight_for(16), 1600);
+        assert_eq!(wm_app_cpu_weight_for(128), 10_000);
+        #[cfg(target_os = "linux")]
+        {
+            let cmd = scoped_command(Command::new("app"), "u");
+            let weight = format!("CPUWeight={}", wm_app_cpu_weight());
+            assert!(cmd.get_args().collect::<Vec<_>>().windows(2).any(|w| w == ["-p", weight.as_str()]));
+        }
     }
 
     #[test]
@@ -1113,8 +1442,8 @@ mod tests {
         assert!(args.contains(&"/checkout/Cargo.toml".to_string()), "{:?}", args);
         assert!(args.windows(2).any(|w| w == ["-p", "makepad-app-terminal"]), "{:?}", args);
         assert!(args.windows(2).any(|w| w == ["--bin", "makepad-app-terminal"]), "{:?}", args);
-        // Starting it runs the release binary in the checkout's target
-        // (CARGO_TARGET_DIR when set).
+        // Starting it runs the release binary in the checkout's target (under a
+        // CARGO_TARGET_DIR, where a cargo that keeps one builds it).
         let binary = makepad_app_registry::checkout_binary(&app.target(), &root, None);
         let exe = if cfg!(windows) { "makepad-app-terminal.exe" } else { "makepad-app-terminal" };
         assert_eq!(binary, root.join("target/release").join(exe));
@@ -1124,9 +1453,70 @@ mod tests {
         // A checkout without the build has nothing to start, unless an absolute CARGO_TARGET_DIR
         // (a target shared by checkouts) already holds the binary: then that one starts.
         let shared_build = makepad_app_registry::checkout_binary(&app.target(), &missing, std::env::var_os("CARGO_TARGET_DIR").as_deref());
-        match launch_argv(makepad_app_registry::find(&app.id).unwrap(), Some(&missing), &app.args) {
+        match launch_argv(makepad_app_registry::find(&app.id).unwrap(), WM_CHILD_MODE, Some(&missing), &app.args) {
             Ok((program, _)) => assert!(shared_build.is_file() && program == shared_build, "{program:?}"),
             Err(e) => assert_eq!(e, "not built yet: makepad-app-terminal"),
+        }
+        // A checkout with its sources starts what its launch's `cargo run` builds: the release
+        // binary in its own target/, whatever CARGO_TARGET_DIR the WM has (its launches never
+        // pass one on). A lane's WM looked in its lane's target dir: it warmed nothing and its
+        // Quick Look refused every app as not built (11-22).
+        let target = app.target();
+        let checkout = std::env::temp_dir().join(format!("wm-release-checkout-{}", std::process::id()));
+        let manifest = checkout.join(target.manifest.map(str::to_string).unwrap_or_else(|| format!("{}/Cargo.toml", target.dir)));
+        let built = checkout.join("target/release").join(exe);
+        for file in [&manifest, &built] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        let lane_target = Some(std::ffi::OsStr::new("/lane/target"));
+        assert_eq!(makepad_app_registry::launched_binary(&target, Some(&checkout), lane_target), Some(built.clone()), "the lane's target dir is not where its launch builds");
+        assert_eq!(built_binary(&app, Some(&checkout)), Some(built.clone()), "the WM's warm pool and Quick Look find it, whatever its CARGO_TARGET_DIR");
+        std::fs::remove_file(&built).unwrap();
+        assert_eq!(makepad_app_registry::launched_binary(&target, Some(&checkout), lane_target), None, "not built yet");
+        let _ = std::fs::remove_dir_all(&checkout);
+        #[cfg(target_os = "linux")]
+        {
+            let client = 17;
+            let mut cmd = Command::new(&app.bin);
+            let keys = ["STUDIO_HOST", "STUDIO_BUILD", "STUDIO_CRATE", "MAKEPAD_STDIN_LOOP"];
+            for key in keys {
+                cmd.env(key, "1");
+            }
+            configure_client(&mut cmd, client, &app.bin, None, None, false, 1234, Runner::Native, LaunchKind::App);
+            for key in keys {
+                assert!(cmd.get_envs().any(|(k, v)| k == key && v.is_none()), "the Linux native launch clears {key} so the shell discovers the WM");
+            }
+            assert!(cmd.get_envs().any(|(k, v)| k == "MAKEPAD_WM_CAPTION_CONTENT" && v.is_some_and(|v| v == "1")), "the Linux native app keeps its caption content");
+
+            let unit = app_scope("0123456789abcdef", client);
+            cmd.arg("two words").arg("--extra").current_dir(&checkout);
+            let scoped = scoped_command(cmd, &unit);
+            assert_eq!(scoped.get_program(), "/usr/bin/systemd-run", "the user manager starts the scoped app");
+            assert_eq!(scoped.get_args().collect::<Vec<_>>(), [
+                "--user", "--scope", "--quiet", "--collect", "-p", &format!("CPUWeight={}", wm_app_cpu_weight()),
+                "--unit=makepad-wm-app-0123456789abcdef-17", &app.bin, "two words", "--extra"
+            ], "the app runs in its epoch and client scope with its original program and argument boundaries");
+            assert_eq!(scoped.get_current_dir(), Some(checkout.as_path()), "the scoped app keeps its working directory");
+            assert!(keys.iter().all(|key| scoped.get_envs().any(|(k, v)| k == *key && v.is_none())),
+                "the scoped app keeps the removals that select the socket transport");
+            assert!(scoped.get_envs().any(|(k, v)| k == "MAKEPAD_WM_CAPTION_CONTENT" && v.is_some_and(|v| v == "1")),
+                "the scoped app keeps the environment values set by the launcher");
+            let units = [format!("{unit}.scope"), "makepad-wm-app-0123456789abcdef-23.scope".into()];
+            let stop = crate::adopt::stop_scopes_command(&units).unwrap();
+            assert_eq!(stop.get_program(), "systemctl", "the user manager handles scope shutdown");
+            assert_eq!(stop.get_args().collect::<Vec<_>>(), ["--user", "stop", "--no-block", &units[0], &units[1]],
+                "quit stops exactly the recorded scopes in one non-blocking request");
+            assert!(crate::adopt::stop_scopes_command(&[]).is_none(), "quit needs no systemctl request without recorded scopes");
+
+            let mut child = crate::adopt::spawn_expected(client, || {
+                assert!(matches!(crate::adopt::EXPECTED.try_lock(), Err(std::sync::TryLockError::WouldBlock)), "socket admission waits throughout the spawn");
+                Command::new("true").spawn()
+            }).unwrap();
+            let recorded = crate::adopt::pid_of(client);
+            crate::adopt::forget(client);
+            child.wait().unwrap();
+            assert_eq!(recorded, Some(child.id()), "the child's pid identifies the reserved client as soon as spawn returns");
         }
     }
 
@@ -1183,12 +1573,13 @@ mod tests {
         // No checkout: run the binary next to the running wm, which for
         // a release wm is target/release/<bin>.
         let app = curated().into_iter().find(|a| a.id == "terminal").unwrap();
-        match launch_argv(makepad_app_registry::find(&app.id).unwrap(), None, &app.args) {
+        let entry = makepad_app_registry::find(&app.id).unwrap();
+        match launch_argv(entry, WM_CHILD_MODE, None, &app.args) {
             Ok((program, args)) => {
                 let exe = std::env::current_exe().unwrap();
-                assert_eq!(program.parent(), exe.parent());
-                assert_eq!(program.file_name().unwrap(), "terminal");
-                assert_eq!(args, vec!["--stdin-loop".to_string()]);
+                assert_eq!(program, exe.with_file_name(format!("{}{}", entry.bin, std::env::consts::EXE_SUFFIX)), "the installed WM launches the registry binary beside it");
+                let expected: &[&str] = if cfg!(target_os = "linux") { &[] } else { &["--stdin-loop"] };
+                assert_eq!(args, expected, "an installed WM app uses the socket on Linux and the host wire elsewhere");
             }
             // The test binary does not sit next to terminal; the law that
             // matters is that it resolves a SIBLING or fails, never cargo.
@@ -1214,6 +1605,49 @@ mod tests {
     }
 
     #[test]
+    fn image_clients_keep_sourced_apps_and_hidden_viewers_in_registry_order() {
+        let root = std::env::temp_dir().join(format!("wm-image-clients-{}", std::process::id()));
+        let install = |dir: &str| {
+            let path = root.join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("Cargo.toml"), "[package]\n").unwrap();
+        };
+        let entry = |id| *makepad_app_registry::find(id).unwrap();
+        let entries = [
+            entry("browser"), entry("sandbox"), entry("files"), entry("terminal"), entry("wm"),
+            entry("sheets"), AppEntry { manifest: Some("apps/not-in-image/Cargo.toml"), ..entry("pdf") }, entry("image"),
+        ];
+        install("apps/browser");
+        install("apps/wm");
+        assert_eq!(image_clients(&entries, &root).iter().map(|app| app.id).collect::<Vec<_>>(), ["browser"]);
+
+        for dir in ["files", "terminal", "sheets", "image"] {
+            install(&format!("apps/apps/{dir}"));
+        }
+        let clients = image_clients(&entries, &root);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(clients.iter().map(|app| app.id).collect::<Vec<_>>(),
+            ["browser", "files", "terminal", "sheets", "image"]);
+        assert!(!clients.last().unwrap().menu_visible);
+    }
+
+    /// The scope's image mounts its app from the commercial pack, a checkout has it in apps/apps:
+    /// either way it is one row, and its window views the resident scope over loopback.
+    #[test]
+    fn the_scopes_app_is_a_client_where_its_image_mounts_it() {
+        let root = std::env::temp_dir().join(format!("wm-image-dso-{}", std::process::id()));
+        let dso = *makepad_app_registry::find("dso").unwrap();
+        for dir in ["apps/commercial/dso", "apps/apps/dso"] {
+            assert!(image_clients(&[dso], &root).is_empty());
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("Cargo.toml"), "[package]\n").unwrap();
+            assert_eq!(image_clients(&[dso], &root), [dso], "{dir}");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        assert_eq!(registry_app(&dso).domain_args(&["--web-port=0".into()]), ["--stream-tcp", "127.0.0.1", "--web-port=0"]);
+    }
+
+    #[test]
     fn the_curated_list_is_distinct_and_honest() {
         let apps = curated();
         let mut ids: Vec<&str> = apps.iter().map(|a| a.id.as_str()).collect();
@@ -1223,9 +1657,11 @@ mod tests {
         assert_eq!(ids.len(), len, "duplicate registry ids");
         // The terminal and the per-file viewers are the always-new ones.
         // The delisted viewers stay launchable through find_app.
-        for id in ["image", "pdf"] {
+        for id in ["image", "pdf", "video"] {
+            assert!(!ids.contains(&id), "{id} is a file viewer");
             let app = find_app(id).expect(id);
             assert_eq!(app.policy, LaunchPolicy::AlwaysNew, "{}", id);
+            assert!(!app.package.is_empty() && !app.dir.is_empty());
         }
         // Builder-only registry rows are not WM clients, and hidden entries
         // resolve by id only, never by binary.
@@ -1236,7 +1672,6 @@ mod tests {
         assert!(find_app("makepad-example-splash").is_none());
         for (id, policy) in [
             ("terminal", LaunchPolicy::AlwaysNew),
-            ("video", LaunchPolicy::AlwaysNew),
             ("fab", LaunchPolicy::OrFocus),
         ] {
             let app = apps.iter().find(|a| a.id == id).expect(id);
@@ -1273,8 +1708,7 @@ mod tests {
                 .unwrap_or_else(|| format!("{}/Cargo.toml", app.dir));
             let path = root.join(&manifest);
             if !path.exists() {
-                // Optional private clones (sandbox) may be absent; they are
-                // filtered out of the menu by is_available().
+                // is_available() filters out apps from absent repositories.
                 assert!(!app.is_available(), "{} claims to be available", app.id);
                 continue;
             }

@@ -1,4 +1,4 @@
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 // Makepad script streaming tokenizer
 
 use crate::colorhex::hex_bytes_to_u32;
@@ -6,8 +6,9 @@ use crate::heap::*;
 use crate::makepad_live_id::LiveId;
 use crate::makepad_live_id_macros::*;
 use crate::value::*;
+use crate::units::{UnitIx, UnitTable};
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C, u8)]
 #[derive(Copy, Clone, Debug)]
 pub enum ScriptToken {
@@ -32,16 +33,99 @@ pub enum ScriptToken {
     U40(u64),
     Color(u32),
     RustValue(u32),
+    U8(u8),
+    I8(i8),
+    U16(u16),
+    I16(i16),
+    U64(u64),
+    I64(i64),
+    /// An unsuffixed integer above the 40 bits a `U40` holds (`0xffff_ffff_ffff`).
+    AbstractU64(u64),
+    /// The magnitude of a signed type's minimum (`128i8`): valid only right after a unary `-`.
+    NegMinInt(MinIntKind),
+    /// A malformed number literal (`0x`, `0b2`, `1e`, `256u8`): the parser reports it.
+    InvalidNumber(InvalidNumberKind),
 }
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScriptTokenTag { End, StreamEnd, Identifier, Operator, Separator, OpenCurly, CloseCurly, OpenRound, CloseRound, OpenSquare, CloseSquare, StringUnfinished, String, F32, U32, I32, F16, F64, U40, Color, RustValue }
+pub enum ScriptTokenTag { End, StreamEnd, Identifier, Operator, Separator, OpenCurly, CloseCurly, OpenRound, CloseRound, OpenSquare, CloseSquare, StringUnfinished, String, F32, U32, I32, F16, F64, U40, Color, RustValue, U8, I8, U16, I16, U64, I64, AbstractU64, NegMinInt, InvalidNumber }
+
+/// The signed type whose minimum a `NegMinInt` magnitude (`iN::MAX + 1`) negates to.
+#[relax_api(plain, run)]
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MinIntKind { I8, I16, I32, I64 }
+
+impl MinIntKind {
+    /// The Rust type the literal was written with.
+    pub fn type_name(self) -> &'static str {
+        match self { Self::I8 => "i8", Self::I16 => "i16", Self::I32 => "i32", Self::I64 => "i64" }
+    }
+    /// The magnitude `iN::MAX + 1` the token holds.
+    pub fn magnitude(self) -> u64 {
+        match self { Self::I8 => 1 << 7, Self::I16 => 1 << 15, Self::I32 => 1 << 31, Self::I64 => 1 << 63 }
+    }
+}
+
+/// Why a number literal is malformed.
+#[relax_api(plain, run)]
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum InvalidNumberKind {
+    /// `0x`, `0x_`, `0b`, `0o`: a radix prefix with no digit.
+    EmptyDigits,
+    /// `0b2`, `0o9`: a digit outside the radix.
+    InvalidDigit,
+    /// `1e`, `1e+`, `1e-`: an exponent with no digit.
+    IncompleteExponent,
+    /// `0x10.5`, `0b10.1`: a radix literal has no fraction.
+    RadixFloat,
+    /// `0x10h`, `0b10f32`, `0o7f64`: a radix literal is an integer.
+    FloatSuffixOnRadix,
+    /// `1.5u32`, `1e3i64`: a fraction or exponent with an integer type.
+    IntSuffixOnFloat,
+    /// `0x10z`, `0x10px`, `0b10u128`: no type or unit of that name.
+    InvalidSuffix,
+    /// `256u8`, `0x1_0000_0000u32`, `0x1_0000_0000_0000_0000`: too large for its type.
+    Overflow,
+}
+
+impl InvalidNumberKind {
+    /// What is wrong, for an error its author sees.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::EmptyDigits => "a radix prefix with no digits",
+            Self::InvalidDigit => "invalid digit in number literal",
+            Self::IncompleteExponent => "an exponent with no digits",
+            Self::RadixFloat => "a hex, binary or octal literal can't have a fraction",
+            Self::FloatSuffixOnRadix => "a hex, binary or octal literal can't have a float type",
+            Self::IntSuffixOnFloat => "a number with a fraction or exponent can't have an integer type",
+            Self::InvalidSuffix => "invalid suffix on number literal",
+            Self::Overflow => "integer literal overflows its type",
+        }
+    }
+}
 
 impl ScriptToken {
     pub fn number_f64(&self) -> Option<f64> {
-        match self { Self::U40(v) => Some(*v as f64), Self::F64(v) => Some(*v), Self::F32(v) | Self::F16(v) => Some(*v as f64), Self::U32(v) => Some(*v as f64), Self::I32(v) => Some(*v as f64), _ => None }
+        match self {
+            Self::U40(v) | Self::U64(v) | Self::AbstractU64(v) => Some(*v as f64),
+            Self::F64(v) => Some(*v),
+            Self::F32(v) | Self::F16(v) => Some(*v as f64),
+            Self::U32(v) => Some(*v as f64),
+            Self::I32(v) => Some(*v as f64),
+            Self::U8(v) => Some(*v as f64),
+            Self::I8(v) => Some(*v as f64),
+            Self::U16(v) => Some(*v as f64),
+            Self::I16(v) => Some(*v as f64),
+            Self::I64(v) => Some(*v as f64),
+            Self::NegMinInt(kind) => Some(kind.magnitude() as f64),
+            _ => None,
+        }
     }
+    /// A valid number literal of any type (`InvalidNumber` is not one).
+    pub fn is_number(&self) -> bool { self.number_f64().is_some() }
     pub fn operator_or_separator(&self) -> Option<LiveId> { match self { Self::Operator(v) | Self::Separator(v) => Some(*v), _ => None } }
     pub fn as_identifier(&self) -> Option<LiveId> { match self { Self::Identifier(v) => Some(*v), _ => None } }
 
@@ -68,11 +152,52 @@ impl ScriptToken {
             Self::U40(_) => ScriptTokenTag::U40,
             Self::Color(_) => ScriptTokenTag::Color,
             Self::RustValue(_) => ScriptTokenTag::RustValue,
+            Self::U8(_) => ScriptTokenTag::U8,
+            Self::I8(_) => ScriptTokenTag::I8,
+            Self::U16(_) => ScriptTokenTag::U16,
+            Self::I16(_) => ScriptTokenTag::I16,
+            Self::U64(_) => ScriptTokenTag::U64,
+            Self::I64(_) => ScriptTokenTag::I64,
+            Self::AbstractU64(_) => ScriptTokenTag::AbstractU64,
+            Self::NegMinInt(_) => ScriptTokenTag::NegMinInt,
+            Self::InvalidNumber(_) => ScriptTokenTag::InvalidNumber,
         }
     }
 }
 
 impl ScriptToken {
+    /// How the token reads in the source, for an error its author sees.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::End | Self::StreamEnd => "the end of the source".to_owned(),
+            Self::Identifier(id) | Self::Operator(id) | Self::Separator(id) => format!("`{id}`"),
+            Self::OpenCurly => "`{`".to_owned(),
+            Self::CloseCurly => "`}`".to_owned(),
+            Self::OpenRound => "`(`".to_owned(),
+            Self::CloseRound => "`)`".to_owned(),
+            Self::OpenSquare => "`[`".to_owned(),
+            Self::CloseSquare => "`]`".to_owned(),
+            Self::StringUnfinished => "an unfinished string".to_owned(),
+            Self::String(_) => "a string".to_owned(),
+            Self::F32(v) | Self::F16(v) => format!("`{v}`"),
+            Self::F64(v) => format!("`{v}`"),
+            Self::U32(v) => format!("`{v}`"),
+            Self::I32(v) => format!("`{v}`"),
+            Self::U40(v) => format!("`{v}`"),
+            Self::Color(c) => format!("`#{c:08x}`"),
+            Self::RustValue(_) => "a Rust value".to_owned(),
+            Self::U8(v) => format!("`{v}u8`"),
+            Self::I8(v) => format!("`{v}i8`"),
+            Self::U16(v) => format!("`{v}u16`"),
+            Self::I16(v) => format!("`{v}i16`"),
+            Self::U64(v) => format!("`{v}u64`"),
+            Self::I64(v) => format!("`{v}i64`"),
+            Self::AbstractU64(v) => format!("`{v}`"),
+            Self::NegMinInt(kind) => format!("`{}{}`", kind.magnitude(), kind.type_name()),
+            Self::InvalidNumber(kind) => format!("an invalid number ({})", kind.message()),
+        }
+    }
+
     pub fn identifier(&self) -> LiveId {
         match self {
             ScriptToken::Identifier(id) => *id,
@@ -133,6 +258,15 @@ impl ScriptToken {
             _ => None,
         }
     }
+    pub fn as_u8(&self) -> Option<u8> { match self { ScriptToken::U8(v) => Some(*v), _ => None } }
+    pub fn as_i8(&self) -> Option<i8> { match self { ScriptToken::I8(v) => Some(*v), _ => None } }
+    pub fn as_u16(&self) -> Option<u16> { match self { ScriptToken::U16(v) => Some(*v), _ => None } }
+    pub fn as_i16(&self) -> Option<i16> { match self { ScriptToken::I16(v) => Some(*v), _ => None } }
+    pub fn as_u64(&self) -> Option<u64> { match self { ScriptToken::U64(v) => Some(*v), _ => None } }
+    pub fn as_i64(&self) -> Option<i64> { match self { ScriptToken::I64(v) => Some(*v), _ => None } }
+    pub fn as_abstract_u64(&self) -> Option<u64> { match self { ScriptToken::AbstractU64(v) => Some(*v), _ => None } }
+    pub fn as_neg_min_int(&self) -> Option<MinIntKind> { match self { ScriptToken::NegMinInt(v) => Some(*v), _ => None } }
+    pub fn as_invalid_number(&self) -> Option<InvalidNumberKind> { match self { ScriptToken::InvalidNumber(v) => Some(*v), _ => None } }
     pub fn as_color(&self) -> Option<u32> {
         match self {
             ScriptToken::Color(v) => Some(*v),
@@ -257,12 +391,11 @@ impl ScriptToken {
     }
 }
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct ScriptTokenPos {
     pub token: ScriptToken,
-    pos: usize,
     /// True if whitespace containing a newline separated this token from the
     /// previous one. Lets the parser keep statements newline-delimited (a
     /// continuation token on a new line begins a new statement, Go/Swift-style).
@@ -277,64 +410,13 @@ pub struct ScriptTokenPos {
     end: u32,
     /// The unit a number literal was written in (`0.12s`, `120ms`, `90deg`, `150mm`):
     /// its value is already in the base unit; the unit says what it is.
-    pub unit: Option<ScriptUnit>,
-}
-
-/// The unit suffix of a number literal: what a value means (an editor picks its
-/// control by it). The token's value is in the base unit: seconds for time,
-/// radians for angles (`deg` and `°` are degrees), virtual pixels for screen
-/// lengths, metres for physical lengths (`m`, `cm`, `mm`).
-#[relax_api(plain)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum ScriptUnit {
-    /// `0.12s`: seconds.
-    Seconds,
-    /// `120ms`: milliseconds, the value in seconds.
-    Millis,
-    /// `90deg`: degrees, the value in radians.
-    Degrees,
-    /// `1.5rad`: radians (the base unit of angles).
-    Radians,
-    /// `12px`: virtual (DPI-scaled) pixels, the base unit of lengths and positions.
-    Pixels,
-    /// `2m`: metres, the base unit of physical lengths (models).
-    Metres,
-    /// `5cm`: centimetres, the value in metres.
-    Centimetres,
-    /// `150mm`: millimetres, the value in metres.
-    Millimetres,
-}
-
-impl ScriptUnit {
-    pub fn parse(suffix: &str) -> Option<Self> {
-        match suffix {
-            "s" => Some(Self::Seconds),
-            "ms" => Some(Self::Millis),
-            "deg" | "°" => Some(Self::Degrees),
-            "rad" => Some(Self::Radians),
-            "px" => Some(Self::Pixels),
-            "m" => Some(Self::Metres),
-            "cm" => Some(Self::Centimetres),
-            "mm" => Some(Self::Millimetres),
-            _ => None,
-        }
-    }
-    /// The value of `v` written in this unit, in the base unit.
-    pub fn to_base(self, v: f64) -> f64 {
-        match self {
-            Self::Seconds | Self::Radians | Self::Pixels | Self::Metres => v,
-            Self::Millis | Self::Millimetres => v / 1000.0,
-            Self::Centimetres => v / 100.0,
-            Self::Degrees => v * std::f64::consts::PI / 180.0,
-        }
-    }
+    pub unit: Option<UnitIx>,
 }
 
 impl ScriptTokenPos {
     /// Positions relative to the character `base` (a fn's first, when its
     /// tokens move to a body of their own).
     pub(crate) fn rebase(&mut self, base: usize) {
-        self.pos -= base.min(self.pos);
         self.start -= (base as u32).min(self.start);
         self.end -= (base as u32).min(self.end);
     }
@@ -346,11 +428,6 @@ impl ScriptTokenPos {
     pub fn span(&self) -> std::ops::Range<usize> { self.start()..self.end() }
     pub fn start(&self) -> usize { self.start as usize }
     pub fn end(&self) -> usize { self.end as usize }
-
-    /// Where the token starts in its body's code (a character index).
-    pub fn pos(&self) -> usize {
-        self.pos
-    }
 }
 
 /// One captured `/** ... */` doc annotation (see `ScriptTokenizer::docs`).
@@ -401,8 +478,85 @@ enum State {
     LineDocStart,
     /// Inside a `///` doc line: text accumulates into `temp`.
     LineDoc,
-    Number,
+    Number(NumberLex),
     Color,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum NumberRadix { Decimal, Hex, Binary, Octal }
+
+impl NumberRadix {
+    fn base(self) -> u32 {
+        match self { Self::Decimal => 10, Self::Hex => 16, Self::Binary => 2, Self::Octal => 8 }
+    }
+    /// `Some(true)` for a digit of this radix, `Some(false)` for an ASCII
+    /// digit outside it (`2` in binary), `None` for anything else.
+    fn digit(self, c: char) -> Option<bool> {
+        match self {
+            Self::Decimal => c.is_ascii_digit().then_some(true),
+            Self::Hex => c.is_ascii_hexdigit().then_some(true),
+            Self::Binary => c.is_ascii_digit().then_some(matches!(c, '0' | '1')),
+            Self::Octal => c.is_ascii_digit().then_some(matches!(c, '0'..='7')),
+        }
+    }
+}
+
+/// A number being lexed. Lives in `State::Number`, so the provisional
+/// token of a streamed source saves and restores it with the state.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct NumberLex {
+    radix: NumberRadix,
+    /// The prefix letter (`x`/`b`/`o`) that switched out of decimal, so a registered
+    /// unit like `0ohm` can recover when no radix digits follow.
+    radix_prefix: Option<char>,
+    /// A digit was seen (after `0x`/`0b`/`0o`; always for decimal).
+    has_any_digit: bool,
+    /// An ASCII digit outside the radix was seen (`0b2`, `0o9`).
+    has_bad_digit: bool,
+    /// A decimal fraction `.` is in `temp`.
+    has_dot: bool,
+    /// A `.` waits for the next character: `0.5` and `6.` keep it, `0.abs()`
+    /// and `1..2` give it back to an operator, `0x10.5` is an error.
+    pending_dot: bool,
+    /// An `e`/`E` waits for the next character: `1e-5` makes it an
+    /// exponent, `1em` the start of a suffix.
+    pending_exp: Option<char>,
+    /// An exponent is in `temp`.
+    has_exp: bool,
+    /// The exponent has a digit.
+    exp_has_digit: bool,
+    /// The last character was a `_` digit separator.
+    last_was_sep: bool,
+    /// A `_` came right before the suffix (`1_000.5_f32`).
+    had_sep_before_suffix: bool,
+    /// `0x10.5`: the rest of the literal is one `InvalidNumber(RadixFloat)`.
+    radix_float_err: bool,
+}
+
+impl NumberLex {
+    fn decimal() -> Self {
+        Self {
+            radix: NumberRadix::Decimal, radix_prefix: None, has_any_digit: true, has_bad_digit: false, has_dot: false,
+            pending_dot: false, pending_exp: None, has_exp: false, exp_has_digit: false,
+            last_was_sep: false, had_sep_before_suffix: false, radix_float_err: false,
+        }
+    }
+}
+
+/// A Rust or Splash numeric type suffix (`u8`, `i64`, `f32`, `u`, `h`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum NumSuffix { U8, U16, U32, U64, I8, I16, I32, I64, F16, F32, F64 }
+
+impl NumSuffix {
+    fn parse(suffix: &str) -> Option<Self> {
+        Some(match suffix {
+            "u8" => Self::U8, "u16" => Self::U16, "u32" | "u" => Self::U32, "u64" => Self::U64,
+            "i8" => Self::I8, "i16" => Self::I16, "i32" | "i" => Self::I32, "i64" => Self::I64,
+            "f16" | "h" => Self::F16, "f32" | "f" => Self::F32, "f64" => Self::F64,
+            _ => return None,
+        })
+    }
+    fn is_float(self) -> bool { matches!(self, Self::F16 | Self::F32 | Self::F64) }
 }
 
 impl State {
@@ -413,7 +567,7 @@ impl State {
             State::Identifier
                 | State::Operator
                 | State::RustValue
-                | State::Number
+                | State::Number(_)
                 | State::Color
                 | State::String(_)
                 | State::EscapeInString(_)
@@ -442,9 +596,9 @@ impl State {
     }
 }
 
-#[relax_api(handle, default)]
-#[derive(Default)]
+#[relax_api(handle, default, run)]
 pub struct ScriptTokenizer {
+    units: UnitTable,
     pos: usize,
     /// Set when a newline is consumed; stamped onto (and cleared by) the next
     /// emitted token as `preceded_by_newline`.
@@ -483,8 +637,33 @@ pub struct ScriptLoc {
     pub col: usize,
 }
 
-#[relax_api]
+impl Default for ScriptTokenizer {
+    fn default() -> Self { Self::with_units(UnitTable::default()) }
+}
+
+#[relax_api(run)]
 impl ScriptTokenizer {
+    /// A vacant body's placeholder, never used for tokenizing; `place_body` overwrites the slot before reuse.
+    pub(crate) fn vacant() -> Self { Self::with_units(UnitTable::vacant()) }
+
+    /// Lex number suffixes with the host's table.
+    #[relax_api(run)]
+    pub fn with_units(units: UnitTable) -> Self {
+        Self {
+            units, pos: 0, newline_pending: false, space_pending: false, provisional: false,
+            tokens: Vec::new(), docs: Vec::new(), original: String::new(), line_starts: Vec::new(),
+            unfinished: String::new(), temp: String::new(), unit_start: None, state: State::default(),
+            lex_start: 0, tok_end: 0,
+        }
+    }
+
+    /// The table the tokens' unit indices refer to.
+    #[relax_api(run)]
+    pub fn units(&self) -> &UnitTable { &self.units }
+
+    /// Whether the last token is the provisional one `push_pending_token` added.
+    pub fn has_provisional_token(&self) -> bool { self.provisional }
+
     /// A tokenizer holding tokens another VM read from `original` (their
     /// positions are characters of `original`): what an adopted fn's body
     /// reads ([`crate::vm::ScriptFnImage`]). Nothing is lexed again.
@@ -505,11 +684,11 @@ impl ScriptTokenizer {
 
     /// Reads the tokenizer: its tokens, and the zero-based row and column (characters) of token
     /// `tok_index` (`found` false when it lies past the lexed source).
-    #[relax_api]
+    #[relax_api(run)]
     pub fn view(&self, tok_index: u32) -> TokenizerView<'_> {
         let mut v = TokenizerView { tokens: &self.tokens, row: 0, col: 0, found: false };
         if let Some(t) = self.tokens.get(tok_index as usize) {
-            let char_index = t.pos;
+            let char_index = t.start();
             if char_index < self.pos {
                 let line = self.line_starts.partition_point(|&start| start as usize <= char_index);
                 let line_start = if line == 0 { 0 } else { self.line_starts[line - 1] as usize };
@@ -531,6 +710,7 @@ impl ScriptTokenizer {
         self.line_starts.clear();
         self.unfinished.clear();
         self.temp.clear();
+        self.unit_start = None;
         self.state = State::Whitespace;
         self.lex_start = 0;
         self.tok_end = 0;
@@ -549,42 +729,27 @@ impl ScriptTokenizer {
     }
 
     /// The zero-based row and column (characters) of the first character
-    /// of token `tok_index`: where it is written, from its lexed span (a
-    /// token's `pos` may sit a character into it).
+    /// of token `tok_index` in the source.
     pub fn token_start_row_col(&self, tok_index: u32) -> Option<(u32, u32)> {
-        let char_index = self.tokens.get(tok_index as usize)?.start as usize;
-        if char_index >= self.pos {
-            return None;
-        }
-        let line = self.line_starts.partition_point(|&start| start as usize <= char_index);
-        let line_start = if line == 0 { 0 } else { self.line_starts[line - 1] as usize };
-        Some((line as u32, (char_index - line_start) as u32))
+        let v = self.view(tok_index);
+        v.found.then_some((v.row, v.col))
     }
 
     #[inline]
     /// Where token `tok_index` starts, as a char index into the tokenized text.
     pub fn token_char_pos(&self, tok_index: u32) -> Option<usize> {
-        self.tokens.get(tok_index as usize).map(|t| t.pos).filter(|&p| p < self.pos)
+        self.tokens.get(tok_index as usize).map(ScriptTokenPos::start).filter(|&p| p < self.pos)
     }
-
-    pub fn token_index_to_row_col(&self, tok_index: u32) -> Option<(u32, u32)> {
-        // the index must name a token (a plain index panics past the end)
-        let v = self.view(tok_index);
-        assert!((tok_index as usize) < v.tokens.len());
-        v.found.then_some((v.row, v.col))
-    }
-
 
     /// Emits a token, stamping whether a newline preceded it (and clearing the
     /// pending flag). All token emission funnels through here.
-    fn push_tok(&mut self, pos: usize, token: ScriptToken) {
+    fn push_tok(&mut self, token: ScriptToken) {
         let preceded_by_newline = self.newline_pending;
         let preceded_by_space = self.space_pending;
         self.newline_pending = false;
         self.space_pending = false;
         self.tokens.push(ScriptTokenPos {
             token,
-            pos,
             preceded_by_newline,
             preceded_by_space,
             start: self.lex_start as u32,
@@ -621,16 +786,9 @@ impl ScriptTokenizer {
         None
     }
 
-    /// Whether lexing stopped inside a string literal.
+    /// Whether lexing stopped inside a string literal, of any kind.
     fn in_string(&self) -> bool {
-        matches!(
-            self.state,
-            State::String(_)
-                | State::EscapeInString(_)
-                | State::UnicodeHexInString(_)
-                | State::UnicodeCurlyInString(_)
-                | State::AsciiHexInString(_)
-        )
+        self.state.in_string()
     }
 
     /// The source is complete: emit the token still being lexed at its end.
@@ -661,6 +819,7 @@ impl ScriptTokenizer {
         let newline_pending = self.newline_pending;
         let space_pending = self.space_pending;
         let temp = self.temp.clone();
+        let unit_start = self.unit_start;
         let state = self.state.clone();
         let (lex_start, tok_end) = (self.lex_start, self.tok_end);
         let (tokens_len, docs_len, original_len, lines_len) =
@@ -671,6 +830,7 @@ impl ScriptTokenizer {
         self.newline_pending = newline_pending;
         self.space_pending = space_pending;
         self.temp = temp;
+        self.unit_start = unit_start;
         self.state = state;
         self.lex_start = lex_start;
         self.tok_end = tok_end;
@@ -692,113 +852,165 @@ impl ScriptTokenizer {
         } else {
             0
         };
-        // `pos` counts chars (token_index_to_row_col iterates chars), so the
-        // token length must too or a multibyte identifier underflows.
-        let len = self.temp.chars().count();
         self.temp.clear();
-        self.push_tok(self.pos - len, ScriptToken::RustValue(number));
+        self.push_tok(ScriptToken::RustValue(number));
     }
 
-    fn emit_f64(&mut self) {
-        if let Some(k) = self.unit_start.take() {
-            let suffix = self.temp.split_off(k);
-            match ScriptUnit::parse(&suffix) {
-                Some(unit) => {
-                    let len = self.temp.chars().count() + suffix.chars().count();
-                    let v = self.temp.parse::<f64>().unwrap_or(0.0);
-                    self.temp.clear();
-                    self.push_tok(self.pos - len, ScriptToken::F64(unit.to_base(v)));
-                    if let Some(t) = self.tokens.last_mut() {
-                        t.unit = Some(unit);
+    /// Emits the number lexed into `temp` (digits without `_` or radix
+    /// prefix, then the suffix from `unit_start`). A registered unit wins
+    /// over a type suffix; an unknown decimal suffix becomes an identifier
+    /// of its own (`2.5V` is `2.5` and `V`).
+    fn emit_number(&mut self, nl: NumberLex) {
+        let suffix = match self.unit_start.take() {
+            Some(k) => self.temp.split_off(k),
+            None => String::new(),
+        };
+        let digits = std::mem::take(&mut self.temp);
+        if !nl.has_any_digit
+            && !nl.has_bad_digit
+            && !nl.radix_float_err
+            && !nl.last_was_sep
+            && !nl.had_sep_before_suffix
+        {
+            if let Some(prefix) = nl.radix_prefix {
+                let mut buf = [0u8; 64];
+                let plen = prefix.len_utf8();
+                if plen + suffix.len() <= buf.len() {
+                    prefix.encode_utf8(&mut buf[..plen]);
+                    buf[plen..plen + suffix.len()].copy_from_slice(suffix.as_bytes());
+                    if let Ok(full_suffix) = std::str::from_utf8(&buf[..plen + suffix.len()]) {
+                        if let Some(unit) = self.units.lookup(full_suffix) {
+                            let v = self.units.entry(unit).literal("0");
+                            self.push_tok(ScriptToken::F64(v));
+                            if let Some(t) = self.tokens.last_mut() {
+                                t.unit = Some(unit);
+                            }
+                            return;
+                        }
                     }
                 }
-                None => {
-                    // not a unit: the number, then an identifier
-                    self.emit_f64();
-                    self.temp = suffix;
-                    self.emit_identifier();
-                }
             }
+        }
+        let invalid = if nl.radix_float_err {
+            Some(InvalidNumberKind::RadixFloat)
+        } else if nl.has_bad_digit {
+            Some(InvalidNumberKind::InvalidDigit)
+        } else if !nl.has_any_digit {
+            Some(InvalidNumberKind::EmptyDigits)
+        } else if nl.has_exp && !nl.exp_has_digit {
+            Some(InvalidNumberKind::IncompleteExponent)
+        } else {
+            None
+        };
+        if let Some(kind) = invalid {
+            self.push_tok(ScriptToken::InvalidNumber(kind));
             return;
         }
-        // Measure before clearing: a float token's position was taken from
-        // an already-emptied `temp`, so it pointed one past its terminator —
-        // a float ending a line resolved to the NEXT line, column 0.
-        // `pos` counts chars (token_index_to_row_col iterates chars), so the
-        // token length must too or a multibyte identifier underflows.
-        let len = self.temp.chars().count();
-        let number = if let Ok(v) = self.temp.parse::<f64>() {
-            // allow the shader compiler to recognise the difference btween 1 and 1.
-            if !(self.temp.contains('.') || self.temp.contains('e') || self.temp.contains('E'))
-                && v <= 0xFF_FFFF_FFFFu64 as f64
-            {
-                self.temp.clear();
-                self.push_tok(self.pos - len, ScriptToken::U40(v as u64));
+        if suffix.is_empty() {
+            let token = Self::number_token(&digits, nl, None);
+            self.push_tok(token);
+            return;
+        }
+        if nl.radix == NumberRadix::Decimal {
+            if let Some(unit) = self.units.lookup(&suffix) {
+                let v = self.units.entry(unit).literal(&digits);
+                self.push_tok(ScriptToken::F64(v));
+                if let Some(t) = self.tokens.last_mut() {
+                    t.unit = Some(unit);
+                }
                 return;
             }
-            self.temp.clear();
-            v
-        } else {
-            0.0
-        };
-        self.temp.clear();
-        self.push_tok(self.pos - len, ScriptToken::F64(number));
+        }
+        if let Some(ty) = NumSuffix::parse(&suffix) {
+            let token = Self::number_token(&digits, nl, Some(ty));
+            self.push_tok(token);
+            return;
+        }
+        let first = suffix.as_bytes()[0];
+        // A type letter can only type what it fits: `4.7uF` with no `uF`
+        // registered is `4.7` and `uF`, as `2.5V` is.
+        let fits = matches!(first, b'f' | b'h') || (matches!(first, b'u' | b'i') && !nl.has_dot && !nl.has_exp);
+        let typed = !nl.had_sep_before_suffix && fits;
+        // `0x10z`, and a type letter run into digits (`1u128`, `1_u128`,
+        // `1.5u128`, `1.5_f128`): no such type.
+        let type_with_digits = matches!(first, b'f' | b'h' | b'u' | b'i') && suffix.as_bytes().get(1).is_some_and(u8::is_ascii_digit);
+        if nl.radix != NumberRadix::Decimal || type_with_digits {
+            self.push_tok(ScriptToken::InvalidNumber(InvalidNumberKind::InvalidSuffix));
+            return;
+        }
+        // The number, then an identifier, each with its own span: a type
+        // letter keeps its number (`1ux` is `1u` and `x`), anything else is
+        // the plain number (`2.5V` with no `V` registered is `2.5` and `V`,
+        // as `2.5 V` would be).
+        let rest = if typed { suffix[1..].to_string() } else { suffix };
+        let end = self.tok_end;
+        self.tok_end = end - rest.chars().count();
+        let ty = if typed { NumSuffix::parse(&(first as char).to_string()) } else { None };
+        let token = Self::number_token(&digits, nl, ty);
+        self.push_tok(token);
+        self.lex_start = self.tok_end;
+        self.tok_end = end;
+        self.temp = rest;
+        self.emit_identifier();
     }
 
-    fn emit_f32(&mut self) {
-        // `pos` counts chars (token_index_to_row_col iterates chars), so the
-        // token length must too or a multibyte identifier underflows.
-        let len = self.temp.chars().count();
-        let number = if let Ok(v) = self.temp.parse::<f32>() {
-            self.temp.clear();
-            v
-        } else {
-            0.0
+    /// The token for checked `digits` with an optional type suffix (§ value
+    /// ranges: `U40` up to 40 bits, `AbstractU64` above, typed integers in
+    /// their range, `NegMinInt` for a signed type's `MAX + 1`).
+    fn number_token(digits: &str, nl: NumberLex, ty: Option<NumSuffix>) -> ScriptToken {
+        let float = nl.has_dot || nl.has_exp;
+        let invalid = ScriptToken::InvalidNumber;
+        let Some(ty) = ty else {
+            if float {
+                return ScriptToken::F64(digits.parse::<f64>().unwrap_or(0.0));
+            }
+            return match u64::from_str_radix(digits, nl.radix.base()) {
+                Ok(v) if v <= 0xFF_FFFF_FFFF => ScriptToken::U40(v),
+                Ok(v) => ScriptToken::AbstractU64(v),
+                Err(_) if nl.radix == NumberRadix::Decimal => match digits.parse::<f64>() {
+                    Ok(v) if v.is_finite() => ScriptToken::F64(v),
+                    _ => invalid(InvalidNumberKind::Overflow),
+                },
+                Err(_) => invalid(InvalidNumberKind::Overflow),
+            };
         };
-        self.temp.clear();
-        self.push_tok(self.pos - len, ScriptToken::F32(number));
-    }
-
-    fn emit_u32(&mut self) {
-        let number = if let Ok(v) = self.temp.parse::<u32>() {
-            self.temp.clear();
-            v
-        } else {
-            0
+        if ty.is_float() {
+            if nl.radix != NumberRadix::Decimal {
+                return invalid(InvalidNumberKind::FloatSuffixOnRadix);
+            }
+            return match ty {
+                NumSuffix::F16 => ScriptToken::F16(digits.parse::<f32>().unwrap_or(0.0)),
+                NumSuffix::F32 => ScriptToken::F32(digits.parse::<f32>().unwrap_or(0.0)),
+                _ => ScriptToken::F64(digits.parse::<f64>().unwrap_or(0.0)),
+            };
+        }
+        if float {
+            return invalid(InvalidNumberKind::IntSuffixOnFloat);
+        }
+        let Ok(mag) = u64::from_str_radix(digits, nl.radix.base()) else {
+            return invalid(InvalidNumberKind::Overflow);
         };
-        // `pos` counts chars (token_index_to_row_col iterates chars), so the
-        // token length must too or a multibyte identifier underflows.
-        let len = self.temp.chars().count();
-        self.temp.clear();
-        self.push_tok(self.pos - len, ScriptToken::U32(number));
-    }
-
-    fn emit_i32(&mut self) {
-        // `pos` counts chars (token_index_to_row_col iterates chars), so the
-        // token length must too or a multibyte identifier underflows.
-        let len = self.temp.chars().count();
-        let number = if let Ok(v) = self.temp.parse::<i32>() {
-            self.temp.clear();
-            v
-        } else {
-            0
-        };
-        self.temp.clear();
-        self.push_tok(self.pos - len, ScriptToken::I32(number));
-    }
-
-    fn emit_f16(&mut self) {
-        // `pos` counts chars (token_index_to_row_col iterates chars), so the
-        // token length must too or a multibyte identifier underflows.
-        let len = self.temp.chars().count();
-        let number = if let Ok(v) = self.temp.parse::<f32>() {
-            self.temp.clear();
-            v
-        } else {
-            0.0
-        };
-        self.temp.clear();
-        self.push_tok(self.pos - len, ScriptToken::F16(number));
+        fn signed(mag: u64, max: u64, kind: MinIntKind, make: impl FnOnce(u64) -> ScriptToken) -> ScriptToken {
+            if mag <= max {
+                make(mag)
+            } else if mag == max + 1 {
+                ScriptToken::NegMinInt(kind)
+            } else {
+                ScriptToken::InvalidNumber(InvalidNumberKind::Overflow)
+            }
+        }
+        let overflow = || invalid(InvalidNumberKind::Overflow);
+        match ty {
+            NumSuffix::U8 => u8::try_from(mag).map_or_else(|_| overflow(), ScriptToken::U8),
+            NumSuffix::U16 => u16::try_from(mag).map_or_else(|_| overflow(), ScriptToken::U16),
+            NumSuffix::U32 => u32::try_from(mag).map_or_else(|_| overflow(), ScriptToken::U32),
+            NumSuffix::U64 => ScriptToken::U64(mag),
+            NumSuffix::I8 => signed(mag, i8::MAX as u64, MinIntKind::I8, |v| ScriptToken::I8(v as i8)),
+            NumSuffix::I16 => signed(mag, i16::MAX as u64, MinIntKind::I16, |v| ScriptToken::I16(v as i16)),
+            NumSuffix::I32 => signed(mag, i32::MAX as u64, MinIntKind::I32, |v| ScriptToken::I32(v as i32)),
+            NumSuffix::I64 => signed(mag, i64::MAX as u64, MinIntKind::I64, |v| ScriptToken::I64(v as i64)),
+            NumSuffix::F16 | NumSuffix::F32 | NumSuffix::F64 => unreachable!("float suffixes return above"),
+        }
     }
 
     fn emit_identifier(&mut self) {
@@ -812,11 +1024,8 @@ impl ScriptTokenizer {
             }
             Ok(id) => id,
         };
-        // `pos` counts chars (token_index_to_row_col iterates chars), so the
-        // token length must too or a multibyte identifier underflows.
-        let len = self.temp.chars().count();
         self.temp.clear();
-        self.push_tok(self.pos - len, ScriptToken::Identifier(id));
+        self.push_tok(ScriptToken::Identifier(id));
     }
 
     fn emit_operator(&mut self) {
@@ -833,11 +1042,8 @@ impl ScriptTokenizer {
             }
             Ok(id) => id,
         };
-        // `pos` counts chars (token_index_to_row_col iterates chars), so the
-        // token length must too or a multibyte identifier underflows.
-        let len = self.temp.chars().count();
         self.temp.clear();
-        self.push_tok(self.pos - len, ScriptToken::Operator(id));
+        self.push_tok(ScriptToken::Operator(id));
     }
 
     fn emit_separator(&mut self, c: char) {
@@ -857,11 +1063,8 @@ impl ScriptTokenizer {
             }
             Ok(id) => id,
         };
-        // `pos` counts chars (token_index_to_row_col iterates chars), so the
-        // token length must too or a multibyte identifier underflows.
-        let len = self.temp.chars().count();
         self.temp.clear();
-        self.push_tok(self.pos - len, ScriptToken::Separator(id));
+        self.push_tok(ScriptToken::Separator(id));
     }
 
     fn emit_color(&mut self) {
@@ -869,11 +1072,8 @@ impl ScriptTokenizer {
             Err(()) => 0xff00ffff,
             Ok(color) => color,
         };
-        // `pos` counts chars (token_index_to_row_col iterates chars), so the
-        // token length must too or a multibyte identifier underflows.
-        let len = self.temp.chars().count();
         self.temp.clear();
-        self.push_tok(self.pos - len, ScriptToken::Color(color));
+        self.push_tok(ScriptToken::Color(color));
     }
 
     /// A single-character token for the character just consumed. The loop
@@ -882,7 +1082,7 @@ impl ScriptTokenizer {
     fn emit_token_here(&mut self, token: ScriptToken) {
         self.lex_start = self.pos.saturating_sub(1);
         self.tok_end = self.pos;
-        self.push_tok(self.pos.saturating_sub(1), token)
+        self.push_tok(token)
     }
 
     fn append_unfinished_string(&mut self, c: char) {
@@ -895,7 +1095,7 @@ impl ScriptTokenizer {
         } else {
             self.unfinished.clear();
             self.unfinished.push(c);
-            self.push_tok(self.pos, ScriptToken::StringUnfinished);
+            self.push_tok(ScriptToken::StringUnfinished);
         }
     }
 
@@ -922,18 +1122,12 @@ impl ScriptTokenizer {
             ..
         }) = self.tokens.last()
         {
-            if let Some(ScriptTokenPos {
-                token: ScriptToken::StringUnfinished,
-                pos,
-                ..
-            }) = self.tokens.pop()
-            {
-                let v = heap.new_string_from_str(&self.unfinished);
-                self.unfinished.clear();
-                self.push_tok(pos, ScriptToken::String(v))
-            }
+            self.tokens.pop();
+            let v = heap.new_string_from_str(&self.unfinished);
+            self.unfinished.clear();
+            self.push_tok(ScriptToken::String(v))
         } else {
-            self.push_tok(self.pos, ScriptToken::String(ScriptValue::EMPTY_STRING))
+            self.push_tok(ScriptToken::String(ScriptValue::EMPTY_STRING))
         }
     }
 
@@ -944,18 +1138,28 @@ impl ScriptTokenizer {
 
     /// Lexes `new_chars` (`tokenize`: the tokens it added), or with `finish` ends the source
     /// (`finish`: no text, an empty slice).
-    #[relax_api]
+    #[relax_api(run)]
     pub fn run(&mut self, finish: bool, new_chars: &str, heap: &mut ScriptHeap) -> &[ScriptTokenPos] {
         if finish {
-            if self.state != State::Whitespace && !self.in_string() {
-                self.tokenize_impl("\n", heap);
+            if self.in_string() {
+                // A string with no character yet has pushed no token: the unfinished string
+                // is still there for the parser to see.
+                if !matches!(self.tokens.last(), Some(ScriptTokenPos { token: ScriptToken::StringUnfinished, .. })) {
+                    self.tok_end = self.pos;
+                    self.unfinished.clear();
+                    self.push_tok(ScriptToken::StringUnfinished);
+                }
+            } else if self.state != State::Whitespace {
+                self.tokenize_up_to("\n", heap, usize::MAX);
             }
             return &[];
         }
-        self.tokenize_impl(new_chars, heap)
+        self.tokenize_up_to(new_chars, heap, usize::MAX)
     }
 
-    fn tokenize_impl(&mut self, new_chars: &str, heap: &mut ScriptHeap) -> &[ScriptTokenPos] {
+    // Keep the first excess token for its diagnostic location. A single
+    // character can terminate a number, a suffix and a delimiter together.
+    pub(crate) fn tokenize_up_to(&mut self, new_chars: &str, heap: &mut ScriptHeap, max_tokens: usize) -> &[ScriptTokenPos] {
         if self.provisional {
             self.provisional = false;
             self.tokens.pop();
@@ -1007,19 +1211,127 @@ impl ScriptTokenizer {
         };
 
         while let Some(c) = iter.next() {
+            if self.tokens.len() > max_tokens { break; }
             self.original.push(c);
             self.pos += 1;
             self.tok_end = self.pos - 1;
+            let percent_replay = match self.state {
+                State::Number(nl) => Some(nl).filter(|_| {
+                    self.unit_start.is_some()
+                        && self.temp.ends_with('%')
+                        && (c.is_alphanumeric() || matches!(c, '_' | '$' | '(' | '='))
+                }),
+                _ => None,
+            };
+            if let Some(nl) = percent_replay {
+                // Replay the number at the pending '%' position, as for an
+                // unregistered suffix, then let the operator state consume c.
+                self.unit_start = None;
+                self.temp.pop();
+                let end = self.tok_end;
+                self.tok_end = end - 1;
+                self.emit_number(nl);
+                self.lex_start = self.tok_end;
+                self.tok_end = end;
+                self.temp.push('%');
+                self.state = State::Operator;
+            }
+            // Snapshot after replay so extending '%' to '%=' keeps its start.
             let was_lexing = self.state.lexing_token() && !(self.state == State::Operator && self.temp.is_empty());
             let was_in_string = self.state.in_string();
             let tokens_before = self.tokens.len();
             if c == '\n' {
                 self.line_starts.push(self.pos as u32);
             }
+            // A suffix consumes a whole identifier run. Its terminator belongs
+            // to the next token; degree and percent signs end it by themselves.
+            if let State::Number(nl) = self.state {
+                if self.unit_start.is_some()
+                    && (self.temp.ends_with(['°', '%']) || !(c.is_alphanumeric() || c == '_' || c == '$'))
+                {
+                    self.emit_number(nl);
+                    self.state = State::Whitespace;
+                }
+            }
+            // A `.` or `e` the number held back: this character decides it.
+            let pending = match self.state {
+                State::Number(nl) if nl.pending_dot || nl.pending_exp.is_some() => Some(nl),
+                _ => None,
+            };
+            if let Some(mut nl) = pending.filter(|nl| nl.pending_dot) {
+                nl.pending_dot = false;
+                let dot_pos = self.tok_end - 1;
+                if c == '.' {
+                    // `1..2`, `0x0..0x10`: the number ends before the range operator.
+                    self.tok_end = dot_pos;
+                    self.emit_number(nl);
+                    self.lex_start = dot_pos;
+                    self.temp.push_str("..");
+                    self.state = State::Operator;
+                    continue;
+                }
+                if nl.radix != NumberRadix::Decimal && c.is_ascii_digit() {
+                    // `0x10.5`: no fraction on a radix literal; the rest joins one error.
+                    nl.radix_float_err = true;
+                    self.state = State::Number(nl);
+                    continue;
+                }
+                if nl.radix == NumberRadix::Decimal && c.is_ascii_digit() {
+                    nl.has_dot = true;
+                    nl.last_was_sep = false;
+                    self.temp.push('.');
+                    self.temp.push(c);
+                    self.state = State::Number(nl);
+                    continue;
+                }
+                if nl.radix != NumberRadix::Decimal || c.is_alphabetic() || c == '_' || c == '$' {
+                    // `0.abs()`, `0x10.to_f32()`: the integer, then `.` as an
+                    // operator that this character continues.
+                    self.tok_end = dot_pos;
+                    self.emit_number(nl);
+                    self.lex_start = dot_pos;
+                    self.tok_end = dot_pos + 1;
+                    self.temp.push('.');
+                    self.state = State::Operator;
+                } else {
+                    // `6.`: a float with a trailing dot.
+                    nl.has_dot = true;
+                    self.temp.push('.');
+                    self.emit_number(nl);
+                    self.state = State::Whitespace;
+                }
+            } else if let Some((mut nl, e)) = pending.and_then(|nl| Some((nl, nl.pending_exp?))) {
+                nl.pending_exp = None;
+                if c.is_ascii_digit() || c == '+' || c == '-' || c == '_' {
+                    self.temp.push(e);
+                    nl.has_exp = true;
+                    nl.last_was_sep = c == '_';
+                    if c != '_' {
+                        self.temp.push(c);
+                        nl.exp_has_digit = c.is_ascii_digit();
+                    }
+                    self.state = State::Number(nl);
+                    continue;
+                }
+                if c.is_alphabetic() || c == '$' {
+                    // `1em`: no exponent, the start of a suffix.
+                    nl.had_sep_before_suffix = nl.last_was_sep;
+                    self.unit_start = Some(self.temp.len());
+                    self.temp.push(e);
+                    self.temp.push(c);
+                    self.state = State::Number(nl);
+                    continue;
+                }
+                // `1e` then the end of the number: an exponent with no digits.
+                self.temp.push(e);
+                nl.has_exp = true;
+                self.emit_number(nl);
+                self.state = State::Whitespace;
+            }
             match self.state {
                 State::Whitespace => {
-                    if c.is_numeric() {
-                        self.state = State::Number;
+                    if c.is_ascii_digit() {
+                        self.state = State::Number(NumberLex::decimal());
                         self.temp.push(c);
                     } else if c == '_' || c == '$' || c.is_alphabetic() {
                         self.state = State::Identifier;
@@ -1140,14 +1452,14 @@ impl ScriptTokenizer {
                     if c.is_whitespace() {
                         self.emit_operator();
                         self.state = State::Whitespace;
-                    } else if c.is_numeric() {
+                    } else if c.is_ascii_digit() {
                         // Handle .5 as 0.5 (float literal starting with dot)
                         if self.temp == "." {
                             self.temp.push(c);
-                            self.state = State::Number;
+                            self.state = State::Number(NumberLex { has_dot: true, ..NumberLex::decimal() });
                         } else {
                             self.emit_operator();
-                            self.state = State::Number;
+                            self.state = State::Number(NumberLex::decimal());
                             self.temp.push(c);
                         }
                     } else if is_separator(c) {
@@ -1459,105 +1771,88 @@ impl ScriptTokenizer {
                         self.state = State::BlockDoc;
                     }
                 }
-                State::Number => {
-                    if self.unit_start.is_some() && c.is_alphabetic() && !self.temp.ends_with('°') {
+                State::Number(mut nl) => {
+                    // Whether `c` continues the number.
+                    let mut consumed = true;
+                    if self.unit_start.is_some() {
                         self.temp.push(c);
-                    } else if c.is_numeric() {
-                        self.temp.push(c);
-                    } else if c == '.' && self.temp.chars().last() == Some('.') {
-                        self.temp.pop();
-                        self.tok_end = self.lex_start + self.temp.chars().count();
-                        self.emit_f64();
-                        self.temp.push('.');
-                        self.temp.push('.');
-                        self.lex_start = self.pos - 2;
-                        self.tok_end = self.pos;
-                        self.emit_operator();
-                        self.state = State::Whitespace
-                    } else if c == '.' && self.temp.chars().position(|v| v == '.').is_none() {
-                        self.temp.push(c);
-                    } else if (c == 'e' || c == 'E')
-                        && self
-                            .temp
-                            .chars()
-                            .position(|v| v == 'e' || v == 'E')
-                            .is_none()
+                    } else if nl.radix_float_err {
+                        consumed = c.is_alphanumeric() || c == '_' || c == '$';
+                    } else if nl.radix == NumberRadix::Decimal && !nl.has_dot && !nl.has_exp && !nl.last_was_sep
+                        && self.temp == "0" && matches!(c, 'x' | 'X' | 'b' | 'B' | 'o' | 'O')
                     {
-                        self.temp.push(c);
-                    } else if (c == '+' || c == '-')
-                        && matches!(self.temp.chars().last(), Some('e') | Some('E'))
-                    {
-                        // Handle exponent sign in scientific notation like 1e+20 or 1e-5
-                        self.temp.push(c);
-                    } else if (c == 'x' || c == 'X')
-                        && self
-                            .temp
-                            .chars()
-                            .position(|v| v == 'x' || v == 'X')
-                            .is_none()
-                    {
-                        self.temp.push(c);
-                    } else if c == 'f' {
-                        self.tok_end = self.pos;
-                        self.emit_f32();
-                        self.state = State::Whitespace
-                    } else if c == 'u' {
-                        self.tok_end = self.pos;
-                        self.emit_u32();
-                        self.state = State::Whitespace
-                    } else if c == 'i' {
-                        self.tok_end = self.pos;
-                        self.emit_i32();
-                        self.state = State::Whitespace
-                    } else if c == 'h' {
-                        self.tok_end = self.pos;
-                        self.emit_f16();
-                        self.state = State::Whitespace
+                        self.temp.clear();
+                        nl.radix = match c {
+                            'x' | 'X' => NumberRadix::Hex,
+                            'b' | 'B' => NumberRadix::Binary,
+                            _ => NumberRadix::Octal,
+                        };
+                        nl.radix_prefix = Some(c);
+                        nl.has_any_digit = false;
                     } else if c == '_' {
-                        // Numeric separators stay in the literal (parse::<f64>
-                        // ignores nothing, so they are simply not pushed).
-                        // Moving to Whitespace here left `temp` stale and let a
-                        // later separator reach emit_separator and panic.
-                        continue;
-                    } else if (c.is_alphabetic() || c == '°') && self.unit_start.is_none() && !self.temp.contains(['x', 'X']) {
-                        // a unit suffix (`0.12s`, `120ms`, `90deg`, `90°`, `150mm`)
+                        // A digit separator: never part of the digits.
+                        nl.last_was_sep = true;
+                    } else if let Some(valid) = nl.radix.digit(c) {
+                        if valid {
+                            self.temp.push(c);
+                        } else {
+                            nl.has_bad_digit = true;
+                        }
+                        nl.has_any_digit = true;
+                        nl.last_was_sep = false;
+                        if nl.has_exp {
+                            nl.exp_has_digit = true;
+                        }
+                    } else if c == '.' && (nl.radix != NumberRadix::Decimal || (!nl.has_dot && !nl.has_exp)) {
+                        nl.pending_dot = true;
+                    } else if matches!(c, 'e' | 'E') && nl.radix == NumberRadix::Decimal && !nl.has_exp {
+                        nl.pending_exp = Some(c);
+                    } else if c.is_alphabetic() || c == '$' || (nl.radix == NumberRadix::Decimal && c == '°') {
+                        // A suffix: a whole identifier run (`u32`, `px`, `inch`),
+                        // classified when the number ends.
+                        nl.had_sep_before_suffix = nl.last_was_sep;
                         self.unit_start = Some(self.temp.len());
                         self.temp.push(c);
-                    } else if c == '$' || c.is_alphabetic() {
-                        self.emit_f64();
-                        self.state = State::Identifier;
+                    } else if c == '%' && nl.radix == NumberRadix::Decimal && self.units.lookup("%").is_some() {
+                        // Defer until the next character (or finish) decides
+                        // whether this is a unit suffix or a modulo operator.
+                        self.unit_start = Some(self.temp.len());
                         self.temp.push(c);
-                    } else if c == '#' {
-                        self.emit_f64();
-                        self.state = State::Color;
-                        self.temp.push(c);
-                    } else if is_operator(c) {
-                        self.emit_f64();
-                        self.state = State::Operator;
-                        self.temp.push(c);
-                    } else if is_separator(c) {
-                        self.emit_f64();
-                        self.emit_separator(c);
-                        self.state = State::Whitespace;
-                    } else if c == '"' {
-                        self.emit_f64();
-                        self.state = State::String(true);
-                    } else if c == '\'' {
-                        self.emit_f64();
-                        self.state = State::String(false);
-                    } else if let Some(tok) = is_block(c) {
-                        self.emit_f64();
-                        self.emit_token_here(tok);
-                        self.state = State::Whitespace;
                     } else {
-                        self.emit_f64();
-                        self.state = State::Whitespace;
+                        consumed = false;
+                    }
+                    if consumed {
+                        self.state = State::Number(nl);
+                    } else {
+                        self.emit_number(nl);
+                        if c == '#' {
+                            self.state = State::Color;
+                            self.temp.push(c);
+                        } else if is_operator(c) {
+                            self.state = State::Operator;
+                            self.temp.push(c);
+                        } else if is_separator(c) {
+                            self.emit_separator(c);
+                            self.state = State::Whitespace;
+                        } else if c == '"' {
+                            self.state = State::String(true);
+                        } else if c == '\'' {
+                            self.state = State::String(false);
+                        } else if let Some(tok) = is_block(c) {
+                            self.emit_token_here(tok);
+                            self.state = State::Whitespace;
+                        } else {
+                            self.state = State::Whitespace;
+                        }
                     }
                 }
                 State::RustValue => {
                     if c >= '0' && c <= '9' {
                         self.temp.push(c);
                     } else {
+                        if c == ')' {
+                            self.tok_end = self.pos;
+                        }
                         self.emit_rust_value();
                         self.state = State::Whitespace
                     }
@@ -1629,7 +1924,7 @@ impl ScriptTokenizer {
 
 /// One token of a source as the real tokenizer reads it, with the bytes it
 /// was written in. Nothing is evaluated or parsed.
-#[relax_api(handle, clone)]
+#[relax_api(handle, clone, run)]
 #[derive(Clone, Debug)]
 pub struct LexedToken {
     pub token: ScriptToken,
@@ -1642,7 +1937,7 @@ pub struct LexedToken {
 }
 
 /// What a lexed token reads as (LexedToken::view).
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 pub struct LexedTokenView<'a> {
     pub token: &'a ScriptToken,
@@ -1655,7 +1950,7 @@ pub struct LexedTokenView<'a> {
 }
 
 /// What ScriptTokenizer::view answers.
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 pub struct TokenizerView<'a> {
     pub tokens: &'a [ScriptTokenPos],
@@ -1664,9 +1959,9 @@ pub struct TokenizerView<'a> {
     pub found: bool,
 }
 
-#[relax_api(marked)]
+#[relax_api(marked, run)]
 impl LexedToken {
-    #[relax_api]
+    #[relax_api(run)]
     pub fn view(&self) -> LexedTokenView<'_> {
         LexedTokenView {
             token: &self.token,
@@ -1706,10 +2001,25 @@ pub fn lex(source: &str) -> Vec<LexedToken> {
     lex_into(source, &mut ScriptLexedOut::new(&mut out));
     out
 }
-#[relax_api]
+
+/// [`lex`] with the host's registered number suffixes.
+#[inline(always)]
+pub fn lex_with(source: &str, units: &UnitTable) -> Vec<LexedToken> {
+    let mut out = Vec::new();
+    lex_into_with(source, units, &mut ScriptLexedOut::new(&mut out));
+    out
+}
+
+#[relax_api(run)]
 pub fn lex_into(source: &str, out: &mut ScriptLexedOut) {
+    lex_into_with(source, &UnitTable::standard(), out);
+}
+
+/// [`lex_into`] with the host's registered number suffixes.
+#[relax_api(run)]
+pub fn lex_into_with(source: &str, units: &UnitTable, out: &mut ScriptLexedOut) {
     let mut heap = ScriptHeap::default();
-    let mut tokenizer = ScriptTokenizer::default();
+    let mut tokenizer = ScriptTokenizer::with_units(units.clone());
     tokenizer.tokenize(source, &mut heap);
     tokenizer.finish(&mut heap);
     let mut bytes: Vec<usize> = source.char_indices().map(|(at, _)| at).collect();
@@ -1743,8 +2053,8 @@ mod tests {
         let mut ascii = ScriptTokenizer::default();
         ascii.tokenize("a ", &mut heap);
         assert_eq!(
-            tokenizer.token_index_to_row_col(0),
-            ascii.token_index_to_row_col(0)
+            tokenizer.token_start_row_col(0),
+            ascii.token_start_row_col(0)
         );
     }
 
@@ -1775,7 +2085,16 @@ mod tests {
         }
         assert!(tokenizer.tokens.len() > 8);
         for (i, token) in tokenizer.tokens.iter().enumerate() {
-            assert_eq!(tokenizer.token_index_to_row_col(i as u32), scan(source, token.pos), "token {i}");
+            assert_eq!(tokenizer.token_start_row_col(i as u32), scan(source, token.start()), "token {i}");
+        }
+
+        tokenizer.clear();
+        tokenizer.tokenize("ab = \"hi\" #(0) 12u #fff\n  @(12) => x", &mut heap);
+        tokenizer.finish(&mut heap);
+        let expected = [(0, 0), (0, 3), (0, 5), (0, 10), (0, 15), (0, 19), (1, 2), (1, 8), (1, 11)];
+        assert_eq!(tokenizer.tokens.len(), expected.len());
+        for (i, at) in expected.into_iter().enumerate() {
+            assert_eq!(tokenizer.token_start_row_col(i as u32), Some(at), "token {i} starts where it is written");
         }
     }
 
@@ -1843,10 +2162,50 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn rust_value_spans_include_closing_paren() {
+        fn spans(source: &str) -> Vec<&str> {
+            lex(source).iter()
+                .filter(|token| token.token().kind() == ScriptTokenTag::RustValue)
+                .map(|token| &source[token.span()])
+                .collect()
+        }
+
+        assert_eq!(spans("a: #(0), b: @(12)}"), ["#(0)", "@(12)"], "both placeholder forms end at their closing parenthesis");
+        assert_eq!(spans("#(0)"), ["#(0)"], "a complete placeholder at EOF includes its closing parenthesis");
+        assert_eq!(spans("#(0"), ["#(0"], "an unfinished placeholder ends at EOF");
+        assert_eq!(spans("#(0\n"), ["#(0"], "an unfinished placeholder excludes the following newline");
+        assert_eq!(spans("@(+"), ["@("], "a malformed placeholder excludes the following operator");
+    }
+
+    /// A raw literal is one token through its matching delimiter, its
+    /// backslashes and inner quotes kept as written, and a lone `r#` opens none.
+    #[test]
+    fn raw_strings_preserve_contents_and_literal_spans() {
+        let source = r###"a: r"x\ge{1}" b: r#"say "hi" \n"# c: r##"one "# two"## d: r#x after"###;
+        let mut tokens = lex(source).into_iter();
+        for (literal, contents) in [
+            (r#"r"x\ge{1}""#, r"x\ge{1}"),
+            (r##"r#"say "hi" \n"#"##, r#"say "hi" \n"#),
+            (r###"r##"one "# two"##"###, r##"one "# two"##),
+        ] {
+            // Each field starts with its name and a colon.
+            let token = tokens.nth(2).unwrap_or_else(|| panic!("missing raw literal {literal}"));
+            assert_eq!(token.string(), Some(contents), "{literal} lost its raw contents");
+            assert_eq!(&source[token.span()], literal, "{literal} span must include both delimiters");
+        }
+        let field = tokens.next().expect("missing field after the last raw literal");
+        assert_eq!(&source[field.span()], "d", "the last raw literal must end before field d");
+        let prefix = tokens.nth(1).expect("missing token after d:");
+        assert!(prefix.string().is_none(), "r#x opened a raw string without a quote");
+        let after = tokens.last().expect("r#x swallowed the following identifier");
+        assert_eq!(&source[after.span()], "after", "lexing must resume after r#x");
+    }
 }
 
 /// Synchronous output into a caller-owned vector; opaque elements are cloned natively.
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 pub struct ScriptLexedOut<'a> {
     ctx: *mut u8,

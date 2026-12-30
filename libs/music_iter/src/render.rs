@@ -1,11 +1,12 @@
 //! A song rendered offline: the mix, and stems by role (drums, bass,
-//! vocals, the rest), each the same score with the other loops muted, so
-//! the stems carry the same FX, buses and master as the mix. A sung song
-//! also renders its lead dry (no reverb or delay) for the pitch check.
+//! vocals, the rest) tapped from that same render, so each stem is what its
+//! loops put on the master bus with the whole score playing (a bass ducked
+//! by the kick is heard ducked), at its level in the mix. A sung song also
+//! renders its lead dry (no reverb or delay) for the pitch check.
 
-use makepad_score_live::compose::Played;
+use makepad_score_live::listen::{is_bass_line, ActiveLevel, BusTap};
 use makepad_score_live::model::{InstKind, ScoreDoc};
-use makepad_score_live::{render, source, NoSamples, RenderOpts, Rendered};
+use makepad_score_live::{render, source, LoadError, NoSamples, RenderOpts, Rendered};
 use makepad_score_player::FxKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +42,10 @@ pub struct Song {
     pub mix: Rendered,
     pub roles: Vec<(String, Role)>,
     pub stems: Vec<Stem>,
+    /// Each unmuted loop's level on the bus where it sounds, dB against the
+    /// whole bus (stingers, live inputs and loops the render never reached
+    /// aside). Empty without stems.
+    pub loop_levels: Vec<(String, f32)>,
     /// The sung lead alone and dry, with its loop's name.
     pub lead_vocal: Option<(String, Vec<f32>)>,
 }
@@ -51,18 +56,10 @@ impl Song {
     }
 }
 
-fn median(mut v: Vec<f32>) -> Option<f32> {
-    if v.is_empty() {
-        return None;
-    }
-    v.sort_by(f32::total_cmp);
-    Some(v[v.len() / 2])
-}
-
 /// Every loop's role: by its instrument (a kit plays drums, a voice
-/// sings), else by name and register (a loop called bass or sub, or one
-/// whose notes sit below D3, is bass).
-pub fn roles(doc: &ScoreDoc, played: &[Played]) -> Vec<(String, Role)> {
+/// sings), else by name and register ([`is_bass_line`] over the pitched
+/// notes `notes_of` gives).
+pub fn roles(doc: &makepad_score_live::model::AuthoredDoc, notes_of: &dyn Fn(&str) -> Vec<f32>) -> Vec<(String, Role)> {
     doc.loops
         .iter()
         .map(|l| {
@@ -73,12 +70,8 @@ pub fn roles(doc: &ScoreDoc, played: &[Played]) -> Vec<(String, Role)> {
                 Some(InstKind::Native { native, .. }) if native == "drums" => Role::Drums,
                 Some(InstKind::Voice { .. }) => Role::Vocals,
                 _ if drum_hits => Role::Drums,
-                _ => {
-                    let notes: Vec<f32> = played.iter().filter(|p| p.loop_name == l.name && !p.hit).map(|p| p.note).collect();
-                    let low = median(notes).is_some_and(|n| n < 50.0);
-                    let named = { let n = l.name.to_lowercase(); n.contains("bass") || n.contains("sub") || n.contains("808") };
-                    if named || low { Role::Bass } else { Role::Other }
-                }
+                _ if is_bass_line(&l.name, notes_of(&l.name).into_iter()) => Role::Bass,
+                _ => Role::Other,
             };
             (l.name.clone(), role)
         })
@@ -86,7 +79,7 @@ pub fn roles(doc: &ScoreDoc, played: &[Played]) -> Vec<(String, Role)> {
 }
 
 /// `src` with every loop not in `keep` muted.
-pub fn only(src: &str, doc: &ScoreDoc, keep: &[String]) -> Result<String, String> {
+pub fn only(src: &str, doc: &makepad_score_live::model::AuthoredDoc, keep: &[String]) -> Result<String, String> {
     let mut out = src.to_string();
     for l in &doc.loops {
         if !keep.contains(&l.name) && !l.mute {
@@ -96,32 +89,118 @@ pub fn only(src: &str, doc: &ScoreDoc, keep: &[String]) -> Result<String, String
     Ok(out)
 }
 
-fn diag_text(d: &[makepad_score_live::Diag]) -> String {
-    d.iter().map(|d| format!("{d:?}")).collect::<Vec<_>>().join("; ")
+#[derive(Debug)]
+pub enum RenderError {
+    Load(LoadError),
+    Edit(String),
 }
 
-pub fn render_mix(src: &str, opts: &RenderOpts) -> Result<Rendered, String> {
-    render(src, opts, &NoSamples).map_err(|d| diag_text(&d))
+impl From<LoadError> for RenderError {
+    fn from(error: LoadError) -> Self { Self::Load(error) }
+}
+
+impl From<String> for RenderError {
+    fn from(error: String) -> Self { Self::Edit(error) }
+}
+
+impl RenderError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Load(error) => render_error(error),
+            Self::Edit(message) => message,
+        }
+    }
+}
+
+fn render_error(error: LoadError) -> String {
+    error.describe(|diags| diags.iter().map(|diag| format!("{diag:?}")).collect::<Vec<_>>().join("; "))
+}
+
+pub fn render_mix(src: &str, opts: &RenderOpts, control: &makepad_score_live::PrepareControl) -> Result<Rendered, String> {
+    render_mix_checked(src, opts, control).map_err(render_error)
+}
+
+pub fn render_mix_checked(src: &str, opts: &RenderOpts, control: &makepad_score_live::PrepareControl) -> Result<Rendered, LoadError> {
+    render(src, opts, &NoSamples, control)
 }
 
 /// Render the mix, then each role's stem and a sung lead.
-pub fn render_song(src: &str, opts: &RenderOpts, with_stems: bool) -> Result<Song, String> {
-    let doc = makepad_score_live::model::load(src).map_err(|d| diag_text(&d))?.doc;
-    let mix = render_mix(src, opts)?;
-    let roles = roles(&doc, &mix.played);
-    let seconds = Some(mix.seconds());
-    let opts = RenderOpts { seconds, ..opts.clone() };
+pub fn render_song(src: &str, opts: &RenderOpts, with_stems: bool, control: &makepad_score_live::PrepareControl) -> Result<Song, String> {
+    render_song_checked(src, opts, with_stems, control).map_err(RenderError::into_message)
+}
+
+pub fn render_song_checked(src: &str, opts: &RenderOpts, with_stems: bool, control: &makepad_score_live::PrepareControl) -> Result<Song, RenderError> {
+    let loaded = makepad_score_live::load_controlled(src, control)?;
+    let doc = loaded.doc.clone();
+    let whole_length = makepad_score_live::render::natural_length(&doc);
+    // The roles are needed while rendering: each loop's first cycle says its register.
+    let first = makepad_score_live::render::cycle_notes_of(makepad_score_live::model::read_document_controlled(src, control)?);
+    let roles = roles(&doc, &|name| {
+        first.iter().filter(|c| c.0 == name).flat_map(|c| c.3.iter().filter(|n| !n.3).map(|n| n.1)).collect()
+    });
+    let role_of: Vec<(String, usize)> = roles.iter().map(|(n, r)| (n.clone(), *r as usize)).collect();
+    let each: Vec<(String, usize)> = doc.loops.iter().enumerate().map(|(i, l)| (l.name.clone(), i)).collect();
+    let mut by_role = BusTap::new(&doc, &role_of, Role::ALL.len());
+    let mut by_loop = BusTap::new(&doc, &each, each.len());
+    let mut levels = vec![ActiveLevel::default(); each.len()];
+    let mut whole = ActiveLevel::default();
+    // Per role, then the whole bus: left and right before the limiter.
+    let mut parts: Vec<[Vec<f32>; 2]> = vec![Default::default(); Role::ALL.len() + 1];
+    let mix = makepad_score_live::render::render_loaded(loaded, opts, &NoSamples, control, &mut |frame, instance| {
+        if !with_stems {
+            return;
+        }
+        let pass = by_role.observe(frame, instance);
+        let skip = (-pass.at).clamp(0, pass.frames as i64) as usize;
+        let at = (pass.at + skip as i64).max(0) as usize;
+        for (part, chunk) in parts.iter_mut().zip(pass.parts.iter().chain(std::iter::once(&pass.bus))) {
+            for (out, chunk) in part.iter_mut().zip(chunk) {
+                out.resize(at, 0.0);
+                out.extend_from_slice(&chunk[skip..pass.frames]);
+            }
+        }
+        let pass = by_loop.observe(frame, instance);
+        for i in 0..pass.frames {
+            whole.push(pass.bus[0][i], pass.bus[1][i]);
+            for (level, part) in levels.iter_mut().zip(&pass.parts) {
+                level.push(part[0][i], part[1][i]);
+            }
+        }
+    })?;
     let mut stems = Vec::new();
+    let mut loop_levels = Vec::new();
     if with_stems {
-        for role in Role::ALL {
+        for part in parts.iter_mut().flatten() {
+            part.resize(mix.left.len(), 0.0);
+        }
+        // What the master (its gain and limiter) did to the bus, per sample.
+        let bus = parts.pop().unwrap_or_default();
+        let master: Vec<f32> = (0..mix.left.len()).map(|i| {
+            let (l, r) = (bus[0][i], bus[1][i]);
+            let energy = l * l + r * r;
+            if energy > 1e-12 { ((mix.left[i] * l + mix.right[i] * r) / energy).clamp(0.0, 8.0) } else { 0.0 }
+        }).collect();
+        for (role, [mut left, mut right]) in Role::ALL.into_iter().zip(parts) {
             let loops: Vec<String> = roles.iter().filter(|(_, r)| *r == role).map(|(n, _)| n.clone()).collect();
             if loops.is_empty() || !mix.played.iter().any(|p| loops.contains(&p.loop_name)) {
                 continue;
             }
-            let r = render_mix(&only(src, &doc, &loops)?, &opts)?;
-            stems.push(Stem { role, loops, left: r.left, right: r.right });
+            for (i, gain) in master.iter().enumerate() {
+                left[i] *= gain;
+                right[i] *= gain;
+            }
+            stems.push(Stem { role, loops, left, right });
         }
+        // A loop without notes is only dead once the whole arrangement has
+        // been heard; live inputs have nothing to play offline.
+        let all_heard = mix.seconds() + 0.5 >= whole_length;
+        let live = |l: &makepad_score_live::model::LoopDef| l.play.as_deref().and_then(|p| doc.inst(p)).is_some_and(|i| matches!(i.kind, InstKind::Input { .. } | InstKind::Midi { .. }));
+        loop_levels = doc.loops.iter().zip(&levels)
+            .filter(|(l, _)| !l.mute && l.stinger.is_none() && !live(l) && (all_heard || mix.played.iter().any(|p| p.loop_name == l.name)))
+            .map(|(l, level)| (l.name.clone(), level.db() - whole.db())).collect();
     }
+    let seconds = Some(mix.seconds());
+    let opts = RenderOpts { seconds, ..opts.clone() };
     let lead = roles
         .iter()
         .filter(|(_, r)| *r == Role::Vocals)
@@ -137,12 +216,12 @@ pub fn render_song(src: &str, opts: &RenderOpts, with_stems: bool) -> Result<Son
                     dry = makepad_edit_values::apply_splices(&dry, 0, &[s])?;
                 }
             }
-            let r = render_mix(&dry, &opts)?;
+            let r = render_mix_checked(&dry, &opts, control)?;
             Some((name, r.left.iter().zip(&r.right).map(|(l, r)| 0.5 * (l + r)).collect()))
         }
         None => None,
     };
-    Ok(Song { doc, mix, roles, stems, lead_vocal })
+    Ok(Song { doc, mix, roles, stems, loop_levels, lead_vocal })
 }
 
 /// 16-bit stereo WAV bytes.

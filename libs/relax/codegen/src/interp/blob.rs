@@ -82,7 +82,7 @@ fn cls_code(c: Cls) -> u64 {
         Cls::F32 => 1,
         Cls::F64 => 2,
         Cls::V128 => 3,
-        Cls::V256 => unreachable!("V256 exists only inside the x64 back end (pair256)"),
+        Cls::V256 | Cls::V512 => unreachable!("lower splits V256 and V512 into their halves (legal::split_v512, split_v256)"),
     }
 }
 fn cls_of(v: u64) -> Option<Cls> {
@@ -153,7 +153,7 @@ fn put_csig(w: &mut W, s: &CSig) {
         Some(it) => 1 | (it.bits as u64) << 8 | (it.signed as u64) << 16,
         None => 0,
     });
-    w.u(s.unwinds as u64);
+    w.u(s.unwinds as u64 | (s.math as u64) << 1);
     w.u(s.conv as u64);
 }
 fn get_csig(r: &mut R) -> Option<CSig> {
@@ -169,14 +169,15 @@ fn get_csig(r: &mut R) -> Option<CSig> {
     let n_fixed = r.u()? as u32;
     let nw = r.u()?;
     let ret_narrow = if nw & 1 != 0 { Some(IntTy { bits: (nw >> 8) as u8, signed: (nw >> 16) & 1 != 0 }) } else { None };
-    let unwinds = r.u()? != 0;
+    let flags = r.u()?;
+    let (unwinds, math) = (flags & 1 != 0, flags & 2 != 0);
     let conv = match r.u()? {
         0 => CConv::Host,
         1 => CConv::SysV64,
         2 => CConv::Win64,
         _ => return None,
     };
-    Some(CSig { conv, args, ret, n_fixed, ret_narrow, unwinds })
+    Some(CSig { conv, args, ret, n_fixed, ret_narrow, unwinds, math })
 }
 
 fn vw_code(w: VW) -> u64 {
@@ -226,8 +227,9 @@ fn cond_of(k: u8) -> Option<Cond> {
 /// A vector op as a word: variant << 16 | w << 8 | k.
 fn vx_code(op: VX) -> u64 {
     let (t, w, k): (u64, Option<VW>, u8) = match op {
-        VX::Join | VX::Half(_) => unreachable!("256-bit halves exist only inside the x64 back end (pair256)"),
+        VX::Join | VX::Half(_) => unreachable!("lower splits 256-bit vectors into their halves (legal::split_v256)"),
         VX::ArmUShl(_) | VX::ArmSShl(_) => unreachable!("signed-amount shifts exist only inside the arm64 back end (fold_shift_amounts)"),
+        VX::SDot | VX::UDot => unreachable!("dot products run as interp's h_vdot, never as a vx word"),
         VX::Add(w) => (0, Some(w), 0),
         VX::Sub(w) => (1, Some(w), 0),
         VX::MulLo(w) => (2, Some(w), 0),
@@ -643,10 +645,10 @@ fn deserialize(bytes: &[u8], body_offset: u64) -> Option<IFunc> {
 /// A linked blob (its relocated words hold this run's values): the function is registered, and
 /// its entry (a pool thunk: the slot's table word, callable from native code) is returned.
 pub fn install(bytes: &[u8], body_offset: u64) -> Result<u64, String> {
-    let f = deserialize(bytes, body_offset).ok_or("makepad run interp: malformed interpreted code")?;
+    let f = deserialize(bytes, body_offset).ok_or("relax run interp: malformed interpreted code")?;
     let k = NEXT.fetch_add(1, Ordering::Relaxed);
     if k >= POOL {
-        return Err(format!("makepad run interp: more than {} interpreted functions (the entry thunk pool)", POOL));
+        return Err(format!("relax run interp: more than {} interpreted functions (the entry thunk pool)", POOL));
     }
     FUNCS[k].store(Box::into_raw(Box::new(f)), Ordering::Release);
     Ok(pool_base() + 8 * k as u64)

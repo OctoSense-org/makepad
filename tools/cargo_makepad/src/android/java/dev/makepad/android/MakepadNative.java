@@ -1,9 +1,12 @@
 package dev.makepad.android;
 
+import android.content.Context;
 import android.view.Surface;
 import android.view.MotionEvent;
 
 public class MakepadNative {
+    // The process started (the Activity, or a component MakepadBackground runs): once per process.
+    public static native void onProcessStart(Context appContext);
     // ABI checked against the Android adapter's single Rust native table at registration.
     public static native Object[] a11yNode(int virtualId);
     public static native long a11yAction(int virtualId, int action, String text, int start, int end, float value, boolean wait);
@@ -23,10 +26,11 @@ public class MakepadNative {
     public native static void activityOnDestroy();
     public native static void activityOnWindowFocusChanged(boolean has_focus);
     public static native void onAndroidParams(String cache_path, String data_path, float density, boolean isEmulator, String androidVersion, String buildNumber,
-        String kernelVersion, boolean nightMode);
+        String appBuild, boolean nightMode);
 
     public static native void onNightModeChanged(boolean nightMode);
     public static native void onDisplayRotation(int rotation);
+    public static native void onAppHalBackend(String backend);
 
     public native static void initChoreographer(float deviceRefreshRate, int sdkVersion);
 

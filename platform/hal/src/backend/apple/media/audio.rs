@@ -22,7 +22,7 @@ use super::Signal;
 use crate::media::{audio_option, device_kind, name_hash, AudioBlock, AudioDeviceInfo, AudioEntry};
 use makepad_apple_sys::*;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Slots per direction (the index of `AudioEntry`).
@@ -31,8 +31,8 @@ pub const MAX_AUDIO_DEVICE_INDEX: usize = 32;
 /// A registered entry.
 pub type Entry = AudioEntry;
 
-/// The entry of one device slot. Locked while the entry runs.
-pub type Slot = Arc<Mutex<Option<Entry>>>;
+/// The entry of one device slot: the HAL-wide lock-free slot (`media::EntrySlot`).
+pub type Slot = Arc<crate::media::EntrySlot>;
 
 /// Planar samples: `channels` runs of `frames` floats.
 pub struct Planar {
@@ -52,15 +52,19 @@ impl Planar {
 
 /// Calls the input entry of `slot` with `buffer`, when there is one.
 pub fn call_input(slot: &Slot, device: u64, time: Option<(f64, u64, f64)>, sample_rate: f64, buffer: &Planar) {
-    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(entry) = *guard else { return };
-    let mut planes: Vec<*mut f32> = (0..buffer.channels).map(|c| buffer.data[c * buffer.frames..].as_ptr() as *mut f32).collect();
-    let (has_time, sample_time, host_time, rate_scalar) = match time {
-        Some((s, h, r)) => (1, s, h, r),
-        None => (0, 0.0, 0, 0.0),
-    };
-    let mut block = AudioBlock { device, sample_rate, sample_time, host_time, rate_scalar, has_time, frames: buffer.frames as u32, channels: buffer.channels as u32, planes: planes.as_mut_ptr() };
-    entry.call(&mut block);
+    slot.with(|entry| {
+        let channels = buffer.channels.min(MAX_AUDIO_BUFFERS);
+        let mut planes = [std::ptr::null_mut::<f32>(); MAX_AUDIO_BUFFERS];
+        for (c, plane) in planes.iter_mut().enumerate().take(channels) {
+            *plane = buffer.data[c * buffer.frames..].as_ptr() as *mut f32;
+        }
+        let (has_time, sample_time, host_time, rate_scalar) = match time {
+            Some((s, h, r)) => (1, s, h, r),
+            None => (0, 0.0, 0, 0.0),
+        };
+        let mut block = AudioBlock { device, sample_rate, sample_time, host_time, rate_scalar, has_time, frames: buffer.frames as u32, channels: channels as u32, planes: planes.as_mut_ptr() };
+        entry.call(&mut block);
+    });
 }
 
 pub struct AudioUnitAccess {
@@ -77,6 +81,8 @@ pub struct AudioUnitAccess {
     voice_input_unusable: Arc<AtomicBool>,
     /// Options the running inputs were created with; a change rebuilds them.
     last_input_options: u32,
+    #[cfg(target_os = "macos")]
+    _device_listeners: system_devices::Listeners,
     #[cfg(target_os = "macos")]
     audio_tap: Option<Arc<Mutex<AudioTapAccess>>>,
     #[cfg(target_os = "ios")]
@@ -100,13 +106,169 @@ pub struct CoreAudioDeviceDesc {
     pub desc: AudioDeviceInfo,
 }
 
-pub struct RunningAudioUnit {
+pub struct PendingEntry<U> {
     device_id: u64,
-    audio_unit: Option<AudioUnit>,
+    /// Which open request this entry waits for (or came from): an open that completes after
+    /// its entry was removed or replaced by a newer open of the same device finds no match.
+    open_id: u64,
+    audio_unit: Option<U>,
+}
+
+pub type RunningAudioUnit = PendingEntry<AudioUnit>;
+
+static NEXT_OPEN_ID: AtomicU64 = AtomicU64::new(1);
+
+enum OpenResolution {
+    Installed,
+    DisposedStale,
+    IgnoredStaleError,
+    Failed(String),
+}
+
+/// The entry still waiting for open `open_id` of `device_id`, or `None` when a later
+/// `use_audio_*` call removed it or replaced it with a newer open of the same device.
+fn pending_open<U>(units: &mut [PendingEntry<U>], device_id: u64, open_id: u64) -> Option<&mut PendingEntry<U>> {
+    units
+        .iter_mut()
+        .find(|v| v.device_id == device_id && v.open_id == open_id && v.audio_unit.is_none())
+}
+
+fn finish_open_completion<U>(
+    units: &mut Vec<PendingEntry<U>>,
+    device_id: u64,
+    open_id: u64,
+    result: Result<U, String>,
+    install: impl FnOnce(&mut U),
+    dispose: impl FnOnce(U),
+) -> OpenResolution {
+    match result {
+        Ok(mut unit) => {
+            if let Some(running) = pending_open(units, device_id, open_id) {
+                install(&mut unit);
+                running.audio_unit = Some(unit);
+                OpenResolution::Installed
+            } else {
+                // Removed or superseded while opening: close it, don't leak it.
+                dispose(unit);
+                OpenResolution::DisposedStale
+            }
+        }
+        Err(err) => {
+            // A stale error must not touch a newer open of the same device.
+            if pending_open(units, device_id, open_id).is_none() {
+                return OpenResolution::IgnoredStaleError;
+            }
+            units.retain(|v| v.open_id != open_id);
+            OpenResolution::Failed(err)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod system_devices {
+    use super::*;
+
+    extern "C" {
+        fn AudioObjectRemovePropertyListener(
+            object: AudioObjectID,
+            address: *const AudioObjectPropertyAddress,
+            listener: AudioObjectPropertyListenerProc,
+            client_data: *mut (),
+        ) -> OSStatus;
+        static _dispatch_source_type_data_or: u8;
+        fn dispatch_source_create(kind: *const u8, handle: usize, mask: usize, queue: ObjcId) -> ObjcId;
+        fn dispatch_source_set_event_handler(source: ObjcId, block: *const ());
+        fn dispatch_activate(source: ObjcId);
+        fn dispatch_source_merge_data(source: ObjcId, bits: usize);
+        fn dispatch_source_cancel(source: ObjcId);
+    }
+
+    pub(super) struct Listeners {
+        source: ObjcId,
+        registered: Vec<AudioObjectPropertyAddress>,
+    }
+
+    // Dispatch sources can be signalled and released from any thread.
+    unsafe impl Send for Listeners {}
+
+    unsafe extern "system" fn devices_changed(
+        _: AudioObjectID,
+        _: u32,
+        _: *const AudioObjectPropertyAddress,
+        source: *mut (),
+    ) -> OSStatus {
+        // Coalesce into the preallocated source. Signal::set wakes the HAL under a mutex,
+        // so its dispatch handler does that part off the CoreAudio thread.
+        dispatch_source_merge_data(source.cast(), 1);
+        0
+    }
+
+    impl Listeners {
+        pub(super) fn new(signal: Signal) -> Self {
+            let source = unsafe {
+                dispatch_source_create(&_dispatch_source_type_data_or, 0, 0, dispatch_get_global_queue(0, 0))
+            };
+            let mut listeners = Self { source, registered: Vec::new() };
+            if source.is_null() {
+                eprintln!("Could not create CoreAudio device change dispatch source");
+                return listeners;
+            }
+            let handler = objc_block!(move || { signal.set(); });
+            unsafe {
+                dispatch_source_set_event_handler(source, (&raw const handler).cast());
+                dispatch_activate(source);
+            }
+            use AudioObjectPropertySelector::*;
+            for (selector, name) in [(Devices, "devices"), (DefaultInputDevice, "default input"), (DefaultOutputDevice, "default output")] {
+                let address = AudioObjectPropertyAddress {
+                    mSelector: selector,
+                    mScope: AudioObjectPropertyScope::Global,
+                    mElement: AudioObjectPropertyElement::Master,
+                };
+                let status = unsafe {
+                    AudioObjectAddPropertyListener(kAudioObjectSystemObject, &address, Some(devices_changed), source.cast())
+                };
+                if status == 0 {
+                    listeners.registered.push(address);
+                } else {
+                    eprintln!("Could not add CoreAudio {name} listener ({status})");
+                }
+            }
+            listeners
+        }
+    }
+
+    impl Drop for Listeners {
+        fn drop(&mut self) {
+            if self.source.is_null() {
+                return;
+            }
+            let mut removed_all = true;
+            for address in &self.registered {
+                let status = unsafe {
+                    AudioObjectRemovePropertyListener(kAudioObjectSystemObject, address, Some(devices_changed), self.source.cast())
+                };
+                if status != 0 {
+                    eprintln!("Could not remove CoreAudio device change listener ({status})");
+                    removed_all = false;
+                }
+            }
+            unsafe {
+                dispatch_source_cancel(self.source);
+                // An unremoved listener can still reference this (now cancelled) source.
+                if removed_all {
+                    dispatch_release(self.source);
+                }
+            }
+        }
+    }
 }
 
 impl AudioUnitAccess {
     pub fn new(change_signal: Signal) -> Arc<Mutex<Self>> {
+        #[cfg(target_os = "macos")]
+        let device_listeners = system_devices::Listeners::new(change_signal.clone());
+        #[cfg(not(target_os = "macos"))]
         Self::observe_route_changes(change_signal.clone());
         Arc::new(Mutex::new(Self {
             failed_devices: Default::default(),
@@ -118,6 +280,8 @@ impl AudioUnitAccess {
             output_cb: Default::default(),
             audio_inputs: Default::default(),
             audio_outputs: Default::default(),
+            #[cfg(target_os = "macos")]
+            _device_listeners: device_listeners,
             #[cfg(target_os = "macos")]
             audio_tap: Some(AudioTapAccess::new()),
             #[cfg(target_os = "ios")]
@@ -268,23 +432,28 @@ impl AudioUnitAccess {
             // create the new ones
             let mut new = Vec::new();
             for (index, device_id) in devices.iter().enumerate() {
-                if audio_inputs
-                    .iter()
-                    .find(|v| v.device_id == *device_id)
-                    .is_none()
+                if index < MAX_AUDIO_DEVICE_INDEX
+                    && self.device_descs.iter().any(|v| v.desc.id == *device_id)
+                    && audio_inputs.iter().find(|v| v.device_id == *device_id).is_none()
+                    && !new.iter().any(|&(_, id)| id == *device_id)
                 {
                     new.push((index, *device_id))
                 }
             }
-            for (_, device_id) in &new {
+            let new: Vec<_> = new
+                .into_iter()
+                .map(|(index, device_id)| (index, device_id, NEXT_OPEN_ID.fetch_add(1, Ordering::Relaxed)))
+                .collect();
+            for (_, device_id, open_id) in &new {
                 audio_inputs.push(RunningAudioUnit {
                     device_id: *device_id,
+                    open_id: *open_id,
                     audio_unit: None,
                 });
             }
             new
         };
-        for (index, device_id) in new {
+        for (index, device_id, open_id) in new {
             // lets create an audio input
             let use_voice = options & audio_option::ECHO_CANCELLATION != 0
                 && !self.voice_input_unusable.load(Ordering::Relaxed);
@@ -293,7 +462,11 @@ impl AudioUnitAccess {
             } else {
                 AudioUnitQuery::Input
             };
-            let unit_info = &AudioUnitAccess::query_audio_units(query)[0];
+            let units = AudioUnitAccess::query_audio_units(query);
+            let Some(unit_info) = units.first() else {
+                self.audio_inputs.lock().unwrap().retain(|v| v.open_id != open_id);
+                continue;
+            };
             let audio_inputs = self.audio_inputs.clone();
             let slot = self.input_cb[index].clone();
             let failed_devices = self.failed_devices.clone();
@@ -305,24 +478,30 @@ impl AudioUnitAccess {
                 device_id,
                 move |result| {
                     let mut audio_inputs = audio_inputs.lock().unwrap();
-                    match result {
-                        Ok(audio_unit) => {
-                            let running = audio_inputs
-                                .iter_mut()
-                                .find(|v| v.device_id == device_id)
-                                .unwrap();
+                    match finish_open_completion(
+                        &mut audio_inputs,
+                        device_id,
+                        open_id,
+                        result,
+                        |audio_unit| {
                             let sample_rate = audio_unit.sample_rate;
                             audio_unit.set_input_handler(slot.clone(), device_id, sample_rate);
-                            running.audio_unit = Some(audio_unit);
-                        }
-                        Err(err) => {
+                        },
+                        |mut audio_unit| {
+                            audio_unit.stop_hardware();
+                            audio_unit.release_audio_unit();
+                        },
+                    ) {
+                        OpenResolution::Installed
+                        | OpenResolution::DisposedStale
+                        | OpenResolution::IgnoredStaleError => {}
+                        OpenResolution::Failed(err) => {
                             if use_voice {
                                 // The voice-processing unit failed, not the
                                 // device: degrade to plain capture. The
                                 // change signal re-runs device selection,
                                 // which recreates this input without VPIO.
                                 voice_input_unusable.store(true, Ordering::Relaxed);
-                                audio_inputs.retain(|v| v.device_id != device_id);
                                 change_signal.set();
                                 eprintln!(
                                     "voice-processing input failed ({:?}); falling back to plain capture",
@@ -331,7 +510,6 @@ impl AudioUnitAccess {
                             } else {
                                 failed_devices.lock().unwrap().insert(device_id);
                                 change_signal.set();
-                                audio_inputs.retain(|v| v.device_id != device_id);
                                 eprintln!("spawn_audio_input Error {:?}", err)
                             }
                         }
@@ -363,24 +541,33 @@ impl AudioUnitAccess {
             // create the new ones
             let mut new = Vec::new();
             for (index, device_id) in devices.iter().enumerate() {
-                if audio_outputs
-                    .iter()
-                    .find(|v| v.device_id == *device_id)
-                    .is_none()
+                if index < MAX_AUDIO_DEVICE_INDEX
+                    && self.device_descs.iter().any(|v| v.desc.id == *device_id)
+                    && audio_outputs.iter().find(|v| v.device_id == *device_id).is_none()
+                    && !new.iter().any(|&(_, id)| id == *device_id)
                 {
                     new.push((index, *device_id))
                 }
             }
-            for (_, device_id) in &new {
+            let new: Vec<_> = new
+                .into_iter()
+                .map(|(index, device_id)| (index, device_id, NEXT_OPEN_ID.fetch_add(1, Ordering::Relaxed)))
+                .collect();
+            for (_, device_id, open_id) in &new {
                 audio_outputs.push(RunningAudioUnit {
                     device_id: *device_id,
+                    open_id: *open_id,
                     audio_unit: None,
                 });
             }
             new
         };
-        for (index, device_id) in new {
-            let unit_info = &AudioUnitAccess::query_audio_units(AudioUnitQuery::Output)[0];
+        for (index, device_id, open_id) in new {
+            let units = AudioUnitAccess::query_audio_units(AudioUnitQuery::Output);
+            let Some(unit_info) = units.first() else {
+                self.audio_outputs.lock().unwrap().retain(|v| v.open_id != open_id);
+                continue;
+            };
             let audio_outputs = self.audio_outputs.clone();
             let slot = self.output_cb[index].clone();
             let failed_devices = self.failed_devices.clone();
@@ -391,21 +578,27 @@ impl AudioUnitAccess {
                 device_id,
                 move |result| {
                     let mut audio_outputs = audio_outputs.lock().unwrap();
-                    match result {
-                        Ok(audio_unit) => {
-                            let running = audio_outputs
-                                .iter_mut()
-                                .find(|v| v.device_id == device_id)
-                                .unwrap();
+                    match finish_open_completion(
+                        &mut audio_outputs,
+                        device_id,
+                        open_id,
+                        result,
+                        |audio_unit| {
                             let sample_rate = audio_unit.sample_rate;
                             audio_unit.set_output_provider(slot.clone(), device_id, sample_rate);
-                            running.audio_unit = Some(audio_unit);
-                        }
-                        Err(_err) => {
+                        },
+                        |mut audio_unit| {
+                            audio_unit.stop_hardware();
+                            audio_unit.release_audio_unit();
+                        },
+                    ) {
+                        OpenResolution::Installed
+                        | OpenResolution::DisposedStale
+                        | OpenResolution::IgnoredStaleError => {}
+                        OpenResolution::Failed(_err) => {
                             failed_devices.lock().unwrap().insert(device_id);
                             change_signal.set();
-                            audio_outputs.retain(|v| v.device_id != device_id);
-                            //eprintln!("spawn_audio_output Error {:?}", err)
+                            //eprintln!("spawn_audio_output Error {:?}", _err)
                         }
                     }
                 },
@@ -414,6 +607,7 @@ impl AudioUnitAccess {
     }
 
 
+    #[cfg(not(target_os = "macos"))]
     pub fn observe_route_changes(device_change: Signal) {
         let center: ObjcId = unsafe { msg_send![class!(NSNotificationCenter), defaultCenter] };
         unsafe {
@@ -690,12 +884,15 @@ impl AudioUnitAccess {
     ) {
         let unit_query = unit_info.unit_query;
 
-        let core_device_id = self
+        let Some(core_device_id) = self
             .device_descs
             .iter()
             .find(|v| v.desc.id == device_id)
-            .unwrap()
-            .core_device_id;
+            .map(|v| v.core_device_id)
+        else {
+            unit_callback(Err(format!("audio device {device_id} not found")));
+            return;
+        };
 
         let instantiation_handler = objc_block!(move |av_audio_unit: ObjcId, error: ObjcId| {
             let () = unsafe { msg_send![av_audio_unit, retain] };
@@ -746,14 +943,14 @@ impl AudioUnitAccess {
                         mElement: AudioObjectPropertyElement::Master,
                     };
                     let mut sample_rate: f64 = 48000.0;
-                    let data_size = std::mem::size_of::<f64>();
+                    let mut data_size = std::mem::size_of::<f64>() as u32;
                     let result = unsafe {
                         AudioObjectGetPropertyData(
                             core_device_id,
                             &prop_addr,
                             0,
                             std::ptr::null(),
-                            &data_size as *const _ as *mut _,
+                            &mut data_size,
                             &mut sample_rate as *mut f64 as *mut _,
                         )
                     };
@@ -920,7 +1117,7 @@ impl AudioUnitAccess {
                                 // MAKEPAD_VPIO_DUCKING=min|mid|max|default
                                 // and MAKEPAD_VPIO_ADVANCED=1 override for
                                 // experimentation.
-                                let level = match std::env::var("MAKEPAD_VPIO_DUCKING")
+                                let level = match relax_api::env::var("MAKEPAD_VPIO_DUCKING")
                                     .unwrap_or_default()
                                     .as_str()
                                 {
@@ -930,7 +1127,7 @@ impl AudioUnitAccess {
                                     _ => DUCKING_LEVEL_MIN,
                                 };
                                 let advanced =
-                                    std::env::var("MAKEPAD_VPIO_ADVANCED").is_ok_and(|v| v == "1");
+                                    relax_api::env::var("MAKEPAD_VPIO_ADVANCED").is_ok_and(|v| v == "1");
                                 let config = DuckingConfig {
                                     enable_advanced_ducking: advanced as u8,
                                     _pad: [0; 3],
@@ -1069,12 +1266,11 @@ impl AudioUnit {
                     unsafe { std::ptr::write_bytes(plane, 0, frames) };
                     planes[i] = plane;
                 }
-                let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = *guard {
+                slot.with(|entry| {
                     let (sample_time, host_time, rate_scalar) = unsafe { ((*time_stamp).mSampleTime, (*time_stamp).mHostTime, (*time_stamp).mRateScalar) };
                     let mut block = AudioBlock { device, sample_rate, sample_time, host_time, rate_scalar, has_time: 1, frames: frame_count, channels: channels as u32, planes: planes.as_mut_ptr() };
                     entry.call(&mut block);
-                }
+                });
                 0
             }
         );
@@ -1094,33 +1290,44 @@ impl AudioUnit {
             x => panic!("cannot call set_input_handler on this device {:?}", x),
         }
         if let Some(render_block) = self.render_block {
+            // SAFETY: the unit copies the handler and retains its render block until hardware stops.
+            // The serial IO callback lends a non-null timestamp for this call, if present. Each
+            // output plane points into exclusive scratch for at most `most` frames during render.
             unsafe {
                 let input_channels = self.input_channels.max(1);
-                // the captured block lives here between calls: it grows when a block is larger
-                let scratch = Mutex::new(Planar::new(0, input_channels));
+                // The captured block lives here between calls, allocated now for the most the unit
+                // renders at once (its contract): a block only changes `frames`, never allocates.
+                // Only the unit's IO thread uses it, one block at a time.
+                let most: u32 = msg_send![self.au_audio_unit, maximumFramesToRender];
+                let most = (most as usize).max(4096);
+                let scratch = makepad_lock_free::Slot::new(Some(Planar::new(most, input_channels)));
                 let input_handler = objc_block!(move |_flags: *mut u32, time_stamp: *const AudioTimeStamp, frame_count: u32, _input_bus_number: u64| {
-                    let mut buffer = scratch.lock().unwrap_or_else(|e| e.into_inner());
                     let frames = frame_count as usize;
-                    if buffer.frames != frames {
-                        *buffer = Planar::new(frames, input_channels);
-                    }
-                    let mut flags = 0u32;
-                    let mut buffer_list = AudioBufferList { mNumberBuffers: input_channels.min(MAX_AUDIO_BUFFERS) as u32, mBuffers: [_AudioBuffer { mNumberChannels: 0, mDataByteSize: 0, mData: 0 as *mut ::std::os::raw::c_void }; MAX_AUDIO_BUFFERS] };
-                    for i in 0..input_channels.min(MAX_AUDIO_BUFFERS) {
-                        buffer_list.mBuffers[i] = _AudioBuffer { mNumberChannels: 0, mDataByteSize: (frames * 4) as u32, mData: buffer.channel_mut(i).as_mut_ptr() as *mut ::std::os::raw::c_void };
-                    }
-                    // For RemoteIO/VoiceProcessingIO input, use bus 1
-                    let bus_index = 1u64;
-                    objc_block_invoke!(render_block, invoke(
-                        (&mut flags as *mut u32): *mut u32,
-                        (time_stamp): *const AudioTimeStamp,
-                        (frame_count): u32,
-                        (bus_index): u64,
-                        (&mut buffer_list as *mut AudioBufferList): *mut AudioBufferList,
-                        (nil): ObjcId
-                    ) -> i32);
-                    let time = Some(((*time_stamp).mSampleTime, (*time_stamp).mHostTime, (*time_stamp).mRateScalar));
-                    call_input(&slot, device, time, sample_rate, &buffer);
+                    // past its own maximum the unit renders nothing
+                    if frames > most { return }
+                    scratch.with(|buffer| {
+                        buffer.frames = frames;
+                        let mut flags = 0u32;
+                        let mut buffer_list = AudioBufferList { mNumberBuffers: input_channels.min(MAX_AUDIO_BUFFERS) as u32, mBuffers: [_AudioBuffer { mNumberChannels: 0, mDataByteSize: 0, mData: 0 as *mut ::std::os::raw::c_void }; MAX_AUDIO_BUFFERS] };
+                        for i in 0..input_channels.min(MAX_AUDIO_BUFFERS) {
+                            buffer_list.mBuffers[i] = _AudioBuffer { mNumberChannels: 0, mDataByteSize: (frames * 4) as u32, mData: buffer.channel_mut(i).as_mut_ptr() as *mut ::std::os::raw::c_void };
+                        }
+                        // For RemoteIO/VoiceProcessingIO input, use bus 1
+                        let bus_index = 1u64;
+                        let status = objc_block_invoke!(render_block, invoke(
+                            (&mut flags as *mut u32): *mut u32,
+                            (time_stamp): *const AudioTimeStamp,
+                            (frame_count): u32,
+                            (bus_index): u64,
+                            (&mut buffer_list as *mut AudioBufferList): *mut AudioBufferList,
+                            (nil): ObjcId
+                        ) -> i32);
+                        if status != 0 { return; }
+                        let time = (!time_stamp.is_null()).then(|| {
+                            ((*time_stamp).mSampleTime, (*time_stamp).mHostTime, (*time_stamp).mRateScalar)
+                        });
+                        call_input(&slot, device, time, sample_rate, buffer);
+                    });
                 });
                 let () = msg_send![self.au_audio_unit, setInputHandler: &input_handler];
             }
@@ -1173,5 +1380,179 @@ impl Drop for AudioUnitAccess {
             }
             units.clear();
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    extern "C" {
+        fn AudioHardwareCreateAggregateDevice(description: ObjcId, device: *mut AudioDeviceID) -> OSStatus;
+        fn AudioHardwareDestroyAggregateDevice(device: AudioDeviceID) -> OSStatus;
+    }
+
+    struct PrivateOutput(AudioDeviceID);
+
+    impl PrivateOutput {
+        fn new(output: AudioDeviceID, name: &str) -> Self {
+            // kAudioDevicePropertyDeviceUID is not in AudioObjectPropertySelector.
+            let address = [u32::from_be_bytes(*b"uid "), AudioObjectPropertyScope::Global as u32, 0];
+            let mut uid: CFStringRef = std::ptr::null();
+            let mut size = std::mem::size_of_val(&uid) as u32;
+            unsafe {
+                let status = AudioObjectGetPropertyData(
+                    output, address.as_ptr().cast(), 0, std::ptr::null(), &mut size, (&raw mut uid).cast(),
+                );
+                assert_eq!(status, 0, "could not read default output UID");
+                let pool: ObjcId = msg_send![class!(NSAutoreleasePool), new];
+                let sub: ObjcId = msg_send![class!(NSDictionary), dictionaryWithObject: uid as ObjcId forKey: str_to_nsstring("uid")];
+                CFRelease(uid.cast());
+                let subs: ObjcId = msg_send![class!(NSArray), arrayWithObject: sub];
+                let dict: ObjcId = msg_send![class!(NSMutableDictionary), dictionary];
+                let () = msg_send![dict, setObject: subs forKey: str_to_nsstring("subdevices")];
+                let private: ObjcId = msg_send![class!(NSNumber), numberWithInt: 1i32];
+                let () = msg_send![dict, setObject: private forKey: str_to_nsstring("private")];
+                let () = msg_send![dict, setObject: str_to_nsstring(name) forKey: str_to_nsstring("name")];
+                let () = msg_send![dict, setObject: str_to_nsstring(name) forKey: str_to_nsstring("uid")];
+                let mut id = 0;
+                let status = AudioHardwareCreateAggregateDevice(dict, &mut id);
+                let () = msg_send![pool, drain];
+                assert_eq!(status, 0, "could not create private output");
+                Self(id)
+            }
+        }
+    }
+
+    impl Drop for PrivateOutput {
+        fn drop(&mut self) {
+            let status = unsafe { AudioHardwareDestroyAggregateDevice(self.0) };
+            if status != 0 && !std::thread::panicking() {
+                panic!("could not destroy private output ({status})");
+            }
+        }
+    }
+
+    fn pending(device_id: u64, open_id: u64) -> PendingEntry<u64> {
+        PendingEntry { device_id, open_id, audio_unit: None }
+    }
+
+    #[test]
+    fn pending_open_ignores_stale_completions() {
+        let mut units = vec![pending(7, 1), pending(8, 2)];
+        let mut installed = 0usize;
+        let mut disposed = 0usize;
+
+        // 1. Removed before async open completes: stale Ok disposes instead of panicking or attaching.
+        units.retain(|v| v.device_id != 7);
+        let res = finish_open_completion(
+            &mut units,
+            7,
+            1,
+            Ok(101),
+            |_| installed += 1,
+            |_| disposed += 1,
+        );
+        assert!(matches!(res, OpenResolution::DisposedStale));
+        assert_eq!((installed, disposed), (0, 1));
+
+        // 2. Removed and re-added with same device_id (open 3): stale Ok(2) disposes, stale Err(2)
+        // is ignored without removing open 3.
+        units.retain(|v| v.device_id != 8);
+        units.push(pending(8, 3));
+        let res = finish_open_completion(
+            &mut units,
+            8,
+            2,
+            Ok(102),
+            |_| installed += 1,
+            |_| disposed += 1,
+        );
+        assert!(matches!(res, OpenResolution::DisposedStale));
+        assert_eq!((installed, disposed), (0, 2));
+
+        let res = finish_open_completion(
+            &mut units,
+            8,
+            2,
+            Err("stale error".into()),
+            |_| installed += 1,
+            |_| disposed += 1,
+        );
+        assert!(matches!(res, OpenResolution::IgnoredStaleError));
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].open_id, 3);
+
+        // 3. Matching open 3 succeeds: installs once, and duplicate completion for open 3 disposes.
+        let res = finish_open_completion(
+            &mut units,
+            8,
+            3,
+            Ok(103),
+            |_| installed += 1,
+            |_| disposed += 1,
+        );
+        assert!(matches!(res, OpenResolution::Installed));
+        assert_eq!((installed, disposed), (1, 2));
+        assert_eq!(units[0].audio_unit, Some(103));
+
+        let res = finish_open_completion(
+            &mut units,
+            8,
+            3,
+            Ok(104),
+            |_| installed += 1,
+            |_| disposed += 1,
+        );
+        assert!(matches!(res, OpenResolution::DisposedStale));
+        assert_eq!((installed, disposed), (1, 3));
+
+        // 4. Matching pending open error removes that entry and reports Failed.
+        units.push(pending(9, 4));
+        let res = finish_open_completion(
+            &mut units,
+            9,
+            4,
+            Err("real failure".into()),
+            |_| installed += 1,
+            |_| disposed += 1,
+        );
+        assert!(matches!(res, OpenResolution::Failed(_)));
+        assert!(!units.iter().any(|v| v.device_id == 9));
+    }
+
+    #[test]
+    fn private_output_appears_and_disappears() {
+        let signal = Signal::new(0);
+        let access = AudioUnitAccess::new(signal.clone());
+        let output = {
+            let mut audio = access.lock().unwrap();
+            audio.update_device_list().unwrap();
+            let descs = &audio.device_descs;
+            let Some(default) = descs.iter().find(|d| d.desc.kind == device_kind::OUTPUT && d.desc.is_default) else {
+                eprintln!("No default output available for a private aggregate");
+                return;
+            };
+            if descs.iter().any(|d| d.core_device_id == default.core_device_id && d.desc.kind == device_kind::INPUT) {
+                eprintln!("Default output is a duplex device, which cannot be the output-only subdevice");
+                return;
+            }
+            default.core_device_id
+        };
+
+        let name = format!("Makepad HAL private output {}", std::process::id());
+        let wait_for = |present| loop {
+            let wake = &crate::Hal::global().sig;
+            drop(wake.cv.wait_while(wake.signal.lock().unwrap(), |_| !signal.take()).unwrap());
+            let devices = access.lock().unwrap().get_updated_descs();
+            if devices.iter().any(|d| d.name == name && d.kind == device_kind::OUTPUT) == present {
+                return;
+            }
+        };
+        let aggregate = PrivateOutput::new(output, &name);
+        wait_for(true);
+        signal.take();
+        drop(aggregate);
+        wait_for(false);
     }
 }

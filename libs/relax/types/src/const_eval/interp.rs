@@ -1,6 +1,6 @@
 // ported from N:rustc_const_eval/src/interpret/{memory.rs,step.rs,operator.rs,cast.rs,discriminant.rs,intern.rs,validity.rs}
 // ported from N:rustc_middle/src/mir/interpret/allocation.rs (+ provenance_map.rs, init_mask.rs) @8d1a764
-//! The check-mode const-eval interpreter (design: local/agent_state/relax-campaign/suite/consteval.DESIGN.md).
+//! The check-mode const-eval interpreter.
 //!
 //! `makepad check` only, diagnostics only: a constant's value still comes from ctfe.rs / the JIT. The
 //! interpreter runs the constant's MIR with rustc's CTFE memory model -- allocations with an init mask,
@@ -8,6 +8,11 @@
 //! the shared-reference bit of a pointer's provenance -- and reports the undefined behaviour rustc's
 //! CompileTimeMachine reports (E0080), then interns and validates the final value. An operation not
 //! ported yet ends the run as `Unsupported`, which reports nothing.
+//!
+//! Its step count is rustc's: the `ConstEvalCounter` statements of the bodies it runs, placed by
+//! the CtfeLimit pass on rustc's mir_for_ctfe shape (mir::transform::ctfe_shape), with the
+//! `long_running_const_eval` lint at the limit and the progress warnings past it
+//! (const_eval/machine.rs increment_const_eval_counter).
 //!
 //! Locals live in allocations of their own (rustc keeps scalar locals as immediates; the verdicts and
 //! the root-frame span are the same).
@@ -25,8 +30,50 @@ pub enum Outcome {
     Ok,
     /// rustc's error for it: (span in the constant's own body or at the item, message with its code)
     Error(mir::Span, String),
-    /// an operation the interpreter does not have yet (`MAKEPAD_RUN_INTERP_TRACE=1` prints it)
+    /// an operation the interpreter does not have yet (`RELAX_INTERP_TRACE=1` prints it)
     Unsupported(String),
+    /// the evaluation reached the step limit with `long_running_const_eval` at deny or forbid:
+    /// stopped there, the lint is its error (`Checked::long_running`)
+    LongRunning,
+}
+
+/// A `long_running_const_eval` report of one evaluation (rustc const_eval/machine.rs
+/// increment_const_eval_counter); the caller reports them, in this order.
+#[derive(Clone, Debug)]
+pub enum LongRunning {
+    /// The lint, at the step limit, at `span` (what the evaluator was interpreting: the counter's
+    /// block's terminator). Its level is the lint's at `scope` (machine.rs best_lint_scope: the
+    /// outermost frame's lint root, here its body owner and the (file, position) the frame is at);
+    /// at deny or forbid the evaluation stopped.
+    Lint { span: mir::Span, scope: (DefId, u32, u32) },
+    /// The warning at each power of two of steps past the progress start, whatever the lint's
+    /// level (machine.rs LongRunningWarn: no lint).
+    Progress { span: mir::Span },
+}
+
+/// What a check of one constant found, and the long-running reports of its evaluation.
+#[derive(Debug)]
+pub struct Checked {
+    pub outcome: Outcome,
+    pub long_running: Vec<LongRunning>,
+    /// the steps its evaluation counted (nested constants and promoteds count their own)
+    pub steps: u64,
+}
+
+/// const_eval/machine.rs LINT_TERMINATOR_LIMIT: the step at which `long_running_const_eval` fires.
+pub const LINT_TERMINATOR_LIMIT: u64 = 2_000_000;
+/// machine.rs TINY_LINT_TERMINATOR_LIMIT (`-Z tiny-const-eval-limit`: the limit and the start of
+/// the progress warnings; Options::tiny_const_eval_limit).
+pub const TINY_LINT_TERMINATOR_LIMIT: u64 = 20;
+/// machine.rs PROGRESS_INDICATOR_START: past it, a warning at every power of two of steps.
+pub const PROGRESS_INDICATOR_START: u64 = 4_000_000;
+/// rustc's text of the lint and of the progress warning (const_eval diagnostics.rs LongRunning,
+/// LongRunningWarn).
+pub const LONG_RUNNING_MESSAGE: &str = "constant evaluation is taking a long time";
+
+/// (the lint's step limit, the step past which progress warnings start) of `prog`'s session.
+pub fn step_limits(prog: &Program) -> (u64, u64) {
+    if prog.session.options.tiny_const_eval_limit { (TINY_LINT_TERMINATOR_LIMIT, TINY_LINT_TERMINATOR_LIMIT) } else { (LINT_TERMINATOR_LIMIT, PROGRESS_INDICATOR_START) }
 }
 
 enum Stop {
@@ -37,6 +84,8 @@ enum Stop {
     Unsupported(String),
     /// a constant this one reads failed (its own check reports it; rustc: "erroneous constant")
     Referenced,
+    /// the deny-level `long_running_const_eval` at the step limit (Interp::long_running has it)
+    LongRunning,
 }
 type R<T> = Result<T, Stop>;
 
@@ -74,12 +123,15 @@ struct Alloc {
     global: bool,
     /// a static's allocation not evaluated yet (memory.rs get_global_alloc evaluates it on access)
     lazy: bool,
+    /// a pointer to it was made (Interp::ptr_val): a local's allocation without one is reused
+    /// once it ends, nothing being able to name it again
+    escaped: std::cell::Cell<bool>,
 }
 type Val = Alloc;
 
 impl Alloc {
     fn new(size: u64, align: u64, kind: Kind) -> Alloc {
-        Alloc { bytes: vec![0; size as usize], init: vec![false; size as usize], ptrs: Vec::new(), frags: Vec::new(), align: align.max(1), mutable: true, live: true, kind, global: false, lazy: false }
+        Alloc { bytes: vec![0; size as usize], init: vec![false; size as usize], ptrs: Vec::new(), frags: Vec::new(), align: align.max(1), mutable: true, live: true, kind, global: false, lazy: false, escaped: Default::default() }
     }
     fn size(&self) -> u64 { self.bytes.len() as u64 }
     /// provenance_map.rs clear: the pointers overlapping `lo..hi` go, the bytes of them outside the
@@ -102,7 +154,7 @@ impl Alloc {
     /// a sub-range as a value of its own (provenance and init mask with it)
     fn slice(&self, lo: u64, len: u64, ps: u64) -> Val {
         let (l, h) = (lo as usize, (lo + len) as usize);
-        let mut v = Alloc { bytes: self.bytes[l..h].to_vec(), init: self.init[l..h].to_vec(), ptrs: Vec::new(), frags: Vec::new(), align: 1, mutable: true, live: true, kind: Kind::Stack, global: false, lazy: false };
+        let mut v = Alloc { bytes: self.bytes[l..h].to_vec(), init: self.init[l..h].to_vec(), ptrs: Vec::new(), frags: Vec::new(), align: 1, mutable: true, live: true, kind: Kind::Stack, global: false, lazy: false, escaped: Default::default() };
         for &(o, p) in &self.ptrs {
             if o >= lo && o + ps <= lo + len { v.ptrs.push((o - lo, p)); }
             else if o < lo + len && o + ps > lo {
@@ -118,7 +170,8 @@ impl Alloc {
     /// pointer).
     fn merge_frags(&mut self, ps: u64) {
         let mut i = 0;
-        self.frags.sort_by_key(|f| f.0);
+        // (one fragment per byte: every write clears its range first, so offsets are unique)
+        self.frags.sort_unstable_by_key(|f| f.0);
         while i < self.frags.len() {
             let (o, p, idx, bits) = self.frags[i];
             if idx == 0 && i + ps as usize <= self.frags.len() && (0..ps as usize).all(|k| { let f = self.frags[i + k]; f.0 == o + k as u64 && f.1 == p && f.2 as usize == k && f.3 == bits }) {
@@ -164,13 +217,25 @@ struct Frame {
     root: bool,
 }
 
+/// Where `f` is: the span of the statement it is at, or its block's terminator.
+fn frame_span(f: &Frame) -> Option<mir::Span> {
+    let bb = &f.body.basic_blocks[f.block.0 as usize];
+    Some(if f.stmt < bb.statements.len() { bb.statements[f.stmt].source_info.span } else { bb.terminator.as_ref()?.source_info.span })
+}
+
 struct Interp<'a> {
     prog: &'a Program,
     tcx: &'a Tcx,
     lay: crate::layout::Layouts,
     allocs: Vec<Alloc>,
     frames: Vec<Frame>,
+    /// the `ConstEvalCounter`s this evaluation ran (a nested constant's or promoted's evaluation
+    /// counts its own, from 0: rustc evaluates each with an interpreter of its own)
     steps: u64,
+    /// step_limits
+    limits: (u64, u64),
+    /// the evaluation's long-running reports (a nested constant's are its own check's)
+    long_running: Vec<LongRunning>,
     /// constants already evaluated by this run: their final allocation (or failure)
     consts: HashMap<(DefId, Vec<TyId>), Result<u32, ()>>,
     ps: u64,
@@ -187,30 +252,58 @@ struct Interp<'a> {
     in_progress: Vec<DefId>,
     /// validity.rs runs with validation_in_progress: no before_alloc_access hook
     validating: bool,
+    /// the MIR of each body this run entered, by (def, args): rustc builds a body's
+    /// mir_for_ctfe once (a query), not at every call
+    bodies: HashMap<(DefId, Vec<TyId>), Rc<Body>>,
+    /// ended local allocations no pointer reached, for the next locals (Interp::stack_alloc)
+    free: Vec<u32>,
 }
 
-/// rustc machine.rs LINT_TERMINATOR_LIMIT: past it the JIT path reports long_running_const_eval.
-const STEP_LIMIT: u64 = 2_000_000;
+fn item_interpreter<'a>(prog: &'a Program, tcx: &'a Tcx, static_root: Option<DefId>) -> Interp<'a> {
+    Interp { prog, tcx, lay: crate::layout::Layouts::new(), allocs: Vec::new(), frames: Vec::new(), steps: 0, limits: step_limits(prog), long_running: Vec::new(), consts: HashMap::new(), ps: tcx.tys.ptr_bytes as u64, frames_root_ty: None, nesting: 0,
+        statics: HashMap::new(), static_root, mut_global_ok: static_root.is_some(), in_progress: static_root.into_iter().collect(), validating: false, bodies: HashMap::new(), free: Vec::new() }
+}
+
+/// Read a validated integer initializer without transferring any interpreter
+/// pointers or partially initialized storage to a target layout.
+pub fn integer_bytes(prog: &Program, tcx: &Tcx, def: DefId) -> Option<Vec<u8>> {
+    if !matches!(prog.def(def).kind, DefKind::Const | DefKind::AnonConst)
+        || !matches!(tcx.tys.kind(tcx.const_ty(prog, def)?), TyKind::Int(_)) { return None; }
+    let mut it = item_interpreter(prog, tcx, None);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| it.eval_const(def, &[], true, false)));
+    let id = match result {
+        Ok(Ok(id)) => id,
+        Ok(Err(_)) => return None,
+        Err(p) => { if crate::preempt::is_cancelled(&*p) { std::panic::resume_unwind(p); } return None; }
+    };
+    let a = it.allocs.get(id as usize)?;
+    if !a.live || !a.ptrs.is_empty() || !a.frags.is_empty() || !a.init.iter().all(|&b| b) { return None; }
+    Some(a.bytes.clone())
+}
 
 /// Checks the initializer of const/static `def` (non-generic) of a validated crate.
-pub fn check_item(prog: &Program, tcx: &Tcx, def: DefId) -> Outcome {
+pub fn check_item(prog: &Program, tcx: &Tcx, def: DefId) -> Checked {
     let is_static = prog.def(def).kind == DefKind::Static;
-    let mut it = Interp { prog, tcx, lay: crate::layout::Layouts::new(), allocs: Vec::new(), frames: Vec::new(), steps: 0, consts: HashMap::new(), ps: tcx.tys.ptr_bytes as u64, frames_root_ty: None, nesting: 0,
-        statics: HashMap::new(), static_root: is_static.then_some(def), mut_global_ok: is_static, in_progress: if is_static { vec![def] } else { Vec::new() }, validating: false };
+    let mut it = item_interpreter(prog, tcx, is_static.then_some(def));
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| it.eval_const(def, &[], true, is_static)));
     let _ = &r;
     let span_of_item = || { let d = prog.def(def); let lo = prog.files[d.file as usize].ast.item(d.item).lo; mir::Span { file: d.file, lo, hi: lo } };
-    match r {
+    let outcome = match r {
         Ok(Ok(_)) => Outcome::Ok,
         Ok(Err(Stop::Ub(msg))) => Outcome::Error(it.root_span().unwrap_or_else(span_of_item), format!("E0080: {msg}")),
         Ok(Err(Stop::Item(msg))) => Outcome::Error(span_of_item(), msg),
         Ok(Err(Stop::Unsupported(w))) => Outcome::Unsupported(w),
         Ok(Err(Stop::Referenced)) => Outcome::Ok,
+        Ok(Err(Stop::LongRunning)) => Outcome::LongRunning,
         Err(p) => {
             if crate::preempt::is_cancelled(&*p) { std::panic::resume_unwind(p); }
             Outcome::Unsupported("interpreter panic".into())
         }
-    }
+    };
+    // (an evaluation the interpreter could not finish has no verdict: its reports would be the
+    // native run's to make)
+    let long_running = if matches!(outcome, Outcome::Unsupported(_)) { Vec::new() } else { std::mem::take(&mut it.long_running) };
+    Checked { outcome, long_running, steps: it.steps }
 }
 
 /// valtrees.rs const_to_valtree_inner over the value of non-generic constant `def`.
@@ -225,8 +318,7 @@ pub enum ValtreeWalk {
     Unknown,
 }
 pub fn valtree_of_const(prog: &Program, tcx: &Tcx, def: DefId) -> ValtreeWalk {
-    let mut it = Interp { prog, tcx, lay: crate::layout::Layouts::new(), allocs: Vec::new(), frames: Vec::new(), steps: 0, consts: HashMap::new(), ps: tcx.tys.ptr_bytes as u64, frames_root_ty: None, nesting: 0,
-        statics: HashMap::new(), static_root: None, mut_global_ok: false, in_progress: Vec::new(), validating: false };
+    let mut it = item_interpreter(prog, tcx, None);
     let Some(ty) = tcx.const_ty(prog, def) else { return ValtreeWalk::Unknown };
     let mut adts = Vec::new();
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> R<Option<TyId>> {
@@ -299,8 +391,16 @@ impl<'a> Interp<'a> {
 
     // ---- bodies and frames
 
-    /// The MIR of `def` at `args` (instantiated typeck, built, promoted).
-    fn body_of(&self, def: DefId, args: &[TyId]) -> R<Rc<Body>> {
+    /// The MIR of `def` at `args` (instantiated typeck, built, promoted), built once per run.
+    fn body_of(&mut self, def: DefId, args: &[TyId]) -> R<Rc<Body>> {
+        let key = (def, args.to_vec());
+        if let Some(b) = self.bodies.get(&key) { return Ok(b.clone()); }
+        let b = self.build_body(def, args)?;
+        self.bodies.insert(key, b.clone());
+        Ok(b)
+    }
+
+    fn build_body(&self, def: DefId, args: &[TyId]) -> R<Rc<Body>> {
         use crate::mir::build::{build_mir, BuildCx, BuildRoot};
         let (prog, tcx) = (self.prog, self.tcx);
         let state = crate::tcx::EvalState::new();
@@ -315,21 +415,45 @@ impl<'a> Interp<'a> {
         let env = crate::tcx::TypingEnv { limit: crate::tcx::RecursionLimit::for_item(prog, body.def), param_env: body.param_env.unwrap_or_default(), mode: crate::tcx::TypingMode::borrowck(tcx, prog, body.def) };
         let eval = crate::tcx::EvalCx::new(prog, tcx, env, &state);
         let root = match BuildRoot::new(BuildCx { prog, tcx, env, eval: &eval }, &body) { Ok(r) => r, Err(e) => return unsupported(format!("build root: {e}")) };
-        let owner = match prog.def_id_to_node_id.get(&def) {
-            Some((_, relax_front::def_collector::NodeId::AnonConst(expr))) if prog.def(def).kind == DefKind::AnonConst => crate::borrowck::body::CheckedBody { owner: def, kind: crate::borrowck::body::BodyKind::AnonConst(*expr) },
-            Some((_, relax_front::def_collector::NodeId::InlineConst(expr))) => crate::borrowck::body::CheckedBody { owner: typeck_root, kind: crate::borrowck::body::BodyKind::InlineConst(*expr) },
+        let owner = match prog.def_node(def) {
+            Some((_, relax_front::def_collector::NodeId::AnonConst(expr))) if prog.def(def).kind == DefKind::AnonConst => crate::borrowck::body::CheckedBody { owner: def, kind: crate::borrowck::body::BodyKind::AnonConst(expr) },
+            Some((_, relax_front::def_collector::NodeId::InlineConst(expr))) => crate::borrowck::body::CheckedBody { owner: typeck_root, kind: crate::borrowck::body::BodyKind::InlineConst(expr) },
             _ => match crate::borrowck::body::CheckedBody::item(prog, def) { Some(o) => o, None => return unsupported("not a body owner") },
         };
         let mut mir = match build_mir(&root, owner) { Ok(m) => m, Err(e) => return unsupported(format!("build: {:?}", e.reason)) };
         let provider = crate::mir::build::driver::BuildProvider { prog, tcx, memo: Default::default() };
         if let Err(e) = crate::mir::transform::mir_promoted(prog, tcx, env, &provider, &mut mir) { return unsupported(format!("promote: {}", e.0)); }
+        // rustc's mir_for_ctfe: the analysis-to-runtime passes that shape the CFG, then CtfeLimit's
+        // step counters (the promoteds get the passes, not the counters)
+        // (on the instantiated body: monomorphic, so the post-analysis queries of a monomorphic env)
+        if let Err(e) = crate::mir::transform::ctfe_shape(prog, tcx, crate::tcx::TypingEnv::fully_monomorphized(prog), &mut mir) { return unsupported(format!("ctfe shape: {e:?}")); }
         Ok(Rc::new(mir))
     }
 
     fn root_span(&self) -> Option<mir::Span> {
-        let f = self.frames.first()?;
-        let bb = &f.body.basic_blocks[f.block.0 as usize];
-        Some(if f.stmt < bb.statements.len() { bb.statements[f.stmt].source_info.span } else { bb.terminator.as_ref()?.source_info.span })
+        frame_span(self.frames.first()?)
+    }
+
+    /// machine.rs increment_const_eval_counter, at a `ConstEvalCounter`: the lint at the limit
+    /// (deny or forbid ends the evaluation there), a progress warning at each power of two past
+    /// the start. No other limit: an allowed evaluation runs as long as it runs, as rustc's does.
+    fn count_step(&mut self) -> R<()> {
+        let Some(n) = self.steps.checked_add(1) else { return Ok(()) };
+        self.steps = n;
+        let (limit, start) = self.limits;
+        if n == limit {
+            let span = self.frames.last().and_then(frame_span).unwrap_or_default();
+            let root = self.frames.first().unwrap();
+            let at = frame_span(root).unwrap_or(span);
+            let scope = (root.body.source.owner, at.file, at.lo);
+            self.long_running.push(LongRunning::Lint { span, scope });
+            let lint = &crate::lint::LONG_RUNNING_CONST_EVAL;
+            if crate::lint::level_at(self.prog, scope.0, &[], lint, scope.1, scope.2).level >= crate::lint::Level::Deny { return Err(Stop::LongRunning); }
+        } else if n > start && n.is_power_of_two() {
+            let span = self.frames.last().and_then(frame_span).unwrap_or_default();
+            self.long_running.push(LongRunning::Progress { span });
+        }
+        Ok(())
     }
 
     /// Evaluates a constant (or static) item to its interned allocation. `root`: the item checked
@@ -339,34 +463,57 @@ impl<'a> Interp<'a> {
         if let Some(r) = self.consts.get(&key) { return r.map_err(|_| Stop::Referenced); }
         if self.nesting > 16 { return unsupported("nested constants"); }
         let body = self.body_of(def, args)?;
-        if root { self.frames_root_ty = Some(body.local_decls[0].ty); }
-        // (a nested constant runs on a stack of its own; the root's failing frames stay for its span)
+        if root { self.frames_root_ty = Some(body.local_decls.ty_at(0)); }
+        // (a nested constant runs on a stack of its own; the root's failing frames stay for its span;
+        // it counts its own steps, and its long-running reports are its own check's)
         let saved = if root { Vec::new() } else { std::mem::take(&mut self.frames) };
+        let saved_count = if root { (0, Vec::new()) } else { (std::mem::take(&mut self.steps), std::mem::take(&mut self.long_running)) };
         self.nesting += 1;
         let r = self.run_body(body).and_then(|a| if root { self.intern_and_validate(a, is_static).map(|_| a) } else { Ok(a) });
         self.nesting -= 1;
-        if !root { self.frames = saved; }
+        if !root { self.frames = saved; (self.steps, self.long_running) = saved_count; }
         match r {
             Ok(a) => { if !root { self.intern_nested(a, def, is_static); } self.consts.insert(key, Ok(a)); Ok(a) }
-            Err(Stop::Ub(_)) if !root => { self.consts.insert(key, Err(())); Err(Stop::Referenced) }
+            Err(Stop::Ub(_) | Stop::LongRunning) if !root => { self.consts.insert(key, Err(())); Err(Stop::Referenced) }
             Err(e) => Err(e),
         }
     }
 
     /// Runs a constant-like body (no arguments) to completion; returns the allocation of its value.
     fn run_body(&mut self, body: Rc<Body>) -> R<u32> {
-        let ty = body.local_decls[0].ty;
+        let ty = body.local_decls.ty_at(0);
         let (size, align) = self.size_align(ty)?;
         let ret = self.alloc(Alloc::new(size, align, Kind::Global));
         let place = MPlace { ptr: Ptr { prov: Some(Prov { alloc: ret, shared: false }), off: 0 }, meta: None, ty, variant: None, packed: None };
         let depth = self.frames.len();
         self.push_frame(body, Vec::new(), Some((place, None)))?;
         self.frames.last_mut().unwrap().root = true;
-        while self.frames.len() > depth { self.step()?; }
+        self.run_to(depth)?;
         Ok(ret)
     }
 
     fn alloc(&mut self, a: Alloc) -> u32 { self.allocs.push(a); (self.allocs.len() - 1) as u32 }
+
+    /// A local's allocation: an ended one no pointer reached (its id and buffers), or a new one.
+    fn stack_alloc(&mut self, size: u64, align: u64) -> u32 {
+        let Some(a) = self.free.pop() else { return self.alloc(Alloc::new(size, align, Kind::Stack)) };
+        let al = &mut self.allocs[a as usize];
+        let (mut bytes, mut init) = (std::mem::take(&mut al.bytes), std::mem::take(&mut al.init));
+        bytes.clear();
+        bytes.resize(size as usize, 0);
+        init.clear();
+        init.resize(size as usize, false);
+        *al = Alloc { bytes, init, ..Alloc::new(0, align, Kind::Stack) };
+        a
+    }
+
+    /// Ends a local's allocation (StorageDead, its frame's return). Without a pointer to it, no
+    /// access can name it again: stack_alloc reuses it.
+    fn end_local(&mut self, a: u32) {
+        let al = &mut self.allocs[a as usize];
+        al.live = false;
+        if !al.escaped.get() && al.kind == Kind::Stack && !al.global { self.free.push(a); }
+    }
 
     /// intern.rs intern_const_alloc_recursive for a constant or static another one reads: its memory
     /// becomes global with the interned mutability (a constant's is immutable; a static's root is
@@ -447,8 +594,8 @@ impl<'a> Interp<'a> {
         };
         for i in 0..n {
             if i == 0 || i <= body.arg_count as usize || !has_storage[i] {
-                let (size, align) = self.size_align(body.local_decls[i].ty)?;
-                locals[i] = Some(self.alloc(Alloc::new(size, align, Kind::Stack)));
+                let (size, align) = self.size_align(body.local_decls.ty_at(i))?;
+                locals[i] = Some(self.stack_alloc(size, align));
             }
         }
         for (i, v) in args.into_iter().enumerate() {
@@ -463,7 +610,7 @@ impl<'a> Interp<'a> {
     fn pop_frame(&mut self) -> R<()> {
         let f = self.frames.pop().unwrap();
         let rv = { let a = f.locals[0].unwrap(); let s = self.allocs[a as usize].size(); self.allocs[a as usize].slice(0, s, self.ps) };
-        if !f.root { for l in f.locals.iter().flatten() { self.allocs[*l as usize].live = false; } }
+        if !f.root { for &l in f.locals.iter().flatten() { self.end_local(l); } }
         if let Some((place, next)) = f.ret {
             self.write_val(place, &rv)?;
             if let Some(next) = next { let top = self.frames.last_mut().unwrap(); top.block = next; top.stmt = 0; }
@@ -638,7 +785,10 @@ impl<'a> Interp<'a> {
     fn ptr_val(&self, p: Ptr, meta: Option<u64>) -> Val {
         let ps = self.ps;
         let mut v = val_bytes(p.off as u128, ps);
-        if let Some(pr) = p.prov { v.ptrs.push((0, pr)); }
+        if let Some(pr) = p.prov {
+            if let Some(a) = self.allocs.get(pr.alloc as usize) { a.escaped.set(true); }
+            v.ptrs.push((0, pr));
+        }
         if let Some(m) = meta { let mv = val_bytes(m as u128, ps); let mut w = Alloc::new(2 * ps, 1, Kind::Stack); w.put(0, &v, ps); w.put(ps, &mv, ps); return w; }
         v
     }
@@ -663,12 +813,15 @@ impl<'a> Interp<'a> {
         let f = self.frames.last().unwrap();
         let Some(a) = f.locals[l.0 as usize] else { return ub("accessing a dead local variable") };
         if !self.allocs[a as usize].live { return ub("accessing a dead local variable"); }
-        Ok(MPlace { ptr: Ptr { prov: Some(Prov { alloc: a, shared: false }), off: 0 }, meta: None, ty: f.body.local_decls[l.0 as usize].ty, variant: None, packed: None })
+        Ok(MPlace { ptr: Ptr { prov: Some(Prov { alloc: a, shared: false }), off: 0 }, meta: None, ty: f.body.local_decls.ty(l), variant: None, packed: None })
     }
 
     fn eval_place(&mut self, place: &Place) -> R<MPlace> {
         let mut p = self.local_place(place.local)?;
-        for elem in &place.projection {
+        if place.proj.is_empty() { return Ok(p); }
+        // The place is the current frame's; its projection lives in that body's table.
+        let body = Rc::clone(&self.frames.last().unwrap().body);
+        for elem in body.projs.elems(place.proj) {
             p = match elem {
                 PlaceElem::Deref => {
                     let pointee = match self.tcx.tys.kind(p.ty) {
@@ -813,7 +966,11 @@ impl<'a> Interp<'a> {
                         let body = self.frames.last().unwrap().body.clone();
                         let Some(pb) = body.promoted.get(pi.0 as usize) else { return unsupported("promoted") };
                         let pb = Rc::new(pb.clone());
-                        let a = self.run_body(pb)?;
+                        // (a promoted is an evaluation of its own: its count starts at 0)
+                        let outer = std::mem::take(&mut self.steps);
+                        let a = self.run_body(pb);
+                        self.steps = outer;
+                        let a = a?;
                         self.allocs[a as usize].mutable = false;
                         a
                     }

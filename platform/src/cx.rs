@@ -1,7 +1,7 @@
 use {
     crate::{
         action::ActionsBuf,
-        action::{ActionSend, ACTION_SENDER_GLOBAL},
+        action::{ActionSend, ACTION_SINK},
         area::Area,
         component::ComponentRegistries,
         cx_api::CxOsOp,
@@ -9,14 +9,14 @@ use {
         display_context::DisplayContext,
         draw_list::CxDrawListPool,
         draw_matrix::CxDrawMatrixPool,
-        draw_pass::CxDrawPassPool,
+        draw_pass::{CxDrawPassPool, TimeFpsClock},
         draw_shader::CxDrawShaders,
         event::{
             CancelScope, CancelScopeKind, CxCancelScopes, CxDragDrop, CxFingers, CxKeyboard, DrawEvent, Event,
             NextFrame, Trigger, WindowGeomChangeEvent,
         },
         file_dialogs::FileDialogState,
-        geometry::CxGeometryPool,
+        geometry::{CxGeometryPool, GeometryId},
         gpu_info::GpuInfo,
         perf_monitor::PerfMonitor,
         performance_stats::PerformanceStats,
@@ -26,7 +26,7 @@ use {
         texture::{CxTexturePool, Texture, TextureFormat, TextureUpdated},
         thread::{SignalToUI, ToUIReceiver},
         uniform_buffer::CxUniformBufferPool,
-        window::CxWindowPool,
+        window::{CxWindowPool, WindowId},
     },
     makepad_futures::{
         executor,
@@ -83,15 +83,19 @@ pub struct Cx {
     /// Studio instead; this is where that arrives, and it is what
     /// `game_input_states` reads while `in_makepad_studio` is set.
     pub(crate) game_input_remote: Vec<crate::event::game_input::GameInputState>,
-    /// Keeps the frame loop running. Which passes repaint is up to each pass's `repaint_next`.
+    /// Keeps the frame loop running. Which passes repaint is up to each pass's `repaint_next`,
+    /// and a `time_fps` shader slow enough to skip frames waits for `Cx::time_repaint_at` instead.
     pub demo_time_repaint: bool,
     /// `draw_pass.time` counts from here, which `Cx::pass_time` moves while no pass owes a time frame.
     pub(crate) pass_time_origin: f64,
     pub(crate) pass_time_rebase: bool,
+    pub(crate) time_fps_clock: TimeFpsClock,
     pub(crate) mouse_cursor: crate::cursor::MouseCursor,
     pub(crate) gpu_info: GpuInfo,
     pub(crate) gpu_admission: crate::gpu_admission::GpuLedger,
     pub(crate) clipboard: crate::clipboard_read::ClipboardRequests,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) injected_clipboards: HashMap<String, crate::clipboard_read::ClipboardWrite>,
     pub(crate) xr_capabilities: XrCapabilities,
     pub(crate) cpu_cores: usize,
     /// Process memory envelope available to subsystems with large, elastic
@@ -111,6 +115,15 @@ pub struct Cx {
     pub a11y: crate::a11y::CxA11y,
     pub(crate) a11y_host_consumers: u32,
     pub(crate) a11y_native_consumers: u32,
+    /// The next frame is owed only to answer a tree request: the frame-request count once the
+    /// request asked for it. An ask from anything else since (the count moved) makes the frame
+    /// the app's too ([`Cx::a11y_take_answer_frame`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) a11y_answer_frame: Option<u64>,
+    /// The frame drawn was only a tree request's: its CPU is the request's
+    /// ([`crate::remote::charge_answered`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) a11y_answer_drawn: bool,
     pub draw_matrices: CxDrawMatrixPool,
     pub textures: CxTexturePool,
     /// Shared-instance publications (cleanup DL-1 freeze): the registry that
@@ -118,13 +131,21 @@ pub struct Cx {
     pub publications: crate::shared_instances::Publications,
     pub uniform_buffers: CxUniformBufferPool,
     pub geometries: CxGeometryPool,
+    pub(crate) referenced_geometries: HashSet<GeometryId>,
 
     pub draw_shaders: CxDrawShaders,
+    /// A one-item list holding the far depth-reset quad, recorded by the draw crate. Frame
+    /// build draws it inside the scissor at the exit of every list with a `hard_clip`.
+    pub depth_reset_list: Option<crate::draw_list::DrawList>,
 
     pub new_draw_event: DrawEvent,
-    /// Run on every Event::Signal before the app sees it: subsystems above the platform
-    /// (the text system's glyph workers) react to their workers' signals.
+    /// Run on every Event::Signal before the app sees it, and on a beat woken by a hook's own
+    /// signal alone (`SignalToUI::set_for_hooks`, no Event::Signal then): subsystems above the
+    /// platform (the text system's glyph workers, an XR frame sink) react to their workers' signals.
     pub signal_hooks: Vec<fn(&mut Cx)>,
+    /// Run on every event before the app sees it, after the signal hooks: subsystems above the
+    /// platform with timers of their own, or that react to the app going to the background.
+    pub event_hooks: Vec<fn(&mut Cx, &Event)>,
 
     pub redraw_id: u64,
     /// The drawing being recorded (`Cx::drawing_id`): one per draw event, and
@@ -157,6 +178,10 @@ pub struct Cx {
     pub(crate) cancel_scopes: CxCancelScopes,
     pub fingers: CxFingers,
     pub(crate) ime_area: Area,
+    /// The innermost view being drawn that moves its content out from under the soft keyboard
+    /// (like `KeyboardView`), by its widget uid, or 0 outside of all of them.
+    pub ime_scope: u64,
+    pub(crate) ime_area_scope: u64,
     pub keyboard_shift: f64,
     pub(crate) drag_drop: CxDragDrop,
     pub(crate) file_dialogs: FileDialogState,
@@ -167,16 +192,37 @@ pub struct Cx {
     pub(crate) pending_camera_playbacks: Vec<PendingCameraPlayback>,
 
     pub(crate) new_next_frames: HashSet<NextFrame>,
+    /// Frames asked for one widget alone (`Cx::new_next_frame_for`), with its uid (0: the app alone).
+    pub(crate) new_next_frames_targeted: Vec<(u64, NextFrame)>,
+    /// The frame for some widgets alone being dispatched (`Cx::next_frame_targets`).
+    pub(crate) next_frame_route: crate::cx_api::NextFrameRoute,
+    /// The mouse pointer is locked (`Cx::lock_mouse_pointer`): moves are deltas, the cursor stays put.
+    pub(crate) mouse_pointer_locked: bool,
+    /// The textures whose uploads are staged ([`crate::Texture::set_staged_upload`]): each
+    /// frame's backend sends what they wait to upload, drawn or not.
+    pub(crate) staged_textures: Vec<crate::texture::TextureId>,
     /// Frame requests made so far (`Cx::frame_requests`).
     pub(crate) frame_requests: u64,
     /// An `Event::XrUpdate` is being handled: what is redrawn now is drawn for a remote
     /// headset's frame, and paints no window (`Cx::compute_pass_repaint_order`).
     pub(crate) in_xr_update: bool,
+    /// An XR frame came (`Event::XrUpdate`) and no drawing has started since.
+    pub(crate) xr_frame_due: bool,
+    /// The drawing under way is the first since an XR frame came (`Cx::drawing_xr_frame`).
+    pub(crate) drawing_xr_frame: bool,
     /// Something other than a remote headset's frame redrew since the windows last painted (or
     /// a grab waits for them): with an offscreen XR display the windows paint only then.
     pub(crate) window_redrawn: bool,
+    /// A remote request (a `/step` frame, a grab) asked for a window's frame and no beat has drawn
+    /// since: under the virtual clock the app draws for such a request (`app_draws_now`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) remote_present_owed: bool,
     /// Repaints that painted a window, since the start (`Cx::window_paints`).
     pub(crate) window_paints: u64,
+    /// This run painted no window yet: what came before, and its one event if none comes
+    /// (`first_draw`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) first_draw: crate::first_draw::FirstDrawWatch,
     /// A child its host says nothing shows of (`HostedVisible`: a hosted process over its
     /// socket, a HAL domain as an app message from its parent): next-frame callbacks and draws
     /// wait until it is shown again (`hosted_frames_held`).
@@ -207,6 +253,8 @@ pub struct Cx {
 
     pub(crate) self_ref: Option<Rc<RefCell<Cx>>>,
     pub(crate) in_draw_event: bool,
+    /// Whether a `CxDraw` is walking the widgets, which ends before the actions it emitted get handled.
+    pub is_in_draw_walk: bool,
 
     /// Display context for the main window, used by AdaptiveView
     pub display_context: DisplayContext,
@@ -244,6 +292,9 @@ pub struct Cx {
     /// How many whole-tree reload walks (`Event::LiveEdit` or `Event::ScriptReapply`) have run,
     /// so a widget kept outside the tree can tell whether it missed one.
     pub reload_generation: u64,
+    /// The draws the newest live edit changed the shader of, reported once after the draw that
+    /// shows the edit (`Cx::live_shader_switches`).
+    pub(crate) live_shader_switches: crate::draw_vars::LiveShaderSwitches,
 
     /// Which `Apply` variant the pending `Event::LiveEdit` should re-apply
     /// the freshly re-run `script_mod` value with. A file-change hot reload
@@ -261,7 +312,13 @@ pub struct Cx {
 
     /// `WindowGeomChange` events queued up during an event dispatch.
     pub(crate) pending_window_geom_changes: Vec<WindowGeomChangeEvent>,
+    /// Events a widget queued with `Cx::push_synthetic_event` (an in-app soft keyboard's
+    /// typing), dispatched after the event that queued them.
+    pub(crate) pending_synthetic_events: VecDeque<Event>,
     pub(crate) clear_hover_queued: bool,
+    pub(crate) app_activity: crate::app_activity::AppActivity,
+    /// `Event::Startup` reached the app: actions posted from other threads reach it from now on.
+    pub(crate) started: bool,
 
     pub debug: Debug,
 
@@ -277,6 +334,8 @@ pub struct Cx {
     /// The exploded z-layer inspection view. Inert while off.
     pub sploded: SplodedView,
     pub(crate) pick: crate::pick::CxPick,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) draw_damage: crate::draw_damage::CxDrawDamage,
     /// How many `WidgetRef` draw scopes deep the current draw is — the turtle
     /// nesting AS COMPONENTS SEE IT. Maintained by `WidgetRef::draw_walk` and
     /// its siblings, stamped onto every draw call at creation, and used as the
@@ -343,7 +402,8 @@ pub struct Cx {
     /// Selects a cancel scope from the currently active widget hierarchy. The lookup
     /// returns the newest matching scope for a widget UID. Called only for a new
     /// Escape/Back press; widgets install this without a platform dependency on them.
-    pub cancel_scope_resolver: Option<fn(&Cx, &dyn Fn(u64) -> Option<u64>) -> Option<u64>>,
+    /// For a swipe, it also gets the window the swipe starts in.
+    pub cancel_scope_resolver: Option<fn(&Cx, Option<WindowId>, &dyn Fn(u64) -> Option<u64>) -> Option<u64>>,
     /// The tweaker overlay's remote dispatcher (widgets/families/tweaker/src/tweaker.rs).
     /// Registered by the widgets crate at startup, exactly like the widget
     /// tree callbacks above; the /tweak routes in remote.rs delegate here so
@@ -400,6 +460,26 @@ pub struct AndroidParams {
     pub night_mode: bool,
 }
 
+/// What an OpenHarmony ability reports about its system (HarmonyOS phones).
+#[derive(Clone, Debug, Default, Script, ScriptHook)]
+pub struct OpenHarmonyParams {
+    #[live]
+    pub files_dir: String,
+    #[live]
+    pub cache_dir: String,
+    #[live]
+    pub temp_dir: String,
+    #[live]
+    pub device_type: String,
+    #[live]
+    pub os_full_name: String,
+    #[live]
+    pub display_density: f64,
+    /// The system is in dark (night) mode, as `AndroidParams::night_mode`.
+    #[live]
+    pub night_mode: bool,
+}
+
 #[derive(Clone, Debug, Default, Script, ScriptHook)]
 pub struct IosParams {
     #[live]
@@ -428,6 +508,10 @@ pub struct WebParams {
     /// `PHONE_WEB_MEMORY_BUDGET_BYTES` and the wasm heap maximum is 512 MiB.
     #[live]
     pub is_phone: bool,
+    /// Touch-first browser (`WasmWebBrowser.use_renderstack_keyboard`, `?vkbd=1|0`): text comes
+    /// from the in-app soft keyboard and the browser's own one never opens.
+    #[live(false)]
+    pub use_renderstack_keyboard: bool,
 }
 
 #[derive(Clone, Debug, Default, Script, ScriptHook)]
@@ -446,6 +530,8 @@ pub enum OsType {
     Ios(IosParams),
     #[live(AndroidParams::default())]
     Android(AndroidParams),
+    #[live(OpenHarmonyParams::default())]
+    OpenHarmony(OpenHarmonyParams),
     #[live(LinuxWindowParams::default())]
     LinuxWindow(LinuxWindowParams),
     LinuxDirect,
@@ -455,7 +541,7 @@ pub enum OsType {
 
 /// The GPU API this process renders with: the active HAL backend on native
 /// targets (Metal on Apple, Direct3D 11 on Windows, Vulkan or GLES on Linux),
-/// WebGL on the web. `Cx::gpu_backend` reports it.
+/// WebGPU or WebGL2 on the web. `Cx::gpu_backend` reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuBackend {
     Metal,
@@ -463,6 +549,7 @@ pub enum GpuBackend {
     Vulkan,
     OpenGl,
     WebGl,
+    WebGpu,
     Headless,
 }
 
@@ -470,7 +557,11 @@ impl GpuBackend {
     /// Whether draw calls' scissor rectangles are applied
     /// (`CxDrawShaderOptions::scissor`); elsewhere they are ignored.
     pub fn honors_scissor(self) -> bool {
-        matches!(self, GpuBackend::Metal | GpuBackend::Vulkan | GpuBackend::OpenGl)
+        matches!(self, GpuBackend::Metal | GpuBackend::Vulkan | GpuBackend::OpenGl | GpuBackend::Direct3d11 | GpuBackend::WebGl | GpuBackend::WebGpu)
+    }
+
+    pub fn is_webgl2(self) -> bool {
+        matches!(self, Self::WebGl)
     }
 
     pub fn name(self) -> &'static str {
@@ -479,7 +570,8 @@ impl GpuBackend {
             GpuBackend::Direct3d11 => "Direct3D 11",
             GpuBackend::Vulkan => "Vulkan",
             GpuBackend::OpenGl => "OpenGL",
-            GpuBackend::WebGl => "WebGL",
+            GpuBackend::WebGl => "WebGL2",
+            GpuBackend::WebGpu => "WebGPU",
             GpuBackend::Headless => "HAL headless",
         }
     }
@@ -522,6 +614,7 @@ impl OsType {
     pub fn get_cache_dir(&self) -> Option<String> {
         match self {
             OsType::Android(params) => Some(params.cache_path.clone()),
+            OsType::OpenHarmony(params) => Some(params.cache_dir.clone()),
             // Desktop Linux (windowed or DRM/direct) uses the XDG cache directory.
             // Computed once and memoized (env lookup + directory creation).
             OsType::LinuxWindow(_) | OsType::LinuxDirect => {
@@ -556,6 +649,8 @@ impl OsType {
             Some(params.data_path.clone())
         } else if let OsType::Ios(params) = self {
             Some(params.data_path.clone())
+        } else if let OsType::OpenHarmony(params) = self {
+            Some(params.files_dir.clone())
         } else {
             None
         }
@@ -615,7 +710,7 @@ pub(crate) fn apple_physical_memory_bytes() -> Option<u64> {
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "linux"))]
+#[cfg(any(target_os = "android", target_env = "ohos", target_os = "linux"))]
 pub(crate) fn linux_physical_memory_bytes() -> Option<u64> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = meminfo.lines().find(|line| {
@@ -699,7 +794,7 @@ fn platform_memory_budget(default: usize) -> (usize, &'static str) {
         .unwrap_or((default, "default"))
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 fn platform_memory_budget(default: usize) -> (usize, &'static str) {
     linux_physical_memory_bytes()
         .map(|bytes| {
@@ -723,7 +818,7 @@ fn platform_memory_budget(default: usize) -> (usize, &'static str) {
         .unwrap_or((default, "default"))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 fn platform_memory_budget(default: usize) -> (usize, &'static str) {
     linux_physical_memory_bytes()
         .map(|bytes| {
@@ -735,7 +830,7 @@ fn platform_memory_budget(default: usize) -> (usize, &'static str) {
         .unwrap_or((default, "default"))
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "macos", target_os = "ios", target_os = "android", target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "macos", target_os = "ios", target_os = "android", target_env = "ohos", target_os = "windows", target_os = "linux")))]
 fn platform_memory_budget(default: usize) -> (usize, &'static str) {
     (default, "default")
 }
@@ -940,7 +1035,7 @@ impl Cx {
         self.cancel_scopes.has_press_owner()
     }
 
-    /// Whether a back swipe by a touch starting in the event being delivered belongs to `scope`, a scope
+    /// Whether a back swipe by a touch or trackpad gesture starting in the event being delivered belongs to `scope`, a scope
     /// from [`Self::begin_widget_back_swipe_scope()`] that Back would go to right now. Only meaningful during that event.
     pub fn owns_back_swipe(&self, scope: &CancelScope) -> bool {
         self.cancel_scopes.owns_back_swipe(scope)
@@ -948,7 +1043,9 @@ impl Cx {
 
     pub fn new(event_handler: Box<dyn FnMut(&mut Cx, &Event)>) -> Self {
         crate::thread::ui_hang::initialize();
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        makepad_core_util::ui_thread::mark_ui_thread();
+        crate::ui_progress::register_ui_thread();
+        #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "macos", target_os = "windows"))]
         if !crate::restart::hosted() {
             crate::os::termination_signal::install();
         }
@@ -978,8 +1075,8 @@ impl Cx {
         let (executor, spawner) = executor::new_executor_and_spawner(std::sync::Arc::new(crate::thread::wake_ui_event_loop));
         //let (live_file_change_sender, live_file_change_receiver) = crate::makepad_network::mpsc::channel();
         let (action_sender, action_receiver) = crate::makepad_network::mpsc::channel();
-        if let Ok(mut sender) = ACTION_SENDER_GLOBAL.lock() {
-            *sender = Some(action_sender);
+        if let Ok(mut sink) = ACTION_SINK.lock() {
+            sink.install(action_sender);
         }
         // On platforms that use a shim backend (wasm, android), install it
         // before creating the NetworkRuntime so it picks up the real backend.
@@ -988,8 +1085,8 @@ impl Cx {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // `--remote` / MAKEPAD_REMOTE=1: the process's makepad-remote endpoint, for every
-            // process that has a `Cx`
+            // the process's makepad-remote endpoint, when the one rule asks for it
+            // (`makepad_remote::ask`: `--remote`, MAKEPAD_REMOTE, the per-user setting)
             crate::remote::start_if_requested();
         }
 
@@ -1015,6 +1112,7 @@ impl Cx {
             demo_time_repaint: false,
             pass_time_origin: 0.0,
             pass_time_rebase: true,
+            time_fps_clock: TimeFpsClock::default(),
             mouse_cursor: Default::default(),
             null_texture,
             null_cube_texture,
@@ -1028,10 +1126,13 @@ impl Cx {
             in_makepad_studio: false,
             game_input_remote: Vec::new(),
             in_draw_event: false,
+            is_in_draw_walk: false,
             os_type: OsType::Unknown,
             gpu_info: Default::default(),
             gpu_admission: Default::default(),
             clipboard: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            injected_clipboards: HashMap::new(),
             xr_capabilities: Default::default(),
 
             windows: Default::default(),
@@ -1041,16 +1142,23 @@ impl Cx {
             a11y: Default::default(),
             a11y_host_consumers: 0,
             a11y_native_consumers: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            a11y_answer_frame: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            a11y_answer_drawn: false,
             draw_matrices: Default::default(),
             geometries: Default::default(),
+            referenced_geometries: HashSet::new(),
             textures,
             publications,
             uniform_buffers: Default::default(),
 
             draw_shaders: Default::default(),
+            depth_reset_list: None,
 
             new_draw_event: Default::default(),
             signal_hooks: Vec::new(),
+            event_hooks: Vec::new(),
             new_actions: Default::default(),
 
             redraw_id: 1,
@@ -1072,16 +1180,28 @@ impl Cx {
             drag_drop: Default::default(),
             file_dialogs: Default::default(),
             ime_area: Default::default(),
+            ime_scope: 0,
+            ime_area_scope: 0,
             keyboard_shift: 0.0,
             platform_ops: Default::default(),
             trays: Vec::new(),
             pending_camera_playbacks: Vec::new(),
             studio_http: "".to_string(),
             new_next_frames: Default::default(),
+            new_next_frames_targeted: Vec::new(),
+            next_frame_route: Default::default(),
+            mouse_pointer_locked: false,
+            staged_textures: Vec::new(),
             frame_requests: 0,
             in_xr_update: false,
+            xr_frame_due: false,
+            drawing_xr_frame: false,
             window_redrawn: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            remote_present_owed: false,
             window_paints: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            first_draw: Default::default(),
             hosted_hidden: false,
 
             post_draw_hook: None,
@@ -1128,6 +1248,8 @@ impl Cx {
             perf_monitor: Default::default(),
             sploded: Default::default(),
             pick: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            draw_damage: Default::default(),
             nesting_depth: 0,
             nesting_depth_max: 0,
 
@@ -1136,13 +1258,17 @@ impl Cx {
             gc_after_draw: false,
             pending_style_reload: false,
             reload_generation: 0,
+            live_shader_switches: Default::default(),
             pending_live_edit_request: false,
             live_edit_errors: Vec::new(),
             live_edit_apply: Apply::Reload,
             #[cfg(not(target_arch = "wasm32"))]
             live_patches: 0,
             pending_window_geom_changes: Default::default(),
+            pending_synthetic_events: Default::default(),
             clear_hover_queued: false,
+            app_activity: Default::default(),
+            started: false,
 
             widget_query_invalidation_event: None,
             app_clock: Default::default(),
@@ -1198,7 +1324,7 @@ pub fn startup_trace_enabled() -> bool {
 
 fn startup_t0() -> f64 {
     *STARTUP_T0.get_or_init(|| {
-        std::env::var("MAKEPAD_RUN_STARTUP_T0")
+        std::env::var("RELAX_STARTUP_T0")
             .or_else(|_| std::env::var("MAKEPAD_STARTUP_T0"))
             .ok()
             .and_then(|v| v.trim().parse::<f64>().ok())
@@ -1273,6 +1399,15 @@ mod memory_budget_tests {
         assert_eq!(cx.next_uniform_gen(), 3);
     }
 
+    /// The first-present report to a launcher is the loader's when it answers that it wrote it;
+    /// in every other case the platform writes its own, as before the loader had the entry.
+    #[test]
+    fn platform_reports_present_unless_the_loader_did() {
+        assert!(platform_reports_present(None), "no loader symbol (a rustc build, an older loader)");
+        assert!(platform_reports_present(Some(0)), "the loader has no report file, or reported already");
+        assert!(!platform_reports_present(Some(1)), "the loader wrote the lines: no second present");
+    }
+
     #[test]
     fn desktop_uses_half_of_physical_ram_with_no_upper_clamp() {
         assert_eq!(
@@ -1315,6 +1450,21 @@ mod memory_budget_tests {
 }
 
 impl Cx {
+    /// How many live patches (`std::relax::patched`) this context has taken in: it moves when
+    /// one lands, before the redraw that shows it. An app that keeps what its code made beyond
+    /// the designs the platform runs again (a cache of results) makes it again when this moves.
+    /// 0 outside Relax.
+    pub fn live_patches(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.live_patches
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+    }
+
     /// True while the platform is still compiling draw shaders it was handed
     /// and is therefore dropping (WebGL) their draw calls. Native backends
     /// build pipelines inside the paint that first uses them and never
@@ -1375,6 +1525,8 @@ static FIRST_PRESENT_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// The first window frame's resource gate, shared with the present callback.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod first_frame_hold {
+    use crate::ui_progress::{hold, UiProgressState, GLOBAL_UI_PROGRESS};
+    use relax_attr::relax;
     use std::sync::{atomic::{AtomicUsize, Ordering}, OnceLock};
 
     struct Hold {
@@ -1384,33 +1536,84 @@ pub(crate) mod first_frame_hold {
         max_pipelines: AtomicUsize,
     }
 
-    static HOLD: OnceLock<Hold> = OnceLock::new();
-    // None seals an unheld first frame so later windows cannot start a hold.
-    static PASSED: OnceLock<Option<u64>> = OnceLock::new();
+    struct State {
+        hold: OnceLock<Hold>,
+        // None seals an unheld first frame so later windows cannot start a hold.
+        passed: OnceLock<Option<u64>>,
+    }
 
+    impl State {
+        const fn new() -> Self {
+            Self { hold: OnceLock::new(), passed: OnceLock::new() }
+        }
+
+        fn deferred(&self, progress: &UiProgressState, glyphs: usize, pipelines: usize) {
+            if self.passed.get().is_some() { return; }
+            progress.set_hold(hold::FIRST_FRAME, true);
+            let hold = self.hold.get_or_init(|| Hold {
+                deferred_at: makepad_hal::clock_ns(),
+                glyphs,
+                pipelines,
+                max_pipelines: AtomicUsize::new(pipelines),
+            });
+            hold.max_pipelines.fetch_max(pipelines, Ordering::Relaxed);
+        }
+
+        fn passed(&self, progress: &UiProgressState) {
+            self.passed.get_or_init(|| self.hold.get().map(|_| makepad_hal::clock_ns()));
+            progress.set_hold(hold::FIRST_FRAME, false);
+        }
+
+        fn summary(&self) -> Option<(f64, usize, usize)> {
+            let passed_at = (*self.passed.get()?)?;
+            let hold = self.hold.get()?;
+            Some((
+                passed_at.saturating_sub(hold.deferred_at) as f64 / 1_000_000.0,
+                hold.max_pipelines.load(Ordering::Relaxed).max(hold.pipelines),
+                hold.glyphs,
+            ))
+        }
+    }
+
+    static GLOBAL: State = State::new();
+
+    // A slow launch finds its pipelines ready by the first frame, a fast one often does not.
+    #[relax(keep_reachable)]
     pub(crate) fn deferred(glyphs: usize, pipelines: usize) {
-        if PASSED.get().is_some() { return; }
-        let hold = HOLD.get_or_init(|| Hold {
-            deferred_at: makepad_hal::clock_ns(),
-            glyphs,
-            pipelines,
-            max_pipelines: AtomicUsize::new(pipelines),
-        });
-        hold.max_pipelines.fetch_max(pipelines, Ordering::Relaxed);
+        GLOBAL.deferred(&GLOBAL_UI_PROGRESS, glyphs, pipelines);
     }
 
     pub(crate) fn passed() {
-        PASSED.get_or_init(|| HOLD.get().map(|_| makepad_hal::clock_ns()));
+        GLOBAL.passed(&GLOBAL_UI_PROGRESS);
     }
 
     pub(super) fn summary() -> Option<(f64, usize, usize)> {
-        let passed_at = (*PASSED.get()?)?;
-        let hold = HOLD.get()?;
-        Some((
-            passed_at.saturating_sub(hold.deferred_at) as f64 / 1_000_000.0,
-            hold.max_pipelines.load(Ordering::Relaxed).max(hold.pipelines),
-            hold.glyphs,
-        ))
+        GLOBAL.summary()
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn ui_loop_writes_first_frame_hold_until_passed() {
+        let gate = State::new();
+        let progress = UiProgressState::new();
+        let held = || progress.snapshot().holds & hold::FIRST_FRAME != 0;
+        gate.deferred(&progress, 1, 2);
+        assert!(held(), "deferring the first frame must publish its hold");
+        gate.deferred(&progress, 0, 5);
+        assert!(held(), "repeated deferrals keep the hold published");
+        gate.passed(&progress);
+        assert!(!held(), "passing the first frame must clear its hold");
+        gate.deferred(&progress, 0, 1);
+        assert!(!held(), "later deferrals must leave the first frame released");
+        let (_, max_pipelines, glyphs) = gate.summary().expect("held first frame records a summary");
+        assert_eq!((max_pipelines, glyphs), (5, 1));
+
+        let unheld = State::new();
+        let unheld_progress = UiProgressState::new();
+        unheld.passed(&unheld_progress);
+        unheld.deferred(&unheld_progress, 1, 1);
+        assert_eq!(unheld_progress.snapshot().holds & hold::FIRST_FRAME, 0, "an unheld first frame seals later deferrals");
+        assert_eq!(unheld.summary(), None);
     }
 }
 
@@ -1419,16 +1622,32 @@ pub fn first_present_seen() -> bool {
     FIRST_PRESENT_SEEN.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Whether optional idle work can start after the runtime's early prelink.
+/// A runtime without this hook has no work to wait for.
+pub fn runtime_early_prelink_ready() -> bool {
+    #[cfg(all(makepad_os, unix))]
+    {
+        static HOOK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let hook = *HOOK.get_or_init(|| relax_host_symbol(c"relax_early_prelink_ready") as usize);
+        if hook != 0 {
+            // SAFETY: the resident loader registers this C function for the process lifetime.
+            let ready = unsafe { std::mem::transmute::<usize, extern "C" fn() -> u32>(hook) };
+            return ready() != 0;
+        }
+    }
+    true
+}
+
 /// Launcher-started windows stay invisible until their first frame.
 pub fn launched_hidden_until_first_present() -> bool {
     static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WANTED.get_or_init(|| {
-        std::env::var_os("MAKEPAD_RUN_REPORT_TO").is_some()
+        std::env::var_os("RELAX_REPORT_TO").is_some()
             && std::env::var_os("MAKEPAD_HIDE_WINDOWS").is_none()
     })
 }
 
-/// Also tells a launcher (MAKEPAD_RUN_REPORT_TO, see `report_first_present`).
+/// Also tells a launcher (RELAX_REPORT_TO, see `report_first_present`).
 pub fn startup_trace_first_present() {
     static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
     if FIRST.swap(false, std::sync::atomic::Ordering::Relaxed) {
@@ -1437,7 +1656,12 @@ pub fn startup_trace_first_present() {
         // The launcher is told first: the loader's hook below starts the post-present work, and the
         // owner thread serving it (a cache batch) made the first call of this report wait for it
         // (a lazily compiled fn: ~55 ms on a quiet machine) before the launcher saw the frame.
-        report_first_present();
+        // Under Relax the loader writes the report itself (`relax_report_present`): no code of the
+        // report is compiled at the present, and the launcher does not wait for the loader's
+        // monitor to forward the lines.
+        if platform_reports_present(relax_report_present()) {
+            report_first_present();
+        }
         relax_first_present();
         print_first_present(presented_at);
         startup_trace("FIRST PRESENT ON GLASS");
@@ -1449,16 +1673,16 @@ pub fn startup_trace_first_present() {
 /// Relax runs the app in its own process and publishes this metadata before calling main.
 /// Cargo/rustc launches have no package marker and keep their existing stderr behavior.
 fn print_first_present(presented_at: f64) {
-    let Ok(package) = std::env::var("MAKEPAD_RUN_PACKAGE") else { return };
+    let Ok(package) = std::env::var("RELAX_PACKAGE") else { return };
     // Relax's boot progress line already printed its "ready" summary instead of this line
-    if std::env::var_os("MAKEPAD_RUN_PROGRESS").is_some() {
+    if std::env::var_os("RELAX_PROGRESS").is_some() {
         return;
     }
     // Capture the time in the hook, before report I/O or lazy compilation of the formatter.
     let present_ms = (presented_at - startup_t0()).max(0.0) * 1000.0;
-    let main_ms = std::env::var("MAKEPAD_RUN_MAIN_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
-    let cache = std::env::var("MAKEPAD_RUN_CACHE_STATE").unwrap_or_else(|_| "off".to_string());
-    let ahead = std::env::var("MAKEPAD_RUN_AHEAD").unwrap_or_else(|_| "balanced".to_string());
+    let main_ms = std::env::var("RELAX_MAIN_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let cache = std::env::var("RELAX_CACHE_STATE").unwrap_or_else(|_| "off".to_string());
+    let ahead = std::env::var("RELAX_AHEAD").unwrap_or_else(|_| "balanced".to_string());
     #[cfg(not(target_arch = "wasm32"))]
     let hold = first_frame_hold::summary();
     #[cfg(target_arch = "wasm32")]
@@ -1480,7 +1704,7 @@ fn first_present_line(package: &str, present_ms: f64, main_ms: f64, cache: &str,
     line
 }
 
-/// A launcher that started this app with MAKEPAD_RUN_REPORT_TO=<path> (the runner app, through
+/// A launcher that started this app with RELAX_REPORT_TO=<path> (the runner app, through
 /// `makepad run --report-to`, or a native build it opened) learns that the first frame is on
 /// glass and which process to follow and stop: the lines `pid <pid> 0` and `present` appended to
 /// <path>, in the loader's progress format (the launcher times it on receipt). The launcher
@@ -1488,7 +1712,7 @@ fn first_present_line(package: &str, present_ms: f64, main_ms: f64, cache: &str,
 /// single O_APPEND write.
 fn report_first_present() {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(path) = std::env::var_os("MAKEPAD_RUN_REPORT_TO") {
+    if let Some(path) = std::env::var_os("RELAX_REPORT_TO") {
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(path) {
             let _ = f.write_all(format!("pid\t{}\t0\npresent\n", std::process::id()).as_bytes());
@@ -1529,6 +1753,30 @@ pub(crate) fn relax_host_symbol(name: &std::ffi::CStr) -> *mut std::ffi::c_void 
     }
 }
 
+/// Whether the platform writes the first-present report itself: unless the loader answered that
+/// it wrote it (`relax_report_present` gave 1). `None`: no such symbol (a rustc build, a loader
+/// from before it); 0: the loader has no report file of its own, or reported already.
+fn platform_reports_present(loader: Option<u32>) -> bool {
+    loader != Some(1)
+}
+
+/// The loader's own first-present report to the launcher (see `startup_trace_first_present`):
+/// what it answered, `None` without the symbol.
+#[cfg(any(unix, windows))]
+fn relax_report_present() -> Option<u32> {
+    let hook = relax_host_symbol(c"relax_report_present");
+    if hook.is_null() {
+        return None;
+    }
+    let hook = unsafe { std::mem::transmute::<*mut std::ffi::c_void, extern "C" fn() -> u32>(hook) };
+    Some(hook())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn relax_report_present() -> Option<u32> {
+    None
+}
+
 /// Optional loader notification, like alloc_epoch's allocator-swap hook.
 /// A rustc build has no such symbol.
 #[cfg(any(unix, windows))]
@@ -1559,25 +1807,6 @@ pub fn relax_app_main() {
 #[cfg(not(any(unix, windows)))]
 #[doc(hidden)]
 pub fn relax_app_main() {}
-
-/// Before the first window frame is submitted: the loader may hold it (`makepad run` checks the
-/// app's own crates beside main, and an error there ends the run before any frame). A rustc
-/// build has no such symbol.
-#[cfg(any(unix, windows))]
-pub(crate) fn relax_before_first_frame() {
-    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if ASKED.load(std::sync::atomic::Ordering::Relaxed) || ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    let hook = relax_host_symbol(c"relax_before_first_frame");
-    if !hook.is_null() {
-        let hook = unsafe { std::mem::transmute::<*mut std::ffi::c_void, extern "C" fn()>(hook) };
-        hook();
-    }
-}
-
-#[cfg(all(not(target_arch = "wasm32"), not(any(unix, windows))))]
-pub(crate) fn relax_before_first_frame() {}
 
 /// The app's shutdown starts (it quits, its last window closed, a remote `/quit`): under Relax the
 /// loader marks the quit (its quit-compile accounting, no settle swap from now on) and writes the

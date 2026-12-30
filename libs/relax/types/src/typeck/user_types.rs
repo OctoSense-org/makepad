@@ -106,8 +106,12 @@ impl Fcx<'_> {
     }
 
     /// method/confirm.rs:496-536. The receiver's parameters are inferred, not written: replace the
-    /// parent prefix with fresh variables (under a probe) and keep the method's own arguments.
-    pub(super) fn write_method_user_type(&mut self, call: u32, def: DefId, args: &[GenericArg]) {
+    /// parent prefix with fresh variables (under a probe). The method's own type and const
+    /// parameters are what instantiate_method_args made of them before anything was inferred: the
+    /// call's turbofish arguments (`written`, in order), else fresh variables. What method probing
+    /// inferred for them is no annotation: `[&f[..], &[name]].concat()` pinned `Item` to the
+    /// `&'static str` of `f`'s literals (E0521 on `name`, relax PR 152).
+    pub(super) fn write_method_user_type(&mut self, call: u32, def: DefId, args: &[GenericArg], written: &[TyId]) {
         let parent = self.tcx.generic_indices_of(self.prog, self.prog.def(def).parent);
         let parent_count = parent.lifetimes.len() + parent.types_consts.len();
         // `!args.is_empty() && !generics.is_own_empty()`
@@ -119,6 +123,16 @@ impl Fcx<'_> {
                 GenericArg::Type(_) => GenericArg::Type(self.infcx.next_ty_var()),
                 GenericArg::Lifetime(_) => GenericArg::Lifetime(self.infcx.next_region_var()),
                 GenericArg::Const(_) => GenericArg::Const(self.infcx.next_const_var()),
+            };
+        }
+        let own = self.tcx.generic_indices_of(self.prog, def).types_consts.iter().skip(parent.types_consts.len()).map(|&p| p as usize).collect::<Vec<_>>();
+        for (i, position) in own.into_iter().enumerate() {
+            let Some(arg) = user_args.get_mut(position) else { continue };
+            *arg = match (*arg, written.get(i).map(|&t| (t, self.tcx.tys.kind(t).clone()))) {
+                (GenericArg::Const(_), Some((_, TyKind::Const(c)))) => GenericArg::Const(c),
+                (GenericArg::Const(_), _) => GenericArg::Const(self.infcx.next_const_var()),
+                (_, Some((t, _))) => GenericArg::Type(t),
+                (_, None) => GenericArg::Type(self.infcx.next_ty_var()),
             };
         }
         let user = UserType::new(UserTypeKind::TypeOf(def, UserArgs { args: user_args, user_self_ty: None }));
@@ -192,9 +206,9 @@ mod tests {
 
     #[test]
     fn let_annotation_holes_are_canonical_variables() {
-        let (_, _, body) = body_of("#![no_std]\nstruct V<T>(T); fn f() { let _v: V<_> = V(1u8); }", "f");
+        let (_, tcx, body) = body_of("#![no_std]\nstruct V<T>(T); fn f() { let _v: V<_> = V(1u8); }", "f");
         let ty_annotation = annotations(&body).into_iter().find(|(k, _)| matches!(k, UserTypeKey::Type(_))).expect("the let annotation");
-        assert_eq!(ty_annotation.1.var_kinds.len(), 1, "{:?}", ty_annotation.1);
+        assert_eq!(tcx.tys.list(ty_annotation.1.var_kinds).len(), 1, "{:?}", ty_annotation.1);
     }
 
     #[test]
@@ -215,12 +229,12 @@ mod tests {
 
     #[test]
     fn turbofish_with_a_hole_is_saved() {
-        let (_, _, body) = body_of("#![no_std]\nstruct V<T>(T); fn mk<T>(t: T) -> V<T> { V(t) } fn f() { let _ = mk::<V<_>>(V(1u8)); }", "f");
+        let (_, tcx, body) = body_of("#![no_std]\nstruct V<T>(T); fn mk<T>(t: T) -> V<T> { V(t) } fn f() { let _ = mk::<V<_>>(V(1u8)); }", "f");
         let paths: Vec<_> = annotations(&body).into_iter().filter(|(k, _)| matches!(k, UserTypeKey::Expr(_))).collect();
         assert_eq!(paths.len(), 1, "{:?}", annotations(&body));
         let UserTypeKind::TypeOf(_, user) = &paths[0].1.value.kind else { panic!() };
         assert_eq!(user.args.len(), 1);
-        assert_eq!(paths[0].1.var_kinds.len(), 1);
+        assert_eq!(tcx.tys.list(paths[0].1.var_kinds).len(), 1);
     }
 
     #[test]
@@ -283,10 +297,10 @@ mod tests {
 
     #[test]
     fn elided_region_in_a_let_annotation_is_a_canonical_variable() {
-        let (_, _, body) = body_of("#![no_std]\nfn f(x: &u8) { let _y: &u8 = x; }", "f");
+        let (_, tcx, body) = body_of("#![no_std]\nfn f(x: &u8) { let _y: &u8 = x; }", "f");
         let all = annotations(&body);
         assert_eq!(all.len(), 1, "{all:?}");
-        assert!(all[0].1.var_kinds.iter().any(|k| matches!(k, crate::next_solver::canonical::CanonicalVarKind::Region(_))), "{:?}", all[0].1);
+        assert!(tcx.tys.list(all[0].1.var_kinds).iter().any(|k| matches!(k.unpack(), crate::next_solver::canonical::CanonicalVarKind::Region(_))), "{:?}", all[0].1);
     }
 
     #[test]

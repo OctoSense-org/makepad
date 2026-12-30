@@ -3,8 +3,8 @@
 //! what needs a device to the backend's [`Gpu`] hooks. The headless backend implements the hooks
 //! without a device; the Metal backend implements them with one.
 
-use crate::buffers::{pack_domains, read_items, read_strs, CmdView, PipelineBlob};
-use crate::cmds::HalCmd;
+use crate::buffers::{pack_domains, read_items, read_rects, read_strs, CmdView, PipelineBlob};
+use crate::cmds::{HalCmd, PipelineLayout};
 use crate::ledger::{Kind, LedgerEntry};
 use crate::session::*;
 use crate::types::*;
@@ -14,7 +14,17 @@ use crate::types::*;
 pub enum PipeStatus {
     Ready,
     Failed(String),
+    /// A reflected resource requirement rules out every pass layout on this device.
+    Unsupported(&'static str),
     Pending,
+}
+
+#[cfg(any(windows, all(target_os = "linux", not(makepad_os)), target_os = "android", test))]
+pub(crate) fn check_sampled_shapes(info: &HalInfo, mut shapes: impl Iterator<Item = u32>) -> Result<(), PipeStatus> {
+    if let Err(reason) = info.sampled_volume_support() {
+        if shapes.any(|shape| shape == TEXTURE_SHAPE_3D) { return Err(PipeStatus::Unsupported(reason)); }
+    }
+    Ok(())
 }
 
 pub struct SubmittedFrame {
@@ -32,6 +42,9 @@ pub struct DragImage {
     pub rgba: Vec<u8>,
 }
 
+/// The largest cursor plane picture a side, in pixels (`HalCmd::CursorImage`).
+pub const CURSOR_IMAGE_MAX: u32 = 256;
+
 /// What the executor hands to the backend's window system. A backend without one (headless,
 /// offscreen windows) takes none of these ([`Gpu::os`] answers false) and the executor answers
 /// what it can itself: geometry events, an immediate `Closed`, empty dialog results.
@@ -48,14 +61,30 @@ pub enum OsCmd {
     WindowButtonsCenter { id: Id, y_center: f32 },
     WindowDpiOverride { id: Id, dpi_override: Option<f64> },
     ChromelessWhenMax { id: Id, on: bool },
+    /// The caption app window `id` draws itself (`HalCmd::WindowCaption`): its buttons are the
+    /// app's, not the window system's resize band.
+    #[cfg(windows)]
+    WindowCaption { id: Id, caption: crate::AppCaption },
     Cursor { id: Id, cursor: u32 },
+    /// `HalCmd::CursorImage`: the cursor plane's picture, a live colour texture of the session
+    /// of at most [`CURSOR_IMAGE_MAX`] pixels a side (NONE: no picture).
+    CursorImage { id: Id, texture: Id, hotspot: [f32; 2] },
+    /// `HalCmd::CursorMove`.
+    CursorMove { id: Id, pos: [f32; 2], visible: bool },
     PointerLock { id: Id, mode: u32 },
     ShowInDock { on: bool },
+    #[cfg(target_os = "macos")]
+    AppBadge { label: Option<String> },
+    #[cfg(target_os = "macos")]
+    RequestAttention,
     ActivateApp,
+    /// `HalCmd::ActivateWindow`; `token` passed [`activation_token`].
+    ActivateWindow { id: Id, token: Option<String> },
     ImeShow { id: Id, area: [f32; 4], config: u32 },
     ImeHide { id: Id },
     ImeSync { id: Id, selection: [u32; 2], composition: [u32; 2], text: String },
-    ClipSet { text: String },
+    /// The flavours a copy writes (`clipboard::ClipboardData`: text, HTML, Markdown).
+    ClipSet { data: crate::clipboard::ClipboardData },
     ClipRead { req: u64, primary: bool },
     SelectionSet { text: String },
     /// `items`: (`input::drag_item` kind, string); `image`: an RGBA8 drag image.
@@ -65,8 +94,11 @@ pub enum OsCmd {
     /// `flags`: `tray_flags`.
     TraySet { tray: u64, w: u32, h: u32, flags: u32, alpha: Vec<u8>, tooltip: String, items: Vec<(MenuItem, String)> },
     TrayRemove { tray: u64 },
+    NotifyPost { id: u64, title: String, body: String },
+    NotifyRemove { id: u64 },
     /// Size dropdown `id` to `w` x `h` points and show it at tray `tray`'s icon.
     WindowAtTray { id: Id, tray: u64, w: f32, h: f32 },
+    WindowAtCorner { id: Id, corner: u32, w: f32, h: f32, margin: f32 },
     /// The eyes the XR window's next frame shows with (`HalCmd::XrFrameEyes`).
     XrFrameEyes { id: Id, eyes: [crate::XrEye; 2], focus_m: f32 },
     /// `HalCmd::XrPoseLead`.
@@ -76,22 +108,27 @@ pub enum OsCmd {
     /// `HalCmd::XrHaptic`.
     XrHaptic { id: Id, hand: u32, amplitude: f32, duration_us: u32 },
     FileDialog { req: u32, kind: u32, title: String, location: String, filename: String, filters: Vec<String> },
+    /// A parentless session's application message for the WM hosting its windows.
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
+    HostMessage { message: Vec<u8> },
+    PrintPdf { req: u32, title: String, pdf: std::sync::Arc<[u8]> },
     ShareText { text: String },
     ClipboardActions { id: Id, show: bool, area: [f32; 4], selection: bool },
     AppIcon { w: u32, h: u32, rgba: Vec<u8> },
-    DragReply { id: Id, to: u32, answer: u32 },
+    /// `HalCmd::DragReply`.
+    DragReply { id: Id, to: u32, answer: u32, fullscreen: bool },
     FrameRequest { id: Id },
     MobileUi { op: u32, value: u32 },
     NativeAppearance { value: u32 },
     BackUnhandled,
     SelectionHandles { id: Id, op: u32, start: [f32; 2], end: [f32; 2] },
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     DirectDisplay { req: u64, command: crate::direct::DisplayCommand },
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     DirectPointerSpeed { touchpad: bool, hundredths: u32 },
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     DirectNaturalScroll { touchpad: bool, on: bool },
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     DirectTapToClick { on: bool },
 }
 
@@ -109,11 +146,13 @@ fn unplaced_at_origin(mut geom: [f32; 4]) -> [f32; 4] {
 /// What the executor needs a device for. Every hook runs inside `hal_submit` with the state lock
 /// held, so it must not wait for the GPU. Borrowed slices are valid for the call only.
 pub trait Gpu {
+    fn xr_layers(&mut self, _sid: u32, _id: Id, _layers: crate::xr_layers::Layers) {}
+
     /// Capture previous semantic values before applying an update. No OS calls under this lock.
     fn a11y_prepare(&mut self, _window: u64, _update: &makepad_a11y::TreeUpdate) {}
     /// Semantic changes for this backend's accessibility adapter.
     fn a11y_notify(&mut self, _window: u64, _notifications: &[makepad_a11y::Notification]) {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         super::linux::atspi::notify(_window, _notifications);
     }
     /// Host-owned native layers may allocate texture aliases through the world.
@@ -130,6 +169,15 @@ pub trait Gpu {
     /// `data` is tightly packed rows of `rect` at `mip` / `layer`; already bounds-checked.
     #[allow(clippy::too_many_arguments)]
     fn texture_update(&mut self, s: &mut Session, id: Id, t: &TextureObj, mip: u16, rect: [u32; 4], layer: u32, data: &[u8]);
+    fn texture_update_stencil(&mut self, s: &mut Session, _id: Id, _mip: u16, _rect: [u32; 4], _layer: u32, _data: &[u8]) { s.bad(); }
+
+    /// Maximum spatial dimension for this sampled volume format on the current device.
+    fn volume_limit(&self, _format: u32) -> u32 { 0 }
+    /// Stages one validated, tightly packed volume region during submit.
+    fn texture_update_3d(&mut self, _s: &mut Session, _id: Id, _t: &TextureObj,
+        _origin: [u32; 3], _extent: [u32; 3], _data: &[u8]) -> Result<(), String> {
+        Err("this backend cannot upload a sampled 3D texture".into())
+    }
     fn texture_destroy(&mut self, sid: u32, id: Id);
     /// Answers with a `Readback` event (now or when the GPU is done).
     fn texture_readback(&mut self, s: &mut Session, id: Id, req: u32, rect: [u32; 4]);
@@ -146,19 +194,35 @@ pub trait Gpu {
     fn gl_fence(&mut self, s: &mut Session, _sync: u64) {
         s.bad();
     }
+    /// A new buffer. A storage buffer reads as zero wherever nothing has written it, on every
+    /// backend with compute (`info_flags::COMPUTE`): Metal's new buffers are cleared, Vulkan's
+    /// are zeroed before the next submission, D3D11's are cleared on the GPU.
     fn buffer_create(&mut self, s: &mut Session, id: Id, b: &mut BufferObj) -> Result<(), String>;
-    fn buffer_update(&mut self, s: &mut Session, id: Id, b: &mut BufferObj, off: u64, data: &[u8]);
+    /// Writes `parts` into the buffer in order, as one `buffer_update` each would. The decoder
+    /// gives only parts inside the buffer, at least one (`BufferUpdate` is a one-part call).
+    fn buffer_update_parts(&mut self, s: &mut Session, id: Id, b: &mut BufferObj, parts: BufferParts<'_>);
     fn buffer_destroy(&mut self, sid: u32, id: Id);
     fn buffer_readbacks(&mut self, s: &mut Session, req: u32, _ranges: &[BufferReadRange]) {
         s.events.buffer_leases(req, readback::NO_RASTER, Vec::new());
     }
     fn buffer_evictable(&mut self, sid: u32, id: Id);
+    /// GPU-to-GPU buffer copy (validated bounds).
+    fn buffer_copy(&mut self, _s: &mut Session, _src: Id, _dst: Id, _src_off: u64, _dst_off: u64, _len: u64) {}
+    /// GPU buffer zero-fill (validated bounds).
+    fn buffer_clear(&mut self, _s: &mut Session, _id: Id, _off: u64, _len: u64) {}
+    /// GPU texture-to-texture subregion copy (validated dimensions/mips/layers).
+    fn texture_copy(&mut self, _s: &mut Session, _src: Id, _dst: Id, _params: &TextureCopyParams) {}
+    /// GPU mipmap chain generation from level 0.
+    fn texture_generate_mips(&mut self, _s: &mut Session, _id: Id) {}
     fn pipeline_create(&mut self, s: &mut Session, id: Id, dialect: u32, blob: &PipelineBlob, attr: Attr) -> PipeStatus;
     /// Whether the pipeline was still compiling (it no longer counts as pending).
     fn pipeline_destroy(&mut self, sid: u32, id: Id) -> bool;
     /// A frame draws the pipeline while it compiles: a backend with a compile queue starts it
     /// ahead of the pipelines no frame draws.
     fn pipeline_wanted(&mut self, _sid: u32, _id: Id) {}
+    /// True when the backend handles the layout acknowledgement. With no separate state to
+    /// build, the executor acknowledges the layout as soon as the pipeline has been wanted.
+    fn pipeline_wanted_in(&mut self, _s: &mut Session, _id: Id, _layout: u32, _desc: &PipelineLayout) -> bool { false }
     /// Executes one frame packet for a live target and answers `FrameDone`. `None` = the packet
     /// was malformed (no `FrameDone`); otherwise the surfaces lent by other sessions that the
     /// frame sampled and whether it encoded a window pass (see [`lent_state`]).
@@ -170,7 +234,6 @@ pub trait Gpu {
     fn completes_inline(&self) -> bool {
         false
     }
-    fn pick(&mut self, s: &mut Session, window: Id, req: u32, pos: [f32; 2]);
     /// Frame capture ([`crate::framecap`]): a copy of the texture's storage as everything submitted
     /// so far leaves it, before the frame that follows. Every mip level of every layer, tightly
     /// packed rows (whole 4x4 blocks for block formats), level-major then layer. `done` runs once
@@ -184,8 +247,13 @@ pub trait Gpu {
     fn capture_buffer(&mut self, _sid: u32, _id: Id) -> Option<Vec<u8>> {
         None
     }
+    /// Snapshots the buffer at the packet boundary. A backend with queued GPU uploads
+    /// delivers its snapshot after the copy completes.
+    fn capture_buffer_async(&mut self, s: &mut Session, id: Id, done: Box<dyn FnOnce(Option<Vec<u8>>) + Send>) {
+        done(self.capture_buffer(s.id, id))
+    }
     fn window_copy(&mut self, s: &mut Session, _window: Id, _texture: Id, req: u32) {
-        s.events.readback(req, readback::NO_RASTER, [0; 4], &[]);
+        s.events.readback(req, readback::NO_RASTER, [0; 4], None);
     }
     fn snapshot(&mut self, s: &mut Session, window: Id, req: u32);
     fn window_closed(&mut self, sid: u32, id: Id);
@@ -202,6 +270,18 @@ pub trait Gpu {
     /// (`target::BADGES | target::OVERLAY`) and the borrower's frames stay in the retained image.
     /// A backend with neither has no panels: the borrower keeps the window and its input.
     fn overlays(&self) -> bool { false }
+    /// The backend composes session 0's window layers (`window_overlay` with a layer texture)
+    /// itself. Otherwise the executor composes them as it does panels, through the window's
+    /// badge layer, and before each of session 0's frames of the window after a new borrower
+    /// frame has the backend copy that frame into the layer's texture (`layer_copy`).
+    fn layers(&self) -> bool { false }
+    /// A composed window layer's texture `layer` (session 0's) takes the newest frame the
+    /// borrower of session 0's window `window` drew (its retained image under the badge layer,
+    /// or the frame that went to the window system before the layer came on), over the area both
+    /// have; the rest keeps what it had. Recorded ahead of session 0's next frame, which samples it.
+    /// False: that frame is still with the window system, which gives it back within a frame of
+    /// its own; the executor asks again before session 0's next frame.
+    fn layer_copy(&mut self, _s: &mut Session, _window: Id, _layer: Id, _now: u64) -> bool { true }
     /// Mobile shells lend their permanent host window even without an explicit adopt flag.
     fn auto_adopt(&self) -> bool { false }
     /// The backend composes session 0's badge layers (`target::BADGES`) into the frames its
@@ -223,6 +303,8 @@ pub trait Gpu {
     fn os(&mut self, _sid: u32, _cmd: OsCmd) -> bool {
         false
     }
+    /// A session without a parent sends its window host a message; false when this backend's window system is no host.
+    fn host_message(&mut self, _sid: u32, _message: &[u8]) -> bool { false }
     /// A media command (video playback, native views, audio, MIDI, camera, game input, location,
     /// permissions). False when the backend has no media: the executor then answers with the
     /// failure the command's event table gives ([`media_unavailable`]).
@@ -248,11 +330,139 @@ pub enum LentState {
 /// keeps the pass's mapping), as Metal does, never dropped -- a dropped pass drew nothing every
 /// frame (a target sized a pixel under its pass at a fractional scale). Counted, and logged once
 /// per target: a pass is sized as its target (`Cx::pass_pixel_size`), so this is a caller's bug.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn clamped_pass(s: &mut Session, target: Id, size: [u32; 2], fits: [u32; 2], dpi: f32) {
     s.stats.clamped_passes += 1;
     if s.clamped_pass_targets.contains(&target) { return; }
     s.clamped_pass_targets.push(target);
     eprintln!("[hal] pass {size:?} at dpi {dpi} is larger than its attachments {fits:?} (target {target:?}); drawn clipped to them");
+}
+
+/// Whether a pass's depth must be stored: what the pass says (`Pass::store`), or by the rule
+/// something can read it later. A depth texture that is not sampled (no `usage::SAMPLED`), that
+/// this pass clears (or does not care about) rather than loads, and that no later pass of the
+/// submit loads, is read by nobody: it stays in tile memory (store DontCare), the w x h x 4 bytes
+/// are never written out.
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+pub fn depth_kept(s: &Session, sid: u32, pass: &Pass, view: &CmdView, depth: Id) -> bool {
+    match pass.store[4] {
+        pass_store::STORE => return true,
+        pass_store::DONT_CARE => return false,
+        _ => {}
+    }
+    let sampled = s.textures.get(sid, depth).map_or(true, |e| e.val.usage & usage::SAMPLED != 0);
+    if sampled || pass.load[4] == pass_load::LOAD {
+        return true;
+    }
+    let at = view.passes.iter().position(|p| std::ptr::eq(p, pass)).unwrap_or(0);
+    view.passes[at + 1..].iter().any(|p| p.depth == depth && p.load[4] == pass_load::LOAD)
+}
+
+/// Whether colour attachment `slot` of a pass (loaded with `load`) is stored at its end: what the
+/// pass says (`Pass::store`), else unless it was not loaded (`pass_load::DONT_CARE`, a scratch
+/// target the pass draws whole). Attachments past the fourth follow the rule. (Metal and the
+/// MakepadOS backends use it; Vulkan and GL store every colour attachment.)
+#[cfg(any(target_vendor = "apple", makepad_os, all(test, any(target_os = "linux", target_os = "android"))))]
+pub fn color_kept(pass: &Pass, slot: usize, load: u8) -> bool {
+    match pass.store.get(slot).copied().filter(|_| slot < 4) {
+        Some(pass_store::STORE) => true,
+        Some(pass_store::DONT_CARE) => false,
+        _ => load != pass_load::DONT_CARE,
+    }
+}
+
+/// Whether an MSAA pass's multisampled images ([`Pass::samples`]) must hold its samples past its
+/// end: the pass loads an attachment (it continues what they hold), or a later MSAA pass of the
+/// submit loads one of its attachments (it continues them). Otherwise they live for the pass
+/// alone: transient, never stored (on a tile GPU they stay in tile memory unless the pass's
+/// geometry makes it spill them, so their storage is one a mid-pass flush can write), and
+/// its end resolves them. A backend that cuts the pass into several render passes (a split
+/// frame of the GPU profiler) keeps them too.
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+pub fn twins_kept(pass: &Pass, view: &CmdView) -> bool {
+    /// A pass's colour attachments: its colour targets, or (none named) the window's own in slot 0.
+    fn colours(slots: &[ColorSlot; MAX_COLOR_ATTACHMENTS]) -> impl Iterator<Item = &ColorSlot> + '_ {
+        let window = slots.iter().all(|c| c.id.is_none());
+        slots.iter().enumerate().filter(move |(i, c)| !c.id.is_none() || (window && *i == 0)).map(|(_, c)| c)
+    }
+    let loads = |p: &Pass, of: &Pass| {
+        let (slots, of_slots) = (crate::buffers::pass_colors(view.arena, p), crate::buffers::pass_colors(view.arena, of));
+        colours(&slots).any(|c| c.load == pass_load::LOAD && colours(&of_slots).any(|o| o.id == c.id))
+            || (p.load[4] == pass_load::LOAD && !p.depth.is_none() && p.depth == of.depth)
+    };
+    if pass.store_samples == 1 || loads(pass, pass) {
+        return true;
+    }
+    let at = view.passes.iter().position(|p| std::ptr::eq(p, pass)).unwrap_or(0);
+    view.passes[at + 1..].iter().any(|p| p.samples > 1 && loads(p, pass))
+}
+
+/// The part of the batch's uniform stream owned by this packet.
+pub fn packet_uniforms<'a>(view: &CmdView<'a>, packet: &FramePacket) -> Option<&'a [u8]> {
+    let start = packet.uniforms.off as usize;
+    view.uniforms.get(start..start.checked_add(packet.uniforms.len as usize)?)
+}
+
+pub fn uniform_slice(stream: &[u8], r: Range, align: u32) -> Option<&[u8]> {
+    if r.is_empty() { return Some(&[]); }
+    if r.off.checked_rem(align)? != 0 { return None; }
+    let start = r.off as usize;
+    stream.get(start..start.checked_add(r.len as usize)?)
+}
+
+/// One view of a pass ([`Pass::view_rects`]): where it draws (x, y, w, h in target pixels) and
+/// its block of the pass's uniforms (a byte range of [`Pass::uniforms`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PassView {
+    pub rect: [f32; 4],
+    pub uniforms: Range,
+}
+
+/// A pass's views: its `view_rects`, each with its block of the uniforms, or without rects the
+/// one view of its viewport with all of them. A pass whose rects break the rules of
+/// [`Pass::view_rects`] is refused, saying why: the backends draw nothing of it.
+pub fn pass_views_into(pass: &Pass, arena: &[u8], stream: &[u8], align: u32, views: &mut Vec<PassView>) -> Result<(), &'static str> {
+    views.clear();
+    let n = pass.view_rects.len as usize;
+    uniform_slice(stream, pass.uniforms, align).ok_or("invalid pass uniform range")?;
+    if n == 0 {
+        views.push(PassView { rect: pass.viewport, uniforms: pass.uniforms });
+        return Ok(());
+    }
+    if pass.views >= 2 {
+        return Err("view rects in a multiview pass");
+    }
+    if pass.damage.len != 0 {
+        return Err("view rects in a pass with damage");
+    }
+    if n > 1 && (pass.uniform_stride < pass.uniforms.len || pass.uniform_stride % align != 0) {
+        return Err("invalid pass uniform stride");
+    }
+    let v = pass.viewport;
+
+    for (i, r) in read_rects(arena, pass.view_rects).enumerate() {
+        let inside = r.iter().all(|x| x.is_finite()) && r[2] > 0.0 && r[3] > 0.0
+            && r[0] >= v[0] && r[1] >= v[1] && r[0] + r[2] <= v[0] + v[2] && r[1] + r[3] <= v[1] + v[3];
+        if !inside {
+            return Err("a view rect outside the pass viewport");
+        }
+        let off = (i as u32).checked_mul(pass.uniform_stride).and_then(|at| pass.uniforms.off.checked_add(at)).ok_or("pass uniform offset overflow")?;
+        let uniforms = Range { off, len: pass.uniforms.len };
+        uniform_slice(stream, uniforms, align).ok_or("invalid view uniform range")?;
+        views.push(PassView { rect: r, uniforms });
+    }
+    if views.len() != n {
+        return Err("view rects past the end of the arena");
+    }
+    Ok(())
+}
+
+/// Returns the pass's views in a new vector.
+#[cfg(any(windows, all(target_os = "linux", not(makepad_os)), target_os = "android"))]
+pub fn pass_views(pass: &Pass, arena: &[u8], stream: &[u8], align: u32) -> Result<Vec<PassView>, &'static str> {
+    let mut views = Vec::new();
+    pass_views_into(pass, arena, stream, align, &mut views)?;
+    Ok(views)
 }
 
 /// Session 0's badge `id` moved to `geom` (`None`: it closes): where its window routes the
@@ -271,7 +481,7 @@ fn badge_moved(world: &mut World, id: Id, geom: Option<[f32; 4]>) {
     }
 }
 
-/// A frame's compute passes used the buffers and storage textures they bind: the ledger's last use
+/// A frame's compute passes used the buffers and the storage and sampled textures they bind: the ledger's last use
 /// (the backends mark what draws bind), so a resource only kernels read or write is not reported
 /// as never used.
 fn touch_compute(s: &mut Session, packet: u32, view: &CmdView, frame: u64, now: u64) {
@@ -288,7 +498,8 @@ fn touch_compute(s: &mut Session, packet: u32, view: &CmdView, frame: u64, now: 
             for id in buffers.into_iter().chain(Some(d.indirect_buffer).filter(|i| !i.is_none())) {
                 s.ledger.touch(Kind::Buffer, id.index, id.gen, frame, now);
             }
-            for id in crate::compute::ids(view.arena, d.textures).unwrap_or_default() {
+            let sampled = crate::compute::ids(view.arena, d.sampled).unwrap_or_default();
+            for id in crate::compute::ids(view.arena, d.textures).unwrap_or_default().into_iter().chain(sampled) {
                 s.ledger.touch(Kind::Texture, id.index, id.gen, frame, now);
             }
         }
@@ -302,21 +513,94 @@ fn touch_compute(s: &mut Session, packet: u32, view: &CmdView, frame: u64, now: 
 /// the `FrameDone` is held until that frame completes so completion serials never advance
 /// out of order ahead of in-flight GPU work.
 fn drop_frame(world: &mut World, sid: u32, target: Id, packet: u32, view: &CmdView, now: u64) {
-    let Some(frame) = view.frames.get(packet as usize).map(|p| p.frame).filter(|&f| f != 0) else { return };
-    if let Some(s) = world.session_mut(sid) {
-        if s.last_frame_done < s.frame {
-            s.dropped_frames.push((s.frame, target, frame, now));
-            return;
+    let Some(frame) = view.frames.get(packet as usize).map(|p| p.frame) else { return };
+    world.retire_frame(sid, target, frame, now);
+}
+
+#[allow(clippy::too_many_arguments)]
+/// `BufferUpdate` and `BufferUpdateParts`: one lookup, one clock span and one backend call for
+/// all the parts. A part outside the buffer is rejected alone, as its own update would be.
+fn update_buffer(gpu: &mut dyn Gpu, s: &mut Session, sid: u32, id: Id, parts: BufferParts<'_>) {
+    let Ok(e) = s.buffers.get_mut(sid, id) else { s.stale(); return };
+    let size = e.val.size;
+    let fits = |(off, data): &(u64, &[u8])| off.checked_add(data.len() as u64).is_some_and(|end| end <= size);
+    // SAFETY (each `iter`): the parts are the caller's memory, borrowed for this hal_submit call
+    let rejected = unsafe { parts.iter() }.filter(|p| !fits(p)).count();
+    let kept: Vec<(u64, &[u8])>;
+    let parts = if rejected == 0 {
+        parts
+    } else {
+        for (off, data) in unsafe { parts.iter() }.filter(|p| !fits(p)) {
+            eprintln!("[hal] buffer upload rejected: session={sid} buffer={id:?} offset={off} bytes={} size={size}", data.len());
         }
-        s.last_frame_done = s.last_frame_done.max(frame);
+        s.stats.bad_args += rejected as u64;
+        kept = unsafe { parts.iter() }.filter(fits).collect();
+        BufferParts::list(&kept)
+    };
+    if parts.is_empty() { return; }
+    let bytes = parts.total();
+    e.val.uploaded += bytes;
+    let mut b = e.val.clone();
+    s.stats.upload_bytes += bytes;
+    s.stats.buffer_updates += 1;
+    s.stats.buffer_parts += parts.len() as u64;
+    let started = clock_ns();
+    gpu.buffer_update_parts(s, id, &mut b, parts);
+    s.stats.upload_ns += clock_ns().saturating_sub(started);
+    // the device may have replaced the storage: its size is the ledger's
+    if let Ok(e) = s.buffers.get_mut(sid, id) {
+        e.val = b.clone();
     }
-    world.to_session(sid, |q| q.frame_done(target, frame, 0, now, 0.0, 0.0));
+    if let Some(l) = s.ledger.get_mut(Kind::Buffer, id.index) {
+        if l.gen == id.gen {
+            l.bytes = b.bytes;
+        }
+    }
+}
+
+pub(crate) fn upload_texture(gpu: &mut dyn Gpu, s: &mut Session, id: Id, t: &TextureObj, mip: u16, rect: [u32; 4], layer: u32, data: &[u8]) {
+    let started = clock_ns();
+    gpu.texture_update(s, id, t, mip, rect, layer, data);
+    s.stats.upload_ns += clock_ns().saturating_sub(started);
+    s.stats.upload_bytes += data.len() as u64;
+}
+
+/// Counts the packet's bytes and timings each time the backend executes it.
+fn execute_frame(gpu: &mut dyn Gpu, s: &mut Session, target: Id, kind: u32, packet: u32, view: &CmdView, now: u64) -> Option<SubmittedFrame> {
+    if let Some(p) = view.frames.get(packet as usize) {
+        let elements = |r: Range| (r.off as usize)..(r.off as usize).saturating_add(r.len as usize);
+        if let Some(draws) = view.draws.get(elements(p.draws)) {
+            for d in draws {
+                s.stats.instance_rows += if d.inst_ranges.len == 0 {
+                    u64::from(d.inst.count)
+                } else {
+                    crate::buffers::read_pairs(view.arena, d.inst_ranges).map(|[_, rows]| u64::from(rows)).sum::<u64>()
+                };
+            }
+        }
+        s.stats.uniform_bytes += u64::from(p.uniforms.len);
+        s.stats.build_ns += p.meta.build_end_ns.saturating_sub(p.meta.build_start_ns);
+        let [start, end] = p.meta.phases[2];
+        if start != 0 && start != s.last_walk_start_ns {
+            s.stats.walk_ns += end.saturating_sub(start);
+            s.last_walk_start_ns = start;
+        }
+    }
+    let sid = s.id;
+    let started = clock_ns();
+    let submitted = gpu.frame(s, sid, target, kind, packet, view, now);
+    s.stats.exec_ns += clock_ns().saturating_sub(started);
+    submitted
 }
 
 /// Session 0's badge layer frame for its window `window`: kept on the window (one without draws
-/// ends the layer), then composed over the window's retained image and presented.
+/// ends the layer), then composed over the window's retained image and presented; or, while
+/// the borrower's frame of the beat it is for is coming (`World::badge_rides`), shown with that
+/// frame (it rides). A riding frame is done (`FrameDone`) once it showed or a newer one
+/// replaced it.
 #[allow(clippy::too_many_arguments)]
 fn badge_frame(gpu: &mut dyn Gpu, world: &mut World, sid: u32, window: Id, kind: u32, packet: u32, view: &CmdView, now: u64) {
+    let beat_rides = world.badge_rides(window);
     let Some(s) = world.session_mut(sid) else { return };
     let own = s.windows.get(sid, window).is_ok_and(|w| w.val.kind & 0xff != window_kind::BADGE && !w.val.is_hosted() && w.val.embedded.is_none());
     if sid != HOST || !gpu.badges() || kind & !target::FLAGS != target::WINDOW || kind & (target::PICK | target::CAPTURE) != 0 || !own {
@@ -338,13 +622,31 @@ fn badge_frame(gpu: &mut dyn Gpu, world: &mut World, sid: u32, window: Id, kind:
     // under a composed panel the badges are kept for later but not drawn: the panel covers the
     // window, and a badge frame presenting would show the app's retained frame between its frames
     let covered = w.val.overlay.as_ref().is_some_and(|o| o.composed);
+    let serial = kept.view().frames[0].frame;
+    // the borrower's frame of the beat this one is for is coming (`World::badge_rides`): the
+    // layer shows with that frame instead of presenting the window a second time in the refresh
+    // (a frame a snapshot reads back presents itself)
+    let rides = !ends && !covered && kind & target::SNAPSHOT == 0 && beat_rides;
+    let replaced = if rides {
+        let since = w.val.ride.map_or(w.val.beats, |(_, since)| since);
+        w.val.ride.replace((serial, since))
+    } else {
+        if !covered { w.val.shown_beat = Some(w.val.beats); }
+        w.val.ride.take()
+    };
     w.val.badges = Some(kept.clone());
     sync_layer(gpu, world, window);
+    // a riding frame this one replaces never showed: it is done
+    if let Some((frame, _)) = replaced {
+        world.retire_frame(HOST, window, frame, now);
+    }
+    if rides {
+        return;
+    }
     let Some(s) = world.session_mut(HOST) else { return };
-    let serial = kept.view().frames[0].frame;
     let prev_frame = s.frame;
     // a last frame without draws shows the window without its layer, then the layer goes
-    let submitted = !covered && gpu.frame(s, HOST, window, kind, 0, &kept.view(), now).is_some();
+    let submitted = !covered && execute_frame(gpu, s, window, kind, 0, &kept.view(), now).is_some();
     if !submitted {
         s.frame = prev_frame;
     }
@@ -382,12 +684,55 @@ pub(crate) fn sync_layer(gpu: &mut dyn Gpu, world: &mut World, window: Id) {
 /// panel went away and the window shows the panel's last frame until the app's next one.
 fn redraw_borrower(world: &mut World, window: Id) {
     let Some(lent) = world.lent_to(window) else { return };
-    let alias = world.session(lent).and_then(|s| {
-        s.windows.keys_of(lent).into_iter().find(|id| s.windows.get(lent, *id).is_ok_and(|e| e.val.alias_of == Some(window)))
-    });
-    if let Some(alias) = alias {
+    if let Some(alias) = alias_of(world, lent, window) {
         world.to_session(lent, |q| q.redraw(alias, false));
     }
+}
+
+/// Borrower `lent`'s id of session 0's window `window`.
+fn alias_of(world: &World, lent: u32, window: Id) -> Option<Id> {
+    let s = world.session(lent)?;
+    s.windows.keys_of(lent).into_iter().find(|id| s.windows.get(lent, *id).is_ok_and(|e| e.val.alias_of == Some(window)))
+}
+
+/// A `FrameRequest` of session 0 for its lent window `hid`, or of the borrower for its alias:
+/// noted, so the beat reaches each side that asked (`World::lent_beat`). A riding badge frame
+/// whose borrower frame will not come presents now: the borrower asks again without having drawn
+/// with its beat (it went unused), or session 0 asks two beats after the ride began while the
+/// borrower draws with none. The borrower's ask wakes session 0 when it asks beats too: its next
+/// badge frame may ride the borrower's next frame (`World::badge_rides`). Returns the borrower
+/// and its alias, by which the backend is asked for the window's beat.
+fn lent_beat_request(gpu: &mut dyn Gpu, world: &mut World, sid: u32, hid: Id, now: u64) -> Option<(u32, Id)> {
+    let lent = world.lent_to(hid).filter(|&lent| sid == HOST || sid == lent)?;
+    let alias = alias_of(world, lent, hid)?;
+    let w = world.session_mut(HOST)?.windows.get_mut(HOST, hid).ok()?;
+    let drawing = w.val.borrower_beat.is_some_and(|b| b + 1 >= w.val.beats);
+    let (missed, wake) = if sid == HOST {
+        w.val.beat_asked |= BEAT_HOST;
+        (w.val.ride.is_some_and(|(_, since)| w.val.beats >= since + 2) && !drawing, false)
+    } else {
+        let first = w.val.beat_asked & BEAT_BORROWER == 0;
+        w.val.beat_asked |= BEAT_BORROWER;
+        (w.val.borrower_beat.take().is_some() && w.val.ride.is_some(), first && w.val.beat_asked & BEAT_HOST != 0)
+    };
+    if missed {
+        present_ride(gpu, world, hid, now);
+    }
+    if wake {
+        // session 0 draws its next badge frame now, to ride the borrower's frame of the beat
+        world.to_session(HOST, |q| q.wake());
+    }
+    Some((lent, alias))
+}
+
+/// Session 0's riding badge frame of `window` presents on its own: the borrower frame it waited
+/// for did not come.
+fn present_ride(gpu: &mut dyn Gpu, world: &mut World, window: Id, now: u64) {
+    let Some(w) = world.session_mut(HOST).and_then(|s| s.windows.get_mut(HOST, window).ok()) else { return };
+    let Some((frame, _)) = w.val.ride.take() else { return };
+    w.val.shown_beat = Some(w.val.beats);
+    replay_badges(gpu, world, window, now);
+    world.retire_frame(HOST, window, frame, now);
 }
 
 /// Session 0's host window `window` shows a new frame: its badge layer is drawn over it.
@@ -399,7 +744,7 @@ fn replay_badges(gpu: &mut dyn Gpu, world: &mut World, window: Id, now: u64) {
         .filter(|w| !w.val.overlay.as_ref().is_some_and(|o| o.composed))
         .and_then(|w| w.val.badges.clone()) else { return };
     let frame = s.frame;
-    let _ = gpu.frame(s, HOST, window, target::WINDOW | target::BADGES | target::REPLAY, 0, &kept.view(), now);
+    let _ = execute_frame(gpu, s, window, target::WINDOW | target::BADGES | target::REPLAY, 0, &kept.view(), now);
     // a replay is not a frame of session 0's: its frame counter stays
     s.frame = frame;
 }
@@ -427,7 +772,9 @@ pub fn texture_bytes(format: u32, w: u32, h: u32, depth: u32, mips: u32) -> u64 
 }
 
 pub fn texture_detail(format: u32, usage: u16) -> &'static str {
-    if format::is_depth(format) {
+    if usage & usage::VOLUME != 0 {
+        "volume"
+    } else if format::is_depth(format) {
         "depth"
     } else if usage & usage::SHARED != 0 {
         "shared surface"
@@ -451,9 +798,11 @@ pub fn buffer_detail(kind: u16) -> &'static str {
 pub fn submit(gpu: &mut dyn Gpu, world: &mut World, sid: u32, view: &CmdView) {
     // glyphs the workers finished since the last look go to the atlas before this batch draws
     crate::font::service(gpu, world);
+    free_retired_surfaces(gpu, world);
     let now = world.now();
     if let Some(s) = world.session_mut(sid) {
         s.events.set_time(now);
+        s.stats.commands += view.cmds.len() as u64;
     }
     #[cfg(not(target_arch = "wasm32"))]
     let prof = crate::gpu_prof::submit_begin(sid);
@@ -469,10 +818,23 @@ pub fn submit(gpu: &mut dyn Gpu, world: &mut World, sid: u32, view: &CmdView) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     crate::gpu_prof::submit_end(prof);
+    free_retired_surfaces(gpu, world);
+}
+
+/// The embedded windows' render targets nothing samples or draws into any more
+/// (`World::take_retired_surfaces`) are freed on the device.
+pub fn free_retired_surfaces(gpu: &mut dyn Gpu, world: &mut World) {
+    for (sid, tex) in world.take_retired_surfaces() {
+        gpu.texture_destroy(sid, tex);
+    }
 }
 
 /// Fires the due timers of a session (a late pump fires once and re-arms from now).
 pub fn step_timers(world: &mut World, sid: u32) {
+    #[cfg(any(makepad_os, test))]
+    if let Some(host) = crate::audio_host::registered() {
+        crate::audio_host::poll_devices(host, world);
+    }
     let now = world.now();
     let Some(s) = world.session_mut(sid) else { return };
     s.events.set_time(now);
@@ -508,6 +870,7 @@ pub trait DeviceReset: Gpu {
 
 /// A backend noticed its device is gone: every session hears `DeviceLost` once, with the
 /// generation of the device that was lost. Returns that generation.
+#[relax_api::relax_api(loader = "the HAL's backends report a lost device: JIT code hears of it as the `DeviceLost` event")]
 pub fn device_lost(world: &mut World) -> u32 {
     let generation = world.device_generation;
     for sid in world.session_ids() {
@@ -540,6 +903,30 @@ pub fn device_reset(b: &mut dyn DeviceReset, world: &mut World) -> bool {
         eprintln!("[hal] device reset: {e}; trying again");
         return false;
     }
+    make_objects_again(b, world);
+    b.rebuild_pipelines(world);
+    restored(b, world, None);
+    true
+}
+
+/// Android's GLES fallback: `gpu` makes every texture and buffer again and takes the lent windows.
+/// Sessions hear `BackendChanged`, so they make their pipelines in its dialect, then `DeviceReset`.
+#[cfg(target_os = "android")]
+pub fn backend_changed(gpu: &mut dyn Gpu, world: &mut World, info: HalInfo) {
+    make_objects_again(gpu, world);
+    for sid in world.session_ids() {
+        let Some(s) = world.session_mut(sid) else { continue };
+        s.pipelines_pending = 0;
+        let lent: Vec<(Id, Id)> = s.windows.keys_of(sid).into_iter()
+            .filter_map(|id| Some((id, s.windows.get(sid, id).ok()?.val.alias_of?))).collect();
+        for (id, host) in lent { gpu.window_lent(sid, id, host, true); }
+    }
+    restored(gpu, world, Some(info));
+}
+
+/// Every texture and buffer gets new storage under its id (contents are the app's to upload
+/// again), shared textures answer with their new handle and imported ones as not imported.
+fn make_objects_again(b: &mut dyn Gpu, world: &mut World) {
     for sid in world.session_ids() {
         let Some(s) = world.session_mut(sid) else { continue };
         for id in s.textures.keys_of(sid) {
@@ -553,6 +940,10 @@ pub fn device_reset(b: &mut dyn DeviceReset, world: &mut World) -> bool {
                 continue;
             }
             let mut obj = e.val.clone();
+            if obj.is_volume() && obj.w.max(obj.h).max(obj.depth) > b.volume_limit(obj.format) {
+                s.events.texture_evicted(id);
+                continue;
+            }
             match b.texture_create(s, id, &mut obj) {
                 Ok(()) if obj.usage & usage::SHARED != 0 => b.texture_share(s, id),
                 Ok(()) => {}
@@ -572,7 +963,11 @@ pub fn device_reset(b: &mut dyn DeviceReset, world: &mut World) -> bool {
             }
         }
     }
-    b.rebuild_pipelines(world);
+}
+
+/// The font atlases come back from the font service's own copy and every session hears
+/// `DeviceReset`, after `BackendChanged` when the device is another backend's (`info`).
+fn restored(b: &mut dyn Gpu, world: &mut World, info: Option<HalInfo>) {
     if let Some(mut fonts) = world.fonts.take() {
         fonts.device_reset(b, world);
         world.fonts = Some(fonts);
@@ -594,10 +989,12 @@ pub fn device_reset(b: &mut dyn DeviceReset, world: &mut World) -> bool {
             for (d_target, d_frame, d_now) in pending {
                 q.frame_done(d_target, d_frame, 0, d_now, 0.0, 0.0);
             }
+            if let Some(info) = info {
+                q.backend_changed(&HalInfo { session: sid, ..info }.to_bytes());
+            }
             q.device_reset(generation);
         });
     }
-    true
 }
 
 /// Frees a session's table entries and ledger rows (device objects are the backend's).
@@ -641,6 +1038,12 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
             return;
         }
         HalCmd::WindowCreate { id, kind, parent, geom, adopt } => {
+            if let Some(s) = world.session_mut(sid) {
+                if s.auxiliary {
+                    s.stats.denied += 1;
+                    return;
+                }
+            }
             if kind & 0xff == window_kind::HOSTED {
                 let Some(s) = world.session_mut(sid) else { return };
                 if s.windows.insert(sid, id, sid, WindowObj { kind, parent, geom, ..Default::default() }).is_err() {
@@ -675,11 +1078,12 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
             if world.session(sid).is_some_and(|s| s.parent != 0) {
                 let geom = unplaced_at_origin(geom);
                 let made = world.create_embedded(sid, id, kind, parent, geom, now);
+                let refresh = (1e9 / world.embedded_frame_ns(sid) as f64) as f32;
                 let Some(s) = world.session_mut(sid) else { return };
                 match made {
                     Some(_) => {
                         let dpi = s.window_dpi(id);
-                        s.events.display(id, dpi, 60.0);
+                        s.events.display(id, dpi, refresh);
                         s.events.geom(id, geom[0] as f64, geom[1] as f64, geom[2] as f64, geom[3] as f64, dpi, window_state::RESTORE);
                         s.events.frame_ready(id, 0);
                     }
@@ -687,20 +1091,27 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
                 }
                 return;
             }
-            // a dropdown and an XR view are always windows of their own
-            let adopted = (!matches!(kind & 0xff, window_kind::DROPDOWN | window_kind::XR) && (adopt || gpu.auto_adopt())).then(|| world.adopt_window(sid, id)).flatten();
-            // the app asked for its window's size (its `inner_size`): a host window that keeps
-            // no geometry of its own takes it, as the app's window would natively
+            // Dropdowns, notices and XR views always have windows of their own.
+            let adopted = (!matches!(kind & 0xff, window_kind::DROPDOWN | window_kind::NOTICE | window_kind::XR) && (adopt || gpu.auto_adopt())).then(|| world.adopt_window(sid, id)).flatten();
+            let lent_state = adopted.and_then(|_| world.session(sid)?.windows.get(sid, id).ok().map(|w| w.val.state));
+            // the app's create rect: the place it names, or the size it asks for, applied to the
+            // adopted window as it would be natively (adopted_geom)
             let requested = geom;
-            let resize = adopted.and_then(|(g, keeps)| {
-                let sized = requested[2].is_finite() && requested[3].is_finite() && requested[2] > 0.0 && requested[3] > 0.0;
-                (!keeps && sized && (g[2], g[3]) != (requested[2], requested[3])).then_some([g[0], g[1], requested[2], requested[3]])
-            });
+            let resize = adopted.and_then(|(g, hold)| adopted_geom(g, hold, requested));
+            // The window system holds the frame a fullscreen or maximized window returns to.
+            let resize = resize.filter(|_| !matches!(lent_state, Some(window_state::FULLSCREEN | window_state::MAXIMIZE)));
             let Some(s) = world.session_mut(sid) else { return };
             let geom = match adopted {
                 Some((g, _)) => g,
                 None => {
-                    if s.windows.insert(sid, id, sid, WindowObj { kind, parent, geom, adoptable: sid == HOST, ..Default::default() }).is_err() {
+                    // the host's own create of a window `host_window` registered: an insert would
+                    // replace the entry and lose its `host_geom` and loan, so it is updated in place
+                    let host = if sid == HOST { s.windows.get_mut(sid, id).ok() } else { None };
+                    if let Some(w) = host.filter(|w| w.val.adoptable) {
+                        w.val.kind = kind;
+                        w.val.parent = parent;
+                        w.val.geom = geom;
+                    } else if s.windows.insert(sid, id, sid, WindowObj { kind, parent, geom, adoptable: sid == HOST, ..Default::default() }).is_err() {
                         s.stale();
                         return;
                     }
@@ -720,7 +1131,7 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
                 let geom = unplaced_at_origin(geom);
                 let dpi = s.dpi;
                 if let Ok(w) = s.windows.get_mut(sid, id) { w.val.geom = geom; w.val.dpi = Some(dpi); }
-                s.events.geom(id, geom[0] as f64, geom[1] as f64, geom[2] as f64, geom[3] as f64, dpi, window_state::RESTORE);
+                s.events.geom(id, geom[0] as f64, geom[1] as f64, geom[2] as f64, geom[3] as f64, dpi, lent_state.unwrap_or(window_state::RESTORE));
                 s.events.frame_ready(id, 0);
             }
             if let Some(geom) = resize {
@@ -771,6 +1182,12 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
             };
             if w.val.is_hosted() { return; }
             let (dpi, state) = (w.val.dpi.unwrap_or(s.dpi), w.val.state);
+            if w.val.embedded.is_some() {
+                let geom = unplaced_at_origin(geom);
+                world.window_geom(sid, id, geom, dpi, state);
+                world.resize_embedded(sid, id, [geom[2], geom[3]], dpi, now);
+                return;
+            }
             let badge = sid == HOST && w.val.kind & 0xff == window_kind::BADGE;
             if badge {
                 badge_moved(world, id, Some(geom));
@@ -799,21 +1216,30 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
                 s.bad();
                 return;
             }
-            let value = Some(crate::AppCaption { top, height, buttons, dark });
+            let caption = crate::AppCaption { top, height, buttons, dark };
             // a lent window's caption is the host window's: session 0 draws by it
             match w.val.alias_of {
                 Some(host) => {
                     if let Some(h) = world.session_mut(HOST).and_then(|s| s.windows.get_mut(HOST, host).ok()) {
-                        h.val.app_caption = value;
+                        h.val.app_caption = Some(caption);
                     }
                 }
-                None => w.val.app_caption = value,
+                None => {
+                    w.val.app_caption = Some(caption);
+                    #[cfg(windows)]
+                    if !w.val.is_hosted() {
+                        os_cmd(gpu, sid, OsCmd::WindowCaption { id, caption });
+                    }
+                }
             }
             return;
         }
         HalCmd::ParentMessage { message } => {
             let Some(s) = world.session(sid) else { return };
-            if s.parent == 0 { deny(world, sid); return; }
+            if s.parent == 0 {
+                if !gpu.host_message(sid, message) { deny(world, sid); }
+                return;
+            }
             let parent = s.parent;
             world.to_session(parent, |q| q.child_message(sid, message));
             return;
@@ -893,10 +1319,10 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
                 s.bad();
                 return;
             }
-            // an opaque panel the backend does not compose itself: the executor composes it
-            // through the window's layer, or, without one, there is no panel (the app keeps the
-            // window and its input; nothing would show what the input went to)
-            let composed = layer.is_none() && !gpu.overlays();
+            // a panel or window layer the backend does not compose itself: the executor composes
+            // it through the window's badge layer, or, without one, there is none (the app keeps
+            // the window and its input; nothing would show what the input went to)
+            let composed = if layer.is_none() { !gpu.overlays() } else { !gpu.layers() };
             if on && composed && !gpu.badges() {
                 s.stats.overlay_unsupported += 1;
                 return;
@@ -907,7 +1333,8 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
                 return;
             }
             let was_composed = w.val.overlay.as_ref().is_some_and(|o| o.composed);
-            w.val.overlay = next.map(|(rect, layer)| WindowOverlay { rect, frame: None, layer, input, composed: on && composed });
+            // (a new layer takes the app's newest frame before its first frame)
+            w.val.overlay = next.map(|(rect, layer)| WindowOverlay { rect, frame: None, layer, input, composed: on && composed, fresh: true });
             gpu.window_overlay(s, id, on.then_some(rect), layer, now);
             if was_composed || composed {
                 sync_layer(gpu, world, id);
@@ -972,6 +1399,19 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
             // image (it is opaque: nothing of the app shows) and presented; the borrower's frames
             // under it only render into the retained image
             if overlay && covered { kind |= target::BADGES; }
+            // a composed window layer samples the borrower's newest frame: copied into its
+            // texture first, once per borrower frame (a frame the window system still has: at
+            // the next frame)
+            let fresh_layer = if overlay && covered {
+                s.windows.get(sid, target).ok().and_then(|w| w.val.overlay.as_ref())
+                    .filter(|o| o.fresh && !o.layer.is_none()).map(|o| o.layer)
+            } else {
+                None
+            };
+            if let Some(layer) = fresh_layer {
+                let taken = gpu.layer_copy(s, target, layer, now);
+                if let Some(o) = s.windows.get_mut(sid, target).ok().and_then(|w| w.val.overlay.as_mut()) { o.fresh = !taken; }
+            }
             // Adoption may race the owner's last draw. Once the borrower encodes
             // a window frame, only it may replace that image. Uploads remain valid.
             if sid == HOST && kind & !target::FLAGS == target::WINDOW
@@ -987,6 +1427,17 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
             };
             if !live {
                 s.stale();
+                drop_frame(world, sid, target, packet, view, now);
+                return;
+            }
+            // a pass's colour attachments past the fourth are one whole record inside the arena
+            let colors_ok = view.frames.get(packet as usize).is_some_and(|p| {
+                let start = p.passes.off as usize;
+                start.checked_add(p.passes.len as usize).and_then(|end| view.passes.get(start..end))
+                    .is_some_and(|passes| passes.iter().all(|pass| crate::buffers::pass_colors_valid(view.arena, pass)))
+            });
+            if !colors_ok {
+                s.bad();
                 drop_frame(world, sid, target, packet, view, now);
                 return;
             }
@@ -1012,26 +1463,18 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
                     return;
                 }
             }
-            // an embedded window's surface now holds this frame
+            // an embedded window's frame draws into a render target of its ring the parent does not sample
             if kind & !target::FLAGS == target::WINDOW {
                 let frame = view.frames.get(packet as usize).map_or(0, |p| p.frame);
-                let tex = s.windows.get_mut(sid, target).ok().and_then(|w| {
-                    w.val.embedded.as_mut().map(|em| {
-                        em.frames += 1;
-                        em.last_frame = frame;
-                        em.tex
-                    })
-                });
-                if let Some(tex) = tex {
-                    s.ledger.touch(Kind::Texture, tex.index, tex.gen, frame, now);
-                }
+                world.embedded_target(sid, target, frame, now);
             }
+            let Some(s) = world.session_mut(sid) else { return };
             #[cfg(not(target_arch = "wasm32"))]
             if crate::framecap::armed() {
                 crate::framecap::on_frame(gpu, s, sid, target, kind, packet, view, now);
             }
             let prev_frame = s.frame;
-            let Some(submitted) = gpu.frame(s, sid, target, kind, packet, view, now) else {
+            let Some(submitted) = execute_frame(gpu, s, target, kind, packet, view, now) else {
                 s.frame = prev_frame;
                 drop_frame(world, sid, target, packet, view, now);
                 return;
@@ -1072,11 +1515,23 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
             if let Some(id) = host {
                 if let Some(w) = world.session_mut(HOST).and_then(|s| s.windows.get_mut(HOST, id).ok()) {
                     w.val.borrower_frame = true;
+                    w.val.borrower_beat = None;
+                    if let Some(o) = w.val.overlay.as_mut() { o.fresh = true; }
                 }
             }
-            // the window's badge layer over the frame it now shows
+            // the window's badge layer over the frame it now shows (a riding badge frame showed
+            // with it)
             if submitted.window && kind & target::PICK == 0 && (host.is_some() || sid == HOST) {
-                replay_badges(gpu, world, host.unwrap_or(target), now);
+                let window = host.unwrap_or(target);
+                replay_badges(gpu, world, window, now);
+                let ride = world.session_mut(HOST).and_then(|s| s.windows.get_mut(HOST, window).ok()).and_then(|w| {
+                    let ride = w.val.ride.take();
+                    if ride.is_some() { w.val.shown_beat = Some(w.val.beats); }
+                    ride
+                });
+                if let Some((frame, _)) = ride {
+                    world.retire_frame(HOST, window, frame, now);
+                }
             }
             if gpu.completes_inline() {
                 if submitted.window && !overlay {
@@ -1132,6 +1587,13 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
             }
             return;
         }
+        #[cfg(any(makepad_os, test))]
+        HalCmd::GameOut { .. } => {
+            if let Some((game, session)) = world.game_session(sid) {
+                game.dispatch(session, &c);
+                return;
+            }
+        }
         // ---- the font service (the host's glyph atlases)
         HalCmd::FontOpen { .. } | HalCmd::GlyphRequest { .. } | HalCmd::GlyphRelease { .. } | HalCmd::GlyphTouch { .. } => {
             crate::font::command(gpu, world, sid, c);
@@ -1154,7 +1616,7 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
     if s.parent != 0
         && matches!(
             c,
-            HalCmd::ImeShow { .. } | HalCmd::ImeHide { .. } | HalCmd::ImeSync { .. } | HalCmd::Cursor { .. } | HalCmd::PointerLock { .. } | HalCmd::ClipSet { .. } | HalCmd::ClipRead { .. } | HalCmd::SelectionSet { .. } | HalCmd::ClipboardActions { .. } | HalCmd::SelectionHandles { .. }
+            HalCmd::ImeShow { .. } | HalCmd::ImeHide { .. } | HalCmd::ImeSync { .. } | HalCmd::Cursor { .. } | HalCmd::CursorImage { .. } | HalCmd::CursorMove { .. } | HalCmd::PointerLock { .. } | HalCmd::ClipSet { .. } | HalCmd::ClipRead { .. } | HalCmd::SelectionSet { .. } | HalCmd::ClipboardActions { .. } | HalCmd::SelectionHandles { .. }
         )
     {
         if !s.focused {
@@ -1171,6 +1633,12 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
             s.strings.insert(id, String::from_utf8_lossy(bytes).into_owned());
         }
         HalCmd::Quit {} => s.quit = true,
+        HalCmd::QuitCancel {} => {
+            if !s.auxiliary {
+                #[cfg(target_os = "macos")]
+                crate::backend::apple::appkit::cancel_terminate();
+            }
+        }
         HalCmd::TimerStart { timer, interval_ns, repeat } => {
             s.timers.insert(timer, TimerObj { interval_ns, repeat, due_ns: now + interval_ns });
         }
@@ -1206,6 +1674,7 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
                 s.events.gpu_prof_recording(&rec.encode());
             }
         }
+        HalCmd::GpuProfStop {} => crate::gpu_prof::app_stop(sid),
         HalCmd::WindowScreenOrigin { id, origin, has } => {
             crate::a11y::set_screen_origin(crate::a11y::window_key(sid, id.index), has.then_some((origin[0], origin[1])));
         }
@@ -1213,19 +1682,19 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
             crate::a11y::set_window_active(crate::a11y::window_key(sid, id.index), active);
         }
         HalCmd::HostedPresented { id, frame } => {
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
             crate::hosted_native::presented(sid, id, frame);
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))))]
             let _ = (id, frame);
         }
         HalCmd::HostedNativeBridge {} => {
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
             crate::hosted_native::enable_bridge(sid);
         }
         HalCmd::HostedNativeIn { bytes } => {
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
             crate::hosted_native::receive_bytes(bytes);
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))))]
             let _ = bytes;
         }
         HalCmd::WindowHostedGeom { id, geom, dpi } => match s.windows.get_mut(sid, id) {
@@ -1259,6 +1728,11 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
         HalCmd::XrPoseLead { id, lead_ns } => os_window(gpu, s, id, OsCmd::XrPoseLead { id, lead_ns }),
         HalCmd::XrRefreshRate { id, millihertz } => os_window(gpu, s, id, OsCmd::XrRefreshRate { id, millihertz }),
         HalCmd::XrHaptic { id, hand, amplitude, duration_us } => os_window(gpu, s, id, OsCmd::XrHaptic { id, hand, amplitude, duration_us }),
+        HalCmd::XrLayers { id, layers } => {
+            if let Some(inputs) = crate::buffers::read_items::<crate::xr_layers::Layers>(layers, 1).next() {
+                if s.windows.get(s.id, id).is_ok() { gpu.xr_layers(s.id, id, inputs); }
+            }
+        }
         HalCmd::XrFrameEyes { id, eyes } => {
             let mut it = crate::buffers::read_items::<crate::XrEye>(eyes, 2);
             let at = 2 * <crate::XrEye as crate::buffers::Wire>::SIZE;
@@ -1283,6 +1757,22 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
         }
         HalCmd::ChromelessWhenMax { id, on } => os_window(gpu, s, id, OsCmd::ChromelessWhenMax { id, on }),
         HalCmd::Cursor { id, cursor } => os_window(gpu, s, id, OsCmd::Cursor { id, cursor }),
+        HalCmd::CursorImage { id, texture, hotspot } => {
+            let picture = texture.is_none() || s.textures.get(sid, texture).is_ok_and(|t| t.val.lent.is_none()
+                && !format::is_depth(t.val.format) && t.val.w <= CURSOR_IMAGE_MAX && t.val.h <= CURSOR_IMAGE_MAX);
+            if picture && hotspot.iter().all(|v| v.is_finite()) {
+                os_window(gpu, s, id, OsCmd::CursorImage { id, texture, hotspot });
+            } else {
+                s.bad();
+            }
+        }
+        HalCmd::CursorMove { id, pos, visible } => {
+            if pos.iter().all(|v| v.is_finite()) {
+                os_window(gpu, s, id, OsCmd::CursorMove { id, pos, visible });
+            } else {
+                s.bad();
+            }
+        }
         HalCmd::PointerLock { id, mode } => os_window(gpu, s, id, OsCmd::PointerLock { id, mode }),
         HalCmd::ImeShow { id, area, config } => os_window(gpu, s, id, OsCmd::ImeShow { id, area, config }),
         HalCmd::ImeHide { id } => os_window(gpu, s, id, OsCmd::ImeHide { id }),
@@ -1319,8 +1809,29 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
         HalCmd::ShowInDock { on } => {
             os_cmd(gpu, sid, OsCmd::ShowInDock { on });
         }
+        HalCmd::AppBadge { has_label, label } => {
+            #[cfg(target_os = "macos")]
+            {
+                let label = has_label.then(|| String::from_utf8_lossy(label).into_owned());
+                if os_cmd(gpu, sid, OsCmd::AppBadge { label }) { return; }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (has_label, label);
+            static BADGE_NOTED: std::sync::Once = std::sync::Once::new();
+            BADGE_NOTED.call_once(|| eprintln!("[hal] this backend does not support app icon badges"));
+        }
+        HalCmd::RequestAttention {} => {
+            #[cfg(target_os = "macos")]
+            if os_cmd(gpu, sid, OsCmd::RequestAttention) { return; }
+            static ATTENTION_NOTED: std::sync::Once = std::sync::Once::new();
+            ATTENTION_NOTED.call_once(|| eprintln!("[hal] this backend does not support attention requests"));
+        }
         HalCmd::ActivateApp {} => {
             os_cmd(gpu, sid, OsCmd::ActivateApp);
+        }
+        HalCmd::ActivateWindow { id, token } => {
+            let token = activation_token(token);
+            os_window(gpu, s, id, OsCmd::ActivateWindow { id, token });
         }
         HalCmd::MenuSet { count, items } => {
             let items: Vec<(MenuItem, String)> = read_items::<MenuItem>(items, count).map(|i| (i, s.string(i.str).unwrap_or("").to_string())).collect();
@@ -1340,6 +1851,21 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
         HalCmd::TrayRemove { tray } => {
             os_cmd(gpu, sid, OsCmd::TrayRemove { tray });
         }
+        HalCmd::NotifyPost { id, title, body } => {
+            let title = s.string(title).unwrap_or("").to_string();
+            let body = s.string(body).unwrap_or("").to_string();
+            os_cmd(gpu, sid, OsCmd::NotifyPost { id, title, body });
+        }
+        HalCmd::NotifyRemove { id } => {
+            os_cmd(gpu, sid, OsCmd::NotifyRemove { id });
+        }
+        HalCmd::WindowAtCorner { id, corner, w, h, margin } => {
+            if corner <= screen_corner::BOTTOM_RIGHT && w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0 && margin.is_finite() && margin >= 0.0 {
+                os_window(gpu, s, id, OsCmd::WindowAtCorner { id, corner, w, h, margin });
+            } else {
+                s.bad();
+            }
+        }
         HalCmd::WindowAtTray { id, tray, w, h } => {
             if w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0 {
                 os_window(gpu, s, id, OsCmd::WindowAtTray { id, tray, w, h });
@@ -1355,9 +1881,10 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
             let text = String::from_utf8_lossy(text).into_owned();
             os_cmd(gpu, sid, OsCmd::SelectionSet { text });
         }
-        HalCmd::ClipSet { text } => {
-            s.clipboard = String::from_utf8_lossy(text).into_owned();
-            os_cmd(gpu, sid, OsCmd::ClipSet { text: s.clipboard.clone() });
+        HalCmd::ClipSet { data } => {
+            let data = crate::clipboard::ClipboardData::read(data).unwrap_or_default();
+            s.clipboard = data.text.clone();
+            os_cmd(gpu, sid, OsCmd::ClipSet { data });
         }
         HalCmd::ClipRead { req, primary } => {
             if !os_cmd(gpu, sid, OsCmd::ClipRead { req, primary }) {
@@ -1410,22 +1937,29 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
             }
         }
         HalCmd::DirectPointerSpeed { touchpad, hundredths } => {
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
             if os_cmd(gpu, sid, OsCmd::DirectPointerSpeed { touchpad, hundredths }) { return; }
             let _ = (touchpad, hundredths);
             s.bad();
         }
         HalCmd::DirectNaturalScroll { touchpad, on } => {
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
             if os_cmd(gpu, sid, OsCmd::DirectNaturalScroll { touchpad, on }) { return; }
             let _ = (touchpad, on);
             s.bad();
         }
         HalCmd::DirectTapToClick { on } => {
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
             if os_cmd(gpu, sid, OsCmd::DirectTapToClick { on }) { return; }
             let _ = on;
             s.bad();
+        }
+        HalCmd::PrintPdf { req, title, pdf } => {
+            let title = s.string(title).unwrap_or("").to_string();
+            let pdf = std::sync::Arc::from(pdf);
+            if !os_cmd(gpu, sid, OsCmd::PrintPdf { req, title, pdf }) {
+                s.events.print_result(req, print_status::UNSUPPORTED, &[]);
+            }
         }
         HalCmd::FileDialog { req, kind, title, location, filename, count, filters } => {
             let filters = read_strs(filters, count);
@@ -1444,9 +1978,15 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
                 let now = world.now();
                 world.request_embedded_frame(sid, id, now);
             }
-            Ok(_) => {
-                if !os_cmd(gpu, sid, OsCmd::FrameRequest { id }) {
-                    s.events.frame_ready(id, 0);
+            Ok(e) => {
+                // a lent window's beat is asked for by the borrower's alias, the window's owner
+                // with the backend, whichever side asked (`lent_beat_request`)
+                let lent = if sid == HOST { (e.lent_to != 0).then_some(id) } else { e.val.alias_of };
+                let (owner, wid) = lent.and_then(|hid| lent_beat_request(gpu, world, sid, hid, now)).unwrap_or((sid, id));
+                if !os_cmd(gpu, owner, OsCmd::FrameRequest { id: wid }) {
+                    if let Some(s) = world.session_mut(sid) {
+                        s.events.frame_ready(id, 0);
+                    }
                 }
             }
             Err(_) => s.stale(),
@@ -1454,7 +1994,15 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
 
         HalCmd::TextureCreate { id, usage, format: fmt, w, h, depth_mips, attr } => {
             let [depth, mips] = depth_mips;
-            if format::texel_bytes(fmt) == 0 || w == 0 || h == 0 || id.index >= LENT_BASE {
+            let is_vol = usage & usage::VOLUME != 0;
+            let max_mips = 32 - w.max(h).max(if is_vol { u32::from(depth).max(1) } else { 1 }).leading_zeros();
+            if format::texel_bytes(fmt) == 0 || w == 0 || h == 0 || mips == 0 || u32::from(mips) > max_mips || id.index >= LENT_BASE {
+                s.bad();
+                return;
+            }
+            if is_vol && (usage & !(usage::NO_AUTO_MIPS | usage::RENDER_TARGET) != (usage::SAMPLED | usage::VOLUME)
+                || depth == 0
+                || w.max(h).max(u32::from(depth)) > gpu.volume_limit(fmt)) {
                 s.bad();
                 return;
             }
@@ -1463,8 +2011,9 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
             insert_texture(gpu, s, id, obj, attr, now);
         }
         // the HAL's own ids (embedded window surfaces and their aliases) are not Cx's to touch
-        HalCmd::TextureUpdate { id, .. } | HalCmd::TextureDestroy { id } if id.index >= LENT_BASE => s.bad(),
-        HalCmd::TextureUpdate { id, mip, rect, layer, bytes } => {
+        HalCmd::TextureUpdate { id, .. } | HalCmd::TextureUpdateStencil { id, .. } | HalCmd::TextureUpdate3d { id, .. } | HalCmd::TextureDestroy { id } if id.index >= LENT_BASE => s.bad(),
+        HalCmd::TextureUpdate { id, mip, rect, layer, bytes } | HalCmd::TextureUpdateStencil { id, mip, rect, layer, bytes } => {
+            let stencil = matches!(c, HalCmd::TextureUpdateStencil { .. });
             // SAFETY: the Slice is the caller's memory, borrowed for this hal_submit call
             let data = unsafe { bytes.as_bytes() };
             match s.textures.get_mut(sid, id) {
@@ -1473,15 +2022,52 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
                     let [x, y, rw, rh] = rect;
                     let level = mip as u32;
                     let (mw, mh) = ((t.w >> level.min(t.mips - 1)).max(1), (t.h >> level.min(t.mips - 1)).max(1));
-                    let fits = level < t.mips && layer < t.depth && x.checked_add(rw).is_some_and(|v| v <= mw) && y.checked_add(rh).is_some_and(|v| v <= mh);
-                    if !fits || data.len() as u64 != format::level_bytes(t.format, rw, rh) {
+                    let md = if t.is_volume() { (t.depth >> level.min(t.mips - 1)).max(1) } else { t.depth };
+                    let fits = level < t.mips && layer < md && x.checked_add(rw).is_some_and(|v| v <= mw) && y.checked_add(rh).is_some_and(|v| v <= mh);
+                    let size = if stencil { u64::from(rw) * u64::from(rh) } else { format::level_bytes(t.format, rw, rh) };
+                    if !fits || data.len() as u64 != size || (stencil && format::stencil_byte(t.format).is_none()) {
                         s.stats.bad_args += 1;
                     } else {
                         e.val.uploaded += data.len() as u64;
-                        gpu.texture_update(s, id, &t, mip, rect, layer, data);
+                        if stencil {
+                            let started = clock_ns();
+                            gpu.texture_update_stencil(s, id, mip, rect, layer, data);
+                            s.stats.upload_ns += clock_ns().saturating_sub(started);
+                            s.stats.upload_bytes += data.len() as u64;
+                        } else {
+                            upload_texture(gpu, s, id, &t, mip, rect, layer, data);
+                        }
                     }
                 }
                 Err(_) => s.stale(),
+            }
+        }
+        HalCmd::TextureUpdate3d { id, xywh: [x, y, w, h], z_depth: [z, d], bytes } => {
+            let Ok(entry) = s.textures.get(sid, id) else { s.stale(); return };
+            let t = entry.val.clone();
+            let (z, d) = (u32::from(z), u32::from(d));
+            let fits = |origin: u32, len: u32, limit: u32| len > 0 && origin.checked_add(len).is_some_and(|end| end <= limit);
+            if !t.is_volume() || !fits(x, w, t.w) || !fits(y, h, t.h) || !fits(z, d, t.depth) {
+                s.bad();
+                return;
+            }
+            // SAFETY: the writer's bytes are borrowed only during this submit.
+            let data = unsafe { bytes.as_bytes() };
+            if format::level_bytes(t.format, w, h).checked_mul(u64::from(d)) != Some(data.len() as u64) {
+                s.bad();
+                return;
+            }
+            s.stats.upload_bytes += data.len() as u64;
+            let started = clock_ns();
+            let result = gpu.texture_update_3d(s, id, &t, [x, y, z], [w, h, d], data);
+            s.stats.upload_ns += clock_ns().saturating_sub(started);
+            match result {
+                Ok(()) => s.textures.get_mut(sid, id).unwrap().val.uploaded += data.len() as u64,
+                Err(reason) => {
+                    eprintln!("[hal] volume upload {id:?}: {reason}");
+                    // A partially populated allocation must be refilled from its CPU image.
+                    s.events.texture_evicted(id);
+                }
             }
         }
         HalCmd::TextureDestroy { id } => match s.textures.remove(sid, id) {
@@ -1492,11 +2078,13 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
             Err(_) => s.stale(),
         },
         HalCmd::TextureReadback { id, req, rect } => {
-            if s.textures.get(sid, id).is_ok() {
+            if s.textures.get(sid, id).is_ok_and(|entry| entry.val.is_volume()) {
+                s.events.readback(req, readback::FAILED, rect, None);
+            } else if s.textures.get(sid, id).is_ok() {
                 gpu.texture_readback(s, id, req, rect);
             } else {
                 s.stale();
-                s.events.readback(req, readback::STALE, rect, &[]);
+                s.events.readback(req, readback::STALE, rect, None);
             }
         }
         HalCmd::TextureShare { id } => match s.textures.get(sid, id) {
@@ -1558,6 +2146,7 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
             if let Ok(e) = s.buffers.get_mut(sid, id) {
                 e.val = obj.clone();
             }
+            s.stats.buffer_creates += 1;
             s.ledger.add(LedgerEntry {
                 kind: Kind::Buffer,
                 detail: buffer_detail(kind),
@@ -1580,28 +2169,10 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
         HalCmd::BufferUpdate { id, off, bytes } => {
             // SAFETY: as TextureUpdate
             let data = unsafe { bytes.as_bytes() };
-            match s.buffers.get_mut(sid, id) {
-                Ok(e) => {
-                    if off.checked_add(data.len() as u64).is_some_and(|end| end <= e.val.size) {
-                        e.val.uploaded += data.len() as u64;
-                        let mut b = e.val.clone();
-                        gpu.buffer_update(s, id, &mut b, off, data);
-                        // the device may have replaced the storage: its size is the ledger's
-                        if let Ok(e) = s.buffers.get_mut(sid, id) {
-                            e.val = b.clone();
-                        }
-                        if let Some(l) = s.ledger.get_mut(Kind::Buffer, id.index) {
-                            if l.gen == id.gen {
-                                l.bytes = b.bytes;
-                            }
-                        }
-                    } else {
-                        eprintln!("[hal] buffer upload rejected: session={sid} buffer={id:?} offset={off} bytes={} size={}", data.len(), e.val.size);
-                        s.stats.bad_args += 1;
-                    }
-                }
-                Err(_) => s.stale(),
-            }
+            update_buffer(gpu, s, sid, id, BufferParts::list(&[(off, data)]));
+        }
+        HalCmd::BufferUpdateParts { id, parts } => {
+            if parts.is_whole() { update_buffer(gpu, s, sid, id, parts) } else { s.bad() }
         }
         HalCmd::BufferReadbacks { req, ranges } => {
             let ranges = crate::compute::records::<BufferReadRange>(ranges, Range { off: 0, len: ranges.len() as u32 });
@@ -1624,9 +2195,102 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
             }
             Err(_) => s.stale(),
         },
+        HalCmd::BufferCopy { src, dst, src_off, dst_off, len } => {
+            if src.index >= LENT_BASE || dst.index >= LENT_BASE {
+                s.bad();
+                return;
+            }
+            let (Ok(sb), Ok(db)) = (s.buffers.get(sid, src), s.buffers.get(sid, dst)) else {
+                s.stale();
+                return;
+            };
+            let ok = src_off.checked_add(len).is_some_and(|end| end <= sb.val.size)
+                && dst_off.checked_add(len).is_some_and(|end| end <= db.val.size);
+            if !ok {
+                s.bad();
+                return;
+            }
+            if len > 0 {
+                s.ledger.touch(Kind::Buffer, src.index, src.gen, s.frame, now);
+                s.ledger.touch(Kind::Buffer, dst.index, dst.gen, s.frame, now);
+                gpu.buffer_copy(s, src, dst, src_off, dst_off, len);
+            }
+        }
+        HalCmd::BufferClear { id, off, len } => {
+            if id.index >= LENT_BASE {
+                s.bad();
+                return;
+            }
+            let Ok(b) = s.buffers.get(sid, id) else {
+                s.stale();
+                return;
+            };
+            if off.checked_add(len).is_none_or(|end| end > b.val.size) {
+                s.bad();
+                return;
+            }
+            if len > 0 {
+                s.ledger.touch(Kind::Buffer, id.index, id.gen, s.frame, now);
+                gpu.buffer_clear(s, id, off, len);
+            }
+        }
+        HalCmd::TextureCopy { src, dst, params } => {
+            if src.index >= LENT_BASE || dst.index >= LENT_BASE || params.len() != <TextureCopyParams as crate::buffers::Wire>::SIZE {
+                s.bad();
+                return;
+            }
+            let p = <TextureCopyParams as crate::buffers::Wire>::read(params);
+            let (Ok(st), Ok(dt)) = (s.textures.get(sid, src), s.textures.get(sid, dst)) else {
+                s.stale();
+                return;
+            };
+            let (st, dt) = (st.val.clone(), dt.val.clone());
+            let [ew, eh, ed] = p.extent;
+            if ew == 0 || eh == 0 || ed == 0 || format::linear(st.format) != format::linear(dt.format) || p.src_mip >= st.mips || p.dst_mip >= dt.mips
+                || (st.is_volume() && p.src_layer != 0) || (dt.is_volume() && p.dst_layer != 0) {
+                s.bad();
+                return;
+            }
+            let [sw, sh] = st.mip_size(p.src_mip);
+            let [dw, dh] = dt.mip_size(p.dst_mip);
+            // a volume's slices are z at the level, its layer 0; a layered texture's are its layers
+            let src_z = p.src_layer.checked_add(p.src_origin[2]).and_then(|z| z.checked_add(ed));
+            let dst_z = p.dst_layer.checked_add(p.dst_origin[2]).and_then(|z| z.checked_add(ed));
+            let fits = p.src_origin[0].checked_add(ew).is_some_and(|v| v <= sw)
+                && p.src_origin[1].checked_add(eh).is_some_and(|v| v <= sh)
+                && p.dst_origin[0].checked_add(ew).is_some_and(|v| v <= dw)
+                && p.dst_origin[1].checked_add(eh).is_some_and(|v| v <= dh)
+                && src_z.is_some_and(|z| z <= st.mip_slices(p.src_mip))
+                && dst_z.is_some_and(|z| z <= dt.mip_slices(p.dst_mip));
+            if !fits {
+                s.bad();
+                return;
+            }
+            s.ledger.touch(Kind::Texture, src.index, src.gen, s.frame, now);
+            s.ledger.touch(Kind::Texture, dst.index, dst.gen, s.frame, now);
+            gpu.texture_copy(s, src, dst, &p);
+        }
+        HalCmd::TextureGenerateMips { id } => {
+            if id.index >= LENT_BASE {
+                s.bad();
+                return;
+            }
+            let Ok(t) = s.textures.get(sid, id) else {
+                s.stale();
+                return;
+            };
+            if format::is_block(t.val.format) || format::is_depth(t.val.format) || format::is_integer(t.val.format) {
+                s.bad();
+                return;
+            }
+            if t.val.mips > 1 {
+                s.ledger.touch(Kind::Texture, id.index, id.gen, s.frame, now);
+                gpu.texture_generate_mips(s, id);
+            }
+        }
         HalCmd::PipelineCreate { id, dialect, attr, desc } => match PipelineBlob::parse(desc) {
             Some(b) => {
-                let obj = PipelineObj { dialect, desc: b.desc, blob: desc.into() };
+                let obj = PipelineObj { dialect, desc: b.desc, blob: desc.into(), unsupported: None };
                 match s.pipelines.insert(sid, id, sid, obj) {
                     Ok(old) => {
                         if old.is_some() {
@@ -1663,6 +2327,11 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
                         match gpu.pipeline_create(s, id, dialect, &b, attr) {
                             PipeStatus::Ready => s.events.pipeline_ready(id),
                             PipeStatus::Failed(log) => s.events.pipeline_failed(id, log.as_bytes()),
+                            PipeStatus::Unsupported(reason) => {
+                                s.pipelines.get_mut(sid, id).unwrap().val.unsupported = Some(reason);
+                                s.events.pipeline_failed(id, reason.as_bytes());
+                                s.events.pipeline_layout_failed(id, PipelineLayout::UNPROBED, reason.as_bytes());
+                            }
                             PipeStatus::Pending => s.pipelines_pending += 1,
                         }
                     }
@@ -1678,6 +2347,21 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
             Ok(_) => gpu.pipeline_wanted(sid, id),
             Err(_) => s.stale(),
         },
+        HalCmd::PipelineWantedIn { id, layout, window, colors, depth, samples_views } => match s.pipelines.get(sid, id) {
+            Ok(entry) => {
+                if let Some(reason) = entry.val.unsupported {
+                    s.events.pipeline_layout_failed(id, layout, reason.as_bytes());
+                    return;
+                }
+                gpu.pipeline_wanted(sid, id);
+                let [samples, views] = samples_views.to_le_bytes();
+                let desc = PipelineLayout { window, colors, depth, samples, views };
+                if !gpu.pipeline_wanted_in(s, id, layout, &desc) {
+                    s.events.pipeline_layout_ready(id, layout);
+                }
+            }
+            Err(_) => s.stale(),
+        },
         HalCmd::PipelineDestroy { id } => match s.pipelines.remove(sid, id) {
             Ok(_) => {
                 s.ledger.remove(Kind::Pipeline, id.index);
@@ -1688,24 +2372,18 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
             Err(_) => s.stale(),
         },
 
-        HalCmd::Pick { window, req, pos } => {
-            if s.windows.get(sid, window).is_err() {
-                s.stale();
-            }
-            gpu.pick(s, window, req, pos);
-        }
         HalCmd::Snapshot { window, req } => match s.windows.get(sid, window) {
             Ok(_) => gpu.snapshot(s, window, req),
             Err(_) => {
                 s.stale();
-                s.events.readback(req, readback::STALE, [0; 4], &[]);
+                s.events.readback(req, readback::STALE, [0; 4], None);
             }
         },
         HalCmd::WindowCopy { window, texture, req } => {
             if s.windows.get(sid, window).is_ok() && s.textures.get(sid, texture).is_ok() {
                 gpu.window_copy(s, window, texture, req);
             } else {
-                s.events.readback(req, readback::STALE, [0; 4], &[]);
+                s.events.readback(req, readback::STALE, [0; 4], None);
             }
         }
         HalCmd::A11yUpdate { id, bytes } => {
@@ -1717,7 +2395,7 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
                         gpu.a11y_prepare(crate::a11y::window_key(sid, id.index), &update);
                         let notifications = crate::a11y::apply_update(sid, id.index, update);
                         gpu.a11y_notify(crate::a11y::window_key(sid, id.index), &notifications);
-                        #[cfg(target_os = "linux")]
+                        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
                         {
                             let key = crate::a11y::window_key(sid, id.index);
                             super::linux::wm::a11y::update(key, bytes);
@@ -1728,16 +2406,29 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
             }
         }
         HalCmd::A11yActionDone { req, result } => crate::a11y::action_done(sid, req, result as u8),
+        HalCmd::InputRefused { window, reason } => {
+            if s.windows.get(sid, window).is_err() {
+                s.stale();
+            } else if let Ok(reason) = std::str::from_utf8(reason) {
+                crate::a11y::input_refused(crate::a11y::window_key(sid, window.index), reason);
+            } else {
+                s.bad();
+            }
+        }
+        HalCmd::A11yLookupDone { seq } => crate::a11y::lookup_done(sid, seq),
         HalCmd::QueryReply { req, bytes } => s.replies.push((req, bytes.to_vec())),
         HalCmd::TraceMark { text } => {
             let t = s.string(text).unwrap_or("").to_string();
             s.marks.push((now, t));
         }
         HalCmd::Budget { what, value } => s.budgets.push((what, value)),
-        HalCmd::DragReply { window, to, answer } => os_window(gpu, s, window, OsCmd::DragReply { id: window, to, answer }),
+        HalCmd::DragReply { window, to, answer, fullscreen } => os_window(gpu, s, window, OsCmd::DragReply { id: window, to, answer, fullscreen }),
 
         // ---- media
-        HalCmd::VideoPrepare { .. } | HalCmd::VideoControl { .. } | HalCmd::AudioUse { .. } | HalCmd::AudioEntry { .. } | HalCmd::Midi { .. } | HalCmd::GameOut { .. } | HalCmd::Location { .. } | HalCmd::Permission { .. } | HalCmd::NativeLayerCreate { .. } | HalCmd::NativeLayerOp { .. } | HalCmd::NativeLayerDestroy { .. } | HalCmd::VideoInput { .. } => {
+        #[cfg(any(makepad_os, test))]
+        HalCmd::AudioUse { .. } | HalCmd::AudioEntry { .. }
+            if crate::audio_host::registered().is_some_and(|host| crate::audio_host::dispatch(host, s, &c)) => {}
+        HalCmd::ArStart { .. } | HalCmd::ArStop {} | HalCmd::VideoPrepare { .. } | HalCmd::VideoControl { .. } | HalCmd::AudioUse { .. } | HalCmd::AudioEntry { .. } | HalCmd::Midi { .. } | HalCmd::GameOut { .. } | HalCmd::Location { .. } | HalCmd::Permission { .. } | HalCmd::NativeLayerCreate { .. } | HalCmd::NativeLayerOp { .. } | HalCmd::NativeLayerDestroy { .. } | HalCmd::VideoInput { .. } => {
             if !gpu.media(s, &c) {
                 media_unavailable(s, &c);
             }
@@ -1749,7 +2440,7 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
 
 fn direct_display(_gpu: &mut dyn Gpu, s: &mut Session, req: u64, command: crate::direct::DisplayCommand) {
     let tag = command.tag() as u32;
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     if os_cmd(_gpu, s.id, OsCmd::DirectDisplay { req, command }) { return; }
     s.events.direct_display_result(req, tag, false, b"this backend does not own direct displays");
 }
@@ -1761,6 +2452,9 @@ fn media_unavailable(s: &mut Session, c: &HalCmd) {
         HalCmd::NativeLayerCreate { id, .. } => s.events.native_layer_state(*id, crate::native_layer::state::REALIZED, crate::native_layer::mode::UNSUPPORTED, 0, &[]),
         HalCmd::NativeLayerDestroy { id } => s.events.native_layer_state(*id, crate::native_layer::state::CLOSED, 0, 0, &[]),
         HalCmd::VideoPrepare { video, .. } => s.events.video_status(*video, crate::media::video_status::ERROR, b"this backend has no media playback"),
+        // no world-tracked camera here: the app hears it the way a device without one answers
+        HalCmd::ArStart { .. } => s.events.ar_state(crate::ar_state::FAILED, crate::ar_state::NO_WORLD_TRACKING),
+        HalCmd::ArStop {} => s.events.ar_state(crate::ar_state::STOPPED, 0),
         _ => {}
     }
     s.stats.media_unsupported += 1;
@@ -1770,6 +2464,22 @@ fn media_unavailable(s: &mut Session, c: &HalCmd) {
 /// (`crate::xr_remote`, under every backend), the backend's window system the rest.
 fn os_cmd(gpu: &mut dyn Gpu, sid: u32, cmd: OsCmd) -> bool {
     crate::xr_remote::command(sid, &cmd) || gpu.os(sid, cmd)
+}
+
+/// The activation token an app passed with `ActivateWindow`, as the window system may see it: it
+/// came from another process (a launcher's environment, a second instance), so only printable
+/// UTF-8 without spaces passes, and no longer than a Wayland request carries (a real token is
+/// tens of bytes). Anything else activates without a token, as with none.
+pub(crate) fn activation_token(bytes: &[u8]) -> Option<String> {
+    const MAX_TOKEN: usize = 1024;
+    if bytes.is_empty() {
+        return None;
+    }
+    let token = std::str::from_utf8(bytes).ok().filter(|t| t.len() <= MAX_TOKEN && t.chars().all(|c| !c.is_control() && !c.is_whitespace()));
+    if token.is_none() {
+        eprintln!("[hal] ActivateWindow: the activation token is not one a window system issues ({} bytes); activating without it", bytes.len());
+    }
+    token.map(str::to_string)
 }
 
 /// A command for a window of the session: counted as stale when the window is gone.
@@ -1806,9 +2516,19 @@ pub(crate) fn insert_texture(gpu: &mut dyn Gpu, s: &mut Session, id: Id, obj: Te
             // it instead of sampling and rendering into an id that never got storage. A backend
             // that asks for room first (`gpu_pressure`) tells it once the room is there.
             if !gpu.texture_starved(s.id, id, &obj, &error) {
+                if !s.refused_textures.contains(&id) {
+                    s.refused_textures.push(id);
+                    eprintln!(
+                        "[hal] texture_create refused: session={} texture={id:?} {}x{} mips={} format={:?}: {error}",
+                        s.id, obj.w, obj.h, obj.mips, obj.format
+                    );
+                }
                 s.events.texture_evicted(id);
             }
             return;
+        }
+        if let Some(pos) = s.refused_textures.iter().position(|r| *r == id) {
+            s.refused_textures.swap_remove(pos);
         }
         if let Ok(e) = s.textures.get_mut(s.id, id) {
             e.val = obj.clone();
@@ -1884,5 +2604,40 @@ fn domain_control(world: &mut World, sid: u32, c: HalCmd) {
             world.to_session(sid, |q| q.domain_listed(req, list.len() as u32, &pack_domains(&list)));
         }
         _ => {}
+    }
+}
+
+#[cfg(all(test, any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+mod pass_store_tests {
+    use super::*;
+    use crate::buffers::CmdWriter;
+
+    #[test]
+    fn a_pass_says_what_it_stores() {
+        let mut world = World::new();
+        let sid = world.open_session(1, 0, false, 1.0);
+        let depth = Id::new(3, 1);
+        let obj = TextureObj { format: format::DEPTH32F, w: 8, h: 8, depth: 1, mips: 1, usage: usage::RENDER_TARGET, bytes: 256, imported: false, uploaded: 0, lent: None };
+        world.session_mut(sid).unwrap().textures.insert(sid, depth, sid, obj).unwrap();
+        let cleared = [pass_load::CLEAR; 5];
+        let mut w = CmdWriter::new(sid);
+        w.frame_begin(1, FrameMeta::default());
+        w.pass(Pass { depth, load: cleared, ..Default::default() });
+        w.pass(Pass { depth, load: cleared, store: [0, 0, 0, 0, pass_store::STORE], ..Default::default() });
+        // (another depth: a later load of the first one keeps it by the rule)
+        w.pass(Pass { depth: Id::new(4, 1), load: [pass_load::LOAD; 5], store: [pass_store::DONT_CARE; 5], ..Default::default() });
+        w.frame_end(Id::new(0, 1), target::WINDOW);
+        let buf = w.buf();
+        // SAFETY: the writer outlives the view
+        let view = unsafe { buf.view() }.unwrap();
+        let s = world.session(sid).unwrap();
+        let kept: Vec<bool> = view.passes.iter().map(|p| depth_kept(s, sid, p, &view, p.depth)).collect();
+        assert_eq!(kept, [false, true, false], "by the rule (nothing reads it), stored, and not stored though loaded");
+
+        let p = Pass { store: [pass_store::STORE, pass_store::DONT_CARE, pass_store::AUTO, pass_store::AUTO, pass_store::STORE], ..Default::default() };
+        assert!(color_kept(&p, 0, pass_load::DONT_CARE), "the pass says store");
+        assert!(!color_kept(&p, 1, pass_load::LOAD), "the pass says it does not care");
+        assert!(color_kept(&p, 2, pass_load::LOAD) && !color_kept(&p, 2, pass_load::DONT_CARE), "auto: the load rule");
+        assert!(!color_kept(&p, 4, pass_load::DONT_CARE), "a fifth colour attachment never reads the depth's store");
     }
 }

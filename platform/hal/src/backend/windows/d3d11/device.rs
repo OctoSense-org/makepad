@@ -18,6 +18,10 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
+relax_api::option_layouts! {
+    Fmt,
+}
+
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -131,6 +135,7 @@ pub fn dxgi(format: u32) -> Option<Fmt> {
     let plain = |f| Some(Fmt { resource: f, srv: f, rtv: f, dsv: DXGI_FORMAT_UNKNOWN });
     match format {
         format::RGBA8 => plain(DXGI_FORMAT_R8G8B8A8_UNORM),
+        format::RGBA8_SRGB => plain(DXGI_FORMAT(29)), // DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
         format::BGRA8 => plain(DXGI_FORMAT_B8G8R8A8_UNORM),
         format::R8 => plain(DXGI_FORMAT_R8_UNORM),
         format::RG8 => plain(DXGI_FORMAT_R8G8_UNORM),
@@ -142,6 +147,32 @@ pub fn dxgi(format: u32) -> Option<Fmt> {
         format::R32UINT => plain(DXGI_FORMAT_R32_UINT),
         format::BC7 => plain(DXGI_FORMAT_BC7_UNORM),
         format::BC5 => plain(DXGI_FORMAT_BC5_UNORM),
+        format::RG32F => plain(DXGI_FORMAT_R32G32_FLOAT),
+        format::RGBA8_SNORM => plain(DXGI_FORMAT_R8G8B8A8_SNORM),
+        format::RGB10A2UNORM => plain(DXGI_FORMAT(24)), // DXGI_FORMAT_R10G10B10A2_UNORM
+        format::RG11B10F => plain(DXGI_FORMAT(26)),     // DXGI_FORMAT_R11G11B10_FLOAT
+        format::R32SINT => plain(DXGI_FORMAT_R32_SINT),
+        format::RGBA32UINT => plain(DXGI_FORMAT_R32G32B32A32_UINT),
+        format::RGBA32SINT => plain(DXGI_FORMAT_R32G32B32A32_SINT),
+        format::R8_SNORM => plain(DXGI_FORMAT(63)),     // DXGI_FORMAT_R8_SNORM
+        format::R8_UINT => plain(DXGI_FORMAT(62)),      // DXGI_FORMAT_R8_UINT
+        format::R8_SINT => plain(DXGI_FORMAT(64)),      // DXGI_FORMAT_R8_SINT
+        format::RG8_SNORM => plain(DXGI_FORMAT(51)),    // DXGI_FORMAT_R8G8_SNORM
+        format::RG8_UINT => plain(DXGI_FORMAT(50)),     // DXGI_FORMAT_R8G8_UINT
+        format::RG8_SINT => plain(DXGI_FORMAT(52)),     // DXGI_FORMAT_R8G8_SINT
+        format::R16_UINT => plain(DXGI_FORMAT(57)),     // DXGI_FORMAT_R16_UINT
+        format::R16_SINT => plain(DXGI_FORMAT(59)),     // DXGI_FORMAT_R16_SINT
+        format::RG16_UINT => plain(DXGI_FORMAT(36)),    // DXGI_FORMAT_R16G16_UINT
+        format::RG16_SINT => plain(DXGI_FORMAT(38)),    // DXGI_FORMAT_R16G16_SINT
+        format::RGBA8_UINT => plain(DXGI_FORMAT(30)),   // DXGI_FORMAT_R8G8B8A8_UINT
+        format::RGBA8_SINT => plain(DXGI_FORMAT(32)),   // DXGI_FORMAT_R8G8B8A8_SINT
+        format::RGBA16_UINT => plain(DXGI_FORMAT(12)),  // DXGI_FORMAT_R16G16B16A16_UINT
+        format::RGBA16_SINT => plain(DXGI_FORMAT(14)),  // DXGI_FORMAT_R16G16B16A16_SINT
+        format::RG32_UINT => plain(DXGI_FORMAT(17)),    // DXGI_FORMAT_R32G32_UINT
+        format::RG32_SINT => plain(DXGI_FORMAT(18)),    // DXGI_FORMAT_R32G32_SINT
+        format::RGB10A2_UINT => plain(DXGI_FORMAT(25)), // DXGI_FORMAT_R10G10B10A2_UINT
+        format::RGB9E5_FLOAT => plain(DXGI_FORMAT(67)), // DXGI_FORMAT_R9G9B9E5_SHAREDEXP
+        format::BGRA8_SRGB => plain(DXGI_FORMAT(91)),   // DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
         // sampled and rendered by plane: R8 views are its luma, RG8 views its chroma
         format::NV12 => Some(Fmt { resource: DXGI_FORMAT_NV12, srv: DXGI_FORMAT_R8_UNORM, rtv: DXGI_FORMAT_R8_UNORM, dsv: DXGI_FORMAT_UNKNOWN }),
         format::DEPTH32F => Some(Fmt { resource: DXGI_FORMAT_R32_TYPELESS, srv: DXGI_FORMAT_R32_FLOAT, rtv: DXGI_FORMAT_UNKNOWN, dsv: DXGI_FORMAT_D32_FLOAT }),
@@ -151,6 +182,18 @@ pub fn dxgi(format: u32) -> Option<Fmt> {
             rtv: DXGI_FORMAT_UNKNOWN,
             dsv: DXGI_FORMAT_D24_UNORM_S8_UINT,
         }),
+        format::DEPTH32F_STENCIL8 => Some(Fmt {
+            resource: DXGI_FORMAT(19), // DXGI_FORMAT_R32G8X24_TYPELESS
+            srv: DXGI_FORMAT(21),      // DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+            rtv: DXGI_FORMAT_UNKNOWN,
+            dsv: DXGI_FORMAT(20),      // DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+        }),
+        format::DEPTH16 => Some(Fmt {
+            resource: DXGI_FORMAT(53), // DXGI_FORMAT_R16_TYPELESS
+            srv: DXGI_FORMAT(56),      // DXGI_FORMAT_R16_UNORM
+            rtv: DXGI_FORMAT_UNKNOWN,
+            dsv: DXGI_FORMAT(55),      // DXGI_FORMAT_D16_UNORM
+        }),
         // ASTC has no D3D11 format
         _ => None,
     }
@@ -158,11 +201,15 @@ pub fn dxgi(format: u32) -> Option<Fmt> {
 
 /// Fixed-function states, made once per device.
 pub struct States {
-    pub raster: [ID3D11RasterizerState; 2],
+    pub raster: [ID3D11RasterizerState; 3],
     /// No test; LessEqual with/without writes; Greater with/without writes.
     pub depth: [ID3D11DepthStencilState; 5],
-    /// blend states by (per-attachment mode bits, max): made on first use
+    /// blend states by (per-attachment mode bits, operation): made on first use
     pub blend: Mutex<HashMap<u32, ID3D11BlendState>>,
+    pub raster_ext: Mutex<HashMap<(u8, u8, i32, u32, u32, bool), ID3D11RasterizerState>>,
+    pub depth_ext: Mutex<HashMap<(bool, bool, u8, bool, u8, u8, [u8; 4], [u8; 4]), ID3D11DepthStencilState>>,
+    /// keyed by the colour write masks, blend enables, blend params and alpha to coverage
+    pub blend_ext: Mutex<HashMap<([u8; MAX_COLOR_ATTACHMENTS], [u8; MAX_COLOR_ATTACHMENTS], [[u8; 6]; MAX_COLOR_ATTACHMENTS], bool), ID3D11BlendState>>,
 }
 
 pub struct Device {
@@ -194,20 +241,25 @@ fn process_pools() -> Arc<crate::ledger::Pools> {
 
 impl Device {
     pub fn new() -> Result<Arc<Device>, String> {
+        // SAFETY: COM calls on objects this function creates, each checked before its next use
         unsafe {
             let factory = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0), &IDXGIFactory2::IID)
                 .and_then(|raw| IDXGIFactory2::from_raw(raw))
                 .map_err(|e| hr("CreateDXGIFactory2", e))?;
-            // the GPU with the most memory of its own (with a discrete GPU next to an iGPU the
-            // discrete one renders, the iGPU only scans out; DWM moves the frames across);
-            // adapter 0 (the primary output's) when none says more. The software adapter never.
+            // the first GPU Windows lists, which on a hybrid laptop is the one its graphics settings
+            // pick for this app; MAKEPAD_WIN_DISCRETE_GPU=1 takes the one with the most VRAM instead
+            let most_memory = std::env::var("MAKEPAD_WIN_DISCRETE_GPU").ok().as_deref() == Some("1");
+            let rank = |a: &IDXGIAdapter| match a.GetDesc() {
+                Ok(d) if d.VendorId != 0x1414 => if most_memory { d.DedicatedVideoMemory } else { 1 },
+                _ => 0,
+            };
             let mut adapter = factory.EnumAdapters(0).map_err(|e| hr("IDXGIFactory2::EnumAdapters(0)", e))?;
-            let mut best = adapter.GetDesc().map(|d| if d.VendorId == 0x1414 { 0 } else { d.DedicatedVideoMemory }).unwrap_or(0);
+            let mut best = rank(&adapter);
             let mut i = 1;
             while let Ok(a) = factory.EnumAdapters(i) {
-                let memory = a.GetDesc().map(|d| if d.VendorId == 0x1414 { 0 } else { d.DedicatedVideoMemory }).unwrap_or(0);
-                if memory > best {
-                    best = memory;
+                let r = rank(&a);
+                if r > best {
+                    best = r;
                     adapter = a;
                 }
                 i += 1;
@@ -285,7 +337,7 @@ impl Device {
                 out.ok_or_else(|| "CreateDepthStencilState returned nothing".into())
             };
             let states = States {
-                raster: [raster(D3D11_CULL_NONE)?, raster(D3D11_CULL_BACK)?],
+                raster: [raster(D3D11_CULL_NONE)?, raster(D3D11_CULL_BACK)?, raster(D3D11_CULL_FRONT)?],
                 depth: [
                     depth(false, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_COMPARISON_LESS_EQUAL)?,
                     depth(true, D3D11_DEPTH_WRITE_MASK_ALL, D3D11_COMPARISON_LESS_EQUAL)?,
@@ -294,14 +346,20 @@ impl Device {
                     depth(true, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_COMPARISON_GREATER)?,
                 ],
                 blend: Mutex::new(HashMap::new()),
+                raster_ext: Mutex::new(HashMap::new()),
+                depth_ext: Mutex::new(HashMap::new()),
+                blend_ext: Mutex::new(HashMap::new()),
             };
 
             let (mut formats, mut renderable, mut blendable) = (0u64, 0u64, 0u64);
-            for f in 0..format::COUNT {
+            for f in format::all() {
                 let Some(fmt) = dxgi(f) else { continue };
-                let support = device.CheckFormatSupport(fmt.resource).unwrap_or(0);
+                // a format counts only as far as the device reports it: sampled, or (depth and
+                // integer texels, read unfiltered) a 2D texture of it
+                let Ok(support) = device.CheckFormatSupport(fmt.resource) else { continue };
                 let srv = if fmt.srv == fmt.resource { support } else { device.CheckFormatSupport(fmt.srv).unwrap_or(0) };
-                if srv & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE.0 as u32 != 0 || (format::is_depth(f) && srv & D3D11_FORMAT_SUPPORT_TEXTURE2D.0 as u32 != 0) || f == format::R32UINT {
+                if srv & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE.0 as u32 != 0
+                    || ((format::is_depth(f) || format::is_integer(f)) && srv & D3D11_FORMAT_SUPPORT_TEXTURE2D.0 as u32 != 0) {
                     formats |= 1 << f;
                 }
                 let target = if format::is_depth(f) { device.CheckFormatSupport(fmt.dsv).unwrap_or(0) & D3D11_FORMAT_SUPPORT_DEPTH_STENCIL.0 as u32 }
@@ -361,17 +419,17 @@ impl Device {
         false
     }
 
-    /// The blend state of a draw: bit `2i` of `modes` enables the over-blend on attachment `i`,
+    /// The blend state of a draw: bit `2i` of `modes` enables blending on attachment `i`,
     /// bit `2i+1` writes it at all (an output the shader does not write keeps its pixels).
-    pub fn blend_state(&self, modes: u32, max: bool) -> Option<ID3D11BlendState> {
-        let key = modes | (max as u32) << 31;
+    pub fn blend_state(&self, modes: u32, max: bool, add: bool) -> Option<ID3D11BlendState> {
+        let key = modes | (max as u32) << 31 | (add as u32) << 30;
         let mut cache = lock(&self.states.blend);
         if let Some(b) = cache.get(&key) {
             return Some(b.clone());
         }
         let mut desc = D3D11_BLEND_DESC { AlphaToCoverageEnable: b(false), IndependentBlendEnable: b(true), ..Default::default() };
         let op = if max { D3D11_BLEND_OP_MAX } else { D3D11_BLEND_OP_ADD };
-        let dest = if max { D3D11_BLEND_ONE } else { D3D11_BLEND_INV_SRC_ALPHA };
+        let dest = if max || add { D3D11_BLEND_ONE } else { D3D11_BLEND_INV_SRC_ALPHA };
         for (i, rt) in desc.RenderTarget.iter_mut().enumerate() {
             let blend = modes & (1 << (2 * i)) != 0;
             let write = modes & (1 << (2 * i + 1)) != 0;
@@ -391,6 +449,95 @@ impl Device {
             eprintln!("[hal-d3d11] CreateBlendState: {e}");
             return None;
         }
+        let out = out?;
+        cache.insert(key, out.clone());
+        Some(out)
+    }
+
+    pub fn raster_state_ext(&self, rs: &RenderStateDesc, wireframe: bool) -> Option<ID3D11RasterizerState> {
+        let key = (rs.cull, rs.front_face, rs.depth_bias, rs.depth_bias_slope_bits, rs.depth_bias_clamp_bits, wireframe);
+        let mut cache = lock(&self.states.raster_ext);
+        if let Some(r) = cache.get(&key) { return Some(r.clone()); }
+        let cull = match rs.cull { 1 => D3D11_CULL_FRONT, 2 => D3D11_CULL_BACK, _ => D3D11_CULL_NONE };
+        let desc = D3D11_RASTERIZER_DESC {
+            FillMode: if wireframe { D3D11_FILL_MODE(2) } else { D3D11_FILL_SOLID },
+            CullMode: cull,
+            FrontCounterClockwise: b(rs.front_face != 1),
+            DepthBias: rs.depth_bias,
+            DepthBiasClamp: f32::from_bits(rs.depth_bias_clamp_bits),
+            SlopeScaledDepthBias: f32::from_bits(rs.depth_bias_slope_bits),
+            DepthClipEnable: b(rs.state_flags & render_state_flags::UNCLIPPED_DEPTH == 0),
+            ScissorEnable: b(true),
+            ..Default::default()
+        };
+        let mut out = None;
+        if unsafe { self.device.CreateRasterizerState(&desc, Some(&mut out)) }.is_err() { return None; }
+        let out = out?;
+        cache.insert(key, out.clone());
+        Some(out)
+    }
+
+    pub fn depth_state_ext(&self, rs: &RenderStateDesc, has_depth: bool) -> Option<ID3D11DepthStencilState> {
+        let d_test = has_depth && rs.state_flags & render_state_flags::DEPTH_TEST != 0;
+        let d_write = has_depth && rs.state_flags & render_state_flags::DEPTH_WRITE != 0;
+        let s_test = has_depth && rs.state_flags & render_state_flags::STENCIL_TEST != 0;
+        let key = (d_test, d_write, rs.depth_compare, s_test, rs.stencil_read_mask, rs.stencil_write_mask, rs.stencil_front, rs.stencil_back);
+        let mut cache = lock(&self.states.depth_ext);
+        if let Some(d) = cache.get(&key) { return Some(d.clone()); }
+        let cmp = |c: u8| D3D11_COMPARISON_FUNC((c.min(7) + 1) as i32);
+        let sop = |o: u8| D3D11_STENCIL_OP(match o { 0 => 1, 1 => 2, 2 => 3, 3 => 6, 4 => 4, 5 => 5, 6 => 7, 7 => 8, _ => 1 });
+        let face = |s: [u8; 4]| D3D11_DEPTH_STENCILOP_DESC {
+            StencilFailOp: sop(s[1]),
+            StencilDepthFailOp: sop(s[2]),
+            StencilPassOp: sop(s[3]),
+            StencilFunc: cmp(s[0]),
+        };
+        let desc = D3D11_DEPTH_STENCIL_DESC {
+            DepthEnable: b(d_test),
+            DepthWriteMask: if d_write { D3D11_DEPTH_WRITE_MASK_ALL } else { D3D11_DEPTH_WRITE_MASK_ZERO },
+            DepthFunc: cmp(rs.depth_compare),
+            StencilEnable: b(s_test),
+            StencilReadMask: rs.stencil_read_mask,
+            StencilWriteMask: rs.stencil_write_mask,
+            FrontFace: face(rs.stencil_front),
+            BackFace: face(rs.stencil_back),
+        };
+        let mut out = None;
+        if unsafe { self.device.CreateDepthStencilState(&desc, Some(&mut out)) }.is_err() { return None; }
+        let out = out?;
+        cache.insert(key, out.clone());
+        Some(out)
+    }
+
+    pub fn blend_state_ext(&self, rs: &RenderStateDesc) -> Option<ID3D11BlendState> {
+        let key = (rs.color_write_mask, rs.blend_enable, rs.blend_params, rs.state_flags & render_state_flags::ALPHA_TO_COVERAGE != 0);
+        let mut cache = lock(&self.states.blend_ext);
+        if let Some(b) = cache.get(&key) { return Some(b.clone()); }
+        let factor = |f: u8| D3D11_BLEND(match f {
+            0 => 1, 1 => 2, 2 => 3, 3 => 4, 4 => 5, 5 => 6,
+            6 => 9, 7 => 10, 8 => 7, 9 => 8, 10 => 11, 11 => 14, 12 => 15, _ => 2,
+        });
+        let bop = |o: u8| D3D11_BLEND_OP((o.min(4) + 1) as i32);
+        let mut desc = D3D11_BLEND_DESC {
+            AlphaToCoverageEnable: b(rs.state_flags & render_state_flags::ALPHA_TO_COVERAGE != 0),
+            IndependentBlendEnable: b(true),
+            ..Default::default()
+        };
+        for i in 0..MAX_COLOR_ATTACHMENTS {
+            let [sc, dc, oc, sa, da, oa] = rs.blend_params[i];
+            desc.RenderTarget[i] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: b(rs.blend_enable[i] != 0),
+                SrcBlend: factor(sc),
+                DestBlend: factor(dc),
+                BlendOp: bop(oc),
+                SrcBlendAlpha: factor(sa),
+                DestBlendAlpha: factor(da),
+                BlendOpAlpha: bop(oa),
+                RenderTargetWriteMask: rs.color_write_mask[i] & 0x0f,
+            };
+        }
+        let mut out = None;
+        if unsafe { self.device.CreateBlendState(&desc, Some(&mut out)) }.is_err() { return None; }
         let out = out?;
         cache.insert(key, out.clone());
         Some(out)

@@ -3,10 +3,17 @@
 
 use crate::proto::{self, Record, Sev};
 use makepad_remote::hub;
-use makepad_remote::link::{Client, Target};
+use makepad_remote::link::Client;
 use makepad_strict_json::Value;
 use std::io::Write;
 use std::time::Duration;
+// one ask of a lines service and its answer: devhub's client crate, which a crate that only asks
+// devhub depends on instead of all of devhub
+pub use makepad_devhub_client::ask::{
+    agent_seen, ask, box_link, control, has, link_cut, retry_master, retry_master_wait, said_line,
+    user_at, user_at_terminal, CONTROL_PING_LIMIT, RAN_NOTHING,
+};
+use makepad_devhub_client::ask::older;
 
 const HELP: &str = "makepad devhub (or observe): the local devhub (start it with `cargo run --release -p makepad-app-devhub`)
 call $DH; a landing's CLI goes live when its rebuild finishes
@@ -14,7 +21,12 @@ call $DH; a landing's CLI goes live when its rebuild finishes
   stream [--json] [--all]                 one line per event, live (--all: info lines too)
   ls [machine]                            machines and their JITs, each with what it is up to
   hot [--json]                            hot failures / hot loads, causes and apps (24h and all time)
-  inspect <machine>/<pid|app> <cmd...>    any inspect command on that JIT (master: every node)
+  inspect <machine>/<pid|app> [--read-only] <cmd...>
+                                          any inspect command on a JIT a devhub lease runs (master: every
+                                          node); `call <service>.<tool> {json}` and `tools` are its AI tools.
+                                          A JIT no lease started (a person's app, the node's WM or AI hub) is
+                                          refused, and --read-only reaches it with reads only (help status log
+                                          grab gseq why-hung stacks session panics events tools)
   top <node>                              CPU, GPU, RAM, disk and the busiest processes of a node
   log <node>/<pid|app> [n]                the tail of a JIT's log (its session log, or its launch log)
   reply <request-id> <status> <message>   answer an engine request (received working deployed declined note)
@@ -23,120 +35,173 @@ call $DH; a landing's CLI goes live when its rebuild finishes
   show <id>                               an event with its detail (master inbox)
   clear <id|all>                          remove from the inbox (seen <id|all> marks it read)
   hubs [--json]                           the node hubs this one links to (nodes.conf + the nodes they heard)
+  roll --os <node> [--release <store.img.lz4>] [--apply [--force] [--keep-overlay|--discard-overlay]] [--ota-key-file <file>]
+                                          a MakepadOS node's update over its authenticated Ethernet OTA (apple-img net):
+                                          its drift against the master, then status, the system refresh and the apply;
+                                          any other node is refused (its hub rolls itself through the self-update)
   cache [ls|clear] [--node <n>] [--app <package>] [--dir <run dir>] [--force]
                                           the JIT cache (makepad run's compiled code): what a clear frees, or
                                           clear it (the next start is cold; --dir: that one cache); refused
                                           while JITs run on it unless --force (they keep running). `ls` with
                                           no --node adds a line per fleet machine, its dev store named
+  reports [pull] [--dir <dir>]            new change reports from makepad.nl's admin inbox, kept as received in
+                                          ~/.intake-quarantine/runner-reports/<id>/ (untrusted: unread until intake takes them)
   serve [--node <conf>]                   run a hub here without its app (master, or a node with that conf)
-  master start                            a master in a session of its own, at this shell's priority; its log
-                                          is master.log in devhub's home. A niced shell is refused (zsh runs
-                                          `&` jobs at +5; restarts keep a level and shown apps inherit it)
-  land [<branch|-> [<commercial worktree> <commercial branch>]]
-                                          hand in for landing (no args: this worktree's branch and its nested
-                                          commercial branch); merges onto the current tips in queue order;
-                                          timer buckets check the landed tips afterwards
+  master start                            on the Mac with its LaunchAgent (nl.makepad.devhub): the master through
+                                          launchd, which starts it again after a crash (the Dock wrapper builds
+                                          it first). Else a master in a session of its own, at this shell's
+                                          priority, which nothing starts again; its log is master.log in
+                                          devhub's home. A niced shell is refused (zsh runs `&` jobs at +5;
+                                          restarts keep a level and shown apps inherit it)
+  master who                              the process that answers the control socket (pid=, since_ms=: its
+                                          start; an exec keeps the pid); exit 1 when none answers
+  log-stamp                               stdin to stdout, each line starting with the UTC time it came in
+                                          (2026-11-08T20:31:05.123Z): the master's log goes through it
+  land [<branch|-> [<commercial worktree> <commercial branch>] [<nested repo>=<branch>]...]
+                                          hand in for landing (no args: this worktree's branch, its nested
+                                          commercial branch and each other nested repo's branch, which
+                                          merges into the branch your checkout of apps/<repo> is on);
+                                          pins each branch's commit now and merges exactly those onto
+                                          the current tips in queue order (later commits are the next
+                                          hand-in); timer buckets check the landed tips afterwards.
+                                          Repository specs alone need no `-` (`land apps=<branch>`);
+                                          `makepad=<branch>` or `work=<branch>` is the makepad branch
+  land [...] --wire-change                a hand-in that changes the hosted wire's files (platform/studio,
+                                          key_code: a WM and apps of different builds refuse each other;
+                                          the AI bus's frames, libs/ai/services wire.rs: they
+                                          drop each other's tool calls; micro_serde's JSON and
+                                          binary encoding: they misread each other's frames);
+                                          without it such a hand-in fails, naming the files
+  land [...] --supersede                  re-pin this branch's hand-in that is still queued to the branch's
+                                          commits now; without it a second hand-in of a queued branch is
+                                          refused (each reviewed change lands on its own)
+  land [...] --revert <N>                 allow undoing landing N (or a commit sha prefix of 7+ hex digits);
+                                          repeat for each landing intentionally undone
   land [...] --show <app> [--on <device>] [-- <devhub words>]
                                           the chain: when it lands, show the app there, then run the words
   land status [all|<branch>] [--json]     per hand-in: queued / failed + error lines /
                                           conflict + files / waiting / landed <shas>
-  land wait <branch>                      until it lands, fails or conflicts; prints its status (exit 0 landed)
-  land hold <branch> [reason] | unhold <branch> | retry <branch> | drop <branch>
-  bucket [status]                        the last 10 post-land bucket runs and attributed lanes
-  land pause [reason] | resume | paused  the whole train: no new round while paused (the menu bar's Pause landing)";
+  land wait <id>                          recommended: wait for the ID land printed (N or '#N'), across master
+                                          restarts. Exit 0 for landed, 1 for failed, conflict or an unknown ID.
+  land wait <branch>                      wait for the hand-in this branch's last land queued. Exit 1 if it
+                                          queued nothing, or if the master has no record and none is pending.
+  land hold <branch> [reason] | unhold <branch> | retry <branch> (its pinned commits again) | drop <branch>
+  bucket [status]                        the last 10 post-land bucket runs and attributed lanes; a red test's
+                                          bisect probes every target of its package the run failed: `bisect of
+                                          <pkg> --test a, --test b: #N .. turned it red`, then `green at its
+                                          red tip, not reproduced: <targets>` for those that passed there;
+                                          `flaky or not reproduced` only when all passed, and a probe that
+                                          ran none of them stops at its red tip (no answer); `INTERMITTENT`:
+                                          a test red again at its red tip that a later run passed, said
+                                          until cleared or green in its bucket's next 3 runs of it
+  bucket clear <unit key>                 closes that key's INTERMITTENT line (`test <pkg>`)
+  bucket stop <run> <unit> [why]          main or the user can stop a stuck unit with a capture.
+                                          Name the run by its start (ms) or <bucket>-<ms>.
+                                          tests/full: quote the running unit or `step <name>`.
+                                          fast/hot/mac: name the unit or step, use current for the
+                                          only watched unit, or gate when none is watched.
+                                          windows/windows-tests: name the active leg, step <leg>,
+                                          current or gate. A manual stop records a red without a bisect.
+  bucket run <fast|tests|hot|mac|ci|full> that bucket's run now, of the tip then (full: every package's tests;
+                                          mac: the test targets only a Mac can fail, a package's
+                                          [package.metadata.makepad.macos-tests])
+  history <ask> [--json]                  the master's history of any range, as the panel reads it: `history
+                                          <from_ms> <per_ms> <n> [field,..]` (each node's load reduced to n
+                                          columns), `exact <from_ms> <to_ms>` (every sample), `rows|buckets|
+                                          landings <from_ms> <to_ms>` (the leases, bucket runs, landings of it);
+                                          one JSON line each, then the time the master took
+  land pause [reason] | resume | paused  the whole train: no new round while paused (the menu bar's Pause landing)
+  land rule [on | off <why>]              the land rule (gate.rs): off, no landing runs it (each says
+                                          `land rule off (<why>): nothing checked`) and the master
+                                          neither builds nor ticks its binary; kept across restarts";
 
-pub(crate) fn control() -> Result<Client, String> {
-    let c = Client::new(Target::Unix(proto::control_socket()), "observe");
-    c.conn().map_err(|e| format!("no devhub master at {} (connect: {e}); `makepad devhub master start` starts one", proto::control_socket().display()))?;
-    Ok(c)
+/// The control line `land rule <rest>` sends: switching the rule off is the user's, typed at a
+/// terminal (`user`: [`user_at_terminal`]), or any agent could land the paths it protects with one
+/// command; switching it on, or reading it, is anyone's.
+pub(crate) fn rule_line(rest: &[&str], user: impl FnOnce() -> Result<(), String>) -> Result<String, String> {
+    if rest.first() == Some(&"off") {
+        user()?;
+    }
+    Ok(format!("rule {}", rest.join(" ")))
 }
 
-/// Submission waits out master restarts; application errors still stand.
-pub(crate) fn retry_master<T>(call: impl FnMut() -> Result<T, String>) -> Result<T, String> {
-    retry_master_wait(call, || {
+/// Who runs `devhub bucket stop` ([`crate::bucket::stop`]): main (`DEVHUB_AGENT=main`) or the user,
+/// by the environment's variables, the working directory and whether stdin and stdout are a
+/// terminal. Another agent, a lane (`DEVHUB_LANE`, an agent CLI's variable) or a lane's worktree
+/// without a terminal is refused: a unit's stop is main's call or the user's.
+#[cfg(feature = "checkout")]
+pub(crate) fn stop_caller(vars: &[(String, String)], cwd: &std::path::Path, terminal: bool) -> Result<&'static str, String> {
+    const WHO: &str = "only main (DEVHUB_AGENT=main) or the user may stop a bucket unit";
+    let var = |k: &str| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    if let Some(agent) = var("DEVHUB_AGENT") {
+        return if agent == "main" { Ok("main") } else { Err(format!("refused for agent `{agent}`: {WHO}")) };
+    }
+    if let Some(lane) = var("DEVHUB_LANE") {
+        return Err(format!("refused for lane `{lane}`: {WHO}"));
+    }
+    if let Some((k, _)) = vars.iter().find(|(k, _)| k == "CLAUDECODE" || ["CLAUDE_CODE_", "CODEX_", "GROK_", "GEMINI_", "ANTIGRAVITY_"].iter().any(|p| k.starts_with(p))) {
+        return Err(format!("refused in an agent's environment ({k} is set without DEVHUB_AGENT=main): {WHO}"));
+    }
+    let mut parts = cwd.components().map(|c| c.as_os_str().to_string_lossy().into_owned());
+    let lane = parts.by_ref().find(|p| p == "wt.noindex").and(parts.next()).map(|l| l.strip_suffix(".slots").map(str::to_string).unwrap_or(l));
+    match lane {
+        Some(lane) if !terminal => Err(format!("refused from lane worktree `{lane}` without a terminal: {WHO}")),
+        _ => Ok("user"),
+    }
+}
+
+/// [`retry_master`] for a call with a timeout (`live wait`, `live look`): `call` gets when the first
+/// ask was made (wall ms), which every ask names (`since=`) so that the master counts the timeout
+/// from it, not from each ask again: a `live wait <id> verdict 900` ran 29 min past it through
+/// restarts (11-17). A master still away when the timeout is over ends the call here, with `spent`.
+#[cfg(feature = "checkout")]
+pub(crate) fn retry_master_until<T>(timeout: Duration, call: impl FnMut(u64) -> Result<T, String>, spent: impl Fn() -> String) -> Result<T, String> {
+    asks_until(timeout, proto::wall_ms(), proto::wall_ms, call, spent, || {
         std::thread::sleep(Duration::from_secs(2));
         control().is_ok()
     })
 }
 
-/// `beat` waits a while and says whether the master answers now. Each change is said once, because
-/// a call that stays open (`job wait`, `test --live`) can run for long after the master is back:
-/// "waiting" as its last line read as a client stuck on a master that had been up for 18 min (11-05).
-/// A cut call whose master answers at once (its restart in place: the dial waited on the socket it
-/// kept open) is no "not reachable".
-pub(crate) fn retry_master_wait<T>(mut call: impl FnMut() -> Result<T, String>, mut beat: impl FnMut() -> bool) -> Result<T, String> {
-    let mut told = None;
-    loop {
-        match call() {
-            Ok(v) => return Ok(v),
-            Err(e) if e.starts_with("no devhub master at ") || e.contains("link lost") || e.contains("hub connection ended") => {
-                let up = beat();
-                if told != Some(up) {
-                    eprintln!("{}", match (told, up) {
-                        (_, false) => "master not reachable: waiting",
-                        (None, true) => "the master's link was cut: asking again",
-                        (Some(_), true) => "the master is back: asking again",
-                    });
-                    told = Some(up);
-                }
-            }
-            Err(e) => return Err(e),
-        }
-    }
+/// [`retry_master_until`] from `since` on the clock `now`, with [`retry_master_wait`]'s `beat`.
+#[cfg(feature = "checkout")]
+pub(crate) fn asks_until<T>(timeout: Duration, since: u64, now: impl Fn() -> u64, mut call: impl FnMut(u64) -> Result<T, String>, spent: impl Fn() -> String, mut beat: impl FnMut() -> bool) -> Result<T, String> {
+    let up = std::cell::Cell::new(true);
+    retry_master_wait(|| {
+        // a master that answers says itself whether the wait is over: what it waited for may be
+        // there by now
+        if !up.get() && now().saturating_sub(since) > timeout.as_millis() as u64 { return Err(spent()); }
+        call(since)
+    }, || {
+        up.set(beat());
+        up.get()
+    })
 }
 
-/// Sends one line to a lines service and collects the answer.
-pub fn ask(c: &Client, target: Option<&str>, service: &str, line: &str) -> Result<Vec<String>, String> {
-    ask_lines(c, target, service, line).map_err(|e| older(target, service, e))
+/// Asks of one node's service, one at a time, on one routed channel ([`ask`] routes each one:
+/// [`makepad_remote::hub::Asking`]), opened at the first ask and again after an error.
+pub struct NodeAsks {
+    node: String,
+    service: &'static str,
+    ch: Option<hub::Asking>,
 }
 
-/// A refusal of a service this client knows means the other side runs older code: say so, and
-/// what brings it up to date (a bare "unsupported service native" failed whole buckets, 11-02).
-fn older(target: Option<&str>, service: &str, e: String) -> String {
-    if !e.contains("unsupported service") {
-        return e;
+impl NodeAsks {
+    pub fn new(node: &str, service: &'static str) -> NodeAsks {
+        NodeAsks { node: node.to_string(), service, ch: None }
     }
-    match target {
-        None => format!("the master is older than this client (it has no `{service}` service): run `devhub master restart`"),
-        Some(t) => format!("{t}'s hub is older than this client (it has no `{service}` service): it updates itself once its deployment has the landing (`devhub nodes` says when)"),
-    }
-}
 
-fn ask_lines(c: &Client, target: Option<&str>, service: &str, line: &str) -> Result<Vec<String>, String> {
-    let mut got = Vec::new();
-    match target {
-        Some(t) => {
-            hub::ask(c, t, service, "", line, &mut |l| {
-                got.push(l.to_string());
-                true
-            })?;
-        }
-        None => {
-            let ch = c.open(service, "").map_err(|e| e.to_string())?;
-            ch.send(line.as_bytes().to_vec()).map_err(|e| format!("link lost: {e}"))?;
-            'recv: loop {
-                match ch.recv() {
-                    Some(makepad_remote::Event::Data(d)) => {
-                        for l in String::from_utf8_lossy(&d).lines().filter(|l| !l.is_empty()) {
-                            if l.starts_with("{\"end\":") {
-                                break 'recv;
-                            }
-                            got.push(l.to_string());
-                        }
-                    }
-                    Some(makepad_remote::Event::Opened(_)) => {}
-                    Some(makepad_remote::Event::Closed(makepad_remote::conn::CLOSE_LINK_LOST, why)) => return Err(format!("link lost: {why}")),
-                    Some(makepad_remote::Event::Closed(_, why)) => return Err(why),
-                    None => return Err("the hub connection ended".into()),
-                }
-            }
-        }
+    /// [`ask`] of the node's service through `c`, on this channel.
+    pub fn ask(&mut self, c: &Client, line: &str) -> Result<Vec<String>, String> {
+        let older = |e: String| older(Some(&self.node), self.service, e);
+        let ch = match self.ch.take() {
+            Some(ch) => ch,
+            None => hub::Asking::open(c, &self.node, self.service).map_err(older)?,
+        };
+        let mut got = Vec::new();
+        ch.ask(line, &mut |l| got.push(l.to_string())).map_err(older)?;
+        self.ch = Some(ch);
+        Ok(got)
     }
-    Ok(got)
-}
-
-pub(crate) fn has(c: &Client, service: &str) -> bool {
-    c.caps().iter().any(|s| s.split('/').next() == Some(service))
 }
 
 fn num(v: &Value, k: &str) -> f64 {
@@ -280,27 +345,182 @@ pub(crate) fn local_name(c: &Client) -> String {
         .unwrap_or_default()
 }
 
-fn inspect(c: &Client, target: &str, words: &[String]) -> i32 {
-    let Some((machine, app)) = target.split_once('/') else {
-        eprintln!("makepad devhub inspect: <machine>/<pid|app> <command...>");
+/// The commands `devhub inspect --read-only` lets reach a JIT that no devhub lease started: they
+/// read what it shows, what it logged and where it waits, and change nothing in it. No AI tool
+/// call is one (a tool's risk is the app's to say, and a read tool still runs the app's code).
+pub(crate) const READ_ONLY: [&str; 11] = ["help", "status", "log", "grab", "gseq", "why-hung", "stacks", "session", "panics", "events", "tools"];
+
+/// Whether `cmd` only reads by that list. `session` does alone, or with `pending` or `view`; its other
+/// words act: `session relaunch` restarts the app, `session view open` changes what it shows.
+pub(crate) fn jit_reads(cmd: &[&str]) -> bool {
+    match cmd {
+        ["session"] | ["session", "pending" | "view"] => true,
+        ["session", ..] | [] => false,
+        [verb, ..] => READ_ONLY.contains(verb),
+    }
+}
+
+/// One JIT of a machine as `devhub inspect` tells whose it is: the lease that started it, "" for
+/// none (its discovery file's `lease`, the node hub's `ps`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Whose {
+    pub pid: u32,
+    pub app: String,
+    pub lease: String,
+}
+
+/// The JITs of a `ps` answer (its machine line has no pid), with their leases.
+pub(crate) fn whose_of_ps(lines: &[String]) -> Vec<Whose> {
+    lines
+        .iter()
+        .filter_map(|l| makepad_strict_json::parse(l.as_bytes()).ok())
+        .filter_map(|v| {
+            let pid = u32::try_from(v.get("pid")?.as_u64()?).ok()?;
+            let app = v.get("app")?.as_str()?.to_string();
+            Some(Whose { pid, app, lease: v.get("lease").and_then(|l| l.as_str()).unwrap_or("").to_string() })
+        })
+        .collect()
+}
+
+/// The lease id of a run's lease mark (`<hub ledger dir>/<id>`, what `ps` and discovery files
+/// carry): a WM session's hosted apps went unfound by their bare id (11-20).
+#[cfg(feature = "checkout")]
+pub(crate) fn lease_of_mark(mark: &str) -> &str {
+    mark.rsplit('/').next().unwrap_or(mark)
+}
+
+/// The JITs of `machine` with their leases: this machine's from their discovery files (what
+/// [`Client::connect`] reaches), another's from its hub's `ps`.
+pub(crate) fn whose(c: &Client, machine: &str, here: bool) -> Result<Vec<Whose>, String> {
+    if here {
+        return Ok(makepad_remote::discovery::apps().into_iter().map(|a| Whose { pid: a.pid, lease: a.text("lease").unwrap_or_default(), app: a.app }).collect());
+    }
+    ask(c, Some(machine), "ps", "ps").map(|lines| whose_of_ps(&lines))
+}
+
+/// Why `devhub inspect` leaves `<machine>/<jit>` alone (None: the command goes). A JIT no devhub
+/// lease started is a person's app or the machine's own (its WM, its AI hub), never a lane's, and
+/// a lane's command must not reach the user's live app by a name it shares with the lane's own or
+/// by a pid read off the wrong line: refused, with why. `--read-only` lets [`READ_ONLY`] reach it,
+/// and holds a lease's JIT to them as well. By name, every JIT of that name must be a lease's.
+pub(crate) fn leave_alone(jits: &[Whose], machine: &str, jit: &str, cmd: &[&str], read_only: bool) -> Option<String> {
+    let reads = READ_ONLY.join(", ");
+    if read_only && !jit_reads(cmd) {
+        return Some(format!("`{}` is not a read: --read-only lets through only {reads}", cmd.join(" ")));
+    }
+    let named: Vec<&Whose> = jits.iter().filter(|j| j.pid.to_string() == jit || j.app == jit).collect();
+    if named.is_empty() {
+        return Some(format!("{machine} runs no JIT `{jit}` (`devhub ls {machine}` lists them)"));
+    }
+    let theirs: Vec<String> = named.iter().filter(|j| j.lease.is_empty()).map(|j| format!("{} {}", j.pid, j.app)).collect();
+    if read_only || theirs.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{machine}/{jit} is no lease's ({}): no devhub lease started it, so it is a person's app or {machine}'s own, and devhub inspect leaves it alone. \
+         A lane inspects what its own leases run; `--read-only` reads this one ({reads})",
+        theirs.join(", ")
+    ))
+}
+
+/// `devhub inspect`'s own words before its command: the target and the options `--lease L` and
+/// `--read-only`, in any order (`w` without `inspect`): (target, lease, read-only, where the
+/// command starts).
+pub(crate) fn inspect_words<S: AsRef<str>>(w: &[S]) -> (Option<&str>, Option<&str>, bool, usize) {
+    let (mut target, mut lease, mut read_only, mut i) = (None, None, false, 0);
+    while i < w.len() {
+        match w[i].as_ref() {
+            "--lease" if i + 1 < w.len() => {
+                lease = Some(w[i + 1].as_ref());
+                i += 2;
+            }
+            "--read-only" => {
+                read_only = true;
+                i += 1;
+            }
+            t if target.is_none() => {
+                target = Some(t);
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    (target, lease, read_only, i)
+}
+
+/// Whether `devhub inspect` answers `words` on its own client of the app (through the hub when it
+/// runs elsewhere), not as a command of the app's: the app's AI tools (`tools`, `call
+/// <service>.<tool> ..`, its `app` service) and a grab or another command read from its frames,
+/// which the app has no command for.
+pub(crate) fn answered_here(words: &[String]) -> bool {
+    makepad_remote::app::app_request_of(&words.join(" ")).is_some() || makepad_remote::app::client_side(words)
+}
+
+/// A native app's refusal of the requested JIT thread command.
+pub(crate) fn unknown_thread_command(verb: &str, line: &str) -> bool {
+    if !line.starts_with("{\"err\":") || !matches!(verb, "why-hung" | "hang" | "stacks" | "threads") {
+        return false;
+    }
+    let Ok(v) = makepad_strict_json::parse(line.as_bytes()) else { return false };
+    v.get("err").and_then(|e| e.as_str()).and_then(|e| e.strip_prefix("unknown command `"))
+        .and_then(|s| s.split_once('`')).is_some_and(|(unknown, rest)| unknown == verb && (rest.is_empty() || rest.starts_with(':')))
+}
+
+/// The inspect reply when the app has no such command. An empty or failed OS view is an error.
+pub(crate) fn native_thread_view(app: &str, verb: &str, view: Result<Vec<String>, String>) -> Vec<String> {
+    let mut out = vec![format!("({app} answers no {verb}: a native build, not a JIT; its threads as the OS sees them)")];
+    match view {
+        Ok(lines) if !lines.is_empty() => out.extend(lines),
+        Ok(_) => out.push(r#"{"err":"procview gave no lines"}"#.into()),
+        Err(e) => out.push(format!("{{\"err\":{}}}", makepad_remote::json_str(&e))),
+    }
+    out
+}
+
+fn inspect(c: &Client, args: &[String]) -> i32 {
+    let (target, _, read_only, at) = inspect_words(args);
+    let words = &args[at..];
+    let Some((machine, app)) = target.and_then(|t| t.split_once('/')).filter(|_| !words.is_empty()) else {
+        eprintln!("makepad devhub inspect: <machine>/<pid|app> [--read-only] <command...>");
         return 2;
     };
+    let local = machine == local_name(c);
+    let cmd: Vec<&str> = words.iter().map(String::as_str).collect();
+    match whose(c, machine, local).map(|jits| leave_alone(&jits, machine, app, &cmd, read_only)) {
+        Ok(None) => {}
+        Ok(Some(why)) => {
+            eprintln!("makepad devhub inspect: {why}");
+            return 2;
+        }
+        Err(e) => {
+            eprintln!("makepad devhub inspect: whose {machine}/{app} is: {e}");
+            return 2;
+        }
+    }
     let line = words.join(" ");
+    let verb = line.split_whitespace().next().unwrap_or("");
     let mut had_err = false;
+    let mut native = false;
+    let mut local_pid = None;
     let mut print = |l: &str| {
-        had_err |= l.starts_with("{\"err\":");
-        println!("{l}");
+        if unknown_thread_command(verb, l) {
+            native = true;
+        } else {
+            had_err |= l.starts_with("{\"err\":");
+            println!("{l}");
+        }
         true
     };
-    // the app's AI tools (`tools`, `call <service>.<tool> ..`) are its `app` service, not a command
     let request = makepad_remote::app::app_request_of(&line);
+    let here = answered_here(words);
     let r = if let Some(Err(usage)) = &request {
         Err(usage.clone())
-    } else if machine == local_name(c) {
+    } else if local {
         // this machine: the JIT's own socket, exactly `makepad inspect`
         match Client::connect(app) {
-            Ok(j) if request.is_some() => makepad_remote::app::run(&j, words, &mut print).map(|_| ()).map_err(|e| e.to_string()),
+            Ok(j) if here => makepad_remote::app::run_printed(&j, words, &mut print).map(|_| ()).map_err(|e| e.to_string()),
             Ok(j) => j.cmd(&line).map_err(|e| e.to_string()).map(|lines| {
+                local_pid = j.conn().ok().map(|c| c.peer().serving_pid).filter(|p| *p != 0);
                 for l in lines {
                     match l {
                         Ok(l) => {
@@ -317,14 +537,21 @@ fn inspect(c: &Client, target: &str, words: &[String]) -> i32 {
         }
     } else if let Some(Ok(request)) = &request {
         hub::ask_app(c, &format!("{machine}:{app}"), request, &mut print).map(|_| ())
+    } else if here {
+        makepad_remote::app::run_printed(&Client::routed(c, &format!("{machine}:{app}")), words, &mut print).map(|_| ()).map_err(|e| e.to_string())
     } else {
         hub::ask(c, &format!("{machine}:{app}"), "cmd", "", &line, &mut print).map(|_| ())
     };
     match r {
+        Ok(()) if native => {
+            let who = local_pid.map(|p| p.to_string());
+            let view = ask(c, (!local).then_some(machine), "procview", &format!("procview {}", who.as_deref().unwrap_or(app)));
+            lines_out(Ok(native_thread_view(app, verb, view)), false) | i32::from(had_err)
+        }
         Ok(()) if had_err => 1,
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("makepad devhub: {e}");
+            eprintln!("makepad devhub: {}", box_link((!local).then_some(machine), e));
             2
         }
     }
@@ -340,7 +567,7 @@ fn help_text() -> String {
     let orch = format!("{}\n{}", crate::orch::cli::HELP, crate::orch::ci::HELP);
     #[cfg(not(feature = "checkout"))]
     let orch = String::new();
-    format!("{HELP}\n{}\n{}\n{orch}", crate::lease::client::HELP, crate::sync::help())
+    format!("{HELP}\n{}\n{}\n{orch}\n{}\n{}\n{}", crate::lease::client::HELP, crate::sync::help(), crate::ask::HELP, crate::preview::HELP, crate::design::HELP)
 }
 
 /// The words a help request asks about: `help <words>`, `<words> --help`, `<word> help`; they end
@@ -453,6 +680,12 @@ pub fn main(args: &[String]) -> i32 {
     if a == ["master", "start"] {
         return master_start();
     }
+    if a == ["master", "who"] {
+        return master_who();
+    }
+    if a == ["log-stamp"] {
+        return crate::logstamp::log_stamp();
+    }
     // the master's jobs first: `lanes` (the lane view) is theirs, `lanes now` the merge bot's
     #[cfg(feature = "checkout")]
     if let Some(code) = crate::orch::cli::main(&a) {
@@ -461,6 +694,10 @@ pub fn main(args: &[String]) -> i32 {
     #[cfg(feature = "checkout")]
     if let Some(code) = crate::orch::ci::cli(&a) {
         return code;
+    }
+    #[cfg(feature = "checkout")]
+    if a.first() == Some(&"roll") {
+        return crate::orch::roll::os_roll_cli(&a[1..]);
     }
     if let Some(code) = crate::sync::cli(&a) {
         return code;
@@ -471,7 +708,25 @@ pub fn main(args: &[String]) -> i32 {
     if a.first() == Some(&"cache") {
         return cache(&a[1..]);
     }
-    let c = match control() {
+    if a.first() == Some(&"reports") {
+        return crate::reports::cli(&a[1..]);
+    }
+    if a.first() == Some(&"ask") {
+        return crate::ask::cli(&a[1..]);
+    }
+    if a.first() == Some(&"preview") {
+        return crate::preview::cli(&a[1..]);
+    }
+    if a.first() == Some(&"design") {
+        return crate::design::cli(&a[1..]);
+    }
+    if a.first() == Some(&crate::gate::WORD) {
+        return crate::gate::forward(&a[1..]);
+    }
+    if a.first() == Some(&"serial") {
+        return crate::serial::cli(&a[1..]);
+    }
+    let c = match if matches!(a.as_slice(), ["land", "wait", _]) { retry_master(control) } else { control() } {
         Ok(c) => c,
         Err(e) => {
             eprintln!("makepad devhub: {e}");
@@ -482,6 +737,19 @@ pub fn main(args: &[String]) -> i32 {
         ["land", rest @ ..] => land(&c, rest),
         #[cfg(feature = "checkout")]
         ["bucket", rest @ ..] => bucket(&c, rest),
+        ["history", rest @ ..] if matches!(rest.first(), Some(&("history" | "exact" | "rows" | "buckets" | "landings"))) => {
+            let t = std::time::Instant::now();
+            let line = rest.iter().filter(|w| **w != "--json").copied().collect::<Vec<_>>().join(" ");
+            match ask(&c, None, crate::lease::panel::SERVICE, &line) {
+                Ok(lines) => {
+                    let err = lines.iter().any(|l| l.starts_with("{\"err\""));
+                    for l in &lines { println!("{l}"); }
+                    if !rest.contains(&"--json") { eprintln!("{} lines in {} ms", lines.len(), t.elapsed().as_millis()); }
+                    i32::from(err)
+                }
+                Err(e) => { eprintln!("makepad devhub history: {e}"); 2 }
+            }
+        }
         ["ls", rest @ ..] => ls(&c, rest.first().copied()),
         ["hot", rest @ ..] if rest.is_empty() || *rest == ["--json"] => match ask(&c, None, "hot", "summary") {
             Ok(lines) => {
@@ -491,7 +759,7 @@ pub fn main(args: &[String]) -> i32 {
             Err(e) => { eprintln!("makepad devhub hot: {e}"); 2 }
         },
         ["stream", rest @ ..] => stream(&c, rest.contains(&"--json"), rest.contains(&"--all")),
-        ["inspect", target, cmd @ ..] if !cmd.is_empty() => inspect(&c, target, &args[2..]),
+        ["inspect", _, _, ..] => inspect(&c, &args[1..]),
         ["reply", id, status, msg @ ..] => reply(&c, id, status, &msg.join(" ")),
         ["inbox", rest @ ..] => match inbox_window(rest) {
             Ok(window) => lines_out(ask(&c, None, "inbox", if rest.contains(&"--all") { "list all" } else { "list" }).map(|l| seen_within(l, window, proto::wall_ms())), true),
@@ -628,6 +896,11 @@ fn lines_out(r: Result<Vec<String>, String>, text: bool) -> i32 {
 
 /// `serve [--node <conf>]`: the hub core without a window or tray (tests, ssh sessions).
 fn serve(args: &[&str]) -> i32 {
+    // before it starts anything: a run gets the handles it is given, never one of the hub's (the
+    // app's start does the same)
+    crate::os::keep_handles_to_self();
+    // (no process the hub starts shows an error window on the box's desktop)
+    crate::os::quiet_errors();
     crate::procinfo::reap_inherited();
     let log: crate::trust::Log = std::sync::Arc::new(|l: &str| eprintln!("{l}"));
     let trust = |name: &str| -> Option<std::sync::Arc<dyn crate::trust::Trust>> {
@@ -651,10 +924,12 @@ fn serve(args: &[&str]) -> i32 {
     match args {
         ["--node", _] => {
             let conf = conf.expect("read above");
-            let t = trust(&conf.name);
+            // (a node's start says where its time went)
+            crate::node::start_timing();
+            let t = crate::node::start_step("its trust", || trust(&conf.name));
             match crate::node::Node::start(conf, t, log) {
                 Ok(n) => {
-                    eprintln!("devhub: node {} up; {}", n.conf.name, n.addr.map_or_else(|| n.lan_off.clone().unwrap_or_default(), |a| format!("LAN {a}")));
+                    eprintln!("devhub: node {} up; {}", n.conf.name, crate::node::lan_said(&n.lan));
                     loop {
                         std::thread::park();
                     }
@@ -666,6 +941,10 @@ fn serve(args: &[&str]) -> i32 {
             }
         }
         [] => {
+            #[cfg(all(unix, feature = "checkout"))]
+            if let Err(e) = crate::logstamp::stamp_output(crate::logstamp::stamper, &proto::home().join("master.log")) {
+                eprintln!("devhub: the master's log goes on without times: {e}");
+            }
             let name = std::env::var("MAKEPAD_DEVHUB_NAME").ok().filter(|n| makepad_devhub_conf::valid_name(n)).unwrap_or_else(|| "mac".into());
             match crate::master::Master::start(&name, makepad_devhub_conf::HITCH_MS, trust(&name), std::sync::Arc::new(|_r| {})) {
                 Ok(_m) => {
@@ -794,7 +1073,7 @@ fn cache_fleet(c: &Client) {
         match (sum, a) {
             (Some(v), _) => {
                 let bytes = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
-                println!("{n}: {} in {} caches, of it the dev store {} (cap {} GB)", human(bytes("total_bytes")), bytes("caches"), human(bytes("dev_bytes")), crate::lease::relaxgit::DEV_STORE_MB / 1024);
+                println!("{n}: {} in {} caches, of it the dev store {}", human(bytes("total_bytes")), bytes("caches"), human(bytes("dev_bytes")));
             }
             (None, Err(e)) => println!("{n}: {e}"),
             (None, Ok(_)) => println!("{n}: no answer"),
@@ -804,14 +1083,41 @@ fn cache_fleet(c: &Client) {
 
 #[cfg(feature = "checkout")]
 fn bucket(c: &Client, args: &[&str]) -> i32 {
+    let asked = match args {
+        ["run", name] => Some(format!("run {name}")),
+        // a human or a lane closes an intermittent red `devhub bucket` says
+        ["clear", key @ ..] if !key.is_empty() => Some(format!("clear {}", key.join(" "))),
+        ["stop", run, unit, why @ ..] => {
+            use std::io::IsTerminal;
+            let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+            let by = match stop_caller(&std::env::vars().collect::<Vec<_>>(), &std::env::current_dir().unwrap_or_default(), terminal) {
+                Ok(by) => by,
+                Err(e) => { eprintln!("makepad devhub bucket stop: {e}"); return 2; }
+            };
+            Some(format!("stop {}", makepad_strict_json::obj(vec![("run", makepad_strict_json::s(*run)), ("unit", makepad_strict_json::s(*unit)), ("why", makepad_strict_json::s(why.join(" "))), ("by", makepad_strict_json::s(by))]).to_json()))
+        }
+        _ => None,
+    };
+    if let Some(asked) = asked {
+        let lines = match ask(c, None, "bucket", &asked) {
+            Ok(lines) => lines,
+            Err(e) => { eprintln!("makepad devhub bucket: {e}"); return 2; }
+        };
+        let v = lines.first().and_then(|l| makepad_strict_json::parse(l.as_bytes()).ok());
+        return match v.as_ref().and_then(|v| v.get("said")).and_then(Value::as_str) {
+            Some(said) => { println!("{said}"); 0 }
+            None => { eprintln!("makepad devhub bucket: {}", v.as_ref().and_then(|v| v.get("error")).and_then(Value::as_str).unwrap_or("no answer")); 2 }
+        };
+    }
     if !matches!(args, [] | ["status"]) {
-        eprintln!("makepad devhub bucket [status]");
+        eprintln!("makepad devhub bucket [status] | bucket run <bucket> | bucket clear <unit key> | bucket stop <run> <unit> [why]");
         return 2;
     }
     let lines = match ask(c, None, "bucket", "status") {
         Ok(lines) => lines,
         Err(e) => { eprintln!("makepad devhub bucket: {e}"); return 2; }
     };
+    let ago = crate::orch::age;
     for line in lines {
         let Ok(v) = makepad_strict_json::parse(line.as_bytes()) else { continue };
         let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
@@ -819,16 +1125,72 @@ fn bucket(c: &Client, args: &[&str]) -> i32 {
             Some(Value::Obj(units)) => units.iter().map(|(unit, who)| format!("{unit} ({})", crate::bucket::still_since(who.as_str().unwrap_or("?")))).collect::<Vec<_>>().join(", "),
             _ => String::new(),
         };
+        // what a bucket is at now: running or queued since when, and what it waits for
+        if let Some(now) = v.get("now").and_then(Value::as_str) {
+            println!("{now}");
+            continue;
+        }
         if let Some(name) = v.get("still_failing").and_then(Value::as_str) {
-            // each with the log of its last look, the failure's own lines in it
+            // each with the log of its last look, the failure's own lines in it; what says the
+            // red may be old comes first, before the landings it is laid to
             let units = match v.get("units") {
                 Some(Value::Obj(units)) => units.iter().map(|(unit, who)| {
                     let log = v.get("logs").and_then(|l| l.get(unit)).and_then(Value::as_str).filter(|l| !l.is_empty()).map_or(String::new(), |l| format!("; log {l}"));
-                    format!("{unit} ({}{log})", crate::bucket::still_since(who.as_str().unwrap_or("?")))
+                    let ms = |p: &Value, k: &str| p.get(k).and_then(Value::as_u64).unwrap_or(0);
+                    let mut marks = Vec::new();
+                    // its package changed after the run that said it
+                    if let Some(c) = v.get("changed").and_then(|l| l.get(unit)) {
+                        let more = match ms(c, "n") { 0 | 1 => String::new(), n => format!(", {n} landings in all") };
+                        marks.push(format!("{} changed since that run: {} {} ago{more}", text(c, "package"), text(c, "first"), ago(ms(c, "first_ms"))));
+                    }
+                    let marks = if marks.is_empty() { String::new() } else { format!("[{}] ", marks.join("; ")) };
+                    format!("{unit} {marks}({}{log})", crate::bucket::few(&crate::bucket::still_since(who.as_str().unwrap_or("?")), 3))
                 }).collect::<Vec<_>>().join(", "),
                 _ => String::new(),
             };
             println!("{name} STILL FAILING: {units}");
+            if let Some(Value::Obj(outputs)) = v.get("outputs") {
+                for file in outputs.iter().flat_map(|(_, files)| files.as_arr().unwrap_or_default()) {
+                    let test = text(file, "test");
+                    let named = if test.is_empty() { String::new() } else { format!(" :: {test}") };
+                    println!("    {}{named}: {}", text(file, "unit"), text(file, "path"));
+                }
+            }
+            continue;
+        }
+        // a test red again at its red tip that a later run passed: until cleared or green again
+        if let Some(name) = v.get("intermittent").and_then(Value::as_str) {
+            let ms = v.get("ms").and_then(Value::as_u64).unwrap_or(0);
+            println!("{name} INTERMITTENT: {} (reproduced at {}, passed at {}; {} ago; tip log {}; `makepad devhub bucket clear {}` when it is understood)",
+                text(&v, "key"), text(&v, "at"), text(&v, "passed"), ago(ms), text(&v, "log"), text(&v, "key"));
+            continue;
+        }
+        // when each bucket's last run ended, and how
+        if let Some(Value::Obj(last)) = v.get("last_runs") {
+            // (a run after its last verdict that had none: said first, so "27h ago" is not read as
+            // the bucket not running, 11-20)
+            let runs = last.iter().map(|(name, r)| {
+                // a failed run's reds since: passed by a later run of another bucket, or their
+                // package changed after it (as a STILL FAILING line marks an open one)
+                let ms = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+                let reds = match r.get("reds") {
+                    Some(Value::Obj(reds)) => reds.iter().map(|(unit, m)| {
+                        let mut marks = Vec::new();
+                        if let Some(by) = m.get("passed").and_then(Value::as_str) { marks.push(format!("passed since in {by} {} ago", ago(ms(m, "passed_ms")))); }
+                        if let Some(c) = m.get("changed") { marks.push(format!("{} changed since that run: {} {} ago", text(c, "package"), text(c, "first"), ago(ms(c, "first_ms")))); }
+                        format!("{unit} {}", marks.join(", "))
+                    }).collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                };
+                let reds = if reds.is_empty() { String::new() } else { format!(" ({})", reds.join("; ")) };
+                let verdict = r.get("ended_ms").and_then(Value::as_u64).map(|ms| format!("{} ago {}{}", ago(ms), if r.get("ok").and_then(Value::as_bool) == Some(true) { "ok" } else { "FAILED" }, reds));
+                match (r.get("no_verdict"), verdict) {
+                    (Some(n), verdict) => format!("{name} {} ago no verdict ({}){}", ago(n.get("ended_ms").and_then(Value::as_u64).unwrap_or(0)),
+                        crate::proto::clean(n.get("why").and_then(Value::as_str).unwrap_or(""), 60), verdict.map_or(String::new(), |v| format!(", its last verdict {v}"))),
+                    (None, verdict) => format!("{name} {}", verdict.unwrap_or_default()),
+                }
+            }).collect::<Vec<_>>();
+            println!("last runs: {}", runs.join(", "));
             continue;
         }
         let tip = v.get("tip").map(|p| crate::state::Pair::new(&text(p, "work"), &text(p, "main")).short()).unwrap_or_default();
@@ -839,17 +1201,112 @@ fn bucket(c: &Client, args: &[&str]) -> i32 {
             .map(|l| text(l, "label")).collect::<Vec<_>>().join(", ")).unwrap_or_default();
         let still = since(v.get("still"));
         let still = if still.is_empty() { still } else { format!("; not rerun: {still}") };
-        // new warnings (a WARN, the row green) and who brought them
-        let warns = match v.get("warns") {
-            Some(Value::Obj(w)) if !w.is_empty() => format!("; warns: {}", w.iter().map(|(u, who)| format!("{u} ({})", who.as_str().unwrap_or("?"))).collect::<Vec<_>>().join(", ")),
-            _ => String::new(),
-        };
-        println!("{} {tip} {} {failing}{}{still}{warns}", text(&v, "bucket"), if ok { "ok" } else { "FAILED" }, if labels.is_empty() { String::new() } else { format!(": {labels}") });
+        println!("{} {tip} {} {failing}{}{still}", text(&v, "bucket"), if ok { "ok" } else { "FAILED" }, if labels.is_empty() { String::new() } else { format!(": {labels}") });
+        // a failing unit's own lines (its errors, its tests' panics, the tests a hung one still
+        // ran), then its command
+        let errors: &[(String, Value)] = match v.get("errors") { Some(Value::Obj(units)) => units, _ => &[] };
+        let panics: &[(String, Value)] = match v.get("panics") { Some(Value::Obj(units)) => units, _ => &[] };
+        if let Some(Value::Obj(units)) = v.get("repro") {
+            for (unit, cmd) in units {
+                for l in errors.iter().chain(panics).filter(|(e, _)| crate::bucket::unit_key(e) == *unit).flat_map(|(_, l)| l.as_arr().unwrap_or_default()).filter_map(Value::as_str).take(3) {
+                    println!("    {unit}: {l}");
+                }
+                if let Some(cmd) = cmd.as_str() { println!("    {}", crate::bucket::repro_said(unit, cmd)); }
+            }
+        }
+        let keys: std::collections::BTreeSet<_> = v.get("failing").and_then(Value::as_arr).unwrap_or_default()
+            .iter().filter_map(Value::as_str).map(crate::bucket::unit_key).collect();
+        for key in keys {
+            for (unit, test, path) in crate::bucket::kept_for_key(&v, &key) {
+                let named = if test.is_empty() { String::new() } else { format!(" :: {test}") };
+                println!("    {unit}{named} full output: {path}");
+            }
+        }
+        // its slowest part's slowest tests, and those at its highest look
+        if let Some(said) = crate::bucket::slowest_tests(&v) { println!("    slowest tests: {said}"); }
     }
     0
 }
 
+pub(crate) fn land_reply(reply: Result<Vec<String>, String>) -> Result<Vec<String>, i32> {
+    match reply {
+        Ok(lines) => match lines.iter().find_map(|x| makepad_strict_json::parse(x.as_bytes()).ok().and_then(|v| v.get("err").and_then(|e| e.as_str()).map(str::to_string))) {
+            Some(e) => {
+                eprintln!("makepad devhub land: {e}");
+                Err(1)
+            }
+            None => Ok(lines),
+        },
+        Err(e) => {
+            eprintln!("makepad devhub land: {e} (an older master without the train? restart devhub)");
+            Err(2)
+        }
+    }
+}
+
+// Main's ruling: "undo the 'a refusal waits for the master' change. When the master is down,
+// it comes back with an empty in-memory record anyway, so the report it waited to send is lost,
+// and `land wait <branch>` already exits 1 when there's no record and nothing is pending. So the
+// wait buys nothing and makes a local refusal hang. Make the refusal report a single try: if the
+// master is reachable, record it; if not, print the refusal and exit 1 at once."
+fn refusal_report(ask: impl FnOnce() -> Result<Vec<String>, String>) -> Option<String> {
+    let error = match ask() {
+        Err(error) => error,
+        Ok(lines) => {
+            let reply = lines.first().and_then(|line| makepad_strict_json::parse(line.as_bytes()).ok());
+            if reply.as_ref().and_then(|v| v.get("ok")).and_then(Value::as_u64) == Some(1) {
+                return None;
+            }
+            reply.as_ref().and_then(|v| v.get("err")).and_then(Value::as_str)
+                .unwrap_or("missing acknowledgement from master").to_string()
+        }
+    };
+    Some(format!("makepad devhub land: refusal was not recorded: {}", error.lines().next().unwrap_or("unknown error")))
+}
+
+/// Runs a hand-in's checks (`gates`, a minute or more of rustc on a node) only once the master
+/// found nothing to refuse it for (`precheck`, its `land precheck` reply). Err: the refusal. No
+/// refusal when the master does not answer, or is one from before `precheck` (it answers its
+/// usage): its `add` still refuses what it refuses.
+#[cfg(any(feature = "checkout", test))]
+fn after_precheck<T>(precheck: impl FnOnce() -> Result<Vec<String>, String>, gates: impl FnOnce() -> T) -> Result<T, String> {
+    let refused = precheck().ok().and_then(|lines| lines.iter().find_map(|l| makepad_strict_json::parse(l.as_bytes()).ok().and_then(|v| v.get("err").and_then(Value::as_str).map(str::to_string))));
+    match refused.filter(|e| !e.starts_with("land add ")) {
+        Some(why) => Err(why),
+        None => Ok(gates()),
+    }
+}
+
 /// `land …`: the master's landing train ([`crate::land`]).
+/// A hand-in's words as the master reads them: the makepad branch (or `-`) first, then the
+/// commercial pair and each nested repository's `<name>=<branch>`. Repository specs with no
+/// makepad branch before them are a hand-in without one (`land apps=rc-x` is `land - apps=rc-x`),
+/// and `makepad=<branch>` or `work=<branch>` names the makepad branch.
+fn land_words(a: &[&str]) -> Result<Vec<String>, String> {
+    let spec = |w: &str| w.split_once('=').is_some_and(|(n, _)| n == "makepad" || crate::nested::valid(n));
+    let (named, others): (Vec<&str>, Vec<&str>) = a.iter().copied().partition(|w| w.split_once('=').is_some_and(|(n, _)| matches!(n, "makepad" | "work")));
+    if let Some(empty) = a.iter().find(|w| spec(w) && w.ends_with('=')) {
+        return Err(format!("`{empty}` names no branch: <repo>=<branch>"));
+    }
+    let own = |w: &[&str]| w.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let plain = others.iter().find(|w| !spec(w));
+    match named.as_slice() {
+        [] => match (a.first(), plain) {
+            (Some(first), None) if spec(first) => Ok([vec!["-".to_string()], own(a)].concat()),
+            (Some(first), Some(plain)) if spec(first) => Err(format!("`{plain}` after `{first}`: the makepad branch comes first: land <branch> <repo>=<branch>.., or repository specs alone")),
+            _ => Ok(own(a)),
+        },
+        [one] => {
+            let branch = one.split_once('=').map_or("", |(_, b)| b);
+            if let Some(plain) = plain {
+                return Err(format!("`{one}` names the makepad branch, and so does the place of `{plain}`: give it once: land {branch} [<repo>=<branch>..]"));
+            }
+            Ok([vec![branch.to_string()], own(&others)].concat())
+        }
+        _ => Err(format!("the makepad branch twice ({}): give it once", named.join(", "))),
+    }
+}
+
 fn land(c: &Client, a: &[&str]) -> i32 {
     let show = |lines: &[String], full: bool, json: bool| {
         let now = proto::wall_ms();
@@ -862,14 +1319,16 @@ fn land(c: &Client, a: &[&str]) -> i32 {
                 println!("{l}");
                 continue;
             };
-            let age = now.saturating_sub(e.changed_ms) / 1000;
-            let age = if age >= 3600 { format!("{}h", age / 3600) } else if age >= 60 { format!("{}m", age / 60) } else { format!("{age}s") };
+            let age = crate::land::land_age(now, e.changed_ms);
             let mut line = format!("#{} {} {}", e.id, e.label(), e.state.as_str());
             if !e.landed.is_empty() {
                 line += &format!(" {}", e.landed);
             }
             if !e.held.is_empty() {
                 line += &format!(" HELD: {}", e.held);
+            }
+            if !e.job.is_empty() {
+                line += &format!(" ({})", e.job);
             }
             println!("{line} {age}");
             let n = if full { usize::MAX } else { 12 };
@@ -881,21 +1340,7 @@ fn land(c: &Client, a: &[&str]) -> i32 {
             }
         }
     };
-    let ask_land = |line: &str| -> Result<Vec<String>, i32> {
-        match ask(c, None, "land", line) {
-            Ok(l) => match l.iter().find_map(|x| makepad_strict_json::parse(x.as_bytes()).ok().and_then(|v| v.get("err").and_then(|e| e.as_str()).map(str::to_string))) {
-                Some(e) => {
-                    eprintln!("makepad devhub land: {e}");
-                    Err(1)
-                }
-                None => Ok(l),
-            },
-            Err(e) => {
-                eprintln!("makepad devhub land: {e} (an older master without the train? restart devhub)");
-                Err(2)
-            }
-        }
-    };
+    let ask_land = |line: &str| land_reply(ask(c, None, "land", line));
     match a {
         ["status", rest @ ..] => {
             let json = rest.contains(&"--json");
@@ -911,22 +1356,29 @@ fn land(c: &Client, a: &[&str]) -> i32 {
                 Err(code) => code,
             }
         }
-        ["wait", b] => loop {
-            match ask_land(&format!("status {b}")) {
-                Ok(l) => {
-                    let Some(e) = l.last().and_then(|x| crate::land::Entry::parse(x)) else {
-                        eprintln!("makepad devhub land: no entry {b}");
-                        return 1;
-                    };
-                    if matches!(e.state, crate::land::St::Landed | crate::land::St::Failed | crate::land::St::Conflict) {
-                        show(&l[l.len() - 1..], true, false);
-                        return if e.state == crate::land::St::Landed { 0 } else { 1 };
+        ["wait", target] => {
+            let mut line = format!("wait {target}");
+            loop {
+                let lines = match land_reply(retry_master(|| ask(c, None, "land", &line))) {
+                    Ok(lines) => lines,
+                    Err(code) => return code,
+                };
+                let Some(e) = lines.first().and_then(|x| crate::land::Entry::parse(x)).filter(|e| e.id != 0) else {
+                    eprintln!("makepad devhub land: invalid reply to {line}");
+                    return 1;
+                };
+                if e.state.finished() {
+                    show(&lines, true, false);
+                    if e.state == crate::land::St::Conflict {
+                        println!("conflict: nothing landed; merge work/main into the branches and hand in again");
                     }
+                    return if e.state == crate::land::St::Landed { 0 } else { 1 };
                 }
-                Err(code) => return code,
+                // Once selected, a new land call or a master restart cannot redirect this wait.
+                line = format!("wait {}", e.id);
+                std::thread::sleep(Duration::from_secs(5));
             }
-            std::thread::sleep(Duration::from_secs(5));
-        },
+        }
         [verb @ ("pause" | "resume" | "paused"), rest @ ..] => match ask_land(&format!("{verb} {}", rest.join(" "))) {
             Ok(l) => {
                 let why = l.first().and_then(|x| makepad_strict_json::parse(x.as_bytes()).ok()).and_then(|v| v.get("paused").and_then(|p| p.as_str()).map(str::to_string)).unwrap_or_default();
@@ -934,6 +1386,19 @@ fn land(c: &Client, a: &[&str]) -> i32 {
                 0
             }
             Err(code) => code,
+        },
+        ["rule", rest @ ..] => match rule_line(rest, user_at_terminal).map(|line| ask_land(&line)) {
+            Err(why) => {
+                eprintln!("land rule off: {why}");
+                1
+            }
+            Ok(Err(code)) => code,
+            Ok(Ok(l)) => {
+                let v = l.first().and_then(|x| makepad_strict_json::parse(x.as_bytes()).ok());
+                let why = v.as_ref().and_then(|v| v.get("why").and_then(|w| w.as_str()).map(str::to_string)).unwrap_or_default();
+                println!("{}", if why.is_empty() { "land rule on: every landing runs it".to_string() } else { format!("land rule off ({why}): no landing runs it") });
+                0
+            }
         },
         [verb @ ("hold" | "unhold" | "retry" | "drop" | "import"), rest @ ..] => match ask_land(&format!("{verb} {}", rest.join(" "))) {
             Ok(_) => {
@@ -951,55 +1416,191 @@ fn land(c: &Client, a: &[&str]) -> i32 {
             };
             let flag = |w: &str| a.iter().position(|x| *x == w).and_then(|i| a.get(i + 1).copied());
             let (chain_app, chain_on) = (flag("--show"), flag("--on").unwrap_or("mac"));
+            let wire = a.contains(&"--wire-change");
+            let supersede = a.contains(&"--supersede");
+            let mut reverts = String::new();
             let mut plain: Vec<&str> = Vec::new();
+            let mut usage_error = None;
             let mut k = 0;
             while k < a.len() {
+                if a[k] == "--revert" {
+                    if let Some(n) = a.get(k + 1).filter(|n| !n.starts_with("--")) {
+                        reverts.push_str(&format!(" revert={n}"));
+                        k += 2;
+                    } else {
+                        usage_error = Some("--revert needs a landing number or a commit sha prefix of 7+ hex digits");
+                        k += 1;
+                    }
+                    continue;
+                }
                 if a[k] == "--show" || a[k] == "--on" {
                     k += 2;
                     continue;
                 }
-                plain.push(a[k]);
+                if a[k] != "--wire-change" && a[k] != "--supersede" {
+                    plain.push(a[k]);
+                }
                 k += 1;
             }
             if chain_app.is_none() && !then.is_empty() {
-                eprintln!("makepad devhub land: `-- <words>` runs after a `--show <app>`");
-                return 2;
+                usage_error.get_or_insert("`-- <words>` runs after a `--show <app>`");
             }
             let a = plain.as_slice();
-            // a hand-in: given, or this worktree's branch (+ its nested commercial branch when it is on one)
+            let remember_refusal = |args: &str, reason: &str| {
+                let line = format!("refused {args} -- {reason}");
+                if let Some(message) = refusal_report(|| ask(c, None, "land", &line)) {
+                    eprintln!("{message}");
+                }
+            };
+            let words = match land_words(a) {
+                Ok(words) => words,
+                Err(why) => {
+                    remember_refusal(&a.join(" "), &why);
+                    eprintln!("makepad devhub land: {why}");
+                    return 2;
+                }
+            };
+            let words: Vec<&str> = words.iter().map(String::as_str).collect();
+            let a = words.as_slice();
+            // a hand-in: given, or this worktree's branch (+ its nested commercial branch when it is
+            // on one, and each other nested repository's as `<name>=<branch>`: the master leaves
+            // out one with nothing to land)
             let args: Vec<String> = if a.is_empty() {
-                let g = |dir: &str, args: &[&str]| crate::git_exec::command().arg("-C").arg(dir).args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-                let Some(top) = g(".", &["rev-parse", "--show-toplevel"]) else {
+                let Some(top) = crate::lease::client::makepad_top() else {
                     eprintln!("makepad devhub land: run it in a lane worktree, or name the branch");
                     return 2;
                 };
-                let b = g(&top, &["branch", "--show-current"]).unwrap_or_default();
-                let cdir = format!("{top}/apps/commercial");
-                let cb = g(&cdir, &["branch", "--show-current"]).unwrap_or_default();
-                let mut v = vec![if b.is_empty() || b == "work" { "-".to_string() } else { b }];
-                if !cb.is_empty() && cb != "main" {
-                    v.extend([cdir, cb]);
-                }
+                let v = match crate::land::worktree_hand_in(std::path::Path::new(&top)) {
+                    Ok(v) => v,
+                    Err(why) => {
+                        if let Some(b) = crate::gitread::branch(std::path::Path::new(&top)) {
+                            remember_refusal(&b, &why);
+                        }
+                        eprintln!("makepad devhub land: {why}");
+                        return 2;
+                    }
+                };
                 if v.len() == 1 && v[0] == "-" {
                     eprintln!("makepad devhub land: this worktree is on no lane branch");
                     return 2;
                 }
                 v
             } else {
-                a.iter().map(|x| x.to_string()).collect()
+                // a lane's makepad branch alone: every half of the lane, as its worktree hands it
+                // in (`land rc-fabpick2` landed its makepad half and left its apps half, #8947)
+                let lane = match a {
+                    [b] if *b != "-" && !b.contains('=') => crate::lease::client::makepad_top().and_then(|top| crate::land::lane_hand_in(std::path::Path::new(&top), b)),
+                    _ => None,
+                };
+                match lane {
+                    Some(Ok(v)) => {
+                        if v.len() > 1 { eprintln!("devhub land: {} is a lane worktree's branch: its halves land together: {}", a[0], v.join(" ")); }
+                        v
+                    }
+                    Some(Err(why)) => {
+                        remember_refusal(a[0], &why);
+                        eprintln!("makepad devhub land: {why}");
+                        return 2;
+                    }
+                    None => a.iter().map(|x| x.to_string()).collect(),
+                }
             };
+            if let Some(why) = usage_error {
+                remember_refusal(&args.join(" "), why);
+                eprintln!("makepad devhub land: {why}");
+                return 2;
+            }
+            let mark = format!("{}{}", if wire { " wire-change" } else { "" }, if supersede { " supersede" } else { "" });
+            // Both gates check the same hand-in, at its one merge onto the tips.
+            #[cfg(feature = "checkout")]
+            let gate_words = {
+                let g = |dir: &str, args: &[&str]| crate::git_exec::command().arg("-C").arg(dir).args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+                let branch = if args[0] == "-" { "work" } else { args[0].as_str() };
+                let com = args.get(1).zip(args.get(2)).filter(|(d, _)| !d.contains('='));
+                let ms = crate::lease::client::makepad_branch_sha(std::path::Path::new("."), branch);
+                let cs = com.map(|(d, b)| g(d, &["rev-parse", "--verify", &format!("refs/heads/{b}^{{commit}}")]));
+                let lane = if args[0] == "-" { com.map_or(branch, |(_, b)| b.as_str()) } else { branch };
+                // a branch that does not resolve here is the master's to refuse, as before
+                if let (Some(ms), Some(cs)) = (ms, cs.unwrap_or(Some(String::new()))) {
+                    let mut rev = if cs.is_empty() { format!("{branch}@{ms}") } else { format!("{branch}@{ms},{}={}@{cs}", crate::state::PAIRED, com.map_or("", |(_, b)| b.as_str())) };
+                    // the commits the gates check are the ones that land, pinned here as the command
+                    // starts: the master took each branch's head as it queued, minutes later, and a
+                    // commit made during the checks landed unchecked (#8844, 11-24)
+                    let mut pin = format!("pin={},{cs}", if args[0] == "-" { "" } else { ms.as_str() });
+                    // its halves in the other nested repositories, merged onto their tips there
+                    // (a followed one it has no half in is checked at its tip, 11-19)
+                    let top = crate::lease::client::makepad_top().unwrap_or_default();
+                    let here = crate::nested::names(std::path::Path::new(&top));
+                    for (name, nb) in args.iter().filter_map(|a| a.split_once('=')).filter(|(n, b)| *n != crate::state::PAIRED && here.iter().any(|h| h == n) && !b.is_empty()) {
+                        if let Some(sha) = g(&format!("{top}/{}", crate::nested::dir(name)), &["rev-parse", "--verify", &format!("refs/heads/{nb}^{{commit}}")]) {
+                            rev.push_str(&format!(",{name}={nb}@{sha}"));
+                            pin.push_str(&format!(",{name}@{sha}"));
+                        }
+                    }
+                    // an accidental revert and the train's other refusals, before the checks
+                    let precheck = format!("precheck {}{mark}{reverts} unchecked=precheck {pin}", args.join(" "));
+                    // how long the hand-in waits on its gates, said to the train (`land status --json`)
+                    let t0 = std::time::Instant::now();
+                    let (features, dependents) = match after_precheck(|| ask(c, None, "land", &precheck), || crate::lease::client::hand_in_gates(lane, &rev)) {
+                        Ok(gates) => gates,
+                        Err(why) => {
+                            remember_refusal(&args.join(" "), &why);
+                            eprintln!("makepad devhub land: refused before its checks, nothing queued: {why}");
+                            return 1;
+                        }
+                    };
+                    let gate_ms = t0.elapsed().as_millis();
+                    let mut failures = Vec::new();
+                    match features {
+                        Ok(notes) => for n in notes { eprintln!("devhub land: {n}"); },
+                        Err(refused) => {
+                            let why = "a feature set a dependent builds with, or rustc's check of a test target, fails";
+                            eprintln!("makepad devhub land: refused, nothing queued: {why}");
+                            for l in refused { eprintln!("  {l}"); }
+                            failures.push(why);
+                        }
+                    }
+                    let words = match dependents {
+                        Ok(gate) => {
+                            for n in gate.notes { eprintln!("devhub land: {n}"); }
+                            gate.words
+                        }
+                        Err(refused) => {
+                            let why = "a crate the hand-in reaches fails at its merge onto the tips";
+                            eprintln!("makepad devhub land: refused, nothing queued: {why}");
+                            for l in refused { eprintln!("  {l}"); }
+                            failures.push(why);
+                            Vec::new()
+                        }
+                    };
+                    if !failures.is_empty() {
+                        remember_refusal(&args.join(" "), &failures.join("; "));
+                        return 1;
+                    }
+                    words.into_iter().chain([format!("gate_ms={gate_ms}"), pin]).collect()
+                } else {
+                    vec!["unchecked=unresolved".to_string()]
+                }
+            };
+            #[cfg(not(feature = "checkout"))]
+            let gate_words = vec!["unchecked=unresolved".to_string()];
             let agent = std::env::var("DEVHUB_AGENT").ok().filter(|x| makepad_devhub_conf::valid_name(x)).map(|x| format!(" agent={x}")).unwrap_or_default();
-            match ask_land(&format!("add {}{agent}", args.join(" "))) {
+            match ask_land(&format!("add {}{mark}{agent}{reverts} {}", args.join(" "), gate_words.join(" "))) {
                 Ok(l) => {
                     let v = l.first().and_then(|x| makepad_strict_json::parse(x.as_bytes()).ok());
-                    let n = |k: &str| v.as_ref().and_then(|v| v.get(k)).and_then(|x| x.as_u64()).unwrap_or(0);
+                    let n = |k: &str| v.as_ref().and_then(|v| v.get(k)).and_then(|x| x.as_u64());
                     let s = |k: &str| v.as_ref().and_then(|v| v.get(k)).and_then(|x| x.as_str());
-                    let key = if args[0] == "-" { args.last().unwrap() } else { &args[0] };
+                    // (a branch: the commercial one of a `-` hand-in, never a nested `<name>=<branch>`)
+                    let key = if args[0] == "-" { args.iter().rev().find(|a| !a.contains('=')).unwrap() } else { &args[0] };
                     let label = s("label").map(str::to_string).unwrap_or_else(|| args.join(" "));
-                    let wait_key = s("label").unwrap_or(key);
-                    let included = s("included").map(|b| format!(" (+ {b} from the lane)")).unwrap_or_default();
-                    println!("queued #{} {label}{included} ({} open; `makepad devhub land wait {wait_key}`)", n("id"), n("pos"));
-                    println!("landed without checks: you must have run the thing you changed (or its test) yourself (`devhub test <lane> <pkg> --live -- <filter>`, `devhub live start <app>`)");
+                    let Some(id) = n("id").filter(|id| *id != 0) else {
+                        eprintln!("makepad devhub land: the master returned no hand-in ID");
+                        return 1;
+                    };
+                    println!("queued #{id} {label} ({} open; `makepad devhub land wait {id}`)", n("pos").unwrap_or(0));
+                    for w in v.as_ref().and_then(|v| v.get("warn")).and_then(|w| w.as_arr()).into_iter().flatten().filter_map(|w| w.as_str()) {
+                        eprintln!("makepad devhub land: warning: {w}");
+                    }
                     let Some(app) = chain_app else { return 0 };
                     let by = std::env::var("DEVHUB_AGENT").ok().filter(|x| !x.is_empty()).unwrap_or_else(|| key.to_string());
                     let j = makepad_remote::json_str;
@@ -1040,6 +1641,23 @@ fn land(c: &Client, a: &[&str]) -> i32 {
     }
 }
 
+/// `devhub master who`: the process that answers the control socket now (`pid=<pid>
+/// since_ms=<ms>`, its endpoint's start); exit 1 when none answers. A script that waits for a
+/// master waits on this, never on a bare connect (a listener a gone master's child kept takes one).
+fn master_who() -> i32 {
+    let socket = proto::control_socket();
+    match crate::node::who_serves(&socket) {
+        Some(who) => {
+            println!("{who}");
+            0
+        }
+        None => {
+            eprintln!("devhub: no devhub answers at {}", socket.display());
+            1
+        }
+    }
+}
+
 /// `devhub master start`: `serve` in a session of its own, so it outlives this shell, at this shell's
 /// priority. It waits until the master answers or its start has failed. A `serve &` by hand in zsh
 /// ran at nice 5 from then on ([`crate::master::start_level`]).
@@ -1050,20 +1668,27 @@ fn master_start() -> i32 {
         1
     };
     let socket = proto::control_socket();
-    let answers = || Client::new(Target::Unix(socket.clone()), "probe").conn().is_ok();
-    if answers() {
-        return fail(format!("a devhub already serves {}", socket.display()));
+    if let Some(who) = crate::node::who_serves(&socket) {
+        return fail(format!("a devhub ({who}) already serves {}", socket.display()));
+    }
+    // through launchd when the Mac has the agent: a master started here is not started again
+    // after a crash (11-17: one stayed down until a person came by)
+    match crate::master::start_by_agent(&socket) {
+        Some(Ok(pid)) => {
+            println!("devhub: master up under {}, pid {pid}; its log is {}", crate::master::AGENT, proto::home().join("master.log").display());
+            return 0;
+        }
+        Some(Err(why)) => return fail(why),
+        None => {}
     }
     if let Err(why) = crate::master::start_level() {
         return fail(why);
     }
     let home = proto::home();
     let log = home.join("master.log");
-    let out = std::fs::create_dir_all(&home).and_then(|()| {
-        // (the last master's log says why a new one had to be started)
-        let _ = std::fs::rename(&log, home.join("master.log.old"));
-        std::fs::File::create(&log)
-    });
+    // (until its stamper runs: the master's own start moves the last master's log to .old and
+    // starts its own, [`crate::logstamp::stamp_output`])
+    let out = std::fs::create_dir_all(&home).and_then(|()| std::fs::OpenOptions::new().create(true).append(true).open(&log));
     let Ok((out, err)) = out.and_then(|o| o.try_clone().map(|e| (o, e))).map_err(|e| fail(format!("{}: {e}", log.display()))) else { return 1 };
     let own = own_argv(&crate::lease::wt::default_repo());
     let mut cmd = std::process::Command::new(&own[0]);
@@ -1073,8 +1698,9 @@ fn master_start() -> i32 {
         Err(e) => return fail(format!("{}: {e}", own[0])),
     };
     loop {
-        if answers() {
-            println!("devhub: master up, pid {}; its log is {}", child.id(), log.display());
+        // (the pid that answers: the serve itself, under the cargo a first start may run it with)
+        if let Some(who) = crate::node::who_serves(&socket) {
+            println!("devhub: master up, pid {}; its log is {}", who.pid, log.display());
             return 0;
         }
         match child.try_wait() {
@@ -1106,6 +1732,156 @@ pub fn own_argv(repo: &std::path::Path) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// A hand-in without a makepad branch needs no `-`, and `makepad=`/`work=` name that branch;
+    /// the forms the master already reads pass as they are.
+    #[test]
+    fn land_words_take_repository_specs_alone() {
+        let words = |a: &str| land_words(&a.split_whitespace().collect::<Vec<_>>()).map(|w| w.join(" "));
+        for (given, read) in [
+            ("", ""),
+            ("rc-x", "rc-x"),
+            ("rc-x apps=rc-x", "rc-x apps=rc-x"),
+            ("- apps=rc-x", "- apps=rc-x"),
+            ("rc-x /opt/test/lane/apps/commercial rc-x", "rc-x /opt/test/lane/apps/commercial rc-x"),
+            ("- /opt/test/a=b rc-x", "- /opt/test/a=b rc-x"),
+            ("apps=rc-x", "- apps=rc-x"),
+            ("apps=rc-x extra=rc-x", "- apps=rc-x extra=rc-x"),
+            ("work=rc-x", "rc-x"),
+            ("makepad=rc-x", "rc-x"),
+            ("apps=rc-x work=rc-x", "rc-x apps=rc-x"),
+        ] {
+            assert_eq!(words(given), Ok(read.to_string()), "{given}");
+        }
+        for (refused, says) in [
+            ("apps=rc-x rc-x", "the makepad branch comes first"),
+            ("rc-x work=rc-y", "give it once"),
+            ("- makepad=rc-x", "give it once"),
+            ("work=rc-x makepad=rc-y", "twice"),
+            ("apps=", "names no branch"),
+            ("work=", "names no branch"),
+        ] {
+            let why = words(refused).unwrap_err();
+            assert!(why.contains(says), "{refused}: {why}");
+        }
+    }
+
+    /// `devhub land` asks the train's refusals first: an accidental revert refused the hand-in
+    /// only after a minute of rustc on a node, and its second hand-in paid that minute again.
+    #[test]
+    fn a_hand_in_the_train_refuses_runs_no_checks() {
+        let ran = std::cell::Cell::new(0);
+        let asked = |reply: Result<Vec<String>, String>| after_precheck(|| reply, || ran.set(ran.get() + 1));
+        let revert = "the hand-in returns 1 path(s) to the versions #7 replaced; hand in again with --revert 7";
+        assert_eq!(asked(Ok(vec![format!("{{\"err\":{}}}", makepad_remote::json_str(revert))])), Err(revert.to_string()));
+        assert_eq!(ran.get(), 0, "a refused hand-in dispatches no check");
+        for (reply, why) in [
+            (Ok(vec![r#"{"ok":1,"precheck":1}"#.to_string()]), "a passed precheck"),
+            (Ok(vec![r#"{"err":"land add <branch|-> | wait <id|branch>"}"#.to_string()]), "a master from before precheck answers its usage"),
+            (Err("the hub connection ended".to_string()), "no answer"),
+        ] {
+            assert_eq!(asked(reply), Ok(()), "{why}: the checks run");
+        }
+        assert_eq!(ran.get(), 3);
+    }
+
+    #[test]
+    fn a_refusal_report_is_one_try_and_never_waits() {
+        let mut asks = 0;
+        let message = refusal_report(|| {
+            asks += 1;
+            assert_eq!(asks, 1, "a local refusal retried the master");
+            Err("no devhub master at test socket".into())
+        });
+        assert_eq!(asks, 1);
+        assert_eq!(message.as_deref(), Some("makepad devhub land: refusal was not recorded: no devhub master at test socket"));
+        assert_eq!(refusal_report(|| Ok(vec![r#"{"err":"unknown verb\nusage follows"}"#.into()])).as_deref(),
+            Some("makepad devhub land: refusal was not recorded: unknown verb"));
+        assert_eq!(refusal_report(|| Ok(vec![r#"{"ok":1}"#.into()])), None);
+    }
+
+    fn jit(pid: u32, app: &str, lease: &str) -> Whose {
+        Whose { pid, app: app.to_string(), lease: lease.to_string() }
+    }
+
+    /// `devhub inspect` reaches a JIT a lease runs, and leaves every other one alone, saying why:
+    /// a lane's `call vis.play ..` must never reach the user's live Source Library (11-07).
+    #[test]
+    fn inspect_reaches_only_what_a_lease_runs() {
+        let jits = [jit(41, "makepad-source-library", ""), jit(42, "makepad-source-library", "/leases/L7"), jit(43, "makepad-app-wm", "")];
+        assert_eq!(leave_alone(&jits, "boxa", "42", &["call"], false), None, "the lease's own app");
+        let why = leave_alone(&jits, "boxa", "41", &["call"], false).expect("a person's app is refused");
+        assert!(why.contains("boxa/41 is no lease's (41 makepad-source-library)") && why.contains("--read-only"), "{why}");
+        // by name, the lane's app and the user's share it: refused, never a guess between them
+        let why = leave_alone(&jits, "boxa", "makepad-source-library", &["call"], false).expect("a shared name is refused");
+        assert!(why.contains("41 makepad-source-library") && !why.contains("42"), "{why}");
+        assert!(leave_alone(&jits, "boxa", "makepad-app-wm", &["click"], false).is_some(), "the node's own WM");
+        let why = leave_alone(&jits, "boxa", "9", &["status"], false).expect("no such JIT");
+        assert!(why.contains("runs no JIT `9`") && why.contains("devhub ls boxa"), "{why}");
+        // --read-only: reads reach a person's app, nothing else reaches any app
+        for verb in ["grab", "log", "why-hung", "stacks", "tools"] {
+            assert_eq!(leave_alone(&jits, "boxa", "41", &[verb], true), None, "{verb}");
+        }
+        for (pid, verb) in [("41", "call"), ("41", "click"), ("41", "quit"), ("41", "gq"), ("42", "call")] {
+            let why = leave_alone(&jits, "boxa", pid, &[verb], true).unwrap_or_else(|| panic!("{pid} {verb} under --read-only"));
+            assert!(why.starts_with(&format!("`{verb}` is not a read")), "{why}");
+        }
+        // `session` reads alone; its other words act on the app
+        for cmd in [&["session"][..], &["session", "pending"], &["session", "view"]] {
+            assert_eq!(leave_alone(&jits, "boxa", "41", cmd, true), None, "{cmd:?}");
+        }
+        for cmd in [&["session", "relaunch"][..], &["session", "view", "open"], &["session", "view", "dismiss"]] {
+            let why = leave_alone(&jits, "boxa", "41", cmd, true).unwrap_or_else(|| panic!("{cmd:?} under --read-only"));
+            assert!(why.starts_with(&format!("`{}` is not a read", cmd.join(" "))), "{why}");
+        }
+    }
+
+    /// The node hub's `ps` names each JIT's lease; its machine line is no JIT.
+    #[test]
+    fn whose_reads_the_lease_of_each_ps_line() {
+        let lines = [
+            r#"{"machine":"boxa","os":"linux","cpus":16,"jits":2}"#,
+            r#"{"pid":41,"app":"makepad-source-library","lease":"","up_s":9}"#,
+            r#"{"pid":42,"app":"makepad-app-calculator","lease":"/leases/L7","up_s":3}"#,
+        ]
+        .map(String::from);
+        assert_eq!(whose_of_ps(&lines), vec![jit(41, "makepad-source-library", ""), jit(42, "makepad-app-calculator", "/leases/L7")]);
+        #[cfg(feature = "checkout")]
+        assert_eq!((lease_of_mark("/leases/L7"), lease_of_mark("L7"), lease_of_mark("")), ("L7", "L7", ""), "a mark's lease id");
+    }
+
+    /// Its options go before or after the target; the command's own words are left to it.
+    #[test]
+    fn inspect_words_take_the_options_anywhere_before_the_command() {
+        let w = |line: &str| {
+            let words: Vec<&str> = line.split(' ').collect();
+            let (target, lease, read_only, at) = inspect_words(&words);
+            (target.map(str::to_string), lease.map(str::to_string), read_only, words[at..].join(" "))
+        };
+        let t = |s: &str| Some(s.to_string());
+        assert_eq!(w("boxa/42 call vis.play {}"), (t("boxa/42"), None, false, "call vis.play {}".into()));
+        assert_eq!(w("--lease L7 boxa/42 --read-only grab"), (t("boxa/42"), t("L7"), true, "grab".into()));
+        assert_eq!(w("boxa/42 --lease L7 log --read-only"), (t("boxa/42"), t("L7"), false, "log --read-only".into()));
+    }
+
+    /// The app's AI tools and its frames are answered on a client of the app; the rest are its
+    /// commands, relayed (`call` relayed as one was "unknown command `call`", 11-07).
+    #[test]
+    fn ai_tools_and_frames_are_answered_on_a_client_of_the_app() {
+        let words = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
+        for line in ["call vis.play {\"id\":\"leaf\"}", "tools", "grab out=a.png", "gseq n=4"] {
+            assert!(answered_here(&words(line)), "{line}");
+        }
+        for line in ["status", "why-hung", "hang", "stacks", "threads", "quit", "ui tree"] {
+            assert!(!answered_here(&words(line)), "{line}");
+            let err = format!(r#"{{"err":"unknown command `{line}`: the commands are help, quit"}}"#);
+            assert_eq!(unknown_thread_command(line, &err), matches!(line, "why-hung" | "hang" | "stacks" | "threads"), "{line}");
+        }
+        for other in [r#"{"err":"unknown command `stack`: try stacks"}"#, r#"{"err":"stacks timed out"}"#,
+            r#"{"line":"unknown command `stacks`"}"#, r#"{"threads":[]}"#, r#"{"err":"unknown command `stacks`"#] {
+            assert!(!unknown_thread_command("stacks", other), "{other}");
+        }
+    }
+
     /// Lanes piped the whole help through grep 777 times in 36 h; `job result --help` answered
     /// "no job --help" (11-04).
     #[cfg(feature = "checkout")]
@@ -1121,18 +1897,21 @@ mod tests {
             (&["test"], "  test <lane> <pkg>"),
             (&["run"], "  run <lane> <kind>"),
             (&["lane", "new"], "  lane new <name>"),
+            (&["lane", "add"], "  lane add <name>"),
             (&["lane", "keep"], "  lane keep|unkeep"),
             (&["lane", "unkeep"], "  lane keep|unkeep"),
             (&["live", "start"], "  live start <app>"),
             (&["live", "look"], "  live look <id>"),
             (&["live", "release"], "  live sync <id>"),
-            (&["land", "wait"], "  land wait <branch>"),
+            (&["land", "wait"], "  land wait <id>"),
             (&["land", "retry"], "  land hold <branch>"),
             (&["queue"], "  queue | leases"),
             (&["leases"], "  queue | leases"),
             (&["nodes"], "  nodes "),
             (&["why-queued"], "  why-queued <lease>"),
             (&["ci", "status"], "  status [--json]"),
+            (&["bucket", "stop"], "  bucket stop <run> <unit>"),
+            (&["fuzz", "round"], "  fuzz round [--targets"),
             // arguments after the name fall away
             (&["test", "my-lane", "my-pkg"], "  test <lane> <pkg>"),
             (&["job", "result", "J1"], "  job wait <id..>"),
@@ -1144,9 +1923,31 @@ mod tests {
         // an entry's continuation lines come with it, a command's every form too, and a group
         // word names its commands
         assert!(lines(&["job", "submit"]).iter().any(|l| l.contains("[--whole]")));
+        assert!(lines(&["land", "wait"]).iter().any(|l| l.starts_with("  land wait <branch>")));
         assert!(lines(&["live", "start"]).iter().any(|l| l.starts_with("  live start <pkg> --test")));
         assert!(lines(&["job"]).iter().any(|l| l.starts_with("  job submit")) && lines(&["job"]).iter().any(|l| l.starts_with("  job cancel")));
         assert!(lines(&["no-such-command"]).is_empty());
+    }
+
+    /// `devhub bucket stop` is main's (DEVHUB_AGENT=main, whatever else its environment says) or
+    /// the user's at a terminal or outside a lane's worktree; another agent, a lane, an agent
+    /// CLI's environment or a lane's worktree without a terminal is refused, saying which.
+    #[cfg(feature = "checkout")]
+    #[test]
+    fn bucket_stop_caller_allows_only_main_or_user() {
+        let env = |kv: &[(&str, &str)]| kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let (home, lane) = (std::path::Path::new("/n/home"), std::path::Path::new("/n/wt.noindex/devhubcap/libs"));
+        assert_eq!(stop_caller(&env(&[("DEVHUB_AGENT", "main"), ("CLAUDECODE", "1")]), lane, false), Ok("main"));
+        assert_eq!(stop_caller(&env(&[]), lane, true), Ok("user"), "a terminal, even in a lane's worktree");
+        assert_eq!(stop_caller(&env(&[]), home, false), Ok("user"));
+        let refused = |vars: &[(&str, &str)], cwd: &std::path::Path| stop_caller(&env(vars), cwd, false).unwrap_err();
+        assert!(refused(&[("DEVHUB_AGENT", "DEVHUBCAP")], home).contains("`DEVHUBCAP`"));
+        assert!(refused(&[("DEVHUB_LANE", "devhubcap")], home).contains("`devhubcap`"));
+        for var in ["CODEX_THREAD_ID", "CLAUDECODE", "GROK_SESSION", "GEMINI_CLI"] {
+            assert!(refused(&[(var, "1")], home).contains(var), "{var}");
+        }
+        assert!(refused(&[], lane).contains("`devhubcap`"), "a lane's worktree without a terminal");
+        assert!(refused(&[], std::path::Path::new("/n/wt.noindex/gfxlean.slots/2")).contains("`gfxlean`"), "a lane's slot");
     }
 
     #[test]

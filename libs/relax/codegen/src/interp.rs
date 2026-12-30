@@ -21,10 +21,10 @@
 //!   thunk) to the callee's interpreter code once (inline cache) and runs it on the same
 //!   interpreter stack without leaving the interpreter.
 //!
-//! Selection: `MAKEPAD_RUN_INTERP=all` or a comma list of name substrings (`MAKEPAD_RUN_INTERP_SKIP` for
-//! exclusions); `MAKEPAD_RUN_NO_CODEGEN=1` interprets everything. With a selection, a function using
+//! Selection: `RELAX_INTERP=all` or a comma list of name substrings (`RELAX_INTERP_SKIP` for
+//! exclusions); `RELAX_NO_CODEGEN=1` interprets everything. With a selection, a function using
 //! an operation the interpreter does not cover stays machine code (counted, with the first
-//! functions of each reason: `MAKEPAD_RUN_INTERP_STATS=1`); in no-codegen mode it is an error.
+//! functions of each reason: `RELAX_INTERP_STATS=1`); in no-codegen mode it is an error.
 //! Unwinding: a panic below an interpreted frame lands in `relax_interp_call` (the runtime's
 //! unwinder treats its return address as a frame with a landing, `unwind_boundary`); the call
 //! returns 1, the interpreter continues at the call's `Invoke` unwind block (the cleanup pad) or
@@ -45,7 +45,7 @@ pub type H = unsafe extern "C" fn(*const u64, *mut u64, *mut Cx);
 /// Number of entry thunks in the pool (each 8 bytes of code, in the binary's text; the `.rept`
 /// count of the glue below): one per interpreted function the process installs, which no-codegen
 /// mode bounds by the precompiled slot pools anyway (compiler static_glue.rs SLOTS, the same
-/// count). 32,768 ran out in Fab's boot (41,573 functions).
+/// count). 32,768 ran out in a large app's boot (41,573 functions).
 pub const POOL: usize = 1 << 18;
 
 /// Per-thread interpreter state; its address is the third handler argument.
@@ -61,13 +61,13 @@ pub struct Cx {
     /// set when the function that just ended did so by unwinding (a panic passed through it after
     /// its cleanups ran); whoever ran it clears it
     pub unwinding: u64,
-    /// dispatch counts (builds with MAKEPAD_RUN_INTERP_COUNT set at compile time): handlers run,
+    /// dispatch counts (builds with RELAX_INTERP_COUNT set at compile time): handlers run,
     /// interpreted -> interpreted calls, interpreted -> native calls, native -> interpreted entries
     pub n: [u64; 4],
 }
 
 /// Count dispatches and calls (a build-time switch: the counting costs time in every handler).
-const COUNT: bool = option_env!("MAKEPAD_RUN_INTERP_COUNT").is_some();
+const COUNT: bool = option_env!("RELAX_INTERP_COUNT").is_some();
 /// counting builds: dispatches per handler, and the RIR operation each handler was emitted for
 static HIST: relax_session::sync::Mutex<Vec<(u64, u64)>> = relax_session::sync::Mutex::new(Vec::new());
 static HNAMES: relax_session::sync::Mutex<Vec<(u64, String)>> = relax_session::sync::Mutex::new(Vec::new());
@@ -343,12 +343,12 @@ pub fn set_hot(f: extern "C" fn(u64) -> u64) {
 pub fn count_entry(rec: u64, slot: u32, code: u64, weight: u32) -> Result<u64, String> {
     let p = pool_base();
     if !(code >= p && code < p + 8 * POOL as u64) {
-        return Err(format!("makepad run interp: count stub for slot {} at {:#x}, which is no interpreted function", slot, code));
+        return Err(format!("relax run interp: count stub for slot {} at {:#x}, which is no interpreted function", slot, code));
     }
     let f = FUNCS[((code - p) / 8) as usize].load(Ordering::Acquire);
     let k = NEXT.fetch_add(1, Ordering::Relaxed);
     if k >= POOL {
-        return Err(format!("makepad run interp: more than {} interpreted entries (the entry thunk pool)", POOL));
+        return Err(format!("relax run interp: more than {} interpreted entries (the entry thunk pool)", POOL));
     }
     let c = Box::new(CountInfo { rec: rec as *const AtomicU64, slot, weight: weight.clamp(1, 4095) as u64 });
     COUNTERS[k].store(Box::into_raw(c), Ordering::Release);
@@ -402,7 +402,7 @@ pub fn unwind_boundary(ret: u64) -> Option<(u64, u64)> {
     None
 }
 static SLOTS: AtomicUsize = AtomicUsize::new(0);
-/// MAKEPAD_RUN_INTERP_TRACE: every entry and native call to stderr (debugging the prototype)
+/// RELAX_INTERP_TRACE: every entry and native call to stderr (debugging the prototype)
 static TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // ---------------------------------------------------------------- statistics
@@ -420,7 +420,7 @@ pub fn note_native(ns: u64, bytes: u64, insts: u64) {
     NATIVE[2].fetch_add(bytes, Ordering::Relaxed);
     NATIVE[3].fetch_add(insts, Ordering::Relaxed);
     if NATIVE[0].fetch_add(1, Ordering::Relaxed) % 2000 == 1999 {
-        eprintln!("makepad-run native: {} fns compiled to machine code ({} RIR insts -> {} KB, backend {:.1} ms)", NATIVE[0].load(Ordering::Relaxed), NATIVE[3].load(Ordering::Relaxed), NATIVE[2].load(Ordering::Relaxed) / 1024, NATIVE[1].load(Ordering::Relaxed) as f64 / 1e6);
+        eprintln!("relax native: {} fns compiled to machine code ({} RIR insts -> {} KB, backend {:.1} ms)", NATIVE[0].load(Ordering::Relaxed), NATIVE[3].load(Ordering::Relaxed), NATIVE[2].load(Ordering::Relaxed) / 1024, NATIVE[1].load(Ordering::Relaxed) as f64 / 1e6);
     }
 }
 static REFUSALS: relax_session::sync::Mutex<Vec<(String, u64)>> = relax_session::sync::Mutex::new(Vec::new());
@@ -440,10 +440,11 @@ fn refuse(why: &str, name: &str) {
     };
     // the first functions of each reason, by name (the summary only counts)
     if n <= 4 && interp_stats() {
-        eprintln!("makepad-run interp refused: {}: `{}`", why, name);
+        eprintln!("relax interp refused: {}: `{}`", why, name);
     }
 }
 
+/// RELAX_INTERP_STATS: the stats, printed once as the process ends (its exit work).
 extern "C" fn print_stats() {
     let g = REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
     let mut v: Vec<_> = g.clone();
@@ -476,7 +477,7 @@ extern "C" fn print_stats() {
         eprintln!("relax-interp pairs: {}", pairs.iter().take(30).map(|(n, c)| format!("[{}] {:.1}%", n, 100.0 * *c as f64 / total as f64)).collect::<Vec<_>>().join(", "));
     }
     eprintln!(
-        "makepad-run interp: {} fns interpreted ({} RIR insts -> {} KB threaded code, lowered in {:.1} ms), {} stayed native{}",
+        "relax interp: {} fns interpreted ({} RIR insts -> {} KB threaded code, lowered in {:.1} ms), {} stayed native{}",
         N_INTERP.load(Ordering::Relaxed),
         N_INSTS.load(Ordering::Relaxed),
         N_WORDS.load(Ordering::Relaxed) * 8 / 1024,
@@ -492,7 +493,7 @@ struct Sel {
     skip: Vec<String>,
 }
 
-/// `MAKEPAD_RUN_NO_CODEGEN=1`: the process makes no machine code at all (the platforms without
+/// `RELAX_NO_CODEGEN=1`: the process makes no machine code at all (the platforms without
 /// writable+executable memory): every function runs in the interpreter, and a function the
 /// interpreter cannot run is an error, not a JIT fallback.
 pub fn no_codegen() -> bool {
@@ -502,45 +503,40 @@ pub fn no_codegen() -> bool {
 
 fn interp_stats() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("MAKEPAD_RUN_INTERP_STATS").is_some())
+    *ON.get_or_init(|| std::env::var_os("RELAX_INTERP_STATS").is_some())
 }
 
 fn no_coalesce() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("MAKEPAD_RUN_INTERP_NOCOALESCE").is_some())
+    *ON.get_or_init(|| std::env::var_os("RELAX_INTERP_NOCOALESCE").is_some())
 }
 
 fn fold_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("MAKEPAD_RUN_INTERP_NOFOLD").is_none())
+    *ON.get_or_init(|| std::env::var_os("RELAX_INTERP_NOFOLD").is_none())
 }
 
 fn preload_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("MAKEPAD_RUN_INTERP_NOPRELOAD").is_none())
+    *ON.get_or_init(|| std::env::var_os("RELAX_INTERP_NOPRELOAD").is_none())
 }
 
 fn frame_fold_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("MAKEPAD_RUN_INTERP_NOFRAMEFOLD").is_none())
+    *ON.get_or_init(|| std::env::var_os("RELAX_INTERP_NOFRAMEFOLD").is_none())
 }
 
 fn selection() -> Option<&'static Sel> {
     static S: std::sync::OnceLock<Option<Sel>> = std::sync::OnceLock::new();
     S.get_or_init(|| {
-        let v = if no_codegen() { "all".to_string() } else { std::env::var("MAKEPAD_RUN_INTERP").ok().filter(|v| !v.is_empty() && v != "0")? };
+        let v = if no_codegen() { "all".to_string() } else { std::env::var("RELAX_INTERP").ok().filter(|v| !v.is_empty() && v != "0")? };
         let split = |s: &str| s.split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect::<Vec<_>>();
-        let skip = std::env::var("MAKEPAD_RUN_INTERP_SKIP").map(|s| split(&s)).unwrap_or_default();
+        let skip = std::env::var("RELAX_INTERP_SKIP").map(|s| split(&s)).unwrap_or_default();
         if interp_stats() {
-            extern "C" {
-                fn atexit(f: extern "C" fn()) -> i32;
-            }
-            unsafe {
-                atexit(print_stats);
-            }
+            makepad_core_util::process_end::at_exit(print_stats);
         }
-        TRACE.store(std::env::var_os("MAKEPAD_RUN_INTERP_TRACE").is_some(), Ordering::Relaxed);
-        if std::env::var_os("MAKEPAD_RUN_INTERP_TRACE").is_some() || std::env::var_os("MAKEPAD_RUN_INTERP_POOL").is_some() {
+        TRACE.store(std::env::var_os("RELAX_INTERP_TRACE").is_some(), Ordering::Relaxed);
+        if std::env::var_os("RELAX_INTERP_TRACE").is_some() || std::env::var_os("RELAX_INTERP_POOL").is_some() {
             // (to symbolize native pcs: nm's address of relax_interp_pool + the slide)
             eprintln!("interp: relax_interp_pool at {:#x}", pool_base());
         }
@@ -549,21 +545,22 @@ fn selection() -> Option<&'static Sel> {
     .as_ref()
 }
 
+/// Whether native code generation would select the interpreter for this name.
+pub fn selected(name: &str) -> bool {
+    if !cfg!(target_arch = "aarch64") { return false; }
+    let Some(sel) = selection() else { return false };
+    // a pattern matches a name containing it; `=name` matches that name only
+    let m = |p: &String| match p.strip_prefix('=') {
+        Some(x) => name == x,
+        None => name.contains(p.as_str()),
+    };
+    (sel.all || sel.pats.iter().any(m)) && !sel.skip.iter().any(m)
+}
+
 /// The backends' hook: `Some(code)` when `f` runs in the interpreter -- the slot's code is then
 /// a jump to the function's entry thunk.
 pub fn maybe_compile(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64, sym_class: u64, tls_slow: u64, resume: u64) -> Option<(Vec<u8>, Vec<RelocAt>)> {
-    let sel = selection()?;
-    // a pattern matches a name containing it; `=name` matches that name only
-    let m = |p: &String| match p.strip_prefix('=') {
-        Some(x) => f.name == x,
-        None => f.name.contains(p.as_str()),
-    };
-    if !(sel.all || sel.pats.iter().any(m)) || sel.skip.iter().any(m) {
-        return None;
-    }
-    if !cfg!(target_arch = "aarch64") {
-        return None;
-    }
+    if !selected(&f.name) { return None; }
     let t0 = std::time::Instant::now();
     let lowered = lower(options, f, slots, syms, sym_class);
     LOWER_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -571,7 +568,7 @@ pub fn maybe_compile(options: &relax_session::Options, f: &Func, slots: SlotsPtr
         Ok(x) => x,
         Err(why) => {
             if no_codegen() {
-                panic!("makepad run: no-codegen mode: `{}` cannot run in the interpreter ({})", f.name, why);
+                panic!("relax run: no-codegen mode: `{}` cannot run in the interpreter ({})", f.name, why);
             }
             refuse(why, &f.name);
             return None;
@@ -645,7 +642,7 @@ unsafe fn cx_ptr() -> *mut Cx {
     let cx = CX.with(|c| c.get());
     if (*cx).top.is_null() {
         let p = interp_stack_map(STACK_WORDS * 8);
-        assert!(!p.is_null() && p as isize != -1, "makepad-run interp: no memory for the interpreter stack");
+        assert!(!p.is_null() && p as isize != -1, "relax interp: no memory for the interpreter stack");
         (*cx).top = p;
         (*cx).limit = p.add(STACK_WORDS);
     }
@@ -676,7 +673,7 @@ unsafe fn interp_stack_map(len: usize) -> *mut u64 {
 #[inline(never)]
 #[cold]
 fn overflow() -> ! {
-    eprintln!("makepad-run interp: interpreter stack overflow");
+    eprintln!("relax interp: interpreter stack overflow");
     std::process::abort()
 }
 
@@ -878,11 +875,15 @@ const OP_REM: u8 = 9;
 const OP_MULHI: u8 = 10;
 const OP_ROTL: u8 = 11;
 const OP_BZHI: u8 = 12;
-/// IOp::Crc32B/H/W/X: 8 << (op - OP_CRC8) payload bits
+/// IOp::Crc32B/H/W/X: 8 << (op - OP_CRC8) payload bits; Crc32CB/H/W/X: 8 << (op - OP_CRCC8)
 const OP_CRC8: u8 = 13;
 const OP_CRC16: u8 = 14;
 const OP_CRC32: u8 = 15;
 const OP_CRC64: u8 = 16;
+const OP_CRCC8: u8 = 17;
+const OP_CRCC16: u8 = 18;
+const OP_CRCC32: u8 = 19;
+const OP_CRCC64: u8 = 20;
 
 fn iop_code(op: IOp) -> u8 {
     match op {
@@ -903,6 +904,10 @@ fn iop_code(op: IOp) -> u8 {
         IOp::Crc32H => OP_CRC16,
         IOp::Crc32W => OP_CRC32,
         IOp::Crc32X => OP_CRC64,
+        IOp::Crc32CB => OP_CRCC8,
+        IOp::Crc32CH => OP_CRCC16,
+        IOp::Crc32CW => OP_CRCC32,
+        IOp::Crc32CX => OP_CRCC64,
     }
 }
 
@@ -910,8 +915,11 @@ fn iop_code(op: IOp) -> u8 {
 /// u32: shift amounts mod 32), division by zero gives 0, remainder by zero the dividend.
 #[inline(always)]
 fn ibin(op: u8, bits: u8, s: bool, a: u64, b: u64) -> u64 {
+    if op >= OP_CRCC8 {
+        return relax_backend::passes::crc32(8 << (op - OP_CRCC8), true, a, b);
+    }
     if op >= OP_CRC8 {
-        return relax_backend::passes::crc32(8 << (op - OP_CRC8), a, b);
+        return relax_backend::passes::crc32(8 << (op - OP_CRC8), false, a, b);
     }
     if op == OP_BZHI {
         let n = (b & 63) as u32;
@@ -1022,6 +1030,10 @@ fn pick_ibin<const B: u8, const S: bool>(op: u8, imm: bool) -> H {
         OP_CRC16 => p!(OP_CRC16),
         OP_CRC32 => p!(OP_CRC32),
         OP_CRC64 => p!(OP_CRC64),
+        OP_CRCC8 => p!(OP_CRCC8),
+        OP_CRCC16 => p!(OP_CRCC16),
+        OP_CRCC32 => p!(OP_CRCC32),
+        OP_CRCC64 => p!(OP_CRCC64),
         _ => p!(OP_ROTL),
     }
 }
@@ -1386,7 +1398,7 @@ unsafe extern "C" fn h_fma<const D: bool>(pc: *const u64, fp: *mut u64, cx: *mut
         if fl & 2 != 0 {
             z = -z;
         }
-        f64::put(c(fp, w, 0), a.mul_add(b, z));
+        f64::put(c(fp, w, 0), f64::from_bits(fused_f64(a, b, z)));
     } else {
         let (mut a, b, mut z) = (f32::get(c(fp, w, 1)), f32::get(c(fp, w, 2)), f32::get(c(fp, w, 3)));
         if fl & 1 != 0 {
@@ -1395,7 +1407,7 @@ unsafe extern "C" fn h_fma<const D: bool>(pc: *const u64, fp: *mut u64, cx: *mut
         if fl & 2 != 0 {
             z = -z;
         }
-        f32::put(c(fp, w, 0), a.mul_add(b, z));
+        f32::put(c(fp, w, 0), f32::from_bits(fused_f32(a, b, z)));
     }
     next!(pc.add(3), fp, cx)
 }
@@ -1632,7 +1644,7 @@ unsafe fn tls_block_first(cx: *mut Cx) {
         relax_interp_tls(glue)
     } else {
         let f = TLS_FN.load(Ordering::Acquire);
-        assert!(f != 0, "makepad run interp: no thread-local block source");
+        assert!(f != 0, "relax run interp: no thread-local block source");
         let f: extern "C" fn() -> u64 = std::mem::transmute(f);
         f()
     };
@@ -1681,7 +1693,7 @@ pub fn redirect_target(code: &[u8]) -> Option<u64> {
 pub fn const_call_entry(target: u64, arg0: u64) -> u64 {
     let code = vec![h_const_call as *const () as usize as u64, target, arg0, h_ret0 as *const () as usize as u64].into_boxed_slice();
     let k = NEXT.fetch_add(1, Ordering::Relaxed);
-    assert!(k < POOL, "makepad run interp: entry thunk pool exhausted");
+    assert!(k < POOL, "relax run interp: entry thunk pool exhausted");
     let f = IFunc { code, frame_words: 8, params: Vec::new(), cplan: None, name: format!("const_call {:#x}", target), align: 64, entry_mark: AtomicU64::new(0) };
     FUNCS[k].store(Box::into_raw(Box::new(f)), Ordering::Release);
     pool_base() + 8 * k as u64
@@ -2040,6 +2052,17 @@ unsafe extern "C" fn h_vsel(pc: *const u64, fp: *mut u64, cx: *mut Cx) {
     vput(c(fp, w, 0), r);
     next!(pc.add(2), fp, cx)
 }
+/// x * y + z, one rounding; a NaN result is the native back ends' (rir::fma_nan_f32), not the
+/// host mul_add's, whose factors the host compiler may swap and so change which NaN passes on.
+fn fused_f32(x: f32, y: f32, z: f32) -> u32 {
+    let r = x.mul_add(y, z);
+    if r.is_nan() { fma_nan_f32(x, y, z).unwrap_or(r.to_bits()) } else { r.to_bits() }
+}
+/// [`fused_f32`] for f64 (rir::fma_nan_f64).
+fn fused_f64(x: f64, y: f64, z: f64) -> u64 {
+    let r = x.mul_add(y, z);
+    if r.is_nan() { fma_nan_f64(x, y, z).unwrap_or(r.to_bits()) } else { r.to_bits() }
+}
 /// [h, d|a|b|c, flags: 1 neg_prod, 2 neg_add, 4 keep_nan, 8 f64 lanes]
 unsafe extern "C" fn h_vfma(pc: *const u64, fp: *mut u64, cx: *mut Cx) {
     let w = *pc.add(1);
@@ -2058,7 +2081,7 @@ unsafe extern "C" fn h_vfma(pc: *const u64, fp: *mut u64, cx: *mut Cx) {
             if fl_ & 2 != 0 && !(keep && y.is_nan()) {
                 y = -y;
             }
-            let v = x.mul_add(dl(&b, i), y).to_bits();
+            let v = fused_f64(x, dl(&b, i), y);
             r[2 * i] = v as u32;
             r[2 * i + 1] = (v >> 32) as u32;
         }
@@ -2074,7 +2097,24 @@ unsafe extern "C" fn h_vfma(pc: *const u64, fp: *mut u64, cx: *mut Cx) {
         if fl_ & 2 != 0 && !(keep && y.is_nan()) {
             y = -y;
         }
-        r[i] = x.mul_add(fl(b[i]), y).to_bits();
+        r[i] = fused_f32(x, fl(b[i]), y);
+    }
+    vput(c(fp, w, 0), r);
+    next!(pc.add(3), fp, cx)
+}
+/// [h, d|acc|a|b, signed]: per 32-bit lane, acc's plus the products of a's and b's four bytes
+/// there, sign-extended (signed: VX::SDot) or zero-extended (VX::UDot), wrapping
+unsafe extern "C" fn h_vdot(pc: *const u64, fp: *mut u64, cx: *mut Cx) {
+    let w = *pc.add(1);
+    let signed = *pc.add(2) != 0;
+    let (acc, a, b) = (vget(c(fp, w, 1)), vget(c(fp, w, 2)), vget(c(fp, w, 3)));
+    let mut r = acc;
+    for i in 0..4 {
+        for j in 0..4 {
+            let (x, y) = ((a[i] >> (8 * j)) as u8, (b[i] >> (8 * j)) as u8);
+            let p = if signed { (x as i8 as i32 * y as i8 as i32) as u32 } else { x as u32 * y as u32 };
+            r[i] = r[i].wrapping_add(p);
+        }
     }
     vput(c(fp, w, 0), r);
     next!(pc.add(3), fp, cx)
@@ -2209,7 +2249,7 @@ unsafe extern "C" fn h_ret(pc: *const u64, fp: *mut u64, cx: *mut Cx) {
     }
 }
 unsafe extern "C" fn h_trap(_pc: *const u64, _fp: *mut u64, _cx: *mut Cx) {
-    eprintln!("makepad-run interp: reached unreachable code");
+    eprintln!("relax interp: reached unreachable code");
     std::process::abort();
 }
 
@@ -2369,8 +2409,16 @@ unsafe fn tail_enter(d: &CallDesc, fp: *mut u64, cx: *mut Cx) -> *const IFunc {
                 (*cx).n[1] += 1;
             }
             let fr = &*f;
-            // the arguments first (they are read from the frame the callee's overwrites)
-            let mut buf = [0u64; 2 * 48];
+            // the arguments first (they are read from the frame the callee's overwrites): two words
+            // at most per argument, from the heap past what the inline buffer holds
+            let mut inline = [0u64; 2 * 48];
+            let mut heap = Vec::new();
+            let buf: &mut [u64] = if 2 * d.args.len() <= inline.len() {
+                &mut inline
+            } else {
+                heap.resize(2 * d.args.len(), 0);
+                &mut heap
+            };
             let mut n = 0;
             for &(cell, cls) in &d.args {
                 if cls == Cls::V128 {
@@ -2557,7 +2605,21 @@ unsafe fn do_call(d: &CallDesc, fp: *mut u64, cx: *mut Cx) -> bool {
         eprintln!("interp: native call {:#x} args {:?}", word, d.args.iter().map(|a| *fp.add(a.0 as usize)).collect::<Vec<_>>());
     }
     let mut regs = [0u64; RB_WORDS];
-    let mut stack = [0u64; 32];
+    // the stack arguments, as many words as the call passes (at most one per argument of a Relax-ABI
+    // call; a C call's plan says how many): a call with more than the inline buffer holds takes them
+    // from the heap
+    let words = match &d.csig {
+        None => d.args.len(),
+        Some((_, plan)) => (plan.stack_bytes as usize).div_ceil(8),
+    };
+    let mut inline = [0u64; 32];
+    let mut heap = Vec::new();
+    let stack: &mut [u64] = if words <= inline.len() {
+        &mut inline
+    } else {
+        heap.resize(words, 0);
+        &mut heap
+    };
     let mut nstack = 0usize;
     match &d.csig {
         None => {
@@ -2794,7 +2856,7 @@ impl<'a> Lw<'a> {
 ///   block, and d neither read nor written between the two: op writes d's cell directly;
 /// - copy propagation: `c = Mov s` with c defined only there and every use of c after it in the
 ///   same block, s not written from the move to c's last use: c reads s's cell.
-/// Scalar classes only. Off with MAKEPAD_RUN_INTERP_NOCOALESCE.
+/// Scalar classes only. Off with RELAX_INTERP_NOCOALESCE.
 fn coalesce(f: &Func) -> (Vec<u32>, std::collections::HashSet<(u32, u32)>) {
     let n = f.vregs.len();
     let mut alias: Vec<u32> = (0..n as u32).collect();
@@ -2905,6 +2967,78 @@ fn coalesce(f: &Func) -> (Vec<u32>, std::collections::HashSet<(u32, u32)>) {
     (alias, skip)
 }
 
+/// The cells of a frame too large for one per vreg: a value defined and last read inside one block
+/// gives its cell to later values of its class; parameters and values that cross blocks keep their
+/// own, and a vreg nothing names has none. A cell is free from the instruction after its last read,
+/// so no handler reads an operand from a cell it has written. `alias`: each vreg's representative
+/// (`coalesce`). Returns each vreg's cell and the cells used.
+fn share_cells(f: &Func, alias: &[u32]) -> (Vec<u32>, u32) {
+    const NONE: u32 = u32::MAX;
+    const CROSSES: u32 = u32::MAX - 1;
+    let n = f.vregs.len();
+    // per representative: the block it lives in, and its last position there
+    let mut home = vec![NONE; n];
+    let mut last = vec![0u32; n];
+    for p in &f.params {
+        home[alias[p.0 as usize] as usize] = CROSSES;
+    }
+    let mut tu = Vec::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let bi = bi as u32;
+        relax_backend::regalloc::term_uses(&b.term, &mut tu);
+        let read = |home: &mut [u32], last: &mut [u32], v: VReg, at: usize| {
+            let r = alias[v.0 as usize] as usize;
+            // read before any write in this block: its value came from another
+            if home[r] != bi { home[r] = CROSSES; }
+            last[r] = at as u32;
+        };
+        for (at, i) in b.insts.iter().enumerate() {
+            i.for_uses(|v| read(&mut home, &mut last, v, at));
+            i.for_defs(|v| {
+                let r = alias[v.0 as usize] as usize;
+                match home[r] {
+                    NONE => home[r] = bi,
+                    h if h != bi => home[r] = CROSSES,
+                    _ => {}
+                }
+                last[r] = at as u32;
+            });
+        }
+        for &v in &tu { read(&mut home, &mut last, v, b.insts.len()); }
+    }
+    let width = |r: usize| if f.vregs[r] == Cls::V128 { 2 } else { 1 };
+    let mut cell = vec![NONE; n];
+    let mut cells = 0;
+    for r in 0..n {
+        if home[r] == CROSSES {
+            cell[r] = cells;
+            cells += width(r);
+        }
+    }
+    let mut free: [Vec<u32>; 2] = Default::default();
+    for b in &f.blocks {
+        let mut held = std::collections::BinaryHeap::new();
+        for (at, i) in b.insts.iter().enumerate() {
+            while let Some(&std::cmp::Reverse((end, r))) = held.peek() {
+                if end as usize >= at { break; }
+                held.pop();
+                free[width(r) as usize - 1].push(cell[r]);
+            }
+            i.for_defs(|v| {
+                let r = alias[v.0 as usize] as usize;
+                if cell[r] != NONE { return; }
+                cell[r] = free[width(r) as usize - 1].pop().unwrap_or_else(|| {
+                    cells += width(r);
+                    cells - width(r)
+                });
+                held.push(std::cmp::Reverse((last[r], r)));
+            });
+        }
+        for std::cmp::Reverse((_, r)) in held { free[width(r) as usize - 1].push(cell[r]); }
+    }
+    (alias.iter().map(|&r| if cell[r as usize] == NONE { 0 } else { cell[r as usize] }).collect(), cells)
+}
+
 fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64, sym_class: u64) -> Result<(IFunc, Persist), &'static str> {
     // a naked fn is its asm block alone: machine code only
     if f.naked {
@@ -2912,6 +3046,18 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
     }
     let covered = relax_backend::passes::lower_coverage(f);
     let f = covered.as_ref().unwrap_or(f);
+    // the x64 vectoriser's masked accesses (AVX-512) run as per-lane code, its 512-bit and
+    // 256-bit vectors as their 128-bit quarters / halves; a byte shuffle moves its bytes one by one
+    let wide = f.vregs.iter().any(|c| matches!(c, Cls::V256 | Cls::V512));
+    let halves = (wide || relax_backend::legal::lowers_vmask(f, &|_| false) || relax_backend::legal::needed(f, &|_| true, false)).then(|| {
+        let mut g = f.clone();
+        relax_backend::legal::split_v512(&mut g);
+        relax_backend::legal::lower_vmask(&mut g, &|_| false);
+        relax_backend::legal::split_v256(&mut g);
+        relax_backend::legal::legalize(&mut g, &|_| true, false);
+        g
+    });
+    let f = halves.as_ref().unwrap_or(f);
     // calls in tail position become jumps, as the arm64 back end makes them (the same analysis:
     // only moves of the results follow, no frame address escapes), so chains of calls run in
     // constant interpreter and native stack
@@ -2930,8 +3076,13 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
     for v in 0..f.vregs.len() {
         cell[v] = cell[alias[v] as usize];
     }
-    if n > 0xffff {
-        return Err("more than 65535 frame cells");
+    // an operand word holds a cell in 16 bits
+    let shared = n > 0xffff;
+    if shared {
+        (cell, n) = share_cells(f, &alias);
+        if n > 0xffff {
+            return Err("more than 65535 frame cells");
+        }
     }
     let mut bytes = (n as u64 * 8 + 15) & !15;
     let mut align = 64usize;
@@ -3047,7 +3198,8 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
         }
     }
     let mut hoist = vec![false; f.vregs.len()];
-    if preload_on() {
+    // (a constant written once on entry needs a cell of its own)
+    if preload_on() && !shared {
         for (bi, b) in f.blocks.iter().enumerate() {
             if !in_loop[bi] {
                 continue;
@@ -3253,7 +3405,7 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
                             Cls::F32 => 1,
                             Cls::F64 => 2,
                             Cls::V128 => 3,
-                            Cls::V256 => unreachable!("V256 exists only inside the x64 back end (pair256)"),
+                            Cls::V256 | Cls::V512 => unreachable!("lower splits V256 and V512 into their halves (legal::split_v256, split_v512)"),
                         };
                         ws.push(l.r(*v) | code << 32);
                     }
@@ -3273,6 +3425,7 @@ fn lower(options: &relax_session::Options, f: &Func, slots: SlotsPtr, syms: u64,
             Term::Unreachable => l.emit(h_trap, &[0]),
             Term::Resume => l.emit(h_resume, &[]),
             Term::Switch(..) => unreachable!("Switch is made after the interpreter's lowering"),
+            Term::BranchCmp(..) => unreachable!("BranchCmp is made by the native back ends only"),
         }
     }
     let mut code = l.code.into_boxed_slice();
@@ -3455,10 +3608,15 @@ fn lower_inst(l: &mut Lw, i: &Inst, slots: SlotsPtr, sym_class: u64, sym_val: &d
             let w = l.w4(*d, *c, *a, *b);
             l.emit(if l.cls(*d) == Cls::V128 { h_sel16 } else { h_sel }, &[w]);
         }
+        Inst::SelCmp(..) => unreachable!("SelCmp is made by the native back ends only"),
+        // black_box's block (rir AsmBlock::is_empty): no instruction to run, the passes kept
+        // what it stands for (as wasm and sandboxed code take it)
+        Inst::Call(Callee::Asm(a), _, _) if a.is_empty() => {}
         Inst::Call(callee, args, rets) => {
             let target = match callee {
                 // an asm! block runs only as machine code: its function stays native
                 Callee::Asm(_) => return Err("inline assembly"),
+                Callee::Part(_) => return Err("outlined calls are native only"),
                 Callee::Fn(id) | Callee::CFn(id, _) => Target::Table(slots.table(*id)),
                 Callee::Indirect(v) | Callee::CIndirect(v, _) => Target::Cell(l.cell[v.0 as usize]),
                 Callee::Host(s) | Callee::CHost(s, _) => Target::Addr(sym_val(*s)),
@@ -3471,18 +3629,16 @@ fn lower_inst(l: &mut Lw, i: &Inst, slots: SlotsPtr, sym_class: u64, sym_val: &d
             let csig = match callee {
                 Callee::CHost(_, s) | Callee::CIndirect(_, s) | Callee::CFn(_, s) => {
                     let plan = cabi::plan(s, s.conv.target());
-                    if plan.stack_bytes > 256 {
-                        return Err("C call with more than 256 bytes of stack arguments");
-                    }
                     Some((s.clone(), plan))
                 }
                 _ => None,
             };
+            // Relax ABI: vectors past the eighth float register are not passed on the stack here (as
+            // for parameters); any number of other arguments is
             if csig.is_none() {
                 let nf = args.iter().filter(|v| l.cls(**v) != Cls::I).count();
-                let ni = args.len() - nf;
-                if (nf > 8 && args.iter().any(|v| l.cls(*v) == Cls::V128)) || ni.saturating_sub(8) + nf.saturating_sub(8) > 32 {
-                    return Err("call with vector or over 32 stack arguments");
+                if nf > 8 && args.iter().any(|v| l.cls(*v) == Cls::V128) {
+                    return Err("call with a vector argument on the stack");
                 }
             }
             let (mut ri, mut rf) = (0, 0);
@@ -3554,6 +3710,9 @@ fn lower_inst(l: &mut Lw, i: &Inst, slots: SlotsPtr, sym_class: u64, sym_val: &d
             l.emit(h_atomic_cas, &[w, mem_code(*m)]);
         }
         Inst::Coverage { .. } => unreachable!("coverage lowered before interpreter emission"),
+        Inst::VMaskLoad(..) | Inst::VMaskStore(..) => unreachable!("lower expands masked accesses (legal::lower_vmask)"),
+        // (removed by the coroutine transform before any pass)
+        Inst::StorageDead(..) => {}
         Inst::Fence(_, compiler_only) => l.emit(h_fence, &[*compiler_only as u64]),
         Inst::FpEnv(write, v) => {
             let w = l.r(*v);
@@ -3623,6 +3782,10 @@ fn lower_inst(l: &mut Lw, i: &Inst, slots: SlotsPtr, sym_class: u64, sym_val: &d
             let at = l.code.len() - 1;
             l.persist.vx.push((at, *op));
         }
+        Inst::VX3(op @ (VX::SDot | VX::UDot), d, acc, a, b) => {
+            let w = l.w4(*d, *acc, *a, *b);
+            l.emit(h_vdot, &[w, (*op == VX::SDot) as u64]);
+        }
         #[cfg(target_arch = "aarch64")]
         Inst::VX3(op, d, a, b, c) => {
             let w = l.w4(*d, *a, *b, *c);
@@ -3632,7 +3795,7 @@ fn lower_inst(l: &mut Lw, i: &Inst, slots: SlotsPtr, sym_class: u64, sym_val: &d
         }
         #[cfg(not(target_arch = "aarch64"))]
         Inst::VX(..) | Inst::VX3(..) => return Err("lane-typed vector op"),
-        Inst::VShuffle(..) => return Err("vector shuffle"),
+        Inst::VShuffle(..) => unreachable!("lower expands shuffles (legal::legalize)"),
     }
     Ok(())
 }
@@ -3640,7 +3803,7 @@ fn lower_inst(l: &mut Lw, i: &Inst, slots: SlotsPtr, sym_class: u64, sym_val: &d
 /// The vregs an instruction defines (its results).
 fn defs_of(i: &Inst, out: &mut Vec<VReg>) {
     match i {
-        Inst::Store(..) | Inst::StoreX(..) | Inst::Copy(..) | Inst::VStore(..) | Inst::VStoreX(..) | Inst::AtomicStore(..) | Inst::Fence(..) | Inst::Coverage { .. } => {}
+        Inst::Store(..) | Inst::StoreX(..) | Inst::Copy(..) | Inst::VStore(..) | Inst::VStoreX(..) | Inst::VMaskStore(..) | Inst::AtomicStore(..) | Inst::Fence(..) | Inst::Coverage { .. } | Inst::StorageDead(..) => {}
         Inst::FpEnv(w, v) => {
             if !*w {
                 out.push(*v)
@@ -3650,8 +3813,8 @@ fn defs_of(i: &Inst, out: &mut Vec<VReg>) {
         Inst::Cpuid(ds, _, _) => out.extend_from_slice(ds),
         Inst::Iconst(d, _) | Inst::Fconst(d, _, _) | Inst::SlotAddr(d, _) | Inst::Addr(d, _) | Inst::FnAddr(d, _) | Inst::TlsAddr(d, _) | Inst::TlsStatic(d, _) | Inst::VConst(d, _) => out.push(*d),
         Inst::Mov(d, _) | Inst::INeg(_, d, _) | Inst::INot(_, d, _) | Inst::IBit(_, d, _) | Inst::FUnary(_, _, d, _) | Inst::Conv(_, d, _) | Inst::IBinI(_, _, d, _, _) | Inst::ICmpI(_, _, d, _, _) | Inst::Load(_, d, _, _) | Inst::VSplat(d, _) | Inst::VExtract(d, _, _) | Inst::VLoad(d, _, _) | Inst::VAny(d, _) | Inst::AtomicLoad(_, _, d, _) | Inst::Xgetbv(d, _) => out.push(*d),
-        Inst::IBin(_, _, d, _, _) | Inst::ICmp(_, _, d, _, _) | Inst::FBin(_, _, d, _, _) | Inst::FCmp(_, _, d, _, _) | Inst::VGather(d, _, _) | Inst::VTbl(d, _, _, _) | Inst::VShuffle(d, _, _, _) | Inst::VX(_, d, _, _) | Inst::AtomicRmw(_, _, _, d, _, _) | Inst::LoadX(_, d, _, _, _, _) | Inst::VLoadX(d, _, _, _, _) => out.push(*d),
-        Inst::VInsert(d, _, _, _) | Inst::Sel(d, _, _, _) | Inst::VX3(_, d, _, _, _) | Inst::VSel(d, _, _, _) | Inst::VFma(_, _, _, _, d, _, _, _) | Inst::FMulAdd(_, _, _, d, _, _, _) | Inst::AtomicCas(_, _, _, d, _, _, _) => out.push(*d),
+        Inst::IBin(_, _, d, _, _) | Inst::ICmp(_, _, d, _, _) | Inst::FBin(_, _, d, _, _) | Inst::FCmp(_, _, d, _, _) | Inst::VGather(d, _, _) | Inst::VTbl(d, _, _, _) | Inst::VMaskLoad(d, _, _, _, _) | Inst::VShuffle(d, _, _, _) | Inst::VX(_, d, _, _) | Inst::AtomicRmw(_, _, _, d, _, _) | Inst::LoadX(_, d, _, _, _, _) | Inst::VLoadX(d, _, _, _, _) => out.push(*d),
+        Inst::VInsert(d, _, _, _) | Inst::Sel(d, _, _, _) | Inst::SelCmp(d, _, _, _) | Inst::VX3(_, d, _, _, _) | Inst::VSel(d, _, _, _) | Inst::VFma(_, _, _, _, d, _, _, _) | Inst::FMulAdd(_, _, _, d, _, _, _) | Inst::AtomicCas(_, _, _, d, _, _, _) => out.push(*d),
     }
 }
 
@@ -3675,4 +3838,114 @@ pub(crate) unsafe fn reset_statics() {
     reset(&LOWER_NS, AtomicU64::new(0));
     reset(&NATIVE, [const { AtomicU64::new(0) }; 4]);
     reset(&REFUSALS, relax_session::sync::Mutex::new(Vec::new()));
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod frame_tests {
+    use super::*;
+    use crate::pass_oracle_tests::run_entry;
+    use relax_backend::rir_eval::{eval_in, Arg, Env, EvalInput, EvalOutcome};
+
+    /// A function of more vregs than an operand word can name runs as rir_eval does: its
+    /// block-local values share cells, while the parameters, the loop's counter, the sum and a
+    /// vector live across the loop keep theirs.
+    #[test]
+    fn a_function_past_65535_vregs_shares_its_local_cells() {
+        const STEPS: usize = 23_000;
+        let mut f = Func::new("interp_wide".into(), 0);
+        let [p, out, n, sum, count, more] = std::array::from_fn(|_| f.vreg(Cls::I));
+        let kept = f.vreg(Cls::V128);
+        f.params.extend([p, out, n]);
+        f.rets = vec![Cls::I];
+        let entry = vec![Inst::VLoad(kept, p, 0), Inst::Iconst(sum, 1), Inst::Mov(count, n)];
+        let mut body = Vec::new();
+        for k in 0..STEPS {
+            let [a, b, c] = std::array::from_fn(|_| f.vreg(Cls::I));
+            body.push(Inst::Iconst(a, k as i64 * 0x9e37 + 1));
+            body.push(Inst::IBin(IOp::Mul, U64, b, sum, a));
+            body.push(Inst::IBin(IOp::Xor, U64, c, b, count));
+            body.push(Inst::IBin(IOp::Add, U64, sum, c, a));
+            if k % 100 == 0 {
+                let [x, y] = std::array::from_fn(|_| f.vreg(Cls::V128));
+                body.push(Inst::VLoad(x, p, 16));
+                body.push(Inst::VX3(VX::UDot, y, kept, x, x));
+                body.push(Inst::Mov(kept, y));
+            }
+        }
+        body.push(Inst::IBinI(IOp::Sub, U64, count, count, 1));
+        body.push(Inst::ICmpI(Cond::Ne, false, more, count, 0));
+        let exit = vec![Inst::VStore(out, 0, kept)];
+        for (insts, term) in [(entry, Term::Jump(1)), (body, Term::Branch(more, 1, 2)), (exit, Term::Ret(vec![sum]))] {
+            let at = f.block() as usize;
+            f.blocks[at].pos = vec![0; insts.len()];
+            f.blocks[at].insts = insts;
+            f.blocks[at].term = term;
+        }
+        f.verify().unwrap();
+        assert!(f.vregs.len() > 0xffff);
+        let data: Vec<u8> = (0..32u8).map(|k| k.wrapping_mul(37) ^ 0x5a).collect();
+        let input = EvalInput { args: vec![Arg::Buf { buf: 0, off: 0 }, Arg::Buf { buf: 1, off: 0 }, Arg::I(3)], bufs: vec![data, vec![0; 16]], ro: vec![] };
+        let want = eval_in(&Env { funcs: &[], max_steps: 1_000_000 }, &f, &input);
+        assert!(matches!(want, EvalOutcome::Return(..)), "{want:?}");
+        let (ifunc, persist) = lower(&relax_session::Options::default(), &f, SlotsPtr::NONE, 0, 0).unwrap();
+        assert!(ifunc.frame_words < 64, "{} words", ifunc.frame_words);
+        let (code, relocs) = blob::serialize(&ifunc, &persist);
+        free_lowered(ifunc, &persist);
+        assert!(relocs.is_empty());
+        let entry = install_linked(&code, 0, 0, 0).unwrap();
+        // (without optimisation the handlers call each other: a stack frame per step)
+        let got = std::thread::scope(|s| {
+            std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, || run_entry(entry as *const u8, &f, &input)).unwrap().join().unwrap()
+        });
+        assert_eq!(got, want);
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod vector_tests {
+    use super::*;
+    use crate::pass_oracle_tests::run_entry;
+    use relax_backend::rir_eval::{eval, Arg, EvalInput, EvalOutcome};
+
+    /// The interpreter runs `op` as rir_eval does; it gets three loaded vectors and the result's vreg.
+    fn agrees(op: impl Fn([VReg; 4]) -> Inst, what: &str) {
+        let first: Vec<u8> = [7i32, -9, i32::MAX, i32::MIN].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bytes: Vec<u8> = (0..32u8).map(|k| k.wrapping_mul(37) ^ 0x5a).collect();
+        let data = [&first[..], &bytes[..]].concat();
+        let mut f = Func::new("interp_vector".into(), 0);
+        let [p, out] = std::array::from_fn(|_| f.vreg(Cls::I));
+        let [c, a, b, d] = std::array::from_fn(|_| f.vreg(Cls::V128));
+        f.params.extend([p, out]);
+        let insts = vec![Inst::VLoad(c, p, 0), Inst::VLoad(a, p, 16), Inst::VLoad(b, p, 32), op([c, a, b, d]), Inst::VStore(out, 0, d)];
+        f.block();
+        f.blocks[0].pos = vec![0; insts.len()];
+        f.blocks[0].insts = insts;
+        f.blocks[0].term = Term::Ret(vec![]);
+        f.verify().unwrap();
+        let input = EvalInput { args: vec![Arg::Buf { buf: 0, off: 0 }, Arg::Buf { buf: 1, off: 0 }], bufs: vec![data, vec![0; 16]], ro: vec![] };
+        let want = eval(&f, &input);
+        assert!(matches!(want, EvalOutcome::Return(..)), "{what}: {want:?}");
+        let (ifunc, persist) = lower(&relax_session::Options::default(), &f, SlotsPtr::NONE, 0, 0).unwrap();
+        let (code, relocs) = blob::serialize(&ifunc, &persist);
+        free_lowered(ifunc, &persist);
+        assert!(relocs.is_empty());
+        let entry = install_linked(&code, 0, 0, 0).unwrap();
+        assert_eq!(run_entry(entry as *const u8, &f, &input), want, "{what}");
+    }
+
+    /// The dot product handler (h_vdot): per 32-bit lane, the accumulator plus four byte products,
+    /// signed (SDot) or unsigned (UDot), wrapping.
+    #[test]
+    fn sdot_udot_handler_matches_rir_eval() {
+        for op in [VX::SDot, VX::UDot] {
+            agrees(|[c, a, b, d]| Inst::VX3(op, d, c, a, b), &format!("{op:?}"));
+        }
+    }
+
+    /// A shuffle takes bytes of both operands, and zero where the index names none.
+    #[test]
+    fn a_byte_shuffle_matches_rir_eval() {
+        let idx = [31, 0, 16, 15, 255, 7, 7, 24, 1, 30, 32, 2, 17, 8, 3, 23];
+        agrees(|[_, a, b, d]| Inst::VShuffle(d, a, b, idx), "two operands");
+    }
 }

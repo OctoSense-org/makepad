@@ -4,37 +4,21 @@
 
 #![recursion_limit = "4096"]
 
-// Diagnostics never panic: std's print macros panic when a write fails (ENOSPC on the session
-// log in a full tmpfs /tmp aborted a fleet Sandbox inside a lazy compile, 2026-10-23), so in this
-// crate every print is a write whose error is dropped. Test builds keep std's captured macros.
-#[cfg(not(test))]
-#[allow(unused_macros)]
-macro_rules! eprintln {
-    () => {{ use ::std::io::Write as _; let _ = ::std::io::stderr().write_all(b"\n"); }};
-    ($($t:tt)+) => {{ use ::std::io::Write as _; let _ = ::std::io::stderr().write_fmt(format_args!("{}\n", format_args!($($t)+))); }};
-}
-#[cfg(not(test))]
-#[allow(unused_macros)]
-macro_rules! eprint {
-    ($($t:tt)+) => {{ use ::std::io::Write as _; let _ = ::std::io::stderr().write_fmt(format_args!($($t)+)); }};
-}
-#[cfg(not(test))]
-#[allow(unused_macros)]
-macro_rules! println {
-    () => {{ use ::std::io::Write as _; let _ = ::std::io::stdout().write_all(b"\n"); }};
-    ($($t:tt)+) => {{ use ::std::io::Write as _; let _ = ::std::io::stdout().write_fmt(format_args!("{}\n", format_args!($($t)+))); }};
-}
-#[cfg(not(test))]
-#[allow(unused_macros)]
-macro_rules! print {
-    ($($t:tt)+) => {{ use ::std::io::Write as _; let _ = ::std::io::stdout().write_fmt(format_args!($($t)+)); }};
-}
+// thread-locals take no pthread key each on Android (libs/thread_local)
+#[macro_use(thread_local)]
+extern crate makepad_thread_local;
+
+#[macro_use]
+#[path = "../../print_vfs.rs"]
+mod _print;
 
 pub use relax_base::*;
 
 pub mod lit;
+pub mod item_hints;
 pub mod builtin_attrs;
 pub mod parser;
+mod delims;
 pub mod program;
 pub mod def_collector;
 pub mod assoc;
@@ -43,6 +27,8 @@ pub mod macro_check;
 pub mod preload;
 pub mod crate_image;
 pub mod collected;
+#[path = "codedb_reader.rs"]
+pub mod codedb_front;
 pub mod builtins;
 pub mod crates;
 pub mod unitgraph;
@@ -63,14 +49,15 @@ pub mod exec_profile;
 pub mod diagnostics;
 pub mod source;
 pub mod origin_table;
+pub mod compact_toks;
 
 pub mod lang_items;
 pub mod target_features;
 pub mod feature_tables;
 pub mod features;
 
-// This crate's source stamp (build.rs, libs/relax/self_stamp.rs): relax-compiler folds it into the codegen identity.
-include!(concat!(env!("OUT_DIR"), "/src_stamp.rs"));
+/// This crate's source stamp, folded into relax-compiler's codegen identity.
+pub const SRC_STAMP: u128 = relax_session::parse_src_stamp(env!("RELAX_SRC_STAMP"));
 
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
 pub unsafe fn reset_statics() {

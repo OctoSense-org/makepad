@@ -1,4 +1,5 @@
 pub mod draw_cube;
+pub mod draw_depth_reset;
 pub mod draw_fxaa;
 pub mod draw_glyph;
 pub mod draw_nv12;
@@ -12,6 +13,7 @@ pub mod draw_svg_glyph;
 pub mod draw_text;
 pub mod draw_text_3d;
 pub mod draw_vector;
+pub mod ggx;
 pub mod sdf;
 pub mod video_color;
 pub mod finish;

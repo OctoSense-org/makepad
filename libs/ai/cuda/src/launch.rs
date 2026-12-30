@@ -19,12 +19,34 @@ pub struct WhisperEncLayerQ8<'a> {
     pub fc2_b: &'a [f32],
 }
 
+/// Generic windowed categorical sampler. Mask entries and all indices
+/// are raw u32; `seed` uses Philox4x32-10 with full-vocab subsequences.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GpuSamplingParams {
+    pub vocab_start: u32,
+    pub end_token: u32,
+    pub min_tokens: u32,
+    pub top_k: u32,
+    pub penalty_window: u32,
+    pub keep_first: u32,
+    pub round_logits_bf16: u32,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub repetition_penalty: f32,
+    pub guidance: f32,
+    pub seed: u64,
+}
+
 #[cfg(all(any(target_os = "linux", target_os = "windows"), makepad_ai_cuda_kernels))]
 mod imp {
-    use super::WhisperEncLayerQ8;
+    mod fp8_lt;
+
+    use makepad_ai_loader::{WeightKey, WeightOwner, WeightOwnerTrace};
+    use super::{GpuSamplingParams, WhisperEncLayerQ8};
     use crate::accel::{AffineQuantizedMatmulRowsSpec, AffineQuantizedMatmulSpec};
     use crate::quant::{
-        block_elements, block_size, h3_nvfp4_pairs_bytes, quantize_bf16_to_q8_1,
+        block_elements, block_size, h3_nvfp4_pairs_bytes,
         quantize_f32_to_q8_1, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_H3_NVFP4_PAIRS,
         GGML_TYPE_F8_E4M3, GGML_TYPE_H3_NVFP4_PAIRS_PRESCALE, GGML_TYPE_NVFP4,
         GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, QK, QK_NVFP4,
@@ -60,2509 +82,7 @@ mod imp {
         Fp8F32,
     }
 
-    /// Generic windowed categorical sampler. Mask entries and all indices
-    /// are raw u32; `seed` uses Philox4x32-10 with full-vocab subsequences.
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub struct GpuSamplingParams {
-        pub vocab_start: u32,
-        pub end_token: u32,
-        pub min_tokens: u32,
-        pub top_k: u32,
-        pub penalty_window: u32,
-        pub keep_first: u32,
-        pub round_logits_bf16: u32,
-        pub temperature: f32,
-        pub top_p: f32,
-        pub repetition_penalty: f32,
-        pub guidance: f32,
-        pub seed: u64,
-    }
 
-    // Sequence operations and weight/activation conversion kernels.
-    unsafe extern "C" {
-        fn makepad_cuda_quant_scaled_f8_e4m3(
-            src: *const c_void, dst: *mut u8, scale: *mut f32, count: u32,
-            bf16: i32, stream: cudaStream_t,
-        ) -> cudaError_t;
-        fn makepad_cuda_f32_to_bf16_trunc_f16(
-            src: *const f32, dst: *mut u16, count: u32, stream: cudaStream_t,
-        ) -> cudaError_t;
-        fn makepad_cuda_quant_bf16_q8_0(
-            src: *const u16, dst: *mut u8, blocks: u32,
-            nonfinite: *mut u32, stream: cudaStream_t,
-        ) -> cudaError_t;
-        fn makepad_cuda_q8_0_gemv_f32(
-            x: *const f32, weights: *const u8, out: *mut f32,
-            m: u32, k: u32, n: u32, out_stride: u32, stream: cudaStream_t,
-        ) -> cudaError_t;
-        fn makepad_cuda_q8_0_gemv_swiglu_f32(
-            x: *const f32, weights: *const u8, out: *mut f32,
-            k: u32, n: u32, stream: cudaStream_t,
-        ) -> cudaError_t;
-        fn makepad_cuda_add_rms_norm_into_f32(
-            x: *const f32, update: *const f32, weight: *const f32,
-            residual: *mut f32, normed: *mut f32, rows: u32, cols: u32,
-            eps: f32, stream: cudaStream_t,
-        ) -> cudaError_t;
-        fn makepad_cuda_qkv_rms_rope_into_bf16(
-            qkv: *const f32, qw: *const f32, kw: *const f32,
-            cos: *const f32, sin: *const f32,
-            q: *mut u16, k: *mut u16, v: *mut u16, rows: u32,
-            heads: u32, kv_heads: u32, dim: u32, kv_offset: u32,
-            eps: f32, stream: cudaStream_t,
-        ) -> cudaError_t;
-        fn makepad_cuda_add_row_position_into_f32(
-            x: *const f32, row: *const f32, position: *const f32,
-            out: *mut f32, rows: u32, cols: u32, stream: cudaStream_t,
-        ) -> cudaError_t;
-        fn makepad_cuda_scaled_sub_into_bf16_f32(
-            state: *const f32, velocity: *const f32, out: *mut f32,
-            n: u32, step: f32, stream: cudaStream_t,
-        ) -> cudaError_t;
-        fn makepad_cuda_conv1d_im2col_f16(
-            x: *const f32, col: *mut u16, len: u32, out_len: u32,
-            channels: u32, taps: u32, dilation: u32, padding: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-    }
-
-    unsafe extern "C" {
-        fn makepad_cuda_sample_top_k_top_p_f32(
-            logits: *const f32, unconditional: *const f32, allowed: *const u32,
-            counts: *const u32, state: *mut u32, out: *mut u32,
-            workspace: *mut f32, n: u32, params: *const GpuSamplingParams,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-        fn makepad_cuda_sample_history_push(
-            counts: *mut u32, history: *mut u32, state: *mut u32, token: *const u32,
-            n: u32, vocab_start: u32, window: u32, stream: cudaStream_t,
-        ) -> cudaError_t;
-        fn makepad_cuda_qk_rms_norm_rope_cache_f32(
-            qkv: *const f32, q_weight: *const f32, k_weight: *const f32,
-            cos: *const f32, sin: *const f32, position: *const u32,
-            query: *mut f32, key_cache: *mut f32, value_cache: *mut f32,
-            heads: u32, kv_heads: u32, head_dim: u32, capacity: u32,
-            table_rows: u32, eps: f32, stream: cudaStream_t,
-        ) -> cudaError_t;
-        fn makepad_cuda_qk_rms_norm_rope_cache_bf16(
-            qkv: *const f32, q_weight: *const f32, k_weight: *const f32,
-            cos: *const f32, sin: *const f32, position: *const u32,
-            query: *mut f32, key_cache: *mut u16, value_cache: *mut u16,
-            heads: u32, kv_heads: u32, head_dim: u32, capacity: u32,
-            table_rows: u32, eps: f32, stream: cudaStream_t,
-        ) -> cudaError_t;
-        fn makepad_cuda_attention_gqa_decode_split_bf16(
-            query: *const f32, key: *const u16, value: *const u16,
-            workspace: *mut f32, output: *mut f32, sequence: u32,
-            heads: u32, kv_heads: u32, scale: f32, stream: cudaStream_t,
-        ) -> cudaError_t;
-        fn makepad_cuda_attention_gqa_decode_split_device_bf16(
-            query: *const f32, key: *const u16, value: *const u16,
-            workspace: *mut f32, output: *mut f32, sequence: *const u32,
-            capacity: u32, heads: u32, kv_heads: u32, scale: f32, stream: cudaStream_t,
-        ) -> cudaError_t;
-        fn makepad_cuda_attention_gqa_decode_split_device_f32(
-            query: *const f32, key: *const f32, value: *const f32,
-            workspace: *mut f32, output: *mut f32, sequence: *const u32,
-            capacity: u32, heads: u32, kv_heads: u32, scale: f32, stream: cudaStream_t,
-        ) -> cudaError_t;
-        fn makepad_cuda_increment_u32(
-            values: *mut u32, count: u32, amount: u32, stream: cudaStream_t,
-        ) -> cudaError_t;
-        fn makepad_cuda_gather_rows_bf16_f32(
-            table: *const u16,
-            indices: *const u32,
-            out: *mut f32,
-            table_rows: u32,
-            cols: u32,
-            count: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-        fn makepad_cuda_pixal_naf_sample_f32(
-            q: *const f32, k: *const f32, v: *const f32, uv: *const f32, out: *mut f32,
-            count: u32, width: u32, height: u32, low_width: u32, low_height: u32,
-            heads: u32, qc: u32, vc: u32, kernel: u32, stream: cudaStream_t,
-        ) -> cudaError_t;
-        fn makepad_cuda_pixal_rope_f32(
-            x: *const f32, periods: *const f32, out: *mut f32,
-            width: u32, height: u32, stream: cudaStream_t,
-        ) -> cudaError_t;
-        fn makepad_cuda_pixal_pool_f32(
-            x: *const f32, out: *mut f32, width: u32, height: u32, ow: u32, oh: u32,
-            channels: u32, stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_affine_qmv_bf16(
-            input_bf16_words: *const u16,
-            packed_weights_u32: *const u32,
-            scales_bf16_words: *const u16,
-            biases_bf16_words: *const u16,
-            output_bf16_words: *mut u16,
-            n_in: u32,
-            weight_words_per_row: u32,
-            qparams_per_row: u32,
-            out_rows: u32,
-            bits: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_affine_qmv_f32(
-            input_bf16_words: *const u16,
-            packed_weights_u32: *const u32,
-            scales_bf16_words: *const u16,
-            biases_bf16_words: *const u16,
-            output_f32: *mut f32,
-            n_in: u32,
-            weight_words_per_row: u32,
-            qparams_per_row: u32,
-            out_rows: u32,
-            bits: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_affine_qmv_f32_precise(
-            input_bf16_words: *const u16,
-            packed_weights_u32: *const u32,
-            scales_bf16_words: *const u16,
-            biases_bf16_words: *const u16,
-            output_f32: *mut f32,
-            n_in: u32,
-            weight_words_per_row: u32,
-            qparams_per_row: u32,
-            out_rows: u32,
-            bits: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_affine_qmv_f32_rows_precise(
-            input_bf16_words: *const u16,
-            packed_weights_u32: *const u32,
-            scales_bf16_words: *const u16,
-            biases_bf16_words: *const u16,
-            output_f32: *mut f32,
-            n_in: u32,
-            weight_words_per_row: u32,
-            qparams_per_row: u32,
-            out_rows: u32,
-            input_rows: u32,
-            bits: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_affine_q8_1_qmv_f32_precise(
-            input_bf16_words: *const u16,
-            input_q8_1_bytes: *const u8,
-            packed_weights_u32: *const u32,
-            scales_bf16_words: *const u16,
-            biases_bf16_words: *const u16,
-            output_f32: *mut f32,
-            n_in: u32,
-            weight_words_per_row: u32,
-            qparams_per_row: u32,
-            out_rows: u32,
-            bits: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_affine_qmv_f32_select_plane_precise(
-            input_bf16_words: *const u16,
-            packed_weights_u32: *const u32,
-            scales_bf16_words: *const u16,
-            biases_bf16_words: *const u16,
-            plane_indices_u32: *const u32,
-            plane_slot: u32,
-            output_f32: *mut f32,
-            n_in: u32,
-            weight_words_per_row: u32,
-            qparams_per_row: u32,
-            out_rows: u32,
-            weight_words_per_plane: u32,
-            qparams_words_per_plane: u32,
-            plane_count: u32,
-            bits: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_affine_qmv_f32_select_plane_rows_precise(
-            input_bf16_words: *const u16,
-            packed_weights_u32: *const u32,
-            scales_bf16_words: *const u16,
-            biases_bf16_words: *const u16,
-            plane_indices_u32: *const u32,
-            plane_indices_row_stride: u32,
-            plane_slot: u32,
-            output_f32: *mut f32,
-            n_in: u32,
-            weight_words_per_row: u32,
-            qparams_per_row: u32,
-            out_rows: u32,
-            input_rows: u32,
-            weight_words_per_plane: u32,
-            qparams_words_per_plane: u32,
-            plane_count: u32,
-            bits: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_affine_qmv_f32_select_planes_precise(
-            input_bf16_words: *const u16,
-            packed_weights_u32: *const u32,
-            scales_bf16_words: *const u16,
-            biases_bf16_words: *const u16,
-            plane_indices_u32: *const u32,
-            selected_count: u32,
-            output_f32: *mut f32,
-            n_in: u32,
-            weight_words_per_row: u32,
-            qparams_per_row: u32,
-            out_rows: u32,
-            weight_words_per_plane: u32,
-            qparams_words_per_plane: u32,
-            plane_count: u32,
-            bits: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_affine_qmv_f32_select_planes_fixed8_known_valid_precise(
-            input_bf16_words: *const u16,
-            packed_weights_u32: *const u32,
-            scales_bf16_words: *const u16,
-            biases_bf16_words: *const u16,
-            plane_indices_u32: *const u32,
-            output_f32: *mut f32,
-            n_in: u32,
-            weight_words_per_row: u32,
-            qparams_per_row: u32,
-            out_rows: u32,
-            weight_words_per_plane: u32,
-            qparams_words_per_plane: u32,
-            bits: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_affine_qmv_f32_select_planes_input_offsets_precise(
-            input_bf16_words: *const u16,
-            input_words_per_slot: u32,
-            packed_weights_u32: *const u32,
-            scales_bf16_words: *const u16,
-            biases_bf16_words: *const u16,
-            plane_indices_u32: *const u32,
-            selected_count: u32,
-            output_f32: *mut f32,
-            n_in: u32,
-            weight_words_per_row: u32,
-            qparams_per_row: u32,
-            out_rows: u32,
-            weight_words_per_plane: u32,
-            qparams_words_per_plane: u32,
-            plane_count: u32,
-            bits: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_affine_qmv_f32_select_planes_input_offsets_fixed8_known_valid_precise(
-            input_bf16_words: *const u16,
-            input_words_per_slot: u32,
-            packed_weights_u32: *const u32,
-            scales_bf16_words: *const u16,
-            biases_bf16_words: *const u16,
-            plane_indices_u32: *const u32,
-            output_f32: *mut f32,
-            n_in: u32,
-            weight_words_per_row: u32,
-            qparams_per_row: u32,
-            out_rows: u32,
-            weight_words_per_plane: u32,
-            qparams_words_per_plane: u32,
-            bits: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_affine_get_row_f32(
-            packed_weights_u32: *const u32,
-            scales_bf16_words: *const u16,
-            biases_bf16_words: *const u16,
-            output_f32: *mut f32,
-            weight_words_per_row: u32,
-            qparams_per_row: u32,
-            row_index: u32,
-            bits: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_affine_get_row_f32_device_u32(
-            packed_weights_u32: *const u32,
-            scales_bf16_words: *const u16,
-            biases_bf16_words: *const u16,
-            output_f32: *mut f32,
-            weight_words_per_row: u32,
-            qparams_per_row: u32,
-            row_index_device_u32: *const u32,
-            bits: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_nvfp4_q8_1_matvec(
-            input_q8_1_bytes: *const u8,
-            packed_weights_nvfp4_bytes: *const u8,
-            output_f32: *mut f32,
-            q8_1_blocks: u32,
-            out_rows: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_nvfp4_q8_1_matmul(
-            input_q8_1_bytes: *const u8,
-            packed_weights_nvfp4_bytes: *const u8,
-            output_f32: *mut f32,
-            q8_1_blocks: u32,
-            out_rows: u32,
-            input_rows: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_nvfp4_nvfp4_matvec(
-            input_nvfp4_bytes: *const u8,
-            packed_weights_nvfp4_bytes: *const u8,
-            input_scale: f32,
-            output_f32: *mut f32,
-            nvfp4_blocks: u32,
-            out_rows: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_nvfp4_nvfp4_matmul(
-            input_nvfp4_bytes: *const u8,
-            packed_weights_nvfp4_bytes: *const u8,
-            input_scale: f32,
-            output_f32: *mut f32,
-            nvfp4_blocks: u32,
-            out_rows: u32,
-            input_rows: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_nvfp4_q8_1_mmq_matmul(
-            input_q8_1_mmq_bytes: *const u8,
-            packed_weights_nvfp4_bytes: *const u8,
-            output_f32: *mut f32,
-            tmp_fixup_f32: *mut f32,
-            tmp_fixup_f32_len: u32,
-            n_cols: u32,
-            out_rows: u32,
-            input_rows: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_nvfp4_q8_1_mmq_fixup_f32_len(len_out: *mut u32) -> cudaError_t;
-
-        fn makepad_cuda_nvfp4_get_row_f32(
-            packed_weights_nvfp4_bytes: *const u8,
-            output_f32: *mut f32,
-            n_cols: u32,
-            row_index: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_nvfp4_get_row_f32_device_u32(
-            packed_weights_nvfp4_bytes: *const u8,
-            output_f32: *mut f32,
-            n_cols: u32,
-            row_index_device_u32: *const u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_nvfp4_get_rows_f32_device_u32(
-            packed_weights_nvfp4_bytes: *const u8,
-            row_indices_device_u32: *const u32,
-            output_f32: *mut f32,
-            n_cols: u32,
-            row_count: u32,
-            output_row_stride: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn mkq8_gemm_nt(
-            x: *const f32,
-            w: *const u8,
-            y: *mut f32,
-            m: i32,
-            k: i32,
-            n: i32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn mkwe_layer_norm(
-            x: *const f32,
-            weight: *const f32,
-            bias: *const f32,
-            y: *mut f32,
-            rows: i32,
-            cols: i32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn mkwe_bias_add(
-            y: *mut f32,
-            bias: *const f32,
-            rows: i32,
-            cols: i32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn mkwe_bias_gelu_tanh(
-            y: *mut f32,
-            bias: *const f32,
-            rows: i32,
-            cols: i32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn mkwe_residual_add(
-            y: *mut f32,
-            x: *const f32,
-            rows: i32,
-            cols: i32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn mkwe_softmax(
-            scores: *mut f32,
-            rows: i32,
-            cols: i32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_quantize_q8_1_f32(
-            input_f32: *const f32,
-            output_q8_1_bytes: *mut u8,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_quantize_q8_1_mmq_f32(
-            input_f32: *const f32,
-            output_q8_1_mmq_bytes: *mut u8,
-            n_cols: u32,
-            n_rows: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_quantize_q8_1_mmq_f32_padded(
-            input_f32: *const f32,
-            output_q8_1_mmq_bytes: *mut u8,
-            n_cols: u32,
-            n_rows: u32,
-            padded_rows: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_quantize_nvfp4_f32(
-            input_f32: *const f32,
-            input_scale: f32,
-            output_nvfp4_bytes: *mut u8,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        // kquants.cu: bulk dense dequantization into bf16 scratch for the
-        // quantized H3 linear path (see gpu_linear_nt_impl).
-        fn makepad_cuda_dequant_q4_k_bf16(
-            src_blocks: *const std::ffi::c_void,
-            dst_bf16: *mut std::ffi::c_void,
-            n_super_blocks: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_dequant_q6_k_bf16(
-            src_blocks: *const std::ffi::c_void,
-            dst_bf16: *mut std::ffi::c_void,
-            n_super_blocks: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_dequant_q5_k_bf16(
-            src_blocks: *const std::ffi::c_void,
-            dst_bf16: *mut std::ffi::c_void,
-            n_super_blocks: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_dequant_q4_0_bf16(
-            src_blocks: *const std::ffi::c_void,
-            dst_bf16: *mut std::ffi::c_void,
-            n_blocks: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_dequant_nvfp4_pairs_bf16(
-            packed_blob: *const std::ffi::c_void,
-            dst_bf16: *mut std::ffi::c_void,
-            rows: u32,
-            cols: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        // kquants.cu: raw signed E4M3FN scalars -> bf16 scratch (dense linear
-        // dequant, exact conversion) and gathered f32 embedding rows for the
-        // FLUX combined-FP8 checkpoints.
-        fn makepad_cuda_dequant_f8_e4m3_bf16(
-            src_bytes: *const std::ffi::c_void,
-            dst_bf16: *mut std::ffi::c_void,
-            count: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_quant_bf16_f8_e4m3(
-            src_bf16: *const std::ffi::c_void,
-            dst_bytes: *mut std::ffi::c_void,
-            inv_scale: f32,
-            count: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_get_rows_f8_e4m3_f32(
-            src_bytes: *const std::ffi::c_void,
-            row_indices_i32: *const std::ffi::c_void,
-            dst_f32: *mut std::ffi::c_void,
-            n_cols: u32,
-            n_take: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_scale_f32_inplace(
-            values: *mut f32,
-            scale: f32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_scale_f32_inplace_device_f32_index(
-            values: *mut f32,
-            scales: *const f32,
-            scale_index: u32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_f32_to_bf16(
-            input: *const f32,
-            output: *mut u16,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_bf16_to_f32(
-            input: *const u16,
-            output: *mut f32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_skintokens_michelangelo_fourier_f32(
-            condition: *const f32,
-            output: *mut f32,
-            rows: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_add_f32(
-            left: *const f32,
-            right: *const f32,
-            out: *mut f32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_copy_f32(
-            input: *const f32,
-            output: *mut f32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_weighted_sum_rows_f32(
-            batched_inputs: *const f32,
-            weights: *const f32,
-            output: *mut f32,
-            row_count: u32,
-            input_count: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_weighted_sum_rows_grouped_f32(
-            batched_inputs: *const f32,
-            weights: *const f32,
-            output: *mut f32,
-            row_count: u32,
-            row_stride: u32,
-            input_count: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_add_scaled_rows_f32(
-            input: *const f32,
-            scales: *const f32,
-            output: *mut f32,
-            row_count: u32,
-            row_stride: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_add_scaled_rows_f32_indexed(
-            input: *const f32,
-            scales: *const f32,
-            output: *mut f32,
-            row_count: u32,
-            row_stride: u32,
-            scale_row_stride: u32,
-            scale_column: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_mul_f32(
-            left: *const f32,
-            right: *const f32,
-            out: *mut f32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_gelu_f32(
-            input: *const f32,
-            out: *mut f32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_geglu_split_f32(
-            gate_up: *const f32,
-            out: *mut f32,
-            n: u32,
-            split_offset: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_geglu_split_f32_rows(
-            gate_up: *const f32,
-            out: *mut f32,
-            row_count: u32,
-            row_stride: u32,
-            n: u32,
-            split_offset: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_ssm_conv_f32(
-            src0: *const f32,
-            src1: *const f32,
-            dst: *mut f32,
-            d_conv: u32,
-            d_inner: u32,
-            n_tokens: u32,
-            n_seqs: u32,
-            src0_token_stride: u32,
-            src0_seq_stride: u32,
-            src1_inner_stride: u32,
-            dst_token_stride: u32,
-            dst_seq_stride: u32,
-            apply_silu: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_gated_delta_net_f32(
-            q: *const f32,
-            k: *const f32,
-            v: *const f32,
-            g: *const f32,
-            beta: *const f32,
-            state: *const f32,
-            dst: *mut f32,
-            sv: u32,
-            h: u32,
-            n_tokens: u32,
-            n_seqs: u32,
-            sq1: u32,
-            sq2: u32,
-            sq3: u32,
-            sv1: u32,
-            sv2: u32,
-            sv3: u32,
-            sb1: u32,
-            sb2: u32,
-            sb3: u32,
-            neqk1: u32,
-            rq3: u32,
-            kda: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rms_norm_row_weighted_f32(
-            input: *const f32,
-            weights_bf16: *const u16,
-            output: *mut f32,
-            n: u32,
-            eps: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rms_norm_row_weighted_f32_f32weights(
-            input: *const f32,
-            weights_f32: *const f32,
-            output: *mut f32,
-            n: u32,
-            eps: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rms_norm_row_weighted_f32_f32weights_precise(
-            input: *const f32,
-            weights_f32: *const f32,
-            output: *mut f32,
-            n: u32,
-            eps: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rms_norm_rows_weighted_f32(
-            input: *const f32,
-            weights_bf16: *const u16,
-            output: *mut f32,
-            row_count: u32,
-            row_stride: u32,
-            n: u32,
-            eps: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rms_norm_rows_weighted_f32_f32weights(
-            input: *const f32,
-            weights_f32: *const f32,
-            output: *mut f32,
-            row_count: u32,
-            row_stride: u32,
-            n: u32,
-            eps: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rms_norm_rows_weighted_f32_f32weights_precise(
-            input: *const f32,
-            weights_f32: *const f32,
-            output: *mut f32,
-            row_count: u32,
-            row_stride: u32,
-            n: u32,
-            eps: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rms_norm_qwen3(
-            input: *const f32,
-            weights_f32: *const f32,
-            output: *mut f32,
-            row_count: u32,
-            row_stride: u32,
-            n: u32,
-            eps: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rms_norm_rows_no_scale_f32(
-            input: *const f32,
-            output: *mut f32,
-            row_count: u32,
-            row_stride: u32,
-            n: u32,
-            eps: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rms_norm_rows_no_scale_f32_precise(
-            input: *const f32,
-            output: *mut f32,
-            row_count: u32,
-            row_stride: u32,
-            n: u32,
-            eps: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rope_rows_f32(
-            input: *const f32,
-            output: *mut f32,
-            row_count: u32,
-            row_stride: u32,
-            head_dim: u32,
-            rotary_dim: u32,
-            base: f32,
-            position: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rope_rows_f32_device_u32(
-            input: *const f32,
-            output: *mut f32,
-            row_count: u32,
-            row_stride: u32,
-            head_dim: u32,
-            rotary_dim: u32,
-            base: f32,
-            position_device_u32: *const u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_kv_append_f32(
-            keys: *const f32,
-            values: *const f32,
-            key_cache: *mut u16,
-            value_cache: *mut u16,
-            kv_head_count: u32,
-            head_dim: u32,
-            max_tokens: u32,
-            slot: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_kv_append_f32_device_u32(
-            keys: *const f32,
-            values: *const f32,
-            key_cache: *mut u16,
-            value_cache: *mut u16,
-            kv_head_count: u32,
-            head_dim: u32,
-            max_tokens: u32,
-            slot_device_u32: *const u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_qkv_norm_rope_cache_f32(
-            qkv: *const f32,
-            q_weights_bf16: *const u16,
-            k_weights_bf16: *const u16,
-            q_out: *mut f32,
-            key_cache: *mut u16,
-            value_cache: *mut u16,
-            q_head_count: u32,
-            k_head_count: u32,
-            head_dim: u32,
-            q_offset: u32,
-            k_offset: u32,
-            v_offset: u32,
-            rotary_dim: u32,
-            base: f32,
-            position: u32,
-            eps: f32,
-            max_tokens: u32,
-            slot: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_qkv_norm_rope_cache_rows_f32(
-            qkv: *const f32,
-            q_weights_bf16: *const u16,
-            k_weights_bf16: *const u16,
-            q_out: *mut f32,
-            key_cache: *mut u16,
-            value_cache: *mut u16,
-            q_head_count: u32,
-            k_head_count: u32,
-            head_dim: u32,
-            qkv_row_stride: u32,
-            q_out_row_stride: u32,
-            q_offset: u32,
-            k_offset: u32,
-            v_offset: u32,
-            rotary_dim: u32,
-            base: f32,
-            start_position: u32,
-            eps: f32,
-            max_tokens: u32,
-            start_slot: u32,
-            row_count: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_qkv_norm_rope_cache_f32_device_u32(
-            qkv: *const f32,
-            q_weights_bf16: *const u16,
-            k_weights_bf16: *const u16,
-            q_out: *mut f32,
-            key_cache: *mut u16,
-            value_cache: *mut u16,
-            q_head_count: u32,
-            k_head_count: u32,
-            head_dim: u32,
-            q_offset: u32,
-            k_offset: u32,
-            v_offset: u32,
-            rotary_dim: u32,
-            base: f32,
-            position_device_u32: *const u32,
-            eps: f32,
-            max_tokens: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_qkv_norm_rope_cache_rows_f32_device_u32(
-            qkv: *const f32,
-            q_weights_bf16: *const u16,
-            k_weights_bf16: *const u16,
-            q_out: *mut f32,
-            key_cache: *mut u16,
-            value_cache: *mut u16,
-            q_head_count: u32,
-            k_head_count: u32,
-            head_dim: u32,
-            qkv_row_stride: u32,
-            q_out_row_stride: u32,
-            q_offset: u32,
-            k_offset: u32,
-            v_offset: u32,
-            rotary_dim: u32,
-            base: f32,
-            start_position_device_u32: *const u32,
-            eps: f32,
-            max_tokens: u32,
-            start_slot_device_u32: *const u32,
-            row_count: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_attention_logits_seq_f32(
-            q: *const f32,
-            key_cache: *const u16,
-            logits: *mut f32,
-            q_head_count: u32,
-            q_heads_per_kv: u32,
-            head_dim: u32,
-            kv_row_stride: u32,
-            seq_len: u32,
-            start_slot: u32,
-            capacity: u32,
-            logits_row_stride: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_attention_logits_seq_f32_device_u32(
-            q: *const f32,
-            key_cache: *const u16,
-            logits: *mut f32,
-            q_head_count: u32,
-            q_heads_per_kv: u32,
-            head_dim: u32,
-            kv_row_stride: u32,
-            seq_len_device_u32: *const u32,
-            start_slot_device_u32: *const u32,
-            capacity: u32,
-            logits_row_stride: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_softmax_rows_f32(
-            logits: *const f32,
-            probs: *mut f32,
-            row_count: u32,
-            row_stride: u32,
-            seq_len: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_softmax_rows_f32_device_u32(
-            logits: *const f32,
-            probs: *mut f32,
-            row_count: u32,
-            row_stride: u32,
-            seq_len_device_u32: *const u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_softmax_rows_causal_f32(
-            logits: *mut f32,
-            query_count: u32,
-            row_count: u32,
-            row_stride: u32,
-            base_seq_len: u32,
-            max_seq_len: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_softmax_rows_causal_f32_device_u32(
-            logits: *mut f32,
-            query_count: u32,
-            row_count: u32,
-            row_stride: u32,
-            base_seq_len_device_u32: *const u32,
-            max_seq_len: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_softmax_rows_causal_bf16(
-            logits: *const f32,
-            probs: *mut u16,
-            query_count: u32,
-            row_count: u32,
-            row_stride: u32,
-            base_seq_len: u32,
-            max_seq_len: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_softmax_rows_causal_bf16_device_u32(
-            logits: *const f32,
-            probs: *mut u16,
-            query_count: u32,
-            row_count: u32,
-            row_stride: u32,
-            base_seq_len_device_u32: *const u32,
-            max_seq_len: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_softmax_rows_causal_vision_bf16(
-            logits: *const f32,
-            probs: *mut u16,
-            query_count: u32,
-            row_count: u32,
-            row_stride: u32,
-            base_seq_len: u32,
-            max_seq_len: u32,
-            chunk_start_position: u32,
-            vision_start_position: u32,
-            vision_end_position: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_attention_weighted_sum_f32(
-            probs: *const f32,
-            value_cache: *const u16,
-            out: *mut f32,
-            q_head_count: u32,
-            q_heads_per_kv: u32,
-            head_dim: u32,
-            kv_row_stride: u32,
-            seq_len: u32,
-            start_slot: u32,
-            capacity: u32,
-            probs_row_stride: u32,
-            out_row_stride: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_attention_softmax_weighted_sum_f32(
-            logits: *const f32,
-            value_cache: *const u16,
-            out: *mut f32,
-            q_head_count: u32,
-            q_heads_per_kv: u32,
-            head_dim: u32,
-            kv_row_stride: u32,
-            seq_len: u32,
-            start_slot: u32,
-            capacity: u32,
-            logits_row_stride: u32,
-            out_row_stride: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_attention_weighted_sum_f32_device_u32(
-            probs: *const f32,
-            value_cache: *const u16,
-            out: *mut f32,
-            q_head_count: u32,
-            q_heads_per_kv: u32,
-            head_dim: u32,
-            kv_row_stride: u32,
-            seq_len_device_u32: *const u32,
-            capacity: u32,
-            probs_row_stride: u32,
-            out_row_stride: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_attention_softmax_weighted_sum_f32_device_u32(
-            logits: *const f32,
-            value_cache: *const u16,
-            out: *mut f32,
-            q_head_count: u32,
-            q_heads_per_kv: u32,
-            head_dim: u32,
-            kv_row_stride: u32,
-            seq_len_device_u32: *const u32,
-            start_slot_device_u32: *const u32,
-            capacity: u32,
-            logits_row_stride: u32,
-            out_row_stride: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_attention_seq_softmax_weighted_sum_f32(
-            q: *const f32,
-            key_cache: *const u16,
-            value_cache: *const u16,
-            out: *mut f32,
-            q_head_count: u32,
-            q_heads_per_kv: u32,
-            head_dim: u32,
-            kv_row_stride: u32,
-            seq_len: u32,
-            start_slot: u32,
-            capacity: u32,
-            out_row_stride: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_attention_seq_softmax_weighted_sum_rows_f32(
-            q: *const f32,
-            key_cache: *const u16,
-            value_cache: *const u16,
-            out: *mut f32,
-            query_count: u32,
-            q_head_count: u32,
-            q_heads_per_kv: u32,
-            head_dim: u32,
-            kv_row_stride: u32,
-            q_row_stride: u32,
-            out_row_stride: u32,
-            base_seq_len: u32,
-            capacity: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_attention_seq_softmax_weighted_sum_f32_device_u32(
-            q: *const f32,
-            key_cache: *const u16,
-            value_cache: *const u16,
-            out: *mut f32,
-            q_head_count: u32,
-            q_heads_per_kv: u32,
-            head_dim: u32,
-            kv_row_stride: u32,
-            seq_len_device_u32: *const u32,
-            capacity: u32,
-            out_row_stride: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_attention_seq_softmax_weighted_sum_rows_f32_device_u32(
-            q: *const f32,
-            key_cache: *const u16,
-            value_cache: *const u16,
-            out: *mut f32,
-            query_count: u32,
-            q_head_count: u32,
-            q_heads_per_kv: u32,
-            head_dim: u32,
-            kv_row_stride: u32,
-            q_row_stride: u32,
-            out_row_stride: u32,
-            base_seq_len_device_u32: *const u32,
-            capacity: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_flash_attn_f32_packed(
-            q: *const f32,
-            k: *const f32,
-            v: *const f32,
-            out: *mut f32,
-            seq_len: u32,
-            num_heads: u32,
-            head_dim: u32,
-            scale: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_argmax_f32(
-            logits: *const f32,
-            out_index: *mut u32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_masked_argmax_f32(
-            logits: *const f32,
-            disallowed_token_ids: *const u32,
-            disallowed_count: u32,
-            out_index: *mut u32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_masked_argmax_f32_device_u32(
-            logits: *const f32,
-            disallowed_token_ids: *const u32,
-            disallowed_count_device_u32: *const u32,
-            out_index: *mut u32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        // diffusion_ops.cu — precise f32 kernels for the diffusion lazy path.
-        fn makepad_cuda_layer_norm_mul_add_f32(
-            input: *const f32,
-            gamma: *const f32,
-            beta: *const f32,
-            output: *mut f32,
-            row_count: u32,
-            cols: u32,
-            eps: f32,
-            gamma_add: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_layer_norm_pytorch_f32(
-            input: *const f32,
-            gamma: *const f32,
-            beta: *const f32,
-            output: *mut f32,
-            row_count: u32,
-            cols: u32,
-            eps: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_gated_residual_vec_f32(
-            residual: *const f32,
-            update: *const f32,
-            gate: *const f32,
-            output: *mut f32,
-            row_count: u32,
-            cols: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_f32_to_bf16_rn_f16(
-            input: *const f32,
-            output: *mut u16,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_gated_residual_vec_round_bf16_f32(
-            residual: *const f32,
-            update: *const f32,
-            gate: *const f32,
-            output: *mut f32,
-            row_count: u32,
-            cols: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_snake_cols_f32(
-            input: *const f32,
-            alpha: *const f32,
-            output: *mut f32,
-            row_count: u32,
-            cols: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rpb_expand_f32(
-            ry: *const f32,
-            rx: *const f32,
-            bias: *mut f32,
-            queries: u32,
-            height: u32,
-            width: u32,
-            heads: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_add_f32_precise(
-            left: *const f32,
-            right: *const f32,
-            output: *mut f32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_mul_f32_precise(
-            left: *const f32,
-            right: *const f32,
-            output: *mut f32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_mul_rows_vec_f32(
-            input: *const f32,
-            vec: *const f32,
-            output: *mut f32,
-            row_count: u32,
-            cols: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_gelu_f32_precise(
-            input: *const f32,
-            output: *mut f32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_softmax_rows_precise_f32(
-            logits: *const f32,
-            probs: *mut f32,
-            row_count: u32,
-            row_stride: u32,
-            seq_len: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_softmax_rows_motion_text_f32(
-            logits: *const f32,
-            probs: *mut f32,
-            row_count: u32,
-            row_stride: u32,
-            seq_len: u32,
-            motion_tokens: u32,
-            band_radius: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_softmax_rows_sliding_f32(
-            logits: *const f32,
-            probs: *mut f32,
-            row_count: u32,
-            row_stride: u32,
-            seq_len: u32,
-            window: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_snake_rows_f32(
-            input: *const f32,
-            alpha: *const f32,
-            inv_beta: *const f32,
-            output: *mut f32,
-            rows: u32,
-            cols: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_tconv_stitch_f32(
-            y_hi: *const f32,
-            y_lo: *const f32,
-            output: *mut f32,
-            in_len: u32,
-            out_len: u32,
-            out_ch: u32,
-            stride: u32,
-            padding: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_f32_to_f16(
-            input: *const f32,
-            output: *mut u16,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_add_rows_vec_f32(
-            input: *const f32,
-            vec: *const f32,
-            output: *mut f32,
-            row_count: u32,
-            cols: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_bf16_round_f32(
-            input: *const f32,
-            output: *mut f32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rms_norm_weighted_precise_round_bf16(
-            input: *const f32,
-            weights_f32: *const f32,
-            output: *mut f32,
-            row_count: u32,
-            row_stride: u32,
-            n: u32,
-            eps: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_adaln_mod_f32(
-            normed: *const f32,
-            mods_scale: *const f32,
-            mods_shift: *const f32,
-            output: *mut f32,
-            row_count: u32,
-            cols: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rope_half_round_bf16_f32(
-            input: *const f32,
-            cos_table: *const f32,
-            sin_table: *const f32,
-            output: *mut f32,
-            token_count: u32,
-            head_count: u32,
-            head_dim: u32,
-            rot_half: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_gated_residual_round_add_bf16_f32(
-            h: *const f32,
-            update: *const f32,
-            gate: *const f32,
-            output: *mut f32,
-            row_count: u32,
-            cols: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_silu_round_mul_round_bf16_f32(
-            gate: *const f32,
-            up: *const f32,
-            output: *mut f32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_f32_to_bf16_rn(
-            input: *const f32,
-            output: *mut u16,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_add_bf16_f32(
-            left: *const f32,
-            right: *const f32,
-            output: *mut f32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rope_interleaved_f32(
-            input: *const f32,
-            cos_table: *const f32,
-            sin_table: *const f32,
-            output: *mut f32,
-            token_count: u32,
-            head_count: u32,
-            half_dim: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_copy_submatrix_f32(
-            src: *const f32,
-            dst: *mut f32,
-            src_stride: u32,
-            dst_stride: u32,
-            row_count: u32,
-            cols: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rms_norm_perhead_f32(
-            input: *const f32,
-            weights: *const f32,
-            output: *mut f32,
-            row_count: u32,
-            n: u32,
-            heads: u32,
-            eps: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_gelu_erf_f32(
-            input: *const f32,
-            output: *mut f32,
-            total: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_gather_rows_colblock_f32(
-            src: *const f32,
-            row_idx: *const u32,
-            colblock_idx: *const u32,
-            output: *mut f32,
-            out_rows: u32,
-            src_row_stride: u32,
-            block_cols: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_gather_cols_f32(
-            src: *const f32,
-            col_idx: *const u32,
-            output: *mut f32,
-            rows: u32,
-            src_cols: u32,
-            out_cols: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rope_half_f32(
-            input: *const f32,
-            cos_table: *const f32,
-            sin_table: *const f32,
-            output: *mut f32,
-            token_count: u32,
-            head_count: u32,
-            head_dim: u32,
-            rot_half: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_add_cols_broadcast_f32(
-            x: *const f32,
-            bias: *const f32,
-            out: *mut f32,
-            rows: u32,
-            cols: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rope_half_bf16_f32(
-            input: *const f32,
-            cos_table: *const f32,
-            sin_table: *const f32,
-            output: *mut f32,
-            token_count: u32,
-            head_count: u32,
-            head_dim: u32,
-            rot_half: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_beam_cache_reorder_append_f32(
-            prior: *const f32,
-            step: *const f32,
-            parents: *const u32,
-            output: *mut f32,
-            prior_sequence: u32,
-            output_beams: u32,
-            cols: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_attention_gqa_decode_bf16_f32(
-            query: *const f32,
-            key: *const f32,
-            value: *const f32,
-            output: *mut f32,
-            beams: u32,
-            sequence: u32,
-            query_heads: u32,
-            kv_heads: u32,
-            head_dim: u32,
-            scale: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_attention_gqa_decode_pair_bf16_f32(
-            query: *const f32,
-            key0: *const f32,
-            value0: *const f32,
-            key1: *const f32,
-            value1: *const f32,
-            dots: *mut f32,
-            output: *mut f32,
-            sequence: u32,
-            query_heads: u32,
-            kv_heads: u32,
-            head_dim: u32,
-            scale: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_geglu_tanh_value_gate_f32(
-            input: *const f32,
-            output: *mut f32,
-            rows: u32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_dyt_f32(
-            input: *const f32,
-            gamma: *const f32,
-            beta: *const f32,
-            output: *mut f32,
-            group_rows: u32,
-            width: u32,
-            alpha: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_softcap_addmask_f32(
-            scores: *mut f32,
-            key_mask: *const f32,
-            rows: u32,
-            cols: u32,
-            softcap: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rope_half_f16(
-            input: *const u16,
-            cos_table: *const f32,
-            sin_table: *const f32,
-            output: *mut u16,
-            token_count: u32,
-            head_count: u32,
-            head_dim: u32,
-            rot_half: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rms_norm_mod_indexed_f32(
-            input: *const f32,
-            weight: *const f32,
-            table: *const f32,
-            idx: *const u32,
-            output: *mut f32,
-            rows: u32,
-            cols: u32,
-            table_stride: u32,
-            scale_off: u32,
-            shift_off: u32,
-            eps: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rms_norm_mod_indexed_out16(
-            input: *const f32,
-            weight: *const f32,
-            table: *const f32,
-            idx: *const u32,
-            output: *mut u16,
-            rows: u32,
-            cols: u32,
-            table_stride: u32,
-            scale_off: u32,
-            shift_off: u32,
-            eps: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_gated_residual_indexed_f32(
-            residual: *const f32,
-            update: *const f32,
-            table: *const f32,
-            idx: *const u32,
-            output: *mut f32,
-            rows: u32,
-            cols: u32,
-            table_stride: u32,
-            gate_off: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_swiglu_value_gate_f32(
-            input: *const f32,
-            output: *mut f32,
-            rows: u32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_swiglu_value_gate_f16(
-            input: *const u16,
-            output: *mut u16,
-            rows: u32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_layer_norm_mul_add_f32_out_bf16(
-            input: *const f32,
-            gamma: *const f32,
-            beta: *const f32,
-            output: *mut u16,
-            row_count: u32,
-            cols: u32,
-            eps: f32,
-            gamma_add: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_bf16_slab_to_f32(
-            input: *const u16,
-            output: *mut f32,
-            rows: u32,
-            in_stride: u32,
-            col_off: u32,
-            cols: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_swiglu_gate_first_bf16slab(
-            input: *const u16,
-            output: *mut u16,
-            rows: u32,
-            in_stride: u32,
-            gate_offset: u32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_concat_f32rn_bf16(
-            a: *const f32,
-            b: *const u16,
-            output: *mut u16,
-            rows: u32,
-            a_cols: u32,
-            b_cols: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rms_norm_weighted_bf16slab_f32(
-            input: *const u16,
-            weights_f32: *const f32,
-            output: *mut f32,
-            group_count: u32,
-            groups_per_row: u32,
-            in_stride: u32,
-            col_off: u32,
-            n: u32,
-            eps: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_swiglu_gate_first_strided_f32(
-            input: *const f32,
-            output: *mut f32,
-            rows: u32,
-            in_stride: u32,
-            gate_offset: u32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_wavenet_gate_f32(
-            input: *const f32,
-            output: *mut f32,
-            rows: u32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_dwconv1d_f32(
-            input: *const f32,
-            weight: *const f32,
-            bias: *const f32,
-            output: *mut f32,
-            rows: u32,
-            ch: u32,
-            k: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_alias_snake_updown2x_f32(
-            input: *const f32,
-            params: *const f32,
-            output: *mut f32,
-            t_in: u32,
-            ch: u32,
-            input_scale: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_conv2d_planar_f32(
-            input: *const f32,
-            weights: *const f32,
-            bias: *const f32,
-            output: *mut f32,
-            width: u32,
-            height: u32,
-            in_channels: u32,
-            out_channels: u32,
-            kw: u32,
-            kh: u32,
-            pad_x: u32,
-            pad_y: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_conv2d_planar_strided_f32(
-            input: *const f32,
-            weights: *const f32,
-            bias: *const f32,
-            output: *mut f32,
-            in_width: u32,
-            in_height: u32,
-            out_width: u32,
-            out_height: u32,
-            in_channels: u32,
-            out_channels: u32,
-            kw: u32,
-            kh: u32,
-            pad_x: u32,
-            pad_y: u32,
-            stride_x: u32,
-            stride_y: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_group_norm_planar_f32(
-            input: *const f32,
-            gamma: *const f32,
-            beta: *const f32,
-            stats: *mut f32,
-            output: *mut f32,
-            width: u32,
-            height: u32,
-            channels: u32,
-            groups: u32,
-            eps: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_silu_f32_precise(
-            input: *const f32,
-            output: *mut f32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_upsample2x_planar_f32(
-            src: *const f32,
-            dst: *mut f32,
-            width: u32,
-            height: u32,
-            channels: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_add_planes_vec_f32(
-            data: *mut f32,
-            vec: *const f32,
-            plane: u32,
-            channels: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_f16_to_f32_precise(
-            input: *const u16,
-            output: *mut f32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_f16_bias_to_f32(
-            input: *const u16,
-            bias: *const f32,
-            output: *mut f32,
-            row_count: u32,
-            cols: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_flash_attention2_f32(
-            q: *const u16,
-            k: *const u16,
-            v: *const u16,
-            out: *mut f32,
-            seq: u32,
-            head_count: u32,
-            hidden: u32,
-            scale: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_flash_attention2_cross_f32(
-            q: *const u16,
-            k: *const u16,
-            v: *const u16,
-            out: *mut f32,
-            q_len: u32,
-            kv_len: u32,
-            head_count: u32,
-            hidden: u32,
-            scale: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_flash_attention2_causal_f32(
-            q: *const u16,
-            k: *const u16,
-            v: *const u16,
-            out: *mut f32,
-            seq: u32,
-            head_count: u32,
-            hidden: u32,
-            scale: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_flash_attention2_causal_bf16(
-            q: *const u16,
-            k: *const u16,
-            v: *const u16,
-            out: *mut f32,
-            seq: u32,
-            head_count: u32,
-            hidden: u32,
-            scale: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_flash_attention2_sliding_bf16(
-            q: *const u16,
-            k: *const u16,
-            v: *const u16,
-            out: *mut f32,
-            seq: u32,
-            head_count: u32,
-            hidden: u32,
-            scale: f32,
-            window: i32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_attention_gqa_decode_split_f32(
-            query: *const f32,
-            key: *const f32,
-            value: *const f32,
-            workspace: *mut f32,
-            output: *mut f32,
-            sequence: u32,
-            query_heads: u32,
-            kv_heads: u32,
-            scale: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_flash_attention2_gqa_bf16(
-            q: *const u16,
-            k: *const u16,
-            v: *const u16,
-            out: *mut f32,
-            q_len: u32,
-            kv_len: u32,
-            head_count: u32,
-            kv_heads: u32,
-            scale: f32,
-            causal: i32,
-            precision: i32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_flash_attention2_cross_bf16(
-            q: *const u16,
-            k: *const u16,
-            v: *const u16,
-            out: *mut f32,
-            q_len: u32,
-            kv_len: u32,
-            head_count: u32,
-            hidden: u32,
-            scale: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_flash_attention_bf16_d64_f32(
-            q: *const u16,
-            k: *const u16,
-            v: *const u16,
-            out: *mut f32,
-            q_len: u32,
-            kv_len: u32,
-            head_count: u32,
-            hidden: u32,
-            scale: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_sdpa_flash_f16_d64(
-            q: *const u16,
-            k: *const u16,
-            v: *const u16,
-            out: *mut u16,
-            batch: u32,
-            q_len: u32,
-            kv_len: u32,
-            heads: u32,
-            q_batch_stride: u32,
-            k_batch_stride: u32,
-            v_batch_stride: u32,
-            o_batch_stride: u32,
-            q_head_stride: u32,
-            k_head_stride: u32,
-            v_head_stride: u32,
-            o_head_stride: u32,
-            q_row_stride: u32,
-            k_row_stride: u32,
-            v_row_stride: u32,
-            o_row_stride: u32,
-            scale: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_sdpa_flash_f16_d64v128(
-            q: *const u16,
-            k: *const u16,
-            v: *const u16,
-            o0: *mut u16,
-            o1: *mut u16,
-            batch: u32,
-            q_len: u32,
-            kv_len: u32,
-            heads: u32,
-            q_batch_stride: u32,
-            k_batch_stride: u32,
-            v_batch_stride: u32,
-            o_batch_stride: u32,
-            q_head_stride: u32,
-            k_head_stride: u32,
-            v_head_stride: u32,
-            o_head_stride: u32,
-            q_row_stride: u32,
-            k_row_stride: u32,
-            v_row_stride: u32,
-            o_row_stride: u32,
-            scale: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_gather27_f16(
-            src: *const f32,
-            neighbors: *const u32,
-            out: *mut u16,
-            row0: u32,
-            rows: u32,
-            n_total: u32,
-            ci: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rms_norm_rows_weighted_f16(
-            input: *const u16,
-            weights_f32: *const f32,
-            output: *mut u16,
-            row_count: u32,
-            row_stride: u32,
-            n: u32,
-            eps: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rope_interleaved_f16(
-            input: *const u16,
-            cos_table: *const f32,
-            sin_table: *const f32,
-            output: *mut u16,
-            token_count: u32,
-            head_count: u32,
-            half_dim: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_layer_norm_mul_add_f32_out16(
-            input: *const f32,
-            gamma: *const f32,
-            beta: *const f32,
-            output: *mut u16,
-            row_count: u32,
-            cols: u32,
-            eps: f32,
-            gamma_add: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_gelu_f16(
-            input: *const u16,
-            bias: *const f32,
-            output: *mut u16,
-            row_count: u32,
-            cols: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_f16_bias_inplace(
-            data: *mut u16,
-            bias: *const f32,
-            row_count: u32,
-            cols: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_im2col_planar_f32_to_f16(
-            input: *const f32,
-            output: *mut u16,
-            width: u32,
-            height: u32,
-            kw: u32,
-            kh: u32,
-            pad_x: u32,
-            pad_y: u32,
-            p0: u32,
-            m_chunk: u32,
-            k_total: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_birefnet_relu_f32(
-            input: *const f32,
-            output: *mut f32,
-            n: usize,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_realesrgan_lrelu_f32(
-            input: *const f32,
-            output: *mut f32,
-            n: usize,
-            slope: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_realesrgan_scale_add_f32(
-            base: *const f32,
-            delta: *const f32,
-            output: *mut f32,
-            n: usize,
-            scale: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_realesrgan_bias_lrelu_f16(
-            data: *mut u16,
-            bias: *const f32,
-            plane: usize,
-            n: usize,
-            slope: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_realesrgan_bias_lrelu_f32(
-            data: *mut f32,
-            bias: *const f32,
-            plane: usize,
-            n: usize,
-            slope: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_realesrgan_spine_axpb(
-            base: *const f32,
-            delta32: *const f32,
-            delta16: *const u16,
-            bias: *const f32,
-            dst32: *mut f32,
-            dst16: *mut u16,
-            plane: usize,
-            n: usize,
-            scale: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_realesrgan_quantize_rgb8_f32(
-            input: *const f32,
-            output: *mut u8,
-            plane: usize,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        // -- Practical-RIFE v4.26 (kernels/rife.cu) --
-
-        fn makepad_cuda_rife_warp_f32(
-            input: *const f32,
-            flow: *const f32,
-            output: *mut f32,
-            width: u32,
-            height: u32,
-            channels: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rife_conv_transpose2d_f32(
-            input: *const f32,
-            weight: *const f32,
-            bias: *const f32,
-            output: *mut f32,
-            in_width: u32,
-            in_height: u32,
-            out_width: u32,
-            out_height: u32,
-            in_channels: u32,
-            out_channels: u32,
-            kw: u32,
-            kh: u32,
-            pad: u32,
-            stride: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rife_res_conv_f32(
-            conv: *const f32,
-            residual: *const f32,
-            beta: *const f32,
-            output: *mut f32,
-            plane: usize,
-            n: usize,
-            slope: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rife_scale_f32(
-            input: *const f32,
-            output: *mut f32,
-            n: usize,
-            scale: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rife_fill_f32(
-            output: *mut f32,
-            n: usize,
-            value: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_rife_merge_rgb8_f32(
-            warped0: *const f32,
-            warped1: *const f32,
-            mask: *const f32,
-            output: *mut u8,
-            padded_width: u32,
-            padded_height: u32,
-            width: u32,
-            height: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_splat_repo3d_tables_f32(
-            delta: *const f32,
-            freqs: *const f32,
-            cos_out: *mut f32,
-            sin_out: *mut f32,
-            token_count: u32,
-            head_count: u32,
-            pairs: u32,
-            dim0: u32,
-            dim1: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_splat_rope_pairs_per_head_f32(
-            input: *const f32,
-            cos_table: *const f32,
-            sin_table: *const f32,
-            output: *mut f32,
-            token_count: u32,
-            head_count: u32,
-            pairs: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_birefnet_resize_bilinear_f32(
-            input: *const f32,
-            output: *mut f32,
-            in_width: u32,
-            in_height: u32,
-            out_width: u32,
-            out_height: u32,
-            channels: u32,
-            align_corners: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_birefnet_tokens_to_planar_f32(
-            input: *const f32,
-            output: *mut f32,
-            tokens: u32,
-            channels: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_paint_transpose_f32(
-            input: *const f32,
-            output: *mut f32,
-            rows: u32,
-            cols: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_paint_ref_attn_wide_v_f32(
-            q: *const f32,
-            k: *const f32,
-            v_alb: *const f32,
-            v_mr: *const f32,
-            o_alb: *mut f32,
-            o_mr: *mut f32,
-            q_len: u32,
-            kv_len: u32,
-            hidden: u32,
-            heads: u32,
-            scale: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_paint_attn_batched_self_f32(
-            q: *const f32,
-            k: *const f32,
-            v: *const f32,
-            out: *mut f32,
-            batch: u32,
-            seq: u32,
-            hidden: u32,
-            heads: u32,
-            scale: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_paint_scale_f32(
-            input: *const f32,
-            output: *mut f32,
-            scale: f32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_paint_pose_rope_f32(
-            x: *const f32,
-            xyz: *const u32,
-            out: *mut f32,
-            seq: u32,
-            hidden: u32,
-            heads: u32,
-            voxel_res: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_paint_pack_heads_f32(
-            input: *const f32,
-            output: *mut f32,
-            batch: u32,
-            seq: u32,
-            heads: u32,
-            head_dim: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_paint_unpack_heads_f32(
-            input: *const f32,
-            output: *mut f32,
-            batch: u32,
-            seq: u32,
-            heads: u32,
-            head_dim: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_paint_gn_batched_f32(
-            input: *const f32,
-            gamma: *const f32,
-            beta: *const f32,
-            stats: *mut f32,
-            output: *mut f32,
-            width: u32,
-            height: u32,
-            channels: u32,
-            groups: u32,
-            batch: u32,
-            eps: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-
-
-        fn makepad_cuda_pixel_shuffle_planar_f32(
-            input: *const f32,
-            bias: *const f32,
-            output: *mut f32,
-            in_width: u32,
-            in_height: u32,
-            out_channels: u32,
-            scale: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_birefnet_image_to_patches_f32(
-            input: *const f32,
-            output: *mut f32,
-            image_width: u32,
-            image_height: u32,
-            out_width: u32,
-            out_height: u32,
-            channels: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_birefnet_global_avg_pool_f32(
-            input: *const f32,
-            output: *mut f32,
-            plane: u32,
-            channels: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_birefnet_broadcast_f32(
-            input: *const f32,
-            output: *mut f32,
-            plane: u32,
-            channels: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_birefnet_mul_sigmoid_mask_f32(
-            input: *const f32,
-            logits: *const f32,
-            output: *mut f32,
-            plane: u32,
-            channels: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_birefnet_deform_im2col_f32_to_f16(
-            input: *const f32,
-            offset: *const f32,
-            modulator: *const f32,
-            output: *mut u16,
-            width: u32,
-            height: u32,
-            channels: u32,
-            kernel: u32,
-            padding: u32,
-            p0: u32,
-            m_chunk: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_birefnet_swin_attention_f32(
-            q: *const f32,
-            k: *const f32,
-            v: *const f32,
-            relative_bias: *const f32,
-            regions: *const u32,
-            output: *mut f32,
-            windows: u32,
-            heads: u32,
-            window_tokens: u32,
-            head_dim: u32,
-            scale: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_group_norm_planar_multi_f32(
-            input: *const f32,
-            gamma: *const f32,
-            beta: *const f32,
-            partials: *mut f64,
-            stats: *mut f32,
-            output: *mut f32,
-            width: u32,
-            height: u32,
-            channels: u32,
-            groups: u32,
-            chunk_count: u32,
-            eps: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-    }
 
     struct DeviceBuffer {
         ptr: NonNull<c_void>,
@@ -2821,7 +341,8 @@ mod imp {
             crate::set_device(self.device).map_err(|err| err.to_string())
         }
 
-        fn prepare_scope(&mut self, scope: &str) {
+        fn prepare_scope(&mut self, owner: &WeightOwner) {
+            let scope = owner.namespace();
             if self.current_scope.as_deref() != Some(scope) {
                 self.current_scope = Some(scope.to_owned());
                 self.tensor_buffers.clear();
@@ -2891,7 +412,7 @@ mod imp {
             FB: FnOnce() -> Result<Vec<u8>, String>,
         {
             self.prepare_device()?;
-            self.prepare_scope(spec.cache_namespace);
+            self.prepare_scope(spec.owner);
             let stream = self.stream;
 
             if spec.out_rows == 0 {
@@ -2929,7 +450,7 @@ mod imp {
             };
 
             let status = unsafe {
-                makepad_cuda_affine_qmv_bf16(
+                crate::splash_affine::affine_qmv_bf16(
                     input_ptr,
                     weight_ptr,
                     scales_ptr,
@@ -2966,7 +487,7 @@ mod imp {
             FB: FnOnce() -> Result<Vec<u8>, String>,
         {
             self.prepare_device()?;
-            self.prepare_scope(spec.cache_namespace);
+            self.prepare_scope(spec.owner);
             let stream = self.stream;
 
             if spec.input_rows == 0 || spec.out_rows == 0 {
@@ -3017,7 +538,7 @@ mod imp {
 
             for row_idx in 0..spec.input_rows {
                 let status = unsafe {
-                    makepad_cuda_affine_qmv_bf16(
+                    crate::splash_affine::affine_qmv_bf16(
                         input_ptr.add(row_idx * input_row_words),
                         weight_ptr,
                         scales_ptr,
@@ -3084,7 +605,8 @@ mod imp {
             crate::set_device(self.device).map_err(|err| err.to_string())
         }
 
-        fn prepare_scope(&mut self, scope: &str) {
+        fn prepare_scope(&mut self, owner: &WeightOwner) {
+            let scope = owner.namespace();
             if self.current_scope.as_deref() != Some(scope) {
                 self.current_scope = Some(scope.to_owned());
                 self.tensor_buffers.clear();
@@ -3141,7 +663,7 @@ mod imp {
             m: usize,
             k: usize,
             n: usize,
-            cache_namespace: &str,
+            owner: &WeightOwner,
             bt_cache_key: &str,
             load_bt_bytes: F,
         ) -> Result<Vec<f32>, String>
@@ -3170,7 +692,7 @@ mod imp {
             }
 
             self.prepare_device()?;
-            self.prepare_scope(cache_namespace);
+            self.prepare_scope(owner);
             let stream = self.stream;
 
             let input_q8_1 = quantize_f32_to_q8_1(a);
@@ -3189,75 +711,7 @@ mod imp {
             let q8_1_blocks = k / QK;
 
             let status = unsafe {
-                makepad_cuda_nvfp4_q8_1_matvec(
-                    input_ptr,
-                    weight_ptr,
-                    output_ptr,
-                    q8_1_blocks as u32,
-                    n as u32,
-                    stream,
-                )
-            };
-            crate::check(status).map_err(|err| err.to_string())?;
-            self.ensure_output_buffer_f32(n)?.read_f32s(n, stream)
-        }
-
-        fn matmul_nt_ggml_bytes_cached_bf16_words<F>(
-            &mut self,
-            input_bf16_words: &[u16],
-            bt_ggml_type: u32,
-            m: usize,
-            k: usize,
-            n: usize,
-            cache_namespace: &str,
-            bt_cache_key: &str,
-            load_bt_bytes: F,
-        ) -> Result<Vec<f32>, String>
-        where
-            F: FnOnce() -> Result<Vec<u8>, String>,
-        {
-            if bt_ggml_type != GGML_TYPE_NVFP4 {
-                return Err("CUDA ggml matmul only supports NVFP4 today".to_string());
-            }
-            if m != 1 {
-                return Err(format!("CUDA NVFP4 matmul expects m=1, got {m}"));
-            }
-            if input_bf16_words.len() != k {
-                return Err(format!(
-                    "CUDA NVFP4 matmul activation length mismatch: got {} expected {k}",
-                    input_bf16_words.len()
-                ));
-            }
-            if k == 0 || n == 0 {
-                return Ok(Vec::new());
-            }
-            if k % QK != 0 || k % QK_NVFP4 != 0 {
-                return Err(format!(
-                    "CUDA NVFP4 matmul expects k divisible by 64, got {k}"
-                ));
-            }
-
-            self.prepare_device()?;
-            self.prepare_scope(cache_namespace);
-            let stream = self.stream;
-
-            let input_q8_1 = quantize_bf16_to_q8_1(input_bf16_words);
-            let input_ptr = {
-                let input_buffer = self.ensure_input_buffer_bytes(input_q8_1.len())?;
-                input_buffer.write(&input_q8_1, stream)?;
-                input_buffer.ptr.as_ptr().cast::<u8>()
-            };
-            let weight_ptr = {
-                self.cached_tensor_buffer(bt_cache_key, load_bt_bytes)?
-                    .ptr
-                    .as_ptr()
-                    .cast::<u8>()
-            };
-            let output_ptr = { self.ensure_output_buffer_f32(n)?.ptr.as_ptr().cast::<f32>() };
-            let q8_1_blocks = k / QK;
-
-            let status = unsafe {
-                makepad_cuda_nvfp4_q8_1_matvec(
+                crate::splash_quant::nvfp4_q8_1_matvec(
                     input_ptr,
                     weight_ptr,
                     output_ptr,
@@ -3276,7 +730,7 @@ mod imp {
             n_cols: usize,
             n_rows: usize,
             row_indices: &[i32],
-            cache_namespace: &str,
+            owner: &WeightOwner,
             src_cache_key: &str,
             load_src_bytes: F,
         ) -> Result<Vec<f32>, String>
@@ -3296,7 +750,7 @@ mod imp {
             }
 
             self.prepare_device()?;
-            self.prepare_scope(cache_namespace);
+            self.prepare_scope(owner);
             let stream = self.stream;
 
             let weight_ptr = {
@@ -3325,7 +779,7 @@ mod imp {
                     ));
                 }
                 let status = unsafe {
-                    makepad_cuda_nvfp4_get_row_f32(
+                    crate::splash_quant::nvfp4_get_row_f32(
                         weight_ptr,
                         output_ptr.add(row_slot * n_cols),
                         n_cols as u32,
@@ -3347,6 +801,26 @@ mod imp {
         }
     }
 
+    struct CachedWeight {
+        buffer: Rc<DeviceBuffer>,
+        // Only the dynamic FP8 uploader appends a device f32 to the payload.
+        fp8_shape: Option<(usize, usize)>,
+    }
+
+    impl From<DeviceBuffer> for CachedWeight {
+        fn from(buffer: DeviceBuffer) -> Self {
+            Self { buffer: Rc::new(buffer), fp8_shape: None }
+        }
+    }
+
+    impl std::ops::Deref for CachedWeight {
+        type Target = DeviceBuffer;
+
+        fn deref(&self) -> &DeviceBuffer {
+            &self.buffer
+        }
+    }
+
     /// Dense (unquantized) cached-weight linear backend for the diffusion
     /// lazy path: BF16/F16 safetensors weights stay resident on the device
     /// keyed by `namespace::key`, activations are converted to the weight's
@@ -3360,7 +834,9 @@ mod imp {
         stream: cudaStream_t,
         blas: crate::cublasHandle_t,
         blas_lt: crate::cublasLtHandle_t,
-        weight_buffers: HashMap<String, DeviceBuffer>,
+        fp8_lt: fp8_lt::Cache,
+        weight_buffers: HashMap<String, CachedWeight>,
+        dead_owners: makepad_ai_loader::DeadOwnerInbox,
         input_f32: Option<DeviceBuffer>,
         input_f32_capacity_bytes: usize,
         input_half: Option<DeviceBuffer>,
@@ -3383,6 +859,19 @@ mod imp {
     }
 
     impl CudaDenseLinearBackend {
+        /// Frees the weights of owners dropped since the last call (on any thread). The
+        /// device is made current only when there is something to free.
+        fn drain_dead_owners(&mut self) -> Result<(), String> {
+            let mut dead = Vec::new();
+            self.dead_owners.take(|owner| dead.push(owner.to_owned()));
+            if dead.is_empty() {
+                return Ok(());
+            }
+            self.prepare_device()?;
+            self.weight_buffers.retain(|key, _| !dead.iter().any(|owner| key.starts_with(owner.as_str())));
+            Ok(())
+        }
+
         fn load() -> Result<Self, String> {
             let device_count = crate::device_count().map_err(|err| err.to_string())?;
             if device_count <= 0 {
@@ -3417,7 +906,9 @@ mod imp {
                 stream,
                 blas,
                 blas_lt,
+                fp8_lt: fp8_lt::Cache::default(),
                 weight_buffers: HashMap::new(),
+                dead_owners: makepad_ai_loader::DeadOwnerInbox::register(),
                 input_f32: None,
                 input_f32_capacity_bytes: 0,
                 input_half: None,
@@ -3488,11 +979,16 @@ mod imp {
                 return Ok(());
             }
             if let Some(existing) = self.weight_buffers.get(qualified_key) {
-                if existing.size_bytes == expected_bytes {
+                if existing.size_bytes == expected_bytes && existing.fp8_shape.is_none() {
                     return Ok(());
                 }
-                self.weight_buffers.remove(qualified_key);
             }
+            // A cold upload synchronizes the stream. Never attempt one in a
+            // capturing stream, including for the scalar FP8 scale buffers.
+            if GPU_GRAPH_CAPTURING.get() {
+                return Err(format!("CUDA weight {qualified_key} must be warmed before graph capture"));
+            }
+            self.weight_buffers.remove(qualified_key);
             let bytes = load_bytes()?;
             if bytes.len() != expected_bytes {
                 return Err(format!(
@@ -3509,8 +1005,9 @@ mod imp {
             // DeviceBuffer::write callers elsewhere in this module), but we
             // synchronize anyway because weight uploads are rare and large.
             crate::synchronize_stream(self.stream).map_err(|err| err.to_string())?;
+            self.dead_owners.holds(qualified_key);
             self.weight_buffers
-                .insert(qualified_key.to_owned(), buffer);
+                .insert(qualified_key.to_owned(), buffer.into());
             Ok(())
         }
 
@@ -3562,7 +1059,7 @@ mod imp {
             m: usize,
             k: usize,
             n: usize,
-            cache_namespace: &str,
+            owner: &WeightOwner,
             bt_cache_key: &str,
             load_bt_bytes: F,
         ) -> Result<Vec<f32>, String>
@@ -3631,9 +1128,9 @@ mod imp {
             // The dtype rides in the F8 key so a layout change can never
             // silently reuse a stale same-size half buffer (and vice versa).
             let qualified_key = if weight_is_f8 {
-                format!("{cache_namespace}::{bt_cache_key}::f8")
+                format!("{}::{bt_cache_key}::f8", owner.namespace())
             } else {
-                format!("{cache_namespace}::{bt_cache_key}")
+                format!("{}::{bt_cache_key}", owner.namespace())
             };
             self.cached_weight_buffer(&qualified_key, weight_bytes, load_bt_bytes)?;
             crate::prof::record(
@@ -3669,14 +1166,14 @@ mod imp {
                     .ok_or_else(|| "missing CUDA dense matmul half input buffer".to_string())?;
                 let status = unsafe {
                     if half_type == crate::CUDA_R_16BF {
-                        makepad_cuda_f32_to_bf16(
+                        crate::splash_ops::f32_to_bf16(
                             input_f32.ptr.as_ptr().cast::<f32>(),
                             input_half.ptr.as_ptr().cast::<u16>(),
                             input_len as u32,
                             self.stream,
                         )
                     } else {
-                        makepad_cuda_f32_to_f16(
+                        crate::splash_diff_core::f32_to_f16(
                             input_f32.ptr.as_ptr().cast::<f32>(),
                             input_half.ptr.as_ptr().cast::<u16>(),
                             input_len as u32,
@@ -3744,7 +1241,7 @@ mod imp {
                 let count = u32::try_from(weight_elems)
                     .map_err(|_| "f8_e4m3 dequant count exceeds u32".to_string())?;
                 let status = unsafe {
-                    makepad_cuda_dequant_f8_e4m3_bf16(
+                    crate::splash_quant::dequant_f8_e4m3_bf16(
                         weight.ptr.as_ptr().cast_const(),
                         scratch.ptr.as_ptr(),
                         count,
@@ -3822,7 +1319,7 @@ mod imp {
             n_cols: usize,
             n_rows: usize,
             row_indices: &[i32],
-            cache_namespace: &str,
+            owner: &WeightOwner,
             src_cache_key: &str,
             load_src_bytes: F,
         ) -> Result<Vec<f32>, String>
@@ -3849,7 +1346,7 @@ mod imp {
                 .ok_or_else(|| "f8 embedding gather output overflow".to_string())?;
 
             self.prepare_device()?;
-            let qualified_key = format!("{cache_namespace}::{src_cache_key}::f8");
+            let qualified_key = format!("{}::{src_cache_key}::f8", owner.namespace());
             self.cached_weight_buffer(&qualified_key, payload_bytes, load_src_bytes)?;
             self.ensure_output_f32(total_output)?;
 
@@ -3869,7 +1366,7 @@ mod imp {
                 .as_ref()
                 .ok_or_else(|| "missing CUDA embedding gather output buffer".to_string())?;
             let status = unsafe {
-                makepad_cuda_get_rows_f8_e4m3_f32(
+                crate::splash_quant::get_rows_f8_e4m3_f32(
                     weight.ptr.as_ptr().cast_const(),
                     indices_buffer.ptr.as_ptr().cast_const(),
                     output.ptr.as_ptr(),
@@ -3890,6 +1387,7 @@ mod imp {
 
     impl Drop for CudaDenseLinearBackend {
         fn drop(&mut self) {
+            self.fp8_lt.clear();
             let _ = crate::cublas_lt_destroy(self.blas_lt);
             let _ = crate::cublas_destroy(self.blas);
             let _ = crate::destroy_stream(self.stream);
@@ -4135,7 +1633,19 @@ mod imp {
         // to force a fresh allocation at every op during capture.
         static GPU_GRAPH_CURRENT: RefCell<std::collections::HashSet<usize>> =
             RefCell::new(std::collections::HashSet::new());
+        static GPU_GRAPH_RETAINED: RefCell<HashMap<usize, Rc<DeviceBuffer>>> =
+            RefCell::new(HashMap::new());
         static GPU_GRAPH_CAPTURING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    // Unlike pool scratch, caller-owned scratch and weights can go away
+    // independently of the pool. Hold the allocation even across key eviction.
+    fn gpu_graph_keep(buffer: &Rc<DeviceBuffer>) {
+        if GPU_GRAPH_CAPTURING.get() {
+            GPU_GRAPH_RETAINED.with_borrow_mut(|held| {
+                held.entry(buffer.ptr.as_ptr() as usize).or_insert_with(|| buffer.clone());
+            });
+        }
     }
 
     fn gpu_graph_live_pinned(buffer: &DeviceBuffer) -> bool {
@@ -4188,9 +1698,15 @@ mod imp {
                 Ok(buffer) => buffer,
                 Err(_) => {
                     // Likely device OOM: drop every pooled activation buffer
-                    // and retry once before giving up.
+                    // and retry once before giving up. A loop that keeps its
+                    // working memory between frames stops keeping it: the
+                    // room it held is what ran short.
                     perf_count(&PERF_POOL_OOM_CLEARS, 1);
-                    gpu_pool_clear();
+                    if gpu_pool_keeping() {
+                        pool_keep_give_way("the GPU ran short of memory");
+                    } else {
+                        gpu_pool_clear();
+                    }
                     DeviceBuffer::new(rounded)?
                 }
             }
@@ -4262,6 +1778,11 @@ mod imp {
         }
     }
 
+    /// Device bytes a pooled tensor of `bytes` occupies.
+    pub fn gpu_pool_alloc_bytes(bytes: usize) -> usize {
+        gpu_pool_round(bytes)
+    }
+
     /// Drop every idle pooled activation buffer (used at phase boundaries —
     /// e.g. denoise -> VAE decode — so the two phases' working sets never
     /// coexist in VRAM). Buffers pinned by a live captured graph are kept.
@@ -4292,31 +1813,126 @@ mod imp {
         CONV_SCRATCH.with(|cell| *cell.borrow_mut() = [None, None]);
     }
 
+    thread_local! {
+        static GPU_POOL_KEEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        // This thread's keep gave its memory back: its phases free their
+        // working memory again, as without a keep, until the keep ends.
+        static GPU_POOL_KEEP_GAVE_WAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        // The last give-back request ([`gpu_pool_give_back`]) this thread's
+        // keep has seen.
+        static GPU_POOL_KEEP_SEEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    // Asks to give the memory kept between frames back, from any thread:
+    // a count each keep compares at its phase ends, and why it was asked.
+    static GPU_POOL_GIVE_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static GPU_POOL_GIVE_BACK_WHY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+    /// Whether this thread's phases keep their working memory between them.
+    fn gpu_pool_keeping() -> bool {
+        GPU_POOL_KEEPS.with(|keeps| keeps.get()) > 0 && !GPU_POOL_KEEP_GAVE_WAY.with(|gave| gave.get())
+    }
+
+    /// This thread's idle pooled memory and conv scratch freed, and their
+    /// device bytes (what a [`gpu_pool_clear`] hands to `cudaFree`).
+    fn gpu_pool_clear_counted() -> usize {
+        let pooled_before = GPU_TENSOR_POOL_BYTES.with(|total| total.get());
+        let conv_before = CONV_SCRATCH.with(|cell| {
+            cell.try_borrow().map_or(0, |scratch| scratch.iter().flatten().map(|buffer| buffer.size_bytes).sum::<usize>())
+        });
+        gpu_pool_clear();
+        let pooled_after = GPU_TENSOR_POOL_BYTES.with(|total| total.get());
+        pooled_before.saturating_sub(pooled_after).saturating_add(conv_before)
+    }
+
+    /// This thread's keep gives its memory back now and keeps none for the
+    /// rest of its life, said once with `why`.
+    fn pool_keep_give_way(why: &str) {
+        GPU_POOL_KEEP_GAVE_WAY.with(|gave| gave.set(true));
+        let freed = gpu_pool_clear_counted();
+        eprintln!(
+            "[gpu-pool] {why}: a loop gave back the {} MB it kept between frames, and frees its working memory after each phase until it ends",
+            freed >> 20
+        );
+    }
+
+    /// Asks every loop that keeps its working memory between frames
+    /// ([`GpuPoolKeep`]) to give it back, `why` naming who needs the room
+    /// (the desktop's UI, a model to load). Answered from any thread at
+    /// once: each such loop frees it at its next phase end and keeps none
+    /// for the rest of its run.
+    pub fn gpu_pool_give_back(why: &str) {
+        *GPU_POOL_GIVE_BACK_WHY.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = why.to_string();
+        GPU_POOL_GIVE_BACK.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// A phase of a model's run is over (its denoise, its VAE encode or
+    /// decode): its idle working memory is freed, so the next phase's never
+    /// sits beside it, unless a [`GpuPoolKeep`] lives on this thread (a live
+    /// loop running the same phases frame after frame), when it stays for
+    /// the next frame's same phase to take again. A keep asked to give its
+    /// memory back ([`gpu_pool_give_back`]) frees it here and keeps no more.
+    pub fn gpu_pool_phase_end() {
+        if !gpu_pool_keeping() {
+            gpu_pool_clear();
+            return;
+        }
+        let asked = GPU_POOL_GIVE_BACK.load(std::sync::atomic::Ordering::Acquire);
+        if asked != GPU_POOL_KEEP_SEEN.with(|seen| seen.get()) {
+            GPU_POOL_KEEP_SEEN.with(|seen| seen.set(asked));
+            let why = GPU_POOL_GIVE_BACK_WHY.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+            pool_keep_give_way(&why);
+        }
+    }
+
+    /// While it lives, the phases run on this thread keep their working
+    /// memory between them ([`gpu_pool_phase_end`]); dropped, that memory
+    /// is freed (and said). It gives the memory back sooner, and keeps no
+    /// more, when an allocation runs short or [`gpu_pool_give_back`] asks.
+    /// The pool is this thread's, so the keep stays on it.
+    pub struct GpuPoolKeep(std::marker::PhantomData<*const ()>);
+
+    pub fn gpu_pool_keep() -> GpuPoolKeep {
+        let first = GPU_POOL_KEEPS.with(|keeps| {
+            keeps.set(keeps.get() + 1);
+            keeps.get() == 1
+        });
+        if first {
+            // Only requests from now on are this keep's to answer.
+            GPU_POOL_KEEP_SEEN.with(|seen| seen.set(GPU_POOL_GIVE_BACK.load(std::sync::atomic::Ordering::Acquire)));
+            GPU_POOL_KEEP_GAVE_WAY.with(|gave| gave.set(false));
+        }
+        GpuPoolKeep(std::marker::PhantomData)
+    }
+
+    impl Drop for GpuPoolKeep {
+        fn drop(&mut self) {
+            let left = GPU_POOL_KEEPS.with(|keeps| {
+                keeps.set(keeps.get().saturating_sub(1));
+                keeps.get()
+            });
+            if left == 0 {
+                let freed = gpu_pool_clear_counted();
+                if freed > 0 {
+                    eprintln!("[gpu-pool] a loop ended: the {} MB it kept between frames is freed", freed >> 20);
+                }
+            }
+        }
+    }
+
     /// Release every idle allocator-pool block on this thread and return the
     /// number of device bytes handed to `cudaFree`. Unlike
     /// [`gpu_pool_clear`], this lifecycle trim also drops the grow-to-max
     /// cuDNN workspace; phase-boundary clears keep that workspace warm.
     pub fn gpu_pool_trim() -> usize {
-        let pooled_before = GPU_TENSOR_POOL_BYTES.with(|total| total.get());
-        let conv_before = CONV_SCRATCH.with(|cell| {
-            cell.borrow()
-                .iter()
-                .flatten()
-                .map(|buffer| buffer.size_bytes)
-                .sum::<usize>()
-        });
-        gpu_pool_clear();
-        let pooled_after = GPU_TENSOR_POOL_BYTES.with(|total| total.get());
+        let pooled = gpu_pool_clear_counted();
         let cudnn_workspace = CUDNN_WS.with(|cell| {
             cell.borrow_mut()
                 .take()
                 .map(|buffer| buffer.size_bytes)
                 .unwrap_or(0)
         });
-        pooled_before
-            .saturating_sub(pooled_after)
-            .saturating_add(conv_before)
-            .saturating_add(cudnn_workspace)
+        pooled.saturating_add(cudnn_workspace)
     }
 
     /// A captured denoise-step graph: replaying it re-runs the step's whole
@@ -4325,12 +1941,14 @@ mod imp {
     pub struct GpuStepGraph {
         exec: Option<crate::CudaGraphExec>,
         buffers: Vec<usize>,
+        retained: HashMap<usize, Rc<DeviceBuffer>>,
     }
 
     impl Drop for GpuStepGraph {
         fn drop(&mut self) {
             // Destroy the executable before releasing the addresses it uses.
             drop(self.exec.take());
+            self.retained.clear();
             // try_with: the graph state can be destroyed by TLS teardown
             // after the pinned set is already gone.
             let _ = GPU_GRAPH_PINNED.try_with(|set| {
@@ -4353,6 +1971,13 @@ mod imp {
         }
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
+            crate::splash_diff_core::preload_diff_core(backend.device)?;
+            crate::splash_diff_vision::preload_diff_vision(backend.device)?;
+            crate::splash_diff_mma::preload_diff_mma(backend.device)?;
+            crate::splash_aux::preload_aux_kernels(backend.device)?;
+            crate::splash_affine::preload_affine_kernels(backend.device)?;
+            crate::splash_ops::preload_ops(backend.device)?;
+            crate::splash_quant::preload_linear_kernels(backend.device)?;
             crate::begin_stream_capture(
                 backend.stream,
                 crate::CUDA_STREAM_CAPTURE_MODE_RELAXED,
@@ -4367,13 +1992,14 @@ mod imp {
                 .map_err(|err| format!("graph capture end failed: {err}"))
         });
         let buffers: Vec<usize> = GPU_GRAPH_CURRENT.with(|set| set.borrow_mut().drain().collect());
+        let retained = GPU_GRAPH_RETAINED.take();
         match (result, graph) {
             (Ok(value), Ok(graph)) => {
                 let exec = graph
                     .instantiate()
                     .map_err(|err| format!("graph instantiate failed: {err}"))?;
                 GPU_GRAPH_PINNED.with(|set| set.borrow_mut().extend(buffers.iter().copied()));
-                Ok((GpuStepGraph { exec: Some(exec), buffers }, value))
+                Ok((GpuStepGraph { exec: Some(exec), buffers, retained }, value))
             }
             (Err(err), _) => Err(format!("graph capture run failed: {err}")),
             (Ok(_), Err(err)) => Err(err),
@@ -4409,23 +2035,6 @@ mod imp {
         pub span_microseconds: f64,
     }
 
-    #[repr(C)]
-    struct KernelTimingRaw {
-        name: *const std::ffi::c_char,
-        rows: u32,
-        cols: u32,
-        microseconds: f64,
-    }
-
-    unsafe extern "C" {
-        fn makepad_cuda_launch_profile_begin(reserve: u32, stream: cudaStream_t) -> cudaError_t;
-        fn makepad_cuda_launch_profile_capture_start() -> cudaError_t;
-        fn makepad_cuda_launch_profile_capture_stop() -> cudaError_t;
-        fn makepad_cuda_launch_profile_end(span_us: *mut f64, count: *mut usize) -> cudaError_t;
-        fn makepad_cuda_launch_profile_read(index: usize, out: *mut KernelTimingRaw) -> cudaError_t;
-        fn makepad_cuda_launch_profile_clear();
-    }
-
     /// Capture an already warm device step with event nodes, then execute
     /// it exactly once. This excludes host submission stalls from per-kernel
     /// times (especially the first small kernel on an otherwise idle stream).
@@ -4447,7 +2056,7 @@ mod imp {
         struct Cleanup;
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                unsafe { makepad_cuda_launch_profile_clear(); }
+                crate::launch_profile::clear();
                 PROFILING.with(|flag| flag.set(false));
             }
         }
@@ -4455,12 +2064,12 @@ mod imp {
         PROFILING.with(|flag| flag.set(true));
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            gpu_check(unsafe { makepad_cuda_launch_profile_begin(reserve, backend.stream) })
+            gpu_check(crate::launch_profile::begin(reserve, backend.stream))
         })?;
         let (graph, value) = gpu_graph_capture(|| {
-            gpu_check(unsafe { makepad_cuda_launch_profile_capture_start() })?;
+            gpu_check(crate::launch_profile::capture_start())?;
             let result = run();
-            let stopped = gpu_check(unsafe { makepad_cuda_launch_profile_capture_stop() });
+            let stopped = gpu_check(crate::launch_profile::capture_stop());
             let value = result?;
             stopped?;
             Ok(value)
@@ -4468,16 +2077,12 @@ mod imp {
         gpu_graph_launch(&graph)?;
         let mut span_microseconds = 0.0;
         let mut count = 0usize;
-        gpu_check(unsafe { makepad_cuda_launch_profile_end(&mut span_microseconds, &mut count) })?;
+        gpu_check(crate::launch_profile::end(&mut span_microseconds, &mut count))?;
         let mut classes = std::collections::BTreeMap::new();
         let mut kernel_microseconds = 0.0;
         for i in 0..count {
-            let mut raw = KernelTimingRaw {
-                name: std::ptr::null(), rows: 0, cols: 0, microseconds: 0.0,
-            };
-            gpu_check(unsafe { makepad_cuda_launch_profile_read(i, &mut raw) })?;
-            if raw.name.is_null() { return Err("missing kernel profile class".into()); }
-            let class = unsafe { std::ffi::CStr::from_ptr(raw.name) }.to_string_lossy().into_owned();
+            let raw = crate::launch_profile::read(i).map_err(|status| crate::check(status).unwrap_err().to_string())?;
+            let class = raw.name.to_string_lossy().into_owned();
             let entry = classes.entry((class.clone(), raw.rows, raw.cols)).or_insert(GpuKernelTiming {
                 class, rows: raw.rows, cols: raw.cols, count: 0, microseconds: 0.0,
             });
@@ -4564,7 +2169,7 @@ mod imp {
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
             gpu_check(unsafe {
-                makepad_cuda_increment_u32(tensor.device_ptr()?.cast::<u32>(), count, amount, backend.stream)
+                crate::splash_aux::increment_u32(tensor.device_ptr()?.cast::<u32>(), count, amount, backend.stream)
             })
         })
     }
@@ -4606,7 +2211,7 @@ mod imp {
                 None => std::ptr::null(),
             };
             gpu_check(unsafe {
-                makepad_cuda_sample_top_k_top_p_f32(
+                crate::splash_aux::sample_top_k_top_p_f32(
                     logits.device_ptr()?, uncond, allowed.device_ptr()?.cast::<u32>(),
                     counts.device_ptr()?.cast::<u32>(), state.device_ptr()?.cast::<u32>(),
                     out.device_ptr()?.cast::<u32>(), workspace.device_ptr()?, n as u32,
@@ -4639,7 +2244,7 @@ mod imp {
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
             gpu_check(unsafe {
-                makepad_cuda_sample_history_push(
+                crate::splash_aux::sample_history_push(
                     counts.device_ptr()?.cast::<u32>(), history.device_ptr()?.cast::<u32>(),
                     state.device_ptr()?.cast::<u32>(), token.device_ptr()?.cast::<u32>(),
                     counts.rows as u32, vocab_start, window as u32, backend.stream,
@@ -4916,7 +2521,7 @@ mod imp {
         let n = u32::try_from(src.rows * src.cols).map_err(|_| "bf16 copy exceeds u32")?;
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            gpu_check(unsafe { makepad_cuda_f32_to_bf16_rn(
+            gpu_check(unsafe { crate::splash_diff_core::f32_to_bf16_rn(
                 src.device_ptr()?, dst.device_ptr_u16()?.add(start * dst.cols), n, backend.stream,
             ) })
         })
@@ -4938,7 +2543,7 @@ mod imp {
         }
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            gpu_check(unsafe { makepad_cuda_flash_attention2_gqa_bf16(
+            gpu_check(unsafe { crate::splash_diff_mma::flash_attention2_gqa_bf16(
                 q.device_ptr_u16()?, k.device_ptr_u16()?, v.device_ptr_u16()?, out.device_ptr()?,
                 q.rows as u32, k.rows as u32, heads as u32, kv_heads as u32, scale,
                 causal as i32, precision as i32, backend.stream,
@@ -4953,7 +2558,7 @@ mod imp {
     /// No allocation, upload, or backend scratch growth occurs during replay.
     pub fn gpu_linear_nt_cached_bf16_f32acc_into(
         x: &GpuTensor, scratch: &GpuBf16Buf,
-        parts: &[(&str, usize)], bias: Option<&GpuTensor>, out: &GpuTensor,
+        parts: &[(&WeightKey, usize)], bias: Option<&GpuTensor>, out: &GpuTensor,
     ) -> Result<(), String> {
         let (m, k, n) = (x.rows, x.cols, out.cols);
         if x.half || out.half || m == 0 || k == 0 || n == 0 || out.rows != m
@@ -4970,12 +2575,13 @@ mod imp {
             backend.prepare_device()?;
             // Match gpu_linear_nt_cached_bf16_f32acc's operand conversion
             // (truncation, distinct from attention's RN-even conversion).
-            gpu_check(unsafe { makepad_cuda_f32_to_bf16(
+            gpu_check(unsafe { crate::splash_ops::f32_to_bf16(
                 x.device_ptr()?, scratch.device_ptr_u16()?, elems, backend.stream,
             ) })?;
             let (alpha, beta) = (1.0f32, 0.0f32);
             let mut offset = 0;
             for &(key, width) in parts {
+                let key = key.as_str();
                 let (weight, bytes) = backend.weight_ptr(key)?;
                 if bytes != width * k * size_of::<u16>() {
                     return Err(format!("short bf16 weight {key}"));
@@ -4991,7 +2597,7 @@ mod imp {
                 offset += width;
             }
             if let Some(bias) = bias {
-                gpu_check(unsafe { makepad_cuda_add_rows_vec_f32(
+                gpu_check(unsafe { crate::splash_diff_core::add_rows_vec_f32(
                     out.device_ptr()?, bias.device_ptr()?, out.device_ptr()?, m as u32, n as u32,
                     backend.stream,
                 ) })?;
@@ -5009,8 +2615,8 @@ mod imp {
         precision: GpuLinearPrecision,
         input: GpuBf16Buf,
         output_half: Option<DeviceBuffer>,
-        fp8_scale: Option<DeviceBuffer>,
-        fp8_workspace: Option<DeviceBuffer>,
+        fp8_scale: Option<Rc<DeviceBuffer>>,
+        fp8_workspace: Option<Rc<DeviceBuffer>>,
     }
 
     pub fn gpu_linear_scratch(
@@ -5030,10 +2636,10 @@ mod imp {
                     Some(DeviceBuffer::new(output_bytes)?)
                 } else { None },
                 fp8_scale: if precision == GpuLinearPrecision::Fp8F32 {
-                    Some(DeviceBuffer::new(4)?)
+                    Some(Rc::new(DeviceBuffer::new(4)?))
                 } else { None },
                 fp8_workspace: if precision == GpuLinearPrecision::Fp8F32 {
-                    Some(DeviceBuffer::new(32 * 1024 * 1024)?)
+                    Some(Rc::new(DeviceBuffer::new(FP8_LINEAR_WORKSPACE)?))
                 } else { None },
             })
         })
@@ -5045,7 +2651,7 @@ mod imp {
     /// so ordinary prefix eviction also releases the scale. No bf16 shadow
     /// remains in the cache for either fast format.
     pub fn gpu_weight_cache_ensure_bf16_precision_keyed<F>(
-        key: &str, n: usize, k: usize, precision: GpuLinearPrecision, load: F,
+        key: &WeightKey, n: usize, k: usize, precision: GpuLinearPrecision, load: F,
     ) -> Result<(), String>
     where F: FnOnce() -> Result<Vec<u8>, String> {
         let values = n.checked_mul(k).filter(|&n| n > 0)
@@ -5054,6 +2660,7 @@ mod imp {
         if precision == GpuLinearPrecision::Bf16F32 {
             return gpu_weight_cache_ensure_bf16_keyed(key, n, k, load);
         }
+        let key = key.as_str();
         if precision == GpuLinearPrecision::Fp8F32 && (n % 16 != 0 || k % 16 != 0) {
             return Err("FP8 linear requires n/k multiples of 16".into());
         }
@@ -5075,8 +2682,11 @@ mod imp {
                 });
             }
             let expected = values.checked_add(4).ok_or("FP8 weight size overflow")?;
-            if backend.weight_buffers.get(key).is_some_and(|b| b.size_bytes == expected) {
+            if backend.weight_buffers.get(key).is_some_and(|b| b.size_bytes == expected && b.fp8_shape == Some((n, k))) {
                 return Ok(());
+            }
+            if GPU_GRAPH_CAPTURING.get() {
+                return Err(format!("FP8 weight {key} must be warmed before CUDA graph capture"));
             }
             let count = u32::try_from(values).map_err(|_| "FP8 weight exceeds u32")?;
             let bytes = load()?;
@@ -5085,13 +2695,16 @@ mod imp {
             source.write(&bytes, backend.stream)?;
             let weight = backend.alloc_with_evict(expected)?;
             let dst = weight.ptr.as_ptr().cast::<u8>();
-            gpu_check(unsafe { makepad_cuda_quant_scaled_f8_e4m3(
+            gpu_check(unsafe { crate::splash_quant::quant_scaled_f8_e4m3(
                 source.ptr.as_ptr(), dst, dst.add(values).cast(), count, 1, backend.stream,
             ) })?;
             crate::synchronize_stream(backend.stream).map_err(|e| e.to_string())?;
             perf_count(&PERF_WEIGHT_STREAM_COUNT, 1);
             perf_count(&PERF_WEIGHT_STREAM_BYTES, bf16_bytes as u64);
-            backend.weight_buffers.insert(key.to_owned(), weight);
+            backend.dead_owners.holds(key);
+            backend.weight_buffers.insert(key.to_owned(), CachedWeight {
+                buffer: Rc::new(weight), fp8_shape: Some((n, k)),
+            });
             Ok(())
         })
     }
@@ -5101,7 +2714,7 @@ mod imp {
     /// Includes per-call input conversion (dynamic device absmax for FP8),
     /// GEMM and f16->f32 output expansion. No process-wide precision switch.
     pub fn gpu_linear_nt_cached_precision_into(
-        x: &GpuTensor, scratch: &GpuLinearScratch, parts: &[(&str, usize)],
+        x: &GpuTensor, scratch: &GpuLinearScratch, parts: &[(&WeightKey, usize)],
         bias: Option<&GpuTensor>, out: &GpuTensor,
     ) -> Result<(), String> {
         if scratch.precision == GpuLinearPrecision::Bf16F32 {
@@ -5127,20 +2740,23 @@ mod imp {
                 if !half.is_some_and(|b| b.size_bytes / 2 >= m * n) {
                     return Err("linear f16 output scratch too small".into());
                 }
-                gpu_check(unsafe { makepad_cuda_f32_to_bf16_trunc_f16(
+                gpu_check(unsafe { crate::splash_diff_core::f32_to_bf16_trunc_f16(
                     x.device_ptr()?, input, count, backend.stream,
                 ) })?;
             } else {
-                gpu_check(unsafe { makepad_cuda_quant_scaled_f8_e4m3(
-                    x.device_ptr()?.cast(), input.cast(),
-                    scratch.fp8_scale.as_ref().ok_or("missing FP8 scale")?.ptr.as_ptr().cast(),
-                    count, 0, backend.stream,
+                let scale = scratch.fp8_scale.as_ref().ok_or("missing FP8 scale")?;
+                gpu_graph_keep(scale);
+                gpu_graph_keep(scratch.fp8_workspace.as_ref().ok_or("missing FP8 workspace")?);
+                gpu_graph_keep(scratch.input.buf.as_ref().ok_or("missing FP8 input scratch")?);
+                gpu_check(unsafe { crate::splash_quant::quant_scaled_f8_e4m3(
+                    x.device_ptr()?.cast(), input.cast(), scale.ptr.as_ptr().cast(), count, 0, backend.stream,
                 ) })?;
             }
             let mut offset = 0;
             for &(key, width) in parts {
-                let (weight, bytes) = backend.weight_ptr(key)?;
+                let key = key.as_str();
                 if scratch.precision == GpuLinearPrecision::F16F16 {
+                    let (weight, bytes) = backend.weight_ptr(key)?;
                     if bytes != width * k * 2 { return Err(format!("f16 weight size: {key}")); }
                     let (alpha, beta) = (0x3c00u16, 0u16);
                     unsafe { crate::cublas_gemm_ex_raw(
@@ -5152,19 +2768,21 @@ mod imp {
                         crate::CUDA_R_16F, n as i32, crate::CUBLAS_COMPUTE_16F, crate::CUBLAS_GEMM_DEFAULT,
                     ) }.map_err(|e| format!("f16acc GEMM m={m} k={k} n={width}: {e}"))?;
                 } else {
-                    if bytes != width * k + 4 { return Err(format!("FP8 weight size: {key}")); }
-                    fp8_dynamic_linear_gemm(backend, weight, input.cast(), scratch,
-                        m, k, width, n, unsafe { out.device_ptr()?.add(offset) })?;
+                    let shape = fp8_lt::Shape { m, k, n: width, ldc: n, out_type: crate::CUDA_R_32F };
+                    fp8_dynamic_linear_gemm(backend, key, input.cast(),
+                        scratch.fp8_scale.as_ref().ok_or("missing FP8 input scale")?.ptr.as_ptr(),
+                        scratch.fp8_workspace.as_ref().ok_or("missing FP8 workspace")?,
+                        shape, unsafe { out.device_ptr()?.add(offset) }.cast())?;
                 }
                 offset += width;
             }
             if let Some(half) = half {
-                gpu_check(unsafe { makepad_cuda_f16_to_f32_precise(
+                gpu_check(unsafe { crate::splash_diff_core::f16_to_f32_precise(
                     half.ptr.as_ptr().cast(), out.device_ptr()?, output_count, backend.stream,
                 ) })?;
             }
             if let Some(bias) = bias {
-                gpu_check(unsafe { makepad_cuda_add_rows_vec_f32(
+                gpu_check(unsafe { crate::splash_diff_core::add_rows_vec_f32(
                     out.device_ptr()?, bias.device_ptr()?, out.device_ptr()?, m as u32, n as u32,
                     backend.stream,
                 ) })?;
@@ -5189,7 +2807,7 @@ mod imp {
         }
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            gpu_check(unsafe { makepad_cuda_add_rms_norm_into_f32(
+            gpu_check(unsafe { crate::splash_aux::add_rms_norm_into_f32(
                 x.device_ptr()?, update.map(|u| u.device_ptr().map(|p| p.cast_const()))
                     .transpose()?.unwrap_or(std::ptr::null()), weight.device_ptr()?,
                 residual.device_ptr()?, normed.device_ptr()?, x.rows as u32, x.cols as u32,
@@ -5216,7 +2834,7 @@ mod imp {
         }
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            gpu_check(unsafe { makepad_cuda_qkv_rms_rope_into_bf16(
+            gpu_check(unsafe { crate::splash_aux::qkv_rms_rope_into_bf16(
                 qkv.device_ptr()?, qw.device_ptr()?, kw.device_ptr()?, cos.device_ptr()?, sin.device_ptr()?,
                 q.device_ptr_u16()?, k.device_ptr_u16()?, v.device_ptr_u16()?, q.rows as u32,
                 (q.cols / head_dim) as u32, (k.cols / head_dim) as u32, head_dim as u32,
@@ -5231,7 +2849,7 @@ mod imp {
         }
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            gpu_check(unsafe { makepad_cuda_swiglu_value_gate_f32(
+            gpu_check(unsafe { crate::splash_diff_core::swiglu_value_gate_f32(
                 x.device_ptr()?, out.device_ptr()?, x.rows as u32, out.cols as u32, backend.stream,
             ) })
         })
@@ -5248,7 +2866,7 @@ mod imp {
         }
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            gpu_check(unsafe { makepad_cuda_add_row_position_into_f32(
+            gpu_check(unsafe { crate::splash_aux::add_row_position_into_f32(
                 x.device_ptr()?, row.device_ptr()?, position.device_ptr()?, out.device_ptr()?,
                 x.rows as u32, x.cols as u32, backend.stream,
             ) })
@@ -5268,7 +2886,7 @@ mod imp {
         let n = u32::try_from(state.rows * state.cols).map_err(|_| "scaled sub exceeds u32")?;
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            gpu_check(unsafe { makepad_cuda_scaled_sub_into_bf16_f32(
+            gpu_check(unsafe { crate::splash_aux::scaled_sub_into_bf16_f32(
                 state.device_ptr()?, velocity.device_ptr()?, out.device_ptr()?, n, step, backend.stream,
             ) })
         })
@@ -5281,7 +2899,7 @@ mod imp {
     /// axis with their receptive-field halo to bound activation storage.
     pub fn gpu_conv1d_cached(
         x: &GpuTensor, weight: &[f32], bias: &[f32], out_channels: usize,
-        taps: usize, dilation: usize, padding: usize, namespace: &str, key: &str,
+        taps: usize, dilation: usize, padding: usize, owner: &WeightOwner, key: &str,
     ) -> Result<GpuTensor, String> {
         let channels = x.cols;
         if x.half || x.rows == 0 || channels == 0 || taps == 0 || dilation == 0 || out_channels == 0
@@ -5296,7 +2914,7 @@ mod imp {
         let width = channels * taps;
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            let wk = format!("{namespace}::{key}::conv1d");
+            let wk = format!("{}::{key}::conv1d", owner.namespace());
             backend.cached_weight_buffer(&wk, weight.len() * 2, || {
                 let mut bytes = Vec::with_capacity(weight.len() * 2);
                 for o in 0..out_channels {
@@ -5318,7 +2936,7 @@ mod imp {
             }
             let out = GpuTensor::from_pool(out_len, out_channels)?;
             let col = GpuTensor::from_pool_half(out_len, width)?;
-            gpu_check(unsafe { makepad_cuda_conv1d_im2col_f16(
+            gpu_check(unsafe { crate::splash_aux::conv1d_im2col_f16(
                 x.device_ptr()?, col.device_ptr_u16()?, x.rows as u32, out_len as u32,
                 channels as u32, taps as u32, dilation as u32, padding as u32, backend.stream,
             ) })?;
@@ -5334,7 +2952,7 @@ mod imp {
             ) }.map_err(|e| e.to_string())?;
             if !bias.is_empty() {
                 let (b, _) = backend.weight_ptr(&bk)?;
-                gpu_check(unsafe { makepad_cuda_add_rows_vec_f32(
+                gpu_check(unsafe { crate::splash_diff_core::add_rows_vec_f32(
                     out.device_ptr()?, b.cast(), out.device_ptr()?, out_len as u32,
                     out_channels as u32, backend.stream,
                 ) })?;
@@ -5346,10 +2964,10 @@ mod imp {
     /// One weight matrix part of a (possibly column-concatenated) linear
     /// layer: `n` output features whose BF16/F16 bytes live at `bytes` and
     /// cache under `cache_key`.
-    pub struct GpuLinearPart<'a> {
+    pub struct GpuLinearPart<'a, K = &'a str> {
         pub bt_ggml_type: u32,
         pub n: usize,
-        pub cache_key: &'a str,
+        pub cache_key: K,
         pub bytes: &'a [u8],
     }
 
@@ -5357,8 +2975,32 @@ mod imp {
         is_available()
     }
 
+    /// Waits for the device sleep instead of spin (see
+    /// [`crate::driver::set_blocking_sync`]); before the first CUDA work.
+    pub fn gpu_set_blocking_sync() -> Result<(), String> {
+        crate::driver::set_blocking_sync().map_err(|error| error.to_string())
+    }
+
+    /// The device's (free, total) memory in bytes.
+    pub fn gpu_memory_info() -> Result<(usize, usize), String> {
+        crate::driver::mem_get_info().map_err(|error| error.to_string())
+    }
+
+    /// This process's GPU context destroyed, everything in it given back
+    /// (see [`crate::driver::device_reset`]): for a process whose every GPU
+    /// user has finished and whose threads with GPU state have ended.
+    pub fn gpu_device_reset() -> Result<(), String> {
+        crate::driver::device_reset().map_err(|error| error.to_string())
+    }
+
     pub fn gpu_cudnn_available() -> bool {
         crate::cudnn::available()
+    }
+
+    /// Whether the device runs the tensor-core mma kernels
+    /// (`gpu_conv3x3_planar_f16_mma`): an sm_80 or later GPU.
+    pub fn gpu_mma_available() -> bool {
+        is_available() && gpu_check(crate::splash_diff_mma::mma_available()).is_ok()
     }
 
     fn gpu_check(status: cudaError_t) -> Result<(), String> {
@@ -5406,6 +3048,61 @@ mod imp {
         })
     }
 
+    pub(crate) fn gpu_geometry_patchmatch(
+        images: &[f32], cameras: &[crate::geometry_ops::GeometryCamera],
+        params: &crate::geometry_ops::GeometryParams,
+        initial: Option<crate::geometry_ops::GeometryInitial<'_>>, iterations: usize,
+    ) -> Result<crate::geometry_ops::GeometryMap, String> {
+        use crate::geometry_ops::{GeometryMap, GeometrySweep};
+        use crate::splash_geom_paint::{geometry_init, geometry_sweep};
+        let size = cameras[0].width as usize * cameras[0].height as usize;
+        let images_gpu = gpu_upload(images, 1, images.len())?;
+        let mut packed = vec![0.0; size * 5];
+        if let Some(init) = &initial {
+            for i in 0..size {
+                packed[i * 5] = init.depth[i];
+                packed[i * 5 + 1..i * 5 + 4].copy_from_slice(&init.normal[i]);
+            }
+        }
+        let output = gpu_upload(&packed, size, 5)?;
+        with_dense_linear_backend(|backend| {
+            backend.prepare_device()?;
+            let camera_bytes = unsafe {
+                std::slice::from_raw_parts(cameras.as_ptr().cast::<u8>(), std::mem::size_of_val(cameras))
+            };
+            let camera_gpu = gpu_pool_acquire(camera_bytes.len())?;
+            camera_gpu.write(camera_bytes, backend.stream)?;
+            let camera_ptr = camera_gpu.ptr.as_ptr().cast();
+            gpu_check(unsafe { geometry_init(
+                images_gpu.device_ptr()?, camera_ptr, *params, output.device_ptr()?,
+                u32::from(initial.is_some()), backend.stream,
+            ) })?;
+            let mut scale = 1.0;
+            for iteration in 0..iterations {
+                for colour in 0..2 {
+                    let sweep = GeometrySweep { iteration: iteration as u64, colour, scale };
+                    gpu_check(unsafe { geometry_sweep(
+                        images_gpu.device_ptr()?, camera_ptr, *params, output.device_ptr()?, sweep, backend.stream,
+                    ) })?;
+                }
+                scale *= 0.5;
+            }
+            // Keep camera storage alive until all kernels have consumed it.
+            crate::synchronize_stream(backend.stream).map_err(|e| e.to_string())?;
+            Ok(())
+        })?;
+        let packed = gpu_download(&output)?;
+        let mut result = GeometryMap {
+            depth: Vec::with_capacity(size), normal: Vec::with_capacity(size), cost: Vec::with_capacity(size),
+        };
+        for pixel in packed.chunks_exact(5) {
+            result.depth.push(pixel[0]);
+            result.normal.push([pixel[1], pixel[2], pixel[3]]);
+            result.cost.push(pixel[4]);
+        }
+        Ok(result)
+    }
+
     /// CUDA execution of the released Michelangelo Fourier embedder followed
     /// by normal concatenation. Keeping this model-specific primitive additive
     /// prevents CUDA libdevice trig differences from leaking into generic
@@ -5425,7 +3122,7 @@ mod imp {
             backend.prepare_device()?;
             let output = GpuTensor::from_pool(condition.rows, 54)?;
             let status = unsafe {
-                makepad_cuda_skintokens_michelangelo_fourier_f32(
+                crate::splash_ops::skintokens_michelangelo_fourier_f32(
                     condition.device_ptr()?,
                     output.device_ptr()?,
                     rows,
@@ -5466,7 +3163,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(tensor.rows, tensor.cols)?;
             let status = unsafe {
-                makepad_cuda_f16_to_f32_precise(
+                crate::splash_diff_core::f16_to_f32_precise(
                     tensor.device_ptr_u16()?,
                     out.device_ptr()?,
                     (tensor.rows * tensor.cols) as u32,
@@ -5487,7 +3184,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool_half(tensor.rows, tensor.cols)?;
             let status = unsafe {
-                makepad_cuda_f32_to_f16(
+                crate::splash_diff_core::f32_to_f16(
                     tensor.device_ptr()?,
                     out.device_ptr_u16()?,
                     (tensor.rows * tensor.cols) as u32,
@@ -5511,13 +3208,13 @@ mod imp {
     /// is needed.
     pub fn gpu_linear_nt_cached(
         x: &GpuTensor,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         parts: &[GpuLinearPart<'_>],
         bias: &[f32],
     ) -> Result<GpuTensor, String> {
         gpu_linear_nt_cached_with_precision(
             x,
-            cache_namespace,
+            owner,
             parts,
             bias,
             GemmPrecision::default(),
@@ -5527,14 +3224,13 @@ mod imp {
     /// Generic cached linear under an explicit per-model precision policy.
     pub fn gpu_linear_nt_cached_with_precision(
         x: &GpuTensor,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         parts: &[GpuLinearPart<'_>],
         bias: &[f32],
         precision: GemmPrecision,
     ) -> Result<GpuTensor, String> {
         gpu_linear_nt_impl(
             x,
-            cache_namespace,
             parts,
             bias,
             false,
@@ -5542,6 +3238,7 @@ mod imp {
             false,
             precision,
             false,
+            |part, quant, f16, bias| owner_linear_part_key(owner, part, quant, f16, bias),
         )
     }
 
@@ -5551,7 +3248,7 @@ mod imp {
     /// Qwen3, whose weights must not be silently converted to f16.
     pub fn gpu_linear_nt_cached_bf16_f32acc(
         x: &GpuTensor,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         parts: &[GpuLinearPart<'_>],
         bias: &[f32],
     ) -> Result<GpuTensor, String> {
@@ -5563,7 +3260,6 @@ mod imp {
         }
         gpu_linear_nt_impl(
             x,
-            cache_namespace,
             parts,
             bias,
             false,
@@ -5571,6 +3267,7 @@ mod imp {
             false,
             GemmPrecision::default(),
             false,
+            |part, quant, f16, bias| owner_linear_part_key(owner, part, quant, f16, bias),
         )
     }
 
@@ -5579,14 +3276,13 @@ mod imp {
     /// `gpu_weight_cache_ensure_bf16_keyed`; warm calls allocate no key strings.
     pub fn gpu_linear_nt_cached_bf16_f32acc_keyed(
         x: &GpuTensor,
-        parts: &[GpuLinearPart<'_>],
+        parts: &[GpuLinearPart<'_, &WeightKey>],
     ) -> Result<GpuTensor, String> {
         if parts.iter().any(|part| part.bt_ggml_type != GGML_TYPE_BF16) {
             return Err("gpu_linear_nt_cached_bf16_f32acc_keyed requires BF16 weights".to_string());
         }
         gpu_linear_nt_impl(
             x,
-            "",
             parts,
             &[],
             false,
@@ -5594,6 +3290,7 @@ mod imp {
             false,
             GemmPrecision::default(),
             true,
+            |part, _, _, _| Cow::Borrowed(part.cache_key.as_str()),
         )
     }
 
@@ -5603,7 +3300,7 @@ mod imp {
     /// staging; products and output are f32. No full-weight dequantization.
     pub fn gpu_linear_nt_cached_q8_0_f32acc_keyed(
         x: &GpuTensor,
-        parts: &[GpuLinearPart<'_>],
+        parts: &[GpuLinearPart<'_, &WeightKey>],
     ) -> Result<GpuTensor, String> {
         if x.half || !(1..=2).contains(&x.rows) || x.cols == 0 || x.cols % 32 != 0
             || parts.is_empty() || parts.iter().any(|p| p.bt_ggml_type != GGML_TYPE_Q8_0 || p.n == 0)
@@ -5622,12 +3319,12 @@ mod imp {
             for part in parts {
                 let expected = part.n.checked_mul(x.cols / 32).and_then(|b| b.checked_mul(34))
                     .ok_or_else(|| "Q8_0 weight size overflow".to_string())?;
-                let (weight, bytes) = backend.weight_ptr(part.cache_key)?;
+                let (weight, bytes) = backend.weight_ptr(part.cache_key.as_str())?;
                 if bytes != expected {
-                    return Err(format!("Q8_0 weight {}: {bytes} bytes, expected {expected}", part.cache_key));
+                    return Err(format!("Q8_0 weight {}: {bytes} bytes, expected {expected}", part.cache_key.as_str()));
                 }
                 gpu_check(unsafe {
-                    makepad_cuda_q8_0_gemv_f32(
+                    crate::splash_quant::q8_0_gemv_f32(
                         x.device_ptr()?, weight.cast::<u8>(), out.device_ptr()?.add(offset),
                         x.rows as u32, k32, part.n as u32, n32, backend.stream,
                     )
@@ -5644,9 +3341,10 @@ mod imp {
     /// the cache entry has 2*n rows. The next GEMV does activation staging.
     pub fn gpu_linear_nt_cached_q8_0_swiglu_keyed(
         x: &GpuTensor,
-        qualified_key: &str,
+        qualified_key: &WeightKey,
         n: usize,
     ) -> Result<GpuTensor, String> {
+        let qualified_key = qualified_key.as_str();
         if x.half || x.rows != 1 || x.cols == 0 || x.cols % 32 != 0 || n == 0 {
             return Err("gpu_linear_nt_cached_q8_0_swiglu_keyed shape/dtype mismatch".into());
         }
@@ -5663,7 +3361,7 @@ mod imp {
                 return Err(format!("Q8_0 weight {qualified_key}: {bytes} bytes, expected {expected}"));
             }
             let out = GpuTensor::from_pool(1, n)?;
-            gpu_check(unsafe { makepad_cuda_q8_0_gemv_swiglu_f32(
+            gpu_check(unsafe { crate::splash_quant::q8_0_gemv_swiglu_f32(
                 x.device_ptr()?, weight.cast::<u8>(), out.device_ptr()?, k32, n32, backend.stream,
             ) })?;
             Ok(out)
@@ -5679,7 +3377,7 @@ mod imp {
     /// multi-projection geometry retain their established behavior.
     pub fn gpu_linear_nt_cached_bf16_mm(
         x: &GpuTensor,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         parts: &[GpuLinearPart<'_>],
     ) -> Result<GpuTensor, String> {
         if x.half {
@@ -5707,7 +3405,7 @@ mod imp {
                 .checked_mul(k)
                 .and_then(|len| len.checked_mul(size_of::<u16>()))
                 .ok_or_else(|| "PyTorch BF16 mm weight size overflow".to_string())?;
-            let weight_key = format!("{cache_namespace}::{}", part.cache_key);
+            let weight_key = format!("{}::{}", owner.namespace(), part.cache_key);
             backend.cached_weight_buffer(&weight_key, weight_bytes, || {
                 Ok(part.bytes.to_vec())
             })?;
@@ -5727,7 +3425,7 @@ mod imp {
                 .as_ptr();
             // RN-even straight to bf16 words (bit-identical to round-then-truncate).
             let status = unsafe {
-                makepad_cuda_f32_to_bf16_rn(
+                crate::splash_diff_core::f32_to_bf16_rn(
                     x.device_ptr()?,
                     input_bf16_ptr.cast::<u16>(),
                     (m * k) as u32,
@@ -5766,7 +3464,7 @@ mod imp {
             }
             .map_err(|err| format!("PyTorch BF16 mm failed: m={m} k={k} n={n}: {err}"))?;
             let status = unsafe {
-                makepad_cuda_bf16_to_f32(
+                crate::splash_ops::bf16_to_f32(
                     output_bf16.ptr.as_ptr().cast::<u16>(),
                     output.device_ptr()?,
                     output_values as u32,
@@ -5797,7 +3495,7 @@ mod imp {
     /// path instead.
     pub fn gpu_linear_nt_cached_bf16_bias_epilogue(
         x: &GpuTensor,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         parts: &[GpuLinearPart<'_>],
         bias: &[f32],
     ) -> Result<GpuTensor, String> {
@@ -5831,14 +3529,14 @@ mod imp {
                 .checked_mul(k)
                 .and_then(|len| len.checked_mul(size_of::<u16>()))
                 .ok_or_else(|| "cuBLASLt BF16 weight size overflow".to_string())?;
-            let weight_key = format!("{cache_namespace}::{}", part.cache_key);
+            let weight_key = format!("{}::{}", owner.namespace(), part.cache_key);
             backend.cached_weight_buffer(&weight_key, weight_bytes, || {
                 Ok(part.bytes.to_vec())
             })?;
 
             // The checkpoint bias is BF16. Keep a separate BF16 cache entry
             // from the generic path's expanded-f32 bias buffer.
-            let bias_key = format!("{cache_namespace}::{}::b16", part.cache_key);
+            let bias_key = format!("{}::{}::b16", owner.namespace(), part.cache_key);
             backend.cached_weight_buffer(&bias_key, n * size_of::<u16>(), || {
                 let mut bytes = Vec::with_capacity(n * size_of::<u16>());
                 for &value in bias {
@@ -5866,7 +3564,7 @@ mod imp {
                 .ok_or_else(|| "missing cuBLASLt BF16 input buffer".to_string())?;
             // RN-even straight to bf16 words (bit-identical to round-then-truncate).
             let status = unsafe {
-                makepad_cuda_f32_to_bf16_rn(
+                crate::splash_diff_core::f32_to_bf16_rn(
                     x.device_ptr()?,
                     input_bf16.ptr.as_ptr().cast::<u16>(),
                     (m * k) as u32,
@@ -6043,7 +3741,7 @@ mod imp {
                 }
                 .map_err(|error| format!("cuBLASLt BF16+bias matmul failed: {error}"))?;
                 let status = unsafe {
-                    makepad_cuda_bf16_to_f32(
+                    crate::splash_ops::bf16_to_f32(
                         output_bf16.ptr.as_ptr().cast::<u16>(),
                         output.device_ptr()?,
                         output_values as u32,
@@ -6076,7 +3774,7 @@ mod imp {
     /// the process-wide Flux precision switches.
     pub fn gpu_linear_nt_cached_f16_f32acc(
         x: &GpuTensor,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         parts: &[GpuLinearPart<'_>],
         bias: &[f32],
     ) -> Result<GpuTensor, String> {
@@ -6088,7 +3786,6 @@ mod imp {
         }
         gpu_linear_nt_impl(
             x,
-            cache_namespace,
             parts,
             bias,
             false,
@@ -6096,6 +3793,7 @@ mod imp {
             true,
             GemmPrecision::default(),
             false,
+            |part, quant, f16, bias| owner_linear_part_key(owner, part, quant, f16, bias),
         )
     }
 
@@ -6104,13 +3802,13 @@ mod imp {
     /// Pass an empty bias to defer it into the consumer (e.g. fused gelu).
     pub fn gpu_linear_nt_cached_f16(
         x: &GpuTensor,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         parts: &[GpuLinearPart<'_>],
         bias: &[f32],
     ) -> Result<GpuTensor, String> {
         gpu_linear_nt_cached_f16_with_precision(
             x,
-            cache_namespace,
+            owner,
             parts,
             bias,
             GemmPrecision::default(),
@@ -6120,14 +3818,13 @@ mod imp {
     /// F16-output cached linear under an explicit per-model precision policy.
     pub fn gpu_linear_nt_cached_f16_with_precision(
         x: &GpuTensor,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         parts: &[GpuLinearPart<'_>],
         bias: &[f32],
         precision: GemmPrecision,
     ) -> Result<GpuTensor, String> {
         gpu_linear_nt_impl(
             x,
-            cache_namespace,
             parts,
             bias,
             true,
@@ -6135,19 +3832,35 @@ mod imp {
             false,
             precision,
             false,
+            |part, quant, f16, bias| owner_linear_part_key(owner, part, quant, f16, bias),
         )
     }
 
-    fn gpu_linear_nt_impl(
+    fn owner_linear_part_key<'a>(
+        owner: &WeightOwner, part: &GpuLinearPart<'a>, quant: bool, f16: bool, bias: bool,
+    ) -> Cow<'a, str> {
+        let namespace = owner.namespace();
+        Cow::Owned(if bias {
+            format!("{namespace}::{}::b", part.cache_key)
+        } else if quant {
+            format!("{namespace}::{}::q{}", part.cache_key, part.bt_ggml_type)
+        } else if f16 {
+            format!("{namespace}::{}::a16", part.cache_key)
+        } else {
+            format!("{namespace}::{}", part.cache_key)
+        })
+    }
+
+    fn gpu_linear_nt_impl<'a, K: Copy>(
         x: &GpuTensor,
-        cache_namespace: &str,
-        parts: &[GpuLinearPart<'_>],
+        parts: &[GpuLinearPart<'a, K>],
         bias: &[f32],
         out_half: bool,
         force_native_bf16: bool,
         force_f16_operands: bool,
         precision: GemmPrecision,
         qualified_keys: bool,
+        part_key: impl Fn(&GpuLinearPart<'a, K>, bool, bool, bool) -> Cow<'a, str>,
     ) -> Result<GpuTensor, String> {
         let m = x.rows;
         let k = x.cols;
@@ -6201,18 +3914,7 @@ mod imp {
             } else {
                 native_type
             };
-            let part_key = |index: usize| {
-                let part = &parts[index];
-                if qualified_keys {
-                    Cow::Borrowed(part.cache_key)
-                } else if quant_call {
-                    Cow::Owned(quant_part_key(cache_namespace, part.cache_key, part.bt_ggml_type))
-                } else if f16acc {
-                    Cow::Owned(format!("{cache_namespace}::{}::a16", part.cache_key))
-                } else {
-                    Cow::Owned(format!("{cache_namespace}::{}", part.cache_key))
-                }
-            };
+            let weight_key = |index: usize| part_key(&parts[index], quant_call, f16acc, false);
 
             // Warm every weight part FIRST: a cold-weight upload can trigger
             // alloc_with_evict, which clears input_half — converting the
@@ -6226,10 +3928,11 @@ mod imp {
                         .and_then(|len| len.checked_mul(size_of::<u16>()))
                         .ok_or_else(|| "gpu_linear weight size overflow".to_string())?
                 };
-                let qualified_key = part_key(index);
+                let qualified_key = weight_key(index);
                 let part_bytes = part.bytes;
                 let needs_convert = f16acc && part.bt_ggml_type == GGML_TYPE_BF16;
                 backend.cached_weight_buffer(&qualified_key, weight_bytes, || {
+                    validate_pairs_header(part.bt_ggml_type, part.n, k, part_bytes)?;
                     if needs_convert {
                         // bf16 -> f16 (value-preserving over the weight range).
                         let mut converted = vec![0u8; part_bytes.len()];
@@ -6277,10 +3980,14 @@ mod imp {
                 out.device_ptr()?
             };
 
-            // Keyed linears use pooled staging so a graph owns its captured
+            let native = crate::splash_quant::NativeLinear::select(parts[0].bt_ggml_type, m, k, n_total)?
+                .filter(|plan| parts.iter().any(|p| plan.supports_part(p.n)));
+            let all_native = native.as_ref().is_some_and(|plan| parts.iter().all(|p| plan.supports_part(p.n)));
+            let native_input = native.as_ref().map(|plan| gpu_pool_acquire(plan.scratch_bytes())).transpose()?;
+            // Use pooled staging so a graph owns its captured
             // addresses. The backend's growable input_half could otherwise
             // be replaced by a later prefill while this graph is still live.
-            let keyed_input = if qualified_keys && !x.half {
+            let keyed_input = if (qualified_keys || GPU_GRAPH_CAPTURING.get()) && !x.half && !all_native {
                 Some(gpu_pool_acquire(input_len * size_of::<u16>())?)
             } else {
                 None
@@ -6290,7 +3997,9 @@ mod imp {
             // buffer, so nothing may allocate between the convert and the
             // gemms. An f16 tensor is consumed directly (the point of the
             // f16 spine); f32 activations convert into the staging buffer.
-            let b_operand: *const std::ffi::c_void = if x.half {
+            let b_operand: *const std::ffi::c_void = if all_native {
+                std::ptr::null()
+            } else if x.half {
                 x.device_ptr_u16()?.cast_const().cast::<std::ffi::c_void>()
             } else {
                 if keyed_input.is_none() {
@@ -6301,14 +4010,14 @@ mod imp {
                     .ok_or_else(|| "missing gpu_linear half input buffer".to_string())?;
                 let status = unsafe {
                     if half_type == crate::CUDA_R_16BF {
-                        makepad_cuda_f32_to_bf16(
+                        crate::splash_ops::f32_to_bf16(
                             x_ptr,
                             input_half.ptr.as_ptr().cast::<u16>(),
                             input_len as u32,
                             backend.stream,
                         )
                     } else {
-                        makepad_cuda_f32_to_f16(
+                        crate::splash_diff_core::f32_to_f16(
                             x_ptr,
                             input_half.ptr.as_ptr().cast::<u16>(),
                             input_len as u32,
@@ -6320,12 +4029,25 @@ mod imp {
                 input_half.ptr.as_ptr().cast_const()
             };
             let mut col_off = 0usize;
+            let mut first_native = true;
             for (index, part) in parts.iter().enumerate() {
-                let qualified_key = part_key(index);
+                let qualified_key = weight_key(index);
                 let weight = backend
                     .weight_buffers
                     .get(qualified_key.as_ref())
                     .ok_or_else(|| format!("missing cached CUDA weight buffer {qualified_key}"))?;
+                gpu_graph_keep(&weight.buffer);
+                if let (Some(plan), Some(scratch)) = (&native, &native_input) {
+                    if plan.supports_part(part.n) {
+                        // SAFETY: the cache validates this part's payload, and the
+                        // output allocation spans all parts at the full stride.
+                        unsafe { plan.project(x.device_ptr()?.cast(), weight.ptr.as_ptr(), part.n,
+                            out_ptr.add(col_off), scratch.ptr.as_ptr(), first_native, backend.stream)? };
+                        first_native = false;
+                        col_off += part.n;
+                        continue;
+                    }
+                }
                 // Quantized part: bulk-dequantize the cached payload into
                 // pooled bf16 scratch; the gemm below then reads the scratch
                 // as a regular bf16 weight. Scratch peaks at ONE part at a
@@ -6343,25 +4065,25 @@ mod imp {
                         let dst = scratch.ptr.as_ptr();
                         let status = unsafe {
                             match part.bt_ggml_type {
-                                GGML_TYPE_Q4_K => makepad_cuda_dequant_q4_k_bf16(
+                                GGML_TYPE_Q4_K => crate::splash_quant::dequant_q4_k_bf16(
                                     src,
                                     dst,
                                     (part.n * k / 256) as u32,
                                     backend.stream,
                                 ),
-                                GGML_TYPE_Q6_K => makepad_cuda_dequant_q6_k_bf16(
+                                GGML_TYPE_Q6_K => crate::splash_quant::dequant_q6_k_bf16(
                                     src,
                                     dst,
                                     (part.n * k / 256) as u32,
                                     backend.stream,
                                 ),
-                                GGML_TYPE_Q5_K => makepad_cuda_dequant_q5_k_bf16(
+                                GGML_TYPE_Q5_K => crate::splash_quant::dequant_q5_k_bf16(
                                     src,
                                     dst,
                                     (part.n * k / 256) as u32,
                                     backend.stream,
                                 ),
-                                GGML_TYPE_Q4_0 => makepad_cuda_dequant_q4_0_bf16(
+                                GGML_TYPE_Q4_0 => crate::splash_quant::dequant_q4_0_bf16(
                                     src,
                                     dst,
                                     (part.n * k / 32) as u32,
@@ -6369,7 +4091,7 @@ mod imp {
                                 ),
                                 GGML_TYPE_H3_NVFP4_PAIRS
                                 | GGML_TYPE_H3_NVFP4_PAIRS_PRESCALE => {
-                                    makepad_cuda_dequant_nvfp4_pairs_bf16(
+                                    crate::splash_quant::dequant_nvfp4_pairs_bf16(
                                         src,
                                         dst,
                                         part.n as u32,
@@ -6381,7 +4103,7 @@ mod imp {
                                     let count = u32::try_from(part.n * k).map_err(|_| {
                                         "f8_e4m3 dequant count exceeds u32".to_string()
                                     })?;
-                                    makepad_cuda_dequant_f8_e4m3_bf16(
+                                    crate::splash_quant::dequant_f8_e4m3_bf16(
                                         src,
                                         dst,
                                         count,
@@ -6477,12 +4199,15 @@ mod imp {
                 }
                 col_off += part.n;
             }
+            if let Some(scratch) = native_input {
+                gpu_pool_release(scratch);
+            }
             // The bias is model-constant: device-cache it (keyed off the
             // first weight part) instead of a pageable upload per call.
             let bias_key = if bias.is_empty() {
                 None
             } else {
-                let key = format!("{cache_namespace}::{}::b", parts[0].cache_key);
+                let key = part_key(&parts[0], false, false, true);
                 let bias_bytes = bias.len() * size_of::<f32>();
                 backend.cached_weight_buffer(&key, bias_bytes, || {
                     let raw = unsafe {
@@ -6493,15 +4218,12 @@ mod imp {
                 Some(key)
             };
             let bias_ptr = match &bias_key {
-                Some(key) => Some(
-                    backend
-                        .weight_buffers
-                        .get(key)
-                        .ok_or_else(|| format!("missing cached CUDA bias buffer {key}"))?
-                        .ptr
-                        .as_ptr()
-                        .cast::<f32>(),
-                ),
+                Some(key) => {
+                    let bias = backend.weight_buffers.get(key.as_ref())
+                        .ok_or_else(|| format!("missing cached CUDA bias buffer {key}"))?;
+                    gpu_graph_keep(&bias.buffer);
+                    Some(bias.ptr.as_ptr().cast::<f32>())
+                }
                 None => None,
             };
 
@@ -6509,7 +4231,7 @@ mod imp {
                 // The f16 C is the result; bias (if any) broadcasts in place.
                 if let Some(bias_ptr) = bias_ptr {
                     let status = unsafe {
-                        makepad_cuda_f16_bias_inplace(
+                        crate::splash_diff_core::f16_bias_inplace(
                             c16_ptr,
                             bias_ptr,
                             m as u32,
@@ -6524,7 +4246,7 @@ mod imp {
                 // convert pass plus a read-modify-write bias pass.
                 let status = match bias_ptr {
                     Some(bias_ptr) => unsafe {
-                        makepad_cuda_f16_bias_to_f32(
+                        crate::splash_diff_core::f16_bias_to_f32(
                             c_half.ptr.as_ptr().cast::<u16>(),
                             bias_ptr,
                             out_ptr,
@@ -6534,7 +4256,7 @@ mod imp {
                         )
                     },
                     None => unsafe {
-                        makepad_cuda_f16_to_f32_precise(
+                        crate::splash_diff_core::f16_to_f32_precise(
                             c_half.ptr.as_ptr().cast::<u16>(),
                             out_ptr,
                             (m * n_total) as u32,
@@ -6546,7 +4268,7 @@ mod imp {
                 gpu_pool_release(c_half);
             } else if let Some(bias_ptr) = bias_ptr {
                 let status = unsafe {
-                    makepad_cuda_add_rows_vec_f32(
+                    crate::splash_diff_core::add_rows_vec_f32(
                         out_ptr,
                         bias_ptr,
                         out_ptr,
@@ -6582,7 +4304,7 @@ mod imp {
             let add_buf = gpu_upload_small(backend, add)?;
             let out = GpuTensor::from_pool(x.rows, x.cols)?;
             let status = unsafe {
-                makepad_cuda_layer_norm_mul_add_f32(
+                crate::splash_diff_core::layer_norm_mul_add_f32(
                     x.device_ptr()?,
                     mul_buf.ptr.as_ptr().cast::<f32>(),
                     add_buf.ptr.as_ptr().cast::<f32>(),
@@ -6606,7 +4328,7 @@ mod imp {
     /// under `{namespace}::{key}::ln` instead of H2D every call.
     pub fn gpu_layer_norm_mul_add_cached(
         x: &GpuTensor,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         cache_key: &str,
         mul: &[f32],
         add: &[f32],
@@ -6621,7 +4343,7 @@ mod imp {
         let prof_start = std::time::Instant::now();
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            let vec_key = format!("{cache_namespace}::{cache_key}::ln");
+            let vec_key = format!("{}::{cache_key}::ln", owner.namespace());
             let vec_bytes = 2 * mul.len() * size_of::<f32>();
             backend.cached_weight_buffer(&vec_key, vec_bytes, || {
                 let mut concat = Vec::with_capacity(mul.len() + add.len());
@@ -6640,7 +4362,7 @@ mod imp {
             let add_ptr = unsafe { mul_ptr.add(mul.len()) };
             let out = GpuTensor::from_pool(x.rows, x.cols)?;
             let status = unsafe {
-                makepad_cuda_layer_norm_mul_add_f32(
+                crate::splash_diff_core::layer_norm_mul_add_f32(
                     x.device_ptr()?,
                     mul_ptr,
                     add_ptr,
@@ -6678,7 +4400,7 @@ mod imp {
             let bias_buf = gpu_upload_small(backend, bias)?;
             let out = GpuTensor::from_pool(x.rows, x.cols)?;
             let status = unsafe {
-                makepad_cuda_layer_norm_pytorch_f32(
+                crate::splash_diff_core::layer_norm_pytorch_f32(
                     x.device_ptr()?,
                     scale_buf.ptr.as_ptr().cast::<f32>(),
                     bias_buf.ptr.as_ptr().cast::<f32>(),
@@ -6723,7 +4445,7 @@ mod imp {
             let add_buf = gpu_upload_small(backend, add)?;
             let out = GpuTensor::from_pool(x.rows, x.cols)?;
             let status = unsafe {
-                makepad_cuda_layer_norm_mul_add_f32(
+                crate::splash_diff_core::layer_norm_mul_add_f32(
                     x.device_ptr()?,
                     mul_buf.ptr.as_ptr().cast::<f32>(),
                     add_buf.ptr.as_ptr().cast::<f32>(),
@@ -6769,7 +4491,7 @@ mod imp {
             let out = GpuTensor::from_pool(x.rows, x.cols)?;
             let mods_ptr = mods.device_ptr()?;
             let status = unsafe {
-                makepad_cuda_layer_norm_mul_add_f32(
+                crate::splash_diff_core::layer_norm_mul_add_f32(
                     x.device_ptr()?,
                     mods_ptr.add(scale_off),
                     mods_ptr.add(shift_off),
@@ -6806,7 +4528,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(residual.rows, residual.cols)?;
             let status = unsafe {
-                makepad_cuda_gated_residual_vec_f32(
+                crate::splash_diff_core::gated_residual_vec_f32(
                     residual.device_ptr()?,
                     update.device_ptr()?,
                     mods.device_ptr()?.add(gate_off),
@@ -6842,7 +4564,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(residual.rows, residual.cols)?;
             let status = unsafe {
-                makepad_cuda_gated_residual_vec_round_bf16_f32(
+                crate::splash_diff_core::gated_residual_vec_round_bf16_f32(
                     residual.device_ptr()?,
                     update.device_ptr()?,
                     mods.device_ptr()?.add(gate_off),
@@ -6871,7 +4593,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, x.cols)?;
             let status = unsafe {
-                makepad_cuda_snake_cols_f32(
+                crate::splash_diff_core::snake_cols_f32(
                     x.device_ptr()?,
                     alpha.device_ptr()?,
                     out.device_ptr()?,
@@ -6889,12 +4611,12 @@ mod imp {
     pub fn gpu_rms_norm_mul(
         x: &GpuTensor,
         group_cols: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         cache_key: &str,
         scale: &[f32],
         eps: f32,
     ) -> Result<GpuTensor, String> {
-        let key = format!("{cache_namespace}::{cache_key}::rms");
+        let key = owner.key(&format!("{cache_key}::rms"));
         gpu_rms_norm_mul_keyed(x, group_cols, &key, scale, eps)
     }
 
@@ -6902,10 +4624,11 @@ mod imp {
     pub fn gpu_rms_norm_mul_keyed(
         x: &GpuTensor,
         group_cols: usize,
-        qualified_key: &str,
+        qualified_key: &WeightKey,
         scale: &[f32],
         eps: f32,
     ) -> Result<GpuTensor, String> {
+        let qualified_key = qualified_key.as_str();
         if group_cols == 0 || (x.rows * x.cols) % group_cols != 0 || scale.len() != group_cols {
             return Err("gpu_rms_norm_mul shape mismatch".to_string());
         }
@@ -6933,7 +4656,7 @@ mod imp {
                 .ok_or_else(|| format!("missing cached CUDA rms scale buffer {qualified_key}"))?;
             let status = if x.half {
                 unsafe {
-                    makepad_cuda_rms_norm_rows_weighted_f16(
+                    crate::splash_diff_core::rms_norm_rows_weighted_f16(
                         x.device_ptr_u16()?,
                         scale_buf.ptr.as_ptr().cast::<f32>(),
                         out.device_ptr_u16()?,
@@ -6946,7 +4669,7 @@ mod imp {
                 }
             } else {
                 unsafe {
-                    makepad_cuda_rms_norm_rows_weighted_f32_f32weights_precise(
+                    crate::splash_ops::rms_norm_rows_weighted_f32_f32weights_precise(
                         x.device_ptr()?,
                         scale_buf.ptr.as_ptr().cast::<f32>(),
                         out.device_ptr()?,
@@ -6971,10 +4694,11 @@ mod imp {
     pub fn gpu_add_rms_norm_keyed(
         x: &GpuTensor,
         add: &GpuTensor,
-        qualified_key: &str,
+        qualified_key: &WeightKey,
         scale: &[f32],
         eps: f32,
     ) -> Result<(GpuTensor, GpuTensor), String> {
+        let qualified_key = qualified_key.as_str();
         if x.half || add.half || x.rows != add.rows || x.cols != add.cols
             || x.rows == 0 || x.cols == 0 || scale.len() != x.cols
         {
@@ -6991,7 +4715,7 @@ mod imp {
             let weight = backend.weight_buffers.get(qualified_key)
                 .ok_or_else(|| format!("missing RMS weight {qualified_key}"))?;
             gpu_check(unsafe {
-                makepad_cuda_add_rms_norm_into_f32(
+                crate::splash_aux::add_rms_norm_into_f32(
                     x.device_ptr()?, add.device_ptr()?, weight.ptr.as_ptr().cast::<f32>(),
                     residual.device_ptr()?, normed.device_ptr()?, x.rows as u32, x.cols as u32,
                     eps, backend.stream,
@@ -7006,9 +4730,9 @@ mod imp {
     /// cover all positions, and the caller must keep position < capacity.
     pub fn gpu_qk_rms_norm_rope_cache(
         qkv: &GpuTensor,
-        q_key: &str,
+        q_key: &WeightKey,
         q_scale: &[f32],
-        k_key: &str,
+        k_key: &WeightKey,
         k_scale: &[f32],
         cos: &GpuTensor,
         sin: &GpuTensor,
@@ -7019,6 +4743,8 @@ mod imp {
         kv_heads: usize,
         eps: f32,
     ) -> Result<GpuTensor, String> {
+        let q_key = q_key.as_str();
+        let k_key = k_key.as_str();
         let dim = q_scale.len();
         if [qkv, cos, sin, position, key_cache, value_cache].iter().any(|t| t.half)
             || heads == 0 || kv_heads == 0 || dim == 0 || dim % 2 != 0
@@ -7042,7 +4768,7 @@ mod imp {
             let qw = backend.weight_buffers.get(q_key).ok_or_else(|| "missing Q norm".to_string())?;
             let kw = backend.weight_buffers.get(k_key).ok_or_else(|| "missing K norm".to_string())?;
             gpu_check(unsafe {
-                makepad_cuda_qk_rms_norm_rope_cache_f32(
+                crate::splash_aux::qk_rms_norm_rope_cache_f32(
                     qkv.device_ptr()?, qw.ptr.as_ptr().cast::<f32>(), kw.ptr.as_ptr().cast::<f32>(),
                     cos.device_ptr()?, sin.device_ptr()?, position.device_ptr()?.cast::<u32>(),
                     out.device_ptr()?, key_cache.device_ptr()?, value_cache.device_ptr()?,
@@ -7059,9 +4785,9 @@ mod imp {
     /// variant. `position` is a device u32 and must stay below capacity.
     pub fn gpu_qk_rms_norm_rope_cache_bf16(
         qkv: &GpuTensor,
-        q_key: &str,
+        q_key: &WeightKey,
         q_scale: &[f32],
-        k_key: &str,
+        k_key: &WeightKey,
         k_scale: &[f32],
         cos: &GpuTensor,
         sin: &GpuTensor,
@@ -7072,6 +4798,8 @@ mod imp {
         kv_heads: usize,
         eps: f32,
     ) -> Result<GpuTensor, String> {
+        let q_key = q_key.as_str();
+        let k_key = k_key.as_str();
         let dim = q_scale.len();
         if [qkv, cos, sin, position].iter().any(|t| t.half)
             || heads == 0 || kv_heads == 0 || dim == 0 || dim % 2 != 0
@@ -7095,7 +4823,7 @@ mod imp {
             let qw = backend.weight_buffers.get(q_key).ok_or_else(|| "missing Q norm".to_string())?;
             let kw = backend.weight_buffers.get(k_key).ok_or_else(|| "missing K norm".to_string())?;
             gpu_check(unsafe {
-                makepad_cuda_qk_rms_norm_rope_cache_bf16(
+                crate::splash_aux::qk_rms_norm_rope_cache_bf16(
                     qkv.device_ptr()?, qw.ptr.as_ptr().cast::<f32>(), kw.ptr.as_ptr().cast::<f32>(),
                     cos.device_ptr()?, sin.device_ptr()?, position.device_ptr()?.cast::<u32>(),
                     out.device_ptr()?, key_cache.device_ptr_u16()?, value_cache.device_ptr_u16()?,
@@ -7114,7 +4842,7 @@ mod imp {
     pub fn gpu_rms_norm_mul_round_bf16(
         x: &GpuTensor,
         group_cols: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         cache_key: &str,
         scale: &[f32],
         eps: f32,
@@ -7129,7 +4857,7 @@ mod imp {
         let prof_start = std::time::Instant::now();
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            let vec_key = format!("{cache_namespace}::{cache_key}::rmsrnd");
+            let vec_key = format!("{}::{cache_key}::rmsrnd", owner.namespace());
             let vec_bytes = scale.len() * size_of::<f32>();
             backend.cached_weight_buffer(&vec_key, vec_bytes, || {
                 let raw = unsafe {
@@ -7143,7 +4871,7 @@ mod imp {
                 .get(&vec_key)
                 .ok_or_else(|| format!("missing cached CUDA rms scale buffer {vec_key}"))?;
             let status = unsafe {
-                makepad_cuda_rms_norm_weighted_precise_round_bf16(
+                crate::splash_diff_core::rms_norm_weighted_precise_round_bf16(
                     x.device_ptr()?,
                     scale_buf.ptr.as_ptr().cast::<f32>(),
                     out.device_ptr()?,
@@ -7182,7 +4910,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(normed.rows, normed.cols)?;
             let status = unsafe {
-                makepad_cuda_adaln_mod_f32(
+                crate::splash_diff_core::adaln_mod_f32(
                     normed.device_ptr()?,
                     mods.device_ptr()?.add(scale_off),
                     mods.device_ptr()?.add(shift_off),
@@ -7221,7 +4949,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(h.rows, h.cols)?;
             let status = unsafe {
-                makepad_cuda_gated_residual_round_add_bf16_f32(
+                crate::splash_diff_core::gated_residual_round_add_bf16_f32(
                     h.device_ptr()?,
                     update.device_ptr()?,
                     mods.device_ptr()?.add(gate_off),
@@ -7258,7 +4986,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(gate.rows, gate.cols)?;
             let status = unsafe {
-                makepad_cuda_silu_round_mul_round_bf16_f32(
+                crate::splash_diff_core::silu_round_mul_round_bf16_f32(
                     gate.device_ptr()?,
                     up.device_ptr()?,
                     out.device_ptr()?,
@@ -7272,14 +5000,13 @@ mod imp {
         })
     }
 
-
     /// Qwen-style BF16 RMSNorm. Inputs are held in f32 buffers for convenient
     /// composition, but normalization, scale multiplication, and output are
     /// rounded exactly to BF16 at this operator boundary.
     pub fn gpu_rms_norm_mul_bf16(
         x: &GpuTensor,
         group_cols: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         cache_key: &str,
         scale: &[f32],
         eps: f32,
@@ -7294,7 +5021,7 @@ mod imp {
         let group_rows = (x.rows * x.cols) / group_cols;
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            let vec_key = format!("{cache_namespace}::{cache_key}::rmsbf16");
+            let vec_key = format!("{}::{cache_key}::rmsbf16", owner.namespace());
             let vec_bytes = scale.len() * size_of::<f32>();
             backend.cached_weight_buffer(&vec_key, vec_bytes, || {
                 let raw = unsafe {
@@ -7308,7 +5035,7 @@ mod imp {
                 .get(&vec_key)
                 .ok_or_else(|| format!("missing cached CUDA rms scale buffer {vec_key}"))?;
             let status = unsafe {
-                makepad_cuda_rms_norm_rows_weighted_f32_f32weights(
+                crate::splash_ops::rms_norm_rows_weighted_f32_f32weights(
                     x.device_ptr()?,
                     scale_buf.ptr.as_ptr().cast::<f32>(),
                     out.device_ptr()?,
@@ -7329,7 +5056,7 @@ mod imp {
     pub fn gpu_rms_norm_qwen3(
         x: &GpuTensor,
         group_cols: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         cache_key: &str,
         scale: &[f32],
         eps: f32,
@@ -7344,7 +5071,7 @@ mod imp {
         let group_rows = (x.rows * x.cols) / group_cols;
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            let vec_key = format!("{cache_namespace}::{cache_key}::rmsqwen3");
+            let vec_key = format!("{}::{cache_key}::rmsqwen3", owner.namespace());
             let vec_bytes = scale.len() * size_of::<f32>();
             backend.cached_weight_buffer(&vec_key, vec_bytes, || {
                 let raw = unsafe {
@@ -7358,7 +5085,7 @@ mod imp {
                 .get(&vec_key)
                 .ok_or_else(|| format!("missing cached CUDA rms scale buffer {vec_key}"))?;
             let status = unsafe {
-                makepad_cuda_rms_norm_qwen3(
+                crate::splash_ops::rms_norm_qwen3(
                     x.device_ptr()?,
                     scale_buf.ptr.as_ptr().cast::<f32>(),
                     out.device_ptr()?,
@@ -7382,7 +5109,7 @@ mod imp {
         x: &GpuTensor,
         heads: usize,
         head_dim: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         cache_key: &str,
         scale: &[f32],
         eps: f32,
@@ -7401,7 +5128,7 @@ mod imp {
         let prof_start = std::time::Instant::now();
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            let vec_key = format!("{cache_namespace}::{cache_key}::rmsph");
+            let vec_key = format!("{}::{cache_key}::rmsph", owner.namespace());
             let vec_bytes = scale.len() * size_of::<f32>();
             backend.cached_weight_buffer(&vec_key, vec_bytes, || {
                 let raw = unsafe {
@@ -7415,7 +5142,7 @@ mod imp {
                 .get(&vec_key)
                 .ok_or_else(|| format!("missing cached CUDA rms scale buffer {vec_key}"))?;
             let status = unsafe {
-                makepad_cuda_rms_norm_perhead_f32(
+                crate::splash_diff_core::rms_norm_perhead_f32(
                     x.device_ptr()?,
                     scale_buf.ptr.as_ptr().cast::<f32>(),
                     out.device_ptr()?,
@@ -7447,7 +5174,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, n)?;
             let status = unsafe {
-                makepad_cuda_geglu_tanh_value_gate_f32(
+                crate::splash_diff_core::geglu_tanh_value_gate_f32(
                     x.device_ptr()?,
                     out.device_ptr()?,
                     x.rows as u32,
@@ -7467,7 +5194,7 @@ mod imp {
     pub fn gpu_dyt(
         x: &GpuTensor,
         width: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         cache_key: &str,
         gamma: &[f32],
         beta: &[f32],
@@ -7487,7 +5214,7 @@ mod imp {
         let prof_start = std::time::Instant::now();
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            let key = format!("{cache_namespace}::{cache_key}::dyt");
+            let key = format!("{}::{cache_key}::dyt", owner.namespace());
             let vec_bytes = 2 * width * size_of::<f32>();
             backend.cached_weight_buffer(&key, vec_bytes, || {
                 let mut raw = Vec::with_capacity(vec_bytes);
@@ -7503,7 +5230,7 @@ mod imp {
                 .ok_or_else(|| format!("missing cached CUDA dyt buffer {key}"))?;
             let gamma_ptr = vec_buf.ptr.as_ptr().cast::<f32>();
             let status = unsafe {
-                makepad_cuda_dyt_f32(
+                crate::splash_diff_core::dyt_f32(
                     x.device_ptr()?,
                     gamma_ptr,
                     gamma_ptr.add(width),
@@ -7596,7 +5323,7 @@ mod imp {
                 None => std::ptr::null(),
             };
             let status = unsafe {
-                makepad_cuda_softcap_addmask_f32(
+                crate::splash_diff_vision::softcap_addmask_f32(
                     scores_ptr,
                     mask_ptr,
                     (head_count * seq) as u32,
@@ -7607,7 +5334,7 @@ mod imp {
             };
             gpu_check(status)?;
             let status = unsafe {
-                makepad_cuda_softmax_rows_precise_f32(
+                crate::splash_diff_vision::softmax_rows_precise_f32(
                     scores_ptr,
                     scores_ptr,
                     (head_count * seq) as u32,
@@ -7660,10 +5387,11 @@ mod imp {
     /// Ids must be less than `table_rows`; invalid ids yield NaN rows.
     pub fn gpu_gather_rows_cached_bf16(
         indices: &GpuTensor,
-        qualified_key: &str,
+        qualified_key: &WeightKey,
         table_rows: usize,
         cols: usize,
     ) -> Result<GpuTensor, String> {
+        let qualified_key = qualified_key.as_str();
         if indices.half || indices.cols != 1 || indices.rows == 0 || table_rows == 0 || cols == 0 {
             return Err("gpu_gather_rows_cached_bf16 shape mismatch".to_string());
         }
@@ -7688,7 +5416,7 @@ mod imp {
                 return Err("gpu_gather_rows_cached_bf16 table shape mismatch".to_string());
             }
             gpu_check(unsafe {
-                makepad_cuda_gather_rows_bf16_f32(
+                crate::splash_aux::gather_rows_bf16_f32(
                     table.ptr.as_ptr().cast::<u16>(),
                     indices.device_ptr()?.cast::<u32>(),
                     out.device_ptr()?,
@@ -7734,7 +5462,7 @@ mod imp {
                 None => std::ptr::null(),
             };
             let status = unsafe {
-                makepad_cuda_gather_rows_colblock_f32(
+                crate::splash_diff_vision::gather_rows_colblock_f32(
                     src.device_ptr()?,
                     row_idx.device_ptr()?.cast::<u32>(),
                     colblock_ptr,
@@ -7777,7 +5505,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, indices.len())?;
             let status = unsafe {
-                makepad_cuda_gather_cols_f32(
+                crate::splash_diff_vision::gather_cols_f32(
                     x.device_ptr()?,
                     idx.device_ptr()?.cast::<u32>(),
                     out.device_ptr()?,
@@ -7804,7 +5532,7 @@ mod imp {
     pub fn gpu_sparse_conv27(
         x: &GpuTensor,
         neighbors: &GpuTensor,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         weight_cache_key: &str,
         co: usize,
         bias: &[f32],
@@ -7831,7 +5559,7 @@ mod imp {
         // final stage (chunking keeps every gemm fat enough to saturate).
         const SLAB_CAP_BYTES: usize = 512 * 1024 * 1024;
         let max_rows = (SLAB_CAP_BYTES / (k_total * size_of::<u16>())).clamp(1, n);
-        let qualified_key = format!("{cache_namespace}::{weight_cache_key}");
+        let qualified_key = format!("{}::{weight_cache_key}", owner.namespace());
         let prof_start = std::time::Instant::now();
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
@@ -7849,7 +5577,7 @@ mod imp {
             while r0 < n {
                 let rows = max_rows.min(n - r0);
                 let status = unsafe {
-                    makepad_cuda_gather27_f16(
+                    crate::splash_diff_vision::gather27_f16(
                         x.device_ptr()?,
                         neighbors.device_ptr()?.cast::<u32>(),
                         slab.ptr.as_ptr().cast::<u16>(),
@@ -7901,7 +5629,7 @@ mod imp {
             if !bias.is_empty() {
                 let bias_dev = gpu_upload_small(backend, bias)?;
                 let status = unsafe {
-                    makepad_cuda_add_rows_vec_f32(
+                    crate::splash_diff_core::add_rows_vec_f32(
                         out.device_ptr()?,
                         bias_dev.ptr.as_ptr().cast::<f32>(),
                         out.device_ptr()?,
@@ -7928,7 +5656,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, x.cols)?;
             let status = unsafe {
-                makepad_cuda_gelu_erf_f32(
+                crate::splash_diff_core::gelu_erf_f32(
                     x.device_ptr()?,
                     out.device_ptr()?,
                     (x.rows * x.cols) as u32,
@@ -7988,34 +5716,6 @@ mod imp {
         Ok(x)
     }
 
-    unsafe extern "C" {
-        fn makepad_cuda_sam3_sine_embed_f32(
-            ref_points: *const f32,
-            out: *mut f32,
-            queries: u32,
-            half: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_sam3_rpb_axial_f32(
-            ref_points: *const f32,
-            dx: *mut f32,
-            dy: *mut f32,
-            queries: u32,
-            width: u32,
-            height: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-
-        fn makepad_cuda_sam3_refine_boxes_f32(
-            ref_points: *const f32,
-            delta: *const f32,
-            out: *mut f32,
-            n: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-    }
-
     /// SAM3 DETR sine query embedding: sigmoid-space boxes `[Q, 4]` to
     /// interleaved sin/cos `[Q, 4*half]` (half = detector dim / 2).
     pub fn gpu_sam3_sine_embed(ref_points: &GpuTensor, half: usize) -> Result<GpuTensor, String> {
@@ -8030,7 +5730,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(queries, 4 * half)?;
             let status = unsafe {
-                makepad_cuda_sam3_sine_embed_f32(
+                crate::splash_diff_vision::sam3_sine_embed_f32(
                     ref_points.device_ptr()?,
                     out.device_ptr()?,
                     queries as u32,
@@ -8062,7 +5762,7 @@ mod imp {
             let dx = GpuTensor::from_pool(queries * width, 2)?;
             let dy = GpuTensor::from_pool(queries * height, 2)?;
             let status = unsafe {
-                makepad_cuda_sam3_rpb_axial_f32(
+                crate::splash_diff_vision::sam3_rpb_axial_f32(
                     ref_points.device_ptr()?,
                     dx.device_ptr()?,
                     dy.device_ptr()?,
@@ -8094,7 +5794,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(ref_points.rows, ref_points.cols)?;
             let status = unsafe {
-                makepad_cuda_sam3_refine_boxes_f32(
+                crate::splash_diff_vision::sam3_refine_boxes_f32(
                     ref_points.device_ptr()?,
                     delta.device_ptr()?,
                     out.device_ptr()?,
@@ -8105,21 +5805,6 @@ mod imp {
             gpu_check(status)?;
             Ok(out)
         })
-    }
-
-    unsafe extern "C" {
-        fn makepad_cuda_flash_attention2_d64_f32(
-            q: *const u16,
-            k: *const u16,
-            v: *const u16,
-            out: *mut f32,
-            seq: u32,
-            kv_len: u32,
-            head_count: u32,
-            hidden: u32,
-            scale: f32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
     }
 
     /// head_dim-64 FA2 flash attention: register-resident online softmax,
@@ -8161,7 +5846,7 @@ mod imp {
                     .ok_or_else(|| "flash2_d64 input overflow".to_string())?;
                 let buffer = gpu_pool_acquire(elems * size_of::<u16>())?;
                 let status = unsafe {
-                    makepad_cuda_f32_to_f16(
+                    crate::splash_diff_core::f32_to_f16(
                         tensor.device_ptr()?,
                         buffer.ptr.as_ptr().cast::<u16>(),
                         elems as u32,
@@ -8178,7 +5863,7 @@ mod imp {
             let v_ptr = as_f16(v)?;
             let out = GpuTensor::from_pool(q_len, hidden)?;
             let status = unsafe {
-                makepad_cuda_flash_attention2_d64_f32(
+                crate::splash_diff_mma::flash_attention2_d64_f32(
                     q_ptr,
                     k_ptr,
                     v_ptr,
@@ -8228,7 +5913,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(heads * q1, hw)?;
             let status = unsafe {
-                makepad_cuda_rpb_expand_f32(
+                crate::splash_diff_vision::rpb_expand_f32(
                     ry.device_ptr()?,
                     rx.device_ptr()?,
                     out.device_ptr()?,
@@ -8309,7 +5994,7 @@ mod imp {
                 .map_err(|err| format!("gpu_attention_cross_bias qk gemm failed: {err}"))?;
             }
             let status = unsafe {
-                makepad_cuda_add_f32_precise(
+                crate::splash_diff_core::add_f32_precise(
                     scores_ptr,
                     bias.device_ptr()?,
                     scores_ptr,
@@ -8319,7 +6004,7 @@ mod imp {
             };
             gpu_check(status)?;
             let status = unsafe {
-                makepad_cuda_softmax_rows_precise_f32(
+                crate::splash_diff_vision::softmax_rows_precise_f32(
                     scores_ptr,
                     scores_ptr,
                     (head_count * q_len) as u32,
@@ -8469,7 +6154,7 @@ mod imp {
                     .ok_or_else(|| "BF16 flash attention input overflow".to_string())?;
                 let buffer = gpu_pool_acquire(elems * size_of::<u16>())?;
                 let status = unsafe {
-                    makepad_cuda_f32_to_bf16(
+                    crate::splash_ops::f32_to_bf16(
                         tensor.device_ptr()?,
                         buffer.ptr.as_ptr().cast::<u16>(),
                         elems as u32,
@@ -8486,7 +6171,7 @@ mod imp {
             let v_ptr = as_bf16(v)?;
             let out = GpuTensor::from_pool(q_len, hidden)?;
             let status = unsafe {
-                makepad_cuda_flash_attention_bf16_d64_f32(
+                crate::splash_diff_mma::flash_attention_bf16_d64_f32(
                     q_ptr,
                     k_ptr,
                     v_ptr,
@@ -8567,7 +6252,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool_half(q.rows, q.cols)?;
             gpu_check(unsafe {
-                makepad_cuda_sdpa_flash_f16_d64(
+                crate::splash_diff_mma::sdpa_flash_f16_d64(
                     q_use.device_ptr_u16()?,
                     k_use.device_ptr_u16()?,
                     v_use.device_ptr_u16()?,
@@ -8675,7 +6360,7 @@ mod imp {
             let o_alb = GpuTensor::from_pool_half(q.rows, hidden)?;
             let o_mr = GpuTensor::from_pool_half(q.rows, hidden)?;
             gpu_check(unsafe {
-                makepad_cuda_sdpa_flash_f16_d64v128(
+                crate::splash_diff_mma::sdpa_flash_f16_d64v128(
                     q_use.device_ptr_u16()?,
                     k_use.device_ptr_u16()?,
                     v_wide.device_ptr_u16()?,
@@ -8745,7 +6430,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(q.rows, q.cols)?;
             let status = unsafe {
-                makepad_cuda_attention_gqa_decode_bf16_f32(
+                crate::splash_diff_mma::attention_gqa_decode_bf16_f32(
                     q.device_ptr()?,
                     k.device_ptr()?,
                     v.device_ptr()?,
@@ -8817,7 +6502,7 @@ mod imp {
             let dots = GpuTensor::from_pool(2 * query_heads, dots_cols)?;
             let out = GpuTensor::from_pool(2, q.cols)?;
             let status = unsafe {
-                makepad_cuda_attention_gqa_decode_pair_bf16_f32(
+                crate::splash_diff_mma::attention_gqa_decode_pair_bf16_f32(
                     q.device_ptr()?,
                     k_cond.device_ptr()?,
                     v_cond.device_ptr()?,
@@ -8880,7 +6565,7 @@ mod imp {
                 let elems = tensor.rows * tensor.cols;
                 let buffer = gpu_pool_acquire(elems * size_of::<u16>())?;
                 let status = unsafe {
-                    makepad_cuda_f32_to_f16(
+                    crate::splash_diff_core::f32_to_f16(
                         tensor.device_ptr()?,
                         buffer.ptr.as_ptr().cast::<u16>(),
                         elems as u32,
@@ -8897,7 +6582,7 @@ mod imp {
             let v_ptr = as_half(v)?;
             let out = GpuTensor::from_pool(q_len, hidden)?;
             let status = unsafe {
-                makepad_cuda_flash_attention2_cross_f32(
+                crate::splash_diff_mma::flash_attention2_cross_f32(
                     q_ptr,
                     k_ptr,
                     v_ptr,
@@ -8968,7 +6653,7 @@ mod imp {
                     (v, &v16, kv_len * hidden),
                 ] {
                     let status = unsafe {
-                        makepad_cuda_f32_to_bf16(
+                        crate::splash_ops::f32_to_bf16(
                             src.device_ptr()?,
                             dst.ptr.as_ptr().cast::<u16>(),
                             elems as u32,
@@ -9029,7 +6714,7 @@ mod imp {
                     .map_err(|err| format!("gpu_attention_cross qk gemm failed: {err}"))?;
                 }
                 let status = unsafe {
-                    makepad_cuda_softmax_rows_precise_f32(
+                    crate::splash_diff_vision::softmax_rows_precise_f32(
                         scores_ptr,
                         scores_ptr,
                         (head_count * rows) as u32,
@@ -9042,7 +6727,7 @@ mod imp {
                 if let Some((_, _, v16, p16)) = &bf16 {
                     let score_elems = head_count * rows * kv_len;
                     let status = unsafe {
-                        makepad_cuda_f32_to_bf16(
+                        crate::splash_ops::f32_to_bf16(
                             scores_ptr,
                             p16.ptr.as_ptr().cast::<u16>(),
                             score_elems as u32,
@@ -9156,7 +6841,7 @@ mod imp {
             };
             let status = if x.half {
                 unsafe {
-                    makepad_cuda_rope_interleaved_f16(
+                    crate::splash_diff_core::rope_interleaved_f16(
                         x.device_ptr_u16()?,
                         cos_table.device_ptr()?,
                         sin_table.device_ptr()?,
@@ -9169,7 +6854,7 @@ mod imp {
                 }
             } else {
                 unsafe {
-                    makepad_cuda_rope_interleaved_f32(
+                    crate::splash_diff_core::rope_interleaved_f32(
                         x.device_ptr()?,
                         cos_table.device_ptr()?,
                         sin_table.device_ptr()?,
@@ -9245,7 +6930,7 @@ mod imp {
             };
             let status = if x.half {
                 unsafe {
-                    makepad_cuda_rope_half_f16(
+                    crate::splash_diff_core::rope_half_f16(
                         x.device_ptr_u16()?,
                         cos_table.device_ptr()?,
                         sin_table.device_ptr()?,
@@ -9259,7 +6944,7 @@ mod imp {
                 }
             } else {
                 unsafe {
-                    makepad_cuda_rope_half_f32(
+                    crate::splash_diff_core::rope_half_f32(
                         x.device_ptr()?,
                         cos_table.device_ptr()?,
                         sin_table.device_ptr()?,
@@ -9311,7 +6996,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, x.cols)?;
             let status = unsafe {
-                makepad_cuda_rope_half_round_bf16_f32(
+                crate::splash_diff_core::rope_half_round_bf16_f32(
                     x.device_ptr()?,
                     cos_table.device_ptr()?,
                     sin_table.device_ptr()?,
@@ -9328,7 +7013,6 @@ mod imp {
             Ok(out)
         })
     }
-
 
     /// Rotate-half RoPE with PyTorch BF16 expression boundaries: both
     /// products round to BF16 before add/subtract and the result rounds once
@@ -9362,7 +7046,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, x.cols)?;
             let status = unsafe {
-                makepad_cuda_rope_half_bf16_f32(
+                crate::splash_diff_core::rope_half_bf16_f32(
                     x.device_ptr()?,
                     cos_table.device_ptr()?,
                     sin_table.device_ptr()?,
@@ -9418,7 +7102,7 @@ mod imp {
             };
             let status = if out_half {
                 unsafe {
-                    makepad_cuda_rms_norm_mod_indexed_out16(
+                    crate::splash_diff_core::rms_norm_mod_indexed_out16(
                         x.device_ptr()?,
                         weight.device_ptr()?,
                         table.device_ptr()?,
@@ -9435,7 +7119,7 @@ mod imp {
                 }
             } else {
                 unsafe {
-                    makepad_cuda_rms_norm_mod_indexed_f32(
+                    crate::splash_diff_core::rms_norm_mod_indexed_f32(
                         x.device_ptr()?,
                         weight.device_ptr()?,
                         table.device_ptr()?,
@@ -9481,7 +7165,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(residual.rows, residual.cols)?;
             let status = unsafe {
-                makepad_cuda_gated_residual_indexed_f32(
+                crate::splash_diff_core::gated_residual_indexed_f32(
                     residual.device_ptr()?,
                     update.device_ptr()?,
                     table.device_ptr()?,
@@ -9516,7 +7200,7 @@ mod imp {
             };
             let status = if x.half {
                 unsafe {
-                    makepad_cuda_swiglu_value_gate_f16(
+                    crate::splash_diff_core::swiglu_value_gate_f16(
                         x.device_ptr_u16()?,
                         out.device_ptr_u16()?,
                         x.rows as u32,
@@ -9526,7 +7210,7 @@ mod imp {
                 }
             } else {
                 unsafe {
-                    makepad_cuda_swiglu_value_gate_f32(
+                    crate::splash_diff_core::swiglu_value_gate_f32(
                         x.device_ptr()?,
                         out.device_ptr()?,
                         x.rows as u32,
@@ -9565,7 +7249,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, n)?;
             let status = unsafe {
-                makepad_cuda_swiglu_gate_first_strided_f32(
+                crate::splash_diff_core::swiglu_gate_first_strided_f32(
                     x.device_ptr()?,
                     out.device_ptr()?,
                     x.rows as u32,
@@ -9586,7 +7270,7 @@ mod imp {
     /// same values from f32 storage.
     pub fn gpu_linear_nt_cached_bf16_mm_from_buf(
         x: &GpuBf16Buf,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         parts: &[GpuLinearPart<'_>],
     ) -> Result<GpuTensor, String> {
         if parts.len() != 1 || parts[0].bt_ggml_type != GGML_TYPE_BF16 {
@@ -9608,7 +7292,7 @@ mod imp {
                 .checked_mul(k)
                 .and_then(|len| len.checked_mul(size_of::<u16>()))
                 .ok_or_else(|| "PyTorch BF16 mm weight size overflow".to_string())?;
-            let weight_key = format!("{cache_namespace}::{}", part.cache_key);
+            let weight_key = format!("{}::{}", owner.namespace(), part.cache_key);
             backend.cached_weight_buffer(&weight_key, weight_bytes, || {
                 Ok(part.bytes.to_vec())
             })?;
@@ -9645,7 +7329,7 @@ mod imp {
             }
             .map_err(|err| format!("PyTorch BF16 mm failed: m={m} k={k} n={n}: {err}"))?;
             let status = unsafe {
-                makepad_cuda_bf16_to_f32(
+                crate::splash_ops::bf16_to_f32(
                     output_bf16.ptr.as_ptr().cast::<u16>(),
                     output.device_ptr()?,
                     output_values as u32,
@@ -9669,7 +7353,7 @@ mod imp {
     /// result.
     pub fn gpu_linear_nt_cached_bf16_mm_from_buf_to_buf(
         x: &GpuBf16Buf,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         parts: &[GpuLinearPart<'_>],
     ) -> Result<GpuBf16Buf, String> {
         if parts.len() != 1 || parts[0].bt_ggml_type != GGML_TYPE_BF16 {
@@ -9692,7 +7376,7 @@ mod imp {
                 .checked_mul(k)
                 .and_then(|len| len.checked_mul(size_of::<u16>()))
                 .ok_or_else(|| "PyTorch BF16 mm weight size overflow".to_string())?;
-            let weight_key = format!("{cache_namespace}::{}", part.cache_key);
+            let weight_key = format!("{}::{}", owner.namespace(), part.cache_key);
             backend.cached_weight_buffer(&weight_key, weight_bytes, || {
                 Ok(part.bytes.to_vec())
             })?;
@@ -9877,7 +7561,7 @@ mod imp {
 
     /// Register the streamed groups (pinned host copies + 2 device slot-sets)
     /// and prime groups 0 and 1. Replaces any previous ring.
-    pub fn gpu_stream_ring_setup(groups: Vec<Vec<(String, Vec<u8>)>>) -> Result<(), String> {
+    pub fn gpu_stream_ring_setup(groups: Vec<Vec<(WeightKey, Vec<u8>)>>) -> Result<(), String> {
         if groups.len() < 3 {
             return Err("stream ring needs at least 3 groups".to_string());
         }
@@ -9913,7 +7597,7 @@ mod imp {
                         );
                     }
                     tensors.push(RingTensor {
-                        key,
+                        key: key.as_str().to_owned(),
                         len: bytes.len(),
                         host,
                     });
@@ -10034,13 +7718,13 @@ mod imp {
     /// GGUF tier) ride the same entry points: the block stream stays
     /// resident under the `::q<type>` key `gpu_weight_cache_ensure_quant`
     /// uses, is bulk-dequantized into pooled bf16 scratch right before the
-    /// gemm (kernels/kquants.cu), and runs the identical bf16 GEMM
+    /// gemm (kernels/splash/kquants.splash), and runs the identical bf16 GEMM
     /// f32-accumulate — ComfyUI-GGUF's own dequant-on-the-fly class.
     #[allow(clippy::too_many_arguments)]
     fn f8_linear_gemm(
         backend: &mut CudaDenseLinearBackend,
         input_bf16_ptr: *const std::ffi::c_void,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         part: &GpuLinearPart<'_>,
         weight_scale: f32,
         input_scale: Option<f32>,
@@ -10053,7 +7737,7 @@ mod imp {
             return kq_linear_gemm(
                 backend,
                 input_bf16_ptr,
-                cache_namespace,
+                owner,
                 part,
                 m,
                 k,
@@ -10063,8 +7747,13 @@ mod imp {
         let weight_bytes = n
             .checked_mul(k)
             .ok_or_else(|| "f8 mm weight size overflow".to_string())?;
-        let weight_key = format!("{cache_namespace}::{}::f8", part.cache_key);
+        let weight_key = format!("{}::{}::f8", owner.namespace(), part.cache_key);
         backend.cached_weight_buffer(&weight_key, weight_bytes, || Ok(part.bytes.to_vec()))?;
+        if GPU_GRAPH_CAPTURING.get() {
+            let weight = backend.weight_buffers.get(&weight_key)
+                .ok_or("FP8 graph capture requires resident weights")?;
+            gpu_graph_keep(&weight.buffer);
+        }
 
         if let Some(input_scale) = input_scale.filter(|_| f8_scaled_mm_enabled()) {
             match f8_scaled_mm(
@@ -10093,7 +7782,7 @@ mod imp {
         let count = u32::try_from(weight_bytes)
             .map_err(|_| "f8_e4m3 dequant count exceeds u32".to_string())?;
         let status = unsafe {
-            makepad_cuda_dequant_f8_e4m3_bf16(
+            crate::splash_quant::dequant_f8_e4m3_bf16(
                 weight_ptr.cast_const(),
                 scratch.ptr.as_ptr(),
                 count,
@@ -10137,7 +7826,7 @@ mod imp {
     fn kq_linear_gemm(
         backend: &mut CudaDenseLinearBackend,
         input_bf16_ptr: *const std::ffi::c_void,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         part: &GpuLinearPart<'_>,
         m: usize,
         k: usize,
@@ -10146,7 +7835,7 @@ mod imp {
         let n = part.n;
         let ggml_type = part.bt_ggml_type;
         let payload_bytes = quant_linear_payload_bytes(ggml_type, n, k)?;
-        let weight_key = quant_part_key(cache_namespace, part.cache_key, ggml_type);
+        let weight_key = quant_part_key(owner, part.cache_key, ggml_type);
         backend.cached_weight_buffer(&weight_key, payload_bytes, || {
             if part.bytes.len() != payload_bytes {
                 return Err(format!(
@@ -10172,10 +7861,10 @@ mod imp {
         let dst = scratch.ptr.as_ptr();
         let status = unsafe {
             match ggml_type {
-                GGML_TYPE_Q4_K => makepad_cuda_dequant_q4_k_bf16(src, dst, blocks, backend.stream),
-                GGML_TYPE_Q5_K => makepad_cuda_dequant_q5_k_bf16(src, dst, blocks, backend.stream),
-                GGML_TYPE_Q6_K => makepad_cuda_dequant_q6_k_bf16(src, dst, blocks, backend.stream),
-                GGML_TYPE_Q4_0 => makepad_cuda_dequant_q4_0_bf16(src, dst, blocks, backend.stream),
+                GGML_TYPE_Q4_K => crate::splash_quant::dequant_q4_k_bf16(src, dst, blocks, backend.stream),
+                GGML_TYPE_Q5_K => crate::splash_quant::dequant_q5_k_bf16(src, dst, blocks, backend.stream),
+                GGML_TYPE_Q6_K => crate::splash_quant::dequant_q6_k_bf16(src, dst, blocks, backend.stream),
+                GGML_TYPE_Q4_0 => crate::splash_quant::dequant_q4_0_bf16(src, dst, blocks, backend.stream),
                 other => {
                     gpu_pool_release(scratch);
                     return Err(format!("kq linear: unsupported ggml type {other}"));
@@ -10236,26 +7925,26 @@ mod imp {
         n: usize,
         out_bf16_ptr: *const std::ffi::c_void,
     ) -> Result<(), String> {
-        use std::ffi::c_void;
         // Per-tensor f32 scales live in tiny cached device buffers (Lt wants
         // device pointers); keys ride beside the weight so eviction drops
         // them together.
-        let wscale_key = format!("{weight_key}::wscale");
+        let wscale_key = format!("{weight_key}::wscale::{:08x}", weight_scale.to_bits());
         backend.cached_weight_buffer(&wscale_key, 4, || Ok(weight_scale.to_le_bytes().to_vec()))?;
-        let iscale_key = format!("{weight_key}::iscale");
+        let iscale_key = format!("{weight_key}::iscale::{:08x}", input_scale.to_bits());
         backend.cached_weight_buffer(&iscale_key, 4, || Ok(input_scale.to_le_bytes().to_vec()))?;
 
         let input_values = m
             .checked_mul(k)
             .ok_or_else(|| "f8 scaled mm input size overflow".to_string())?;
+        let count = u32::try_from(input_values).map_err(|_| "f8 scaled mm input exceeds u32")?;
         let input_f8 = gpu_pool_acquire(input_values)?;
         let inv_input_scale = bf16_grid(1.0 / input_scale);
         let status = unsafe {
-            makepad_cuda_quant_bf16_f8_e4m3(
+            crate::splash_quant::quant_bf16_f8_e4m3(
                 input_bf16_ptr,
                 input_f8.ptr.as_ptr(),
                 inv_input_scale,
-                input_values as u32,
+                count,
                 backend.stream,
             )
         };
@@ -10264,8 +7953,7 @@ mod imp {
             return Err(err);
         }
 
-        let workspace_size = 32usize * 1024 * 1024;
-        let workspace = match gpu_pool_acquire(workspace_size) {
+        let workspace = match gpu_pool_acquire(FP8_LINEAR_WORKSPACE) {
             Ok(buffer) => buffer,
             Err(err) => {
                 gpu_pool_release(input_f8);
@@ -10274,7 +7962,10 @@ mod imp {
         };
 
         let run = (|| -> Result<(), String> {
-            let (weight_ptr, _) = backend.weight_ptr(weight_key)?;
+            let (weight_ptr, bytes) = backend.weight_ptr(weight_key)?;
+            if n.checked_mul(k) != Some(bytes) {
+                return Err("raw FP8 weight size mismatch".into());
+            }
             let wscale = backend
                 .weight_buffers
                 .get(&wscale_key)
@@ -10284,192 +7975,47 @@ mod imp {
                 .get(&iscale_key)
                 .ok_or_else(|| "missing f8 input scale buffer".to_string())?;
 
-            let operation = crate::cublas_lt_matmul_desc_create(
-                crate::CUBLAS_COMPUTE_32F,
-                crate::CUDA_R_32F,
-            )
-            .map_err(|error| format!("f8 Lt desc create: {error}"))?;
-            let a_desc = crate::cublas_lt_matrix_layout_create(
-                crate::CUDA_R_8F_E4M3,
-                k as u64,
-                n as u64,
-                k as i64,
-            );
-            let b_desc = crate::cublas_lt_matrix_layout_create(
-                crate::CUDA_R_8F_E4M3,
-                k as u64,
-                m as u64,
-                k as i64,
-            );
-            let d_desc = crate::cublas_lt_matrix_layout_create(
-                crate::CUDA_R_16BF,
-                n as u64,
-                m as u64,
-                n as i64,
-            );
-            let preference = crate::cublas_lt_matmul_preference_create();
-            let inner = (|| -> Result<(), String> {
-                let a_desc = a_desc
-                    .as_ref()
-                    .map_err(|error| format!("f8 Lt A layout: {error}"))?;
-                let b_desc = b_desc
-                    .as_ref()
-                    .map_err(|error| format!("f8 Lt B layout: {error}"))?;
-                let d_desc = d_desc
-                    .as_ref()
-                    .map_err(|error| format!("f8 Lt D layout: {error}"))?;
-                let preference = preference
-                    .as_ref()
-                    .map_err(|error| format!("f8 Lt preference: {error}"))?;
-                let transpose_a = crate::CUBLAS_OP_T;
-                let transpose_b = crate::CUBLAS_OP_N;
-                crate::cublas_lt_matmul_desc_set_attribute(
-                    operation,
-                    crate::CUBLASLT_MATMUL_DESC_TRANSA,
-                    &transpose_a,
-                )
-                .map_err(|error| format!("f8 Lt transA: {error}"))?;
-                crate::cublas_lt_matmul_desc_set_attribute(
-                    operation,
-                    crate::CUBLASLT_MATMUL_DESC_TRANSB,
-                    &transpose_b,
-                )
-                .map_err(|error| format!("f8 Lt transB: {error}"))?;
-                let a_scale_ptr = wscale.ptr.as_ptr().cast::<c_void>();
-                let b_scale_ptr = iscale.ptr.as_ptr().cast::<c_void>();
-                crate::cublas_lt_matmul_desc_set_attribute(
-                    operation,
-                    crate::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
-                    &a_scale_ptr,
-                )
-                .map_err(|error| format!("f8 Lt a_scale: {error}"))?;
-                crate::cublas_lt_matmul_desc_set_attribute(
-                    operation,
-                    crate::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
-                    &b_scale_ptr,
-                )
-                .map_err(|error| format!("f8 Lt b_scale: {error}"))?;
-                crate::cublas_lt_matmul_preference_set_attribute(
-                    *preference,
-                    crate::CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                    &workspace_size,
-                )
-                .map_err(|error| format!("f8 Lt workspace pref: {error}"))?;
-                let heuristic = crate::cublas_lt_matmul_algo_get_heuristic(
-                    backend.blas_lt,
-                    operation,
-                    *a_desc,
-                    *b_desc,
-                    *d_desc,
-                    *d_desc,
-                    *preference,
-                )
-                .map_err(|error| format!("f8 Lt heuristic: {error}"))?
-                .ok_or_else(|| format!("f8 Lt no algorithm for m={m} k={k} n={n}"))?;
-                let alpha = 1.0f32;
-                let beta = 0.0f32;
-                unsafe {
-                    crate::cublas_lt_matmul(
-                        backend.blas_lt,
-                        operation,
-                        (&alpha as *const f32).cast::<c_void>(),
-                        weight_ptr,
-                        *a_desc,
-                        input_f8.ptr.as_ptr(),
-                        *b_desc,
-                        (&beta as *const f32).cast::<c_void>(),
-                        out_bf16_ptr,
-                        *d_desc,
-                        out_bf16_ptr.cast_mut(),
-                        *d_desc,
-                        &heuristic.algo,
-                        workspace.ptr.as_ptr(),
-                        workspace_size,
-                        backend.stream,
-                    )
-                }
-                .map_err(|error| format!("f8 Lt matmul m={m} k={k} n={n}: {error}"))
-            })();
-            if let Ok(desc) = preference {
-                let _ = crate::cublas_lt_matmul_preference_destroy(desc);
+            gpu_graph_keep(&wscale.buffer);
+            gpu_graph_keep(&iscale.buffer);
+            let shape = fp8_lt::Shape { m, k, n, ldc: n, out_type: crate::CUDA_R_16BF };
+            let op = fp8_lt::Operands {
+                weight: weight_ptr, input: input_f8.ptr.as_ptr(), out: out_bf16_ptr.cast_mut(),
+                scales: [wscale.ptr.as_ptr(), iscale.ptr.as_ptr()],
+            };
+            if fp8_lt::try_matmul(backend, shape, op, &workspace)? {
+                Ok(())
+            } else {
+                Err(format!("f8 Lt no algorithm for m={m} k={k} n={n}"))
             }
-            if let Ok(desc) = d_desc {
-                let _ = crate::cublas_lt_matrix_layout_destroy(desc);
-            }
-            if let Ok(desc) = b_desc {
-                let _ = crate::cublas_lt_matrix_layout_destroy(desc);
-            }
-            if let Ok(desc) = a_desc {
-                let _ = crate::cublas_lt_matrix_layout_destroy(desc);
-            }
-            let _ = crate::cublas_lt_matmul_desc_destroy(operation);
-            inner
         })();
         gpu_pool_release(workspace);
         gpu_pool_release(input_f8);
         run
     }
 
-    // Dynamic per-tensor FP8 twin. Descriptor setup/heuristic selection is
-    // deliberately included in the microbench, as in the existing scaled-mm
-    // path; neither activation absmax nor a tensor crosses to the host.
-    #[allow(clippy::too_many_arguments)]
+    // Only the dynamic uploader owns this storage contract. Raw FP8 and
+    // ring-streamed weights supply their scales separately in f8_scaled_mm.
     fn fp8_dynamic_linear_gemm(
-        backend: &CudaDenseLinearBackend, weight: *const c_void, input: *const c_void,
-        scratch: &GpuLinearScratch, m: usize, k: usize, n: usize, ldc: usize, out: *mut f32,
+        backend: &mut CudaDenseLinearBackend, key: &str, input: *const c_void,
+        input_scale: *const c_void, workspace: &DeviceBuffer, shape: fp8_lt::Shape, out: *mut c_void,
     ) -> Result<(), String> {
-        let workspace = scratch.fp8_workspace.as_ref().ok_or("missing FP8 workspace")?;
-        let b_scale = scratch.fp8_scale.as_ref().ok_or("missing FP8 input scale")?.ptr.as_ptr();
-        let a_scale = unsafe { weight.cast::<u8>().add(n * k).cast::<c_void>() };
-        let operation = crate::cublas_lt_matmul_desc_create(crate::CUBLAS_COMPUTE_32F, crate::CUDA_R_32F)
-            .map_err(|e| e.to_string())?;
-        let a_desc = crate::cublas_lt_matrix_layout_create(crate::CUDA_R_8F_E4M3, k as u64, n as u64, k as i64);
-        let b_desc = crate::cublas_lt_matrix_layout_create(crate::CUDA_R_8F_E4M3, k as u64, m as u64, k as i64);
-        let d_desc = crate::cublas_lt_matrix_layout_create(crate::CUDA_R_32F, n as u64, m as u64, ldc as i64);
-        let preference = crate::cublas_lt_matmul_preference_create();
-        let result = (|| -> Result<(), String> {
-            let a = *a_desc.as_ref().map_err(|e| e.to_string())?;
-            let b = *b_desc.as_ref().map_err(|e| e.to_string())?;
-            let d = *d_desc.as_ref().map_err(|e| e.to_string())?;
-            let pref = *preference.as_ref().map_err(|e| e.to_string())?;
-            crate::cublas_lt_matmul_desc_set_attribute(operation, crate::CUBLASLT_MATMUL_DESC_TRANSA, &crate::CUBLAS_OP_T)
-                .map_err(|e| e.to_string())?;
-            crate::cublas_lt_matmul_desc_set_attribute(operation, crate::CUBLASLT_MATMUL_DESC_TRANSB, &crate::CUBLAS_OP_N)
-                .map_err(|e| e.to_string())?;
-            crate::cublas_lt_matmul_desc_set_attribute(operation, crate::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_scale)
-                .map_err(|e| e.to_string())?;
-            crate::cublas_lt_matmul_desc_set_attribute(operation, crate::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_scale)
-                .map_err(|e| e.to_string())?;
-            crate::cublas_lt_matmul_preference_set_attribute(pref, crate::CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace.size_bytes)
-                .map_err(|e| e.to_string())?;
-            for (attribute, pointer) in [
-                (crate::CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, weight),
-                (crate::CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, input),
-                (crate::CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, out.cast_const().cast()),
-                (crate::CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, out.cast_const().cast()),
-            ] {
-                crate::cublas_lt_matmul_preference_set_attribute(pref, attribute, &crate::cublas_lt_pointer_alignment(pointer))
-                    .map_err(|e| e.to_string())?;
-            }
-            let heuristic = crate::cublas_lt_matmul_algo_get_heuristic(backend.blas_lt, operation, a, b, d, d, pref)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("FP8 Lt no algorithm m={m} k={k} n={n} ldc={ldc}"))?;
-            if heuristic.state != crate::CUBLAS_STATUS_SUCCESS {
-                return Err(format!("FP8 Lt heuristic status {} for m={m} k={k} n={n}", heuristic.state));
-            }
-            let (alpha, beta) = (1.0f32, 0.0f32);
-            unsafe { crate::cublas_lt_matmul(
-                backend.blas_lt, operation, (&alpha as *const f32).cast(), weight, a,
-                input, b, (&beta as *const f32).cast(), out.cast(), d, out.cast(), d,
-                &heuristic.algo, workspace.ptr.as_ptr(), workspace.size_bytes, backend.stream,
-            ) }.map_err(|e| format!("FP8 Lt m={m} k={k} n={n}: {e}"))
-        })();
-        if let Ok(desc) = preference { let _ = crate::cublas_lt_matmul_preference_destroy(desc); }
-        if let Ok(desc) = d_desc { let _ = crate::cublas_lt_matrix_layout_destroy(desc); }
-        if let Ok(desc) = b_desc { let _ = crate::cublas_lt_matrix_layout_destroy(desc); }
-        if let Ok(desc) = a_desc { let _ = crate::cublas_lt_matrix_layout_destroy(desc); }
-        let _ = crate::cublas_lt_matmul_desc_destroy(operation);
-        result
+        let fp8_lt::Shape { n, k, .. } = shape;
+        let weight = backend.weight_buffers.get(key).ok_or_else(|| format!("missing FP8 weight {key}"))?;
+        let count = n.checked_mul(k).ok_or("FP8 weight size overflow")?;
+        if weight.fp8_shape != Some((n, k)) || count.checked_add(size_of::<f32>()) != Some(weight.size_bytes)
+            || count % size_of::<f32>() != 0
+        {
+            return Err(format!("expected {n}x{k} E4M3 weight with appended f32 scale: {key}"));
+        }
+        gpu_graph_keep(&weight.buffer);
+        let ptr = weight.ptr.as_ptr();
+        // SAFETY: the upload tag and exact allocation length cover this aligned scalar.
+        let weight_scale = unsafe { ptr.cast::<u8>().add(count).cast() };
+        let op = fp8_lt::Operands { weight: ptr, input, scales: [weight_scale, input_scale], out };
+        if !fp8_lt::try_matmul(backend, shape, op, workspace)? {
+            fp8_lt::reference(backend, shape, op)?;
+        }
+        Ok(())
     }
 
     fn require_one_f8_part<'a, 'b>(
@@ -10492,7 +8038,7 @@ mod imp {
     /// the bf16 grid like the bf16_mm twin: bf16 D, expanded losslessly).
     pub fn gpu_linear_nt_cached_f8_mm(
         x: &GpuTensor,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         parts: &[GpuLinearPart<'_>],
         weight_scale: f32,
         input_scale: Option<f32>,
@@ -10510,7 +8056,7 @@ mod imp {
             backend.prepare_device()?;
             backend.ensure_input_half(m * k * size_of::<u16>())?;
             let status = unsafe {
-                makepad_cuda_f32_to_bf16_rn(
+                crate::splash_diff_core::f32_to_bf16_rn(
                     x.device_ptr()?,
                     backend
                         .input_half
@@ -10539,7 +8085,7 @@ mod imp {
             f8_linear_gemm(
                 backend,
                 input_ptr,
-                cache_namespace,
+                owner,
                 part,
                 weight_scale,
                 input_scale,
@@ -10548,7 +8094,7 @@ mod imp {
                 output_bf16.ptr.as_ptr().cast_const(),
             )?;
             let status = unsafe {
-                makepad_cuda_bf16_to_f32(
+                crate::splash_ops::bf16_to_f32(
                     output_bf16.ptr.as_ptr().cast::<u16>(),
                     output.device_ptr()?,
                     output_values as u32,
@@ -10565,7 +8111,7 @@ mod imp {
     /// F8_E4M3-resident dense linear from a bf16 buffer, f32 out.
     pub fn gpu_linear_nt_cached_f8_mm_from_buf(
         x: &GpuBf16Buf,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         parts: &[GpuLinearPart<'_>],
         weight_scale: f32,
         input_scale: Option<f32>,
@@ -10588,7 +8134,7 @@ mod imp {
             f8_linear_gemm(
                 backend,
                 x.device_ptr_u16()?.cast::<std::ffi::c_void>().cast_const(),
-                cache_namespace,
+                owner,
                 part,
                 weight_scale,
                 input_scale,
@@ -10597,7 +8143,7 @@ mod imp {
                 output_bf16.ptr.as_ptr().cast_const(),
             )?;
             let status = unsafe {
-                makepad_cuda_bf16_to_f32(
+                crate::splash_ops::bf16_to_f32(
                     output_bf16.ptr.as_ptr().cast::<u16>(),
                     output.device_ptr()?,
                     output_values as u32,
@@ -10615,7 +8161,7 @@ mod imp {
     /// buffer (the gemm's own bf16 D is the result).
     pub fn gpu_linear_nt_cached_f8_mm_from_buf_to_buf(
         x: &GpuBf16Buf,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         parts: &[GpuLinearPart<'_>],
         weight_scale: f32,
         input_scale: Option<f32>,
@@ -10634,7 +8180,7 @@ mod imp {
             f8_linear_gemm(
                 backend,
                 x.device_ptr_u16()?.cast::<std::ffi::c_void>().cast_const(),
-                cache_namespace,
+                owner,
                 part,
                 weight_scale,
                 input_scale,
@@ -10644,6 +8190,121 @@ mod imp {
             )?;
             gpu_prof(backend.stream, crate::prof::CAT_DENSE_TOTAL, prof_start, 0);
             Ok(output)
+        })
+    }
+
+    /// The Lt workspace an FP8 linear may use to pick its algorithm.
+    const FP8_LINEAR_WORKSPACE: usize = 32 * 1024 * 1024;
+
+    // Shared body of the dynamic FP8 linears from a bf16 input: the input
+    // quantizes to E4M3 by its own absmax (the scale stays on the device,
+    // after the quantized bytes), then the FP8 GEMM writes bf16 `out`.
+    fn fp8_dynamic_linear_from_bf16(
+        backend: &mut CudaDenseLinearBackend, input: *const c_void, key: &str, m: usize, k: usize,
+        n: usize, out: *mut c_void,
+    ) -> Result<(), String> {
+        let count = m.checked_mul(k).and_then(|v| u32::try_from(v).ok()).ok_or("FP8 linear input exceeds u32")?;
+        let quantized_bytes = (count as usize).next_multiple_of(16);
+        let quantized = gpu_pool_acquire(quantized_bytes + 16)?;
+        let workspace = match gpu_pool_acquire(FP8_LINEAR_WORKSPACE) {
+            Ok(workspace) => workspace,
+            Err(err) => {
+                gpu_pool_release(quantized);
+                return Err(err);
+            }
+        };
+        let run = (|| -> Result<(), String> {
+            let bytes = quantized.ptr.as_ptr().cast::<u8>();
+            let scale = unsafe { bytes.add(quantized_bytes) };
+            gpu_check(unsafe {
+                crate::splash_quant::quant_scaled_f8_e4m3(input, bytes, scale.cast(), count, 1, backend.stream)
+            })?;
+            fp8_dynamic_linear_gemm(
+                backend, key, bytes.cast_const().cast(), scale.cast_const().cast(), &workspace,
+                fp8_lt::Shape { m, k, n, ldc: n, out_type: crate::CUDA_R_16BF }, out,
+            )
+        })();
+        gpu_pool_release(workspace);
+        gpu_pool_release(quantized);
+        run
+    }
+
+    /// A linear whose bf16 weight went to FP8 E4M3 at upload
+    /// (`gpu_weight_cache_ensure_bf16_precision_keyed` with `Fp8F32`, under
+    /// `key`), from a bf16 buffer to a bf16 buffer: the input is quantized
+    /// per call by its own absmax and the GEMM runs on FP8 tensor cores with
+    /// f32 accumulation.
+    pub fn gpu_linear_nt_cached_fp8_dynamic_from_buf_to_buf(
+        x: &GpuBf16Buf,
+        key: &WeightKey,
+        n: usize,
+    ) -> Result<GpuBf16Buf, String> {
+        let key = key.as_str();
+        let (m, k) = (x.rows, x.cols);
+        if m == 0 || k == 0 || n == 0 {
+            return Err(format!("gpu_linear_nt_cached_fp8_dynamic_from_buf_to_buf empty shape: x={m}x{k} n={n}"));
+        }
+        let prof_start = std::time::Instant::now();
+        with_dense_linear_backend(|backend| {
+            backend.prepare_device()?;
+            let output = GpuBf16Buf::from_pool(m, n)?;
+            fp8_dynamic_linear_from_bf16(
+                backend,
+                x.device_ptr_u16()?.cast_const().cast(),
+                key,
+                m,
+                k,
+                n,
+                output.device_ptr_u16()?.cast(),
+            )?;
+            gpu_prof(backend.stream, crate::prof::CAT_DENSE_TOTAL, prof_start, 0);
+            Ok(output)
+        })
+    }
+
+    /// `gpu_linear_nt_cached_fp8_dynamic_from_buf_to_buf` with f32 out (the
+    /// GEMM's bf16 values, expanded losslessly, like the bf16 twin).
+    pub fn gpu_linear_nt_cached_fp8_dynamic_from_buf(
+        x: &GpuBf16Buf,
+        key: &WeightKey,
+        n: usize,
+    ) -> Result<GpuTensor, String> {
+        let key = key.as_str();
+        let (m, k) = (x.rows, x.cols);
+        if m == 0 || k == 0 || n == 0 {
+            return Err(format!("gpu_linear_nt_cached_fp8_dynamic_from_buf empty shape: x={m}x{k} n={n}"));
+        }
+        let prof_start = std::time::Instant::now();
+        with_dense_linear_backend(|backend| {
+            backend.prepare_device()?;
+            let output_values = m
+                .checked_mul(n)
+                .ok_or_else(|| "FP8 linear output size overflow".to_string())?;
+            let output_bf16 = gpu_pool_acquire(output_values * size_of::<u16>())?;
+            let run = (|| -> Result<GpuTensor, String> {
+                let output = GpuTensor::from_pool(m, n)?;
+                fp8_dynamic_linear_from_bf16(
+                    backend,
+                    x.device_ptr_u16()?.cast_const().cast(),
+                    key,
+                    m,
+                    k,
+                    n,
+                    output_bf16.ptr.as_ptr(),
+                )?;
+                gpu_check(unsafe {
+                    crate::splash_ops::bf16_to_f32(
+                        output_bf16.ptr.as_ptr().cast::<u16>(),
+                        output.device_ptr()?,
+                        output_values as u32,
+                        backend.stream,
+                    )
+                })?;
+                Ok(output)
+            })();
+            gpu_pool_release(output_bf16);
+            gpu_prof(backend.stream, crate::prof::CAT_DENSE_TOTAL, prof_start, 0);
+            run
         })
     }
 
@@ -10669,7 +8330,7 @@ mod imp {
             let out = GpuBf16Buf::from_pool(x.rows, x.cols)?;
             let mods_ptr = mods.device_ptr()?;
             let status = unsafe {
-                makepad_cuda_layer_norm_mul_add_f32_out_bf16(
+                crate::splash_diff_core::layer_norm_mul_add_f32_out_bf16(
                     x.device_ptr()?,
                     mods_ptr.add(scale_off),
                     mods_ptr.add(shift_off),
@@ -10704,7 +8365,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, cols)?;
             let status = unsafe {
-                makepad_cuda_bf16_slab_to_f32(
+                crate::splash_diff_core::bf16_slab_to_f32(
                     x.device_ptr_u16()?,
                     out.device_ptr()?,
                     x.rows as u32,
@@ -10729,7 +8390,7 @@ mod imp {
         col_off: usize,
         cols: usize,
         group_cols: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         cache_key: &str,
         scale: &[f32],
         eps: f32,
@@ -10746,7 +8407,7 @@ mod imp {
         let prof_start = std::time::Instant::now();
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            let vec_key = format!("{cache_namespace}::{cache_key}::rms");
+            let vec_key = format!("{}::{cache_key}::rms", owner.namespace());
             let vec_bytes = scale.len() * size_of::<f32>();
             backend.cached_weight_buffer(&vec_key, vec_bytes, || {
                 let raw = unsafe {
@@ -10760,7 +8421,7 @@ mod imp {
                 .get(&vec_key)
                 .ok_or_else(|| format!("missing cached CUDA rms scale buffer {vec_key}"))?;
             let status = unsafe {
-                makepad_cuda_rms_norm_weighted_bf16slab_f32(
+                crate::splash_ops::rms_norm_weighted_bf16slab_f32(
                     x.device_ptr_u16()?,
                     scale_buf.ptr.as_ptr().cast::<f32>(),
                     out.device_ptr()?,
@@ -10796,7 +8457,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuBf16Buf::from_pool(x.rows, n)?;
             let status = unsafe {
-                makepad_cuda_swiglu_gate_first_bf16slab(
+                crate::splash_diff_core::swiglu_gate_first_bf16slab(
                     x.device_ptr_u16()?,
                     out.device_ptr_u16()?,
                     x.rows as u32,
@@ -10829,7 +8490,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuBf16Buf::from_pool(a.rows, a.cols + b.cols)?;
             let status = unsafe {
-                makepad_cuda_concat_f32rn_bf16(
+                crate::splash_diff_core::concat_f32rn_bf16(
                     a.device_ptr()?,
                     b.device_ptr_u16()?,
                     out.device_ptr_u16()?,
@@ -10860,7 +8521,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, n)?;
             let status = unsafe {
-                makepad_cuda_wavenet_gate_f32(
+                crate::splash_diff_core::wavenet_gate_f32(
                     x.device_ptr()?,
                     out.device_ptr()?,
                     x.rows as u32,
@@ -10901,7 +8562,7 @@ mod imp {
                 None => std::ptr::null(),
             };
             let status = unsafe {
-                makepad_cuda_dwconv1d_f32(
+                crate::splash_diff_core::dwconv1d_f32(
                     x.device_ptr()?,
                     weight.device_ptr()?,
                     bias_ptr,
@@ -10944,7 +8605,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, x.cols)?;
             let status = unsafe {
-                makepad_cuda_alias_snake_updown2x_f32(
+                crate::splash_diff_core::alias_snake_updown2x_f32(
                     x.device_ptr()?,
                     params.device_ptr()?,
                     out.device_ptr()?,
@@ -11010,7 +8671,7 @@ mod imp {
             .map_err(|err| err.to_string())?;
             if let Some(bias) = bias {
                 let status = unsafe {
-                    makepad_cuda_add_rows_vec_f32(
+                    crate::splash_diff_core::add_rows_vec_f32(
                         out.device_ptr()?,
                         bias.device_ptr()?,
                         out.device_ptr()?,
@@ -11033,7 +8694,7 @@ mod imp {
     /// loudly instead of uploading garbage). This is the H3 streaming-load
     /// path: model weights never need a whole-model host-RAM copy.
     pub fn gpu_weight_cache_ensure<F>(
-        cache_namespace: &str,
+        owner: &WeightOwner,
         cache_key: &str,
         bt_ggml_type: u32,
         n: usize,
@@ -11056,11 +8717,11 @@ mod imp {
             .and_then(|len| len.checked_mul(elem_bytes))
             .ok_or_else(|| "gpu_weight_cache_ensure size overflow".to_string())?;
         let qualified_key = if want_a16 {
-            format!("{cache_namespace}::{cache_key}::a16")
+            format!("{}::{cache_key}::a16", owner.namespace())
         } else if bt_ggml_type == GGML_TYPE_F8_E4M3 {
-            format!("{cache_namespace}::{cache_key}::f8")
+            format!("{}::{cache_key}::f8", owner.namespace())
         } else {
-            format!("{cache_namespace}::{cache_key}")
+            format!("{}::{cache_key}", owner.namespace())
         };
         let needs_convert = want_a16 && bt_ggml_type == GGML_TYPE_BF16;
         with_dense_linear_backend(|backend| {
@@ -11093,7 +8754,7 @@ mod imp {
     /// This shares the ordinary weight cache and eviction policy, without
     /// rebuilding `namespace::key` on each decode step.
     pub fn gpu_weight_cache_ensure_bf16_keyed<F>(
-        qualified_key: &str,
+        qualified_key: &WeightKey,
         n: usize,
         k: usize,
         load: F,
@@ -11101,6 +8762,7 @@ mod imp {
     where
         F: FnOnce() -> Result<Vec<u8>, String>,
     {
+        let qualified_key = qualified_key.as_str();
         let bytes = n
             .checked_mul(k)
             .and_then(|v| v.checked_mul(size_of::<u16>()))
@@ -11120,8 +8782,8 @@ mod imp {
     /// a nonfinite flag is read back on a miss; no host weight load or copy.
     /// The BF16 cache is retained, and warm calls are safe during capture.
     pub fn gpu_weight_cache_ensure_q8_0_from_bf16_keyed(
-        qualified_key: &str,
-        bf16_key: &str,
+        qualified_key: &WeightKey,
+        bf16_key: &WeightKey,
         n: usize,
         k: usize,
     ) -> Result<(), String> {
@@ -11134,16 +8796,17 @@ mod imp {
     /// Q8_0 allocation. No intermediate individual Q8 copies or host weights.
     /// Part keys are fully qualified; warm calls are safe during capture.
     pub fn gpu_weight_cache_ensure_q8_0_concat_bf16_keyed(
-        qualified_key: &str,
-        parts: &[GpuLinearPart<'_>],
+        qualified_key: &WeightKey,
+        parts: &[GpuLinearPart<'_, &WeightKey>],
         k: usize,
     ) -> Result<(), String> {
+        let qualified_key = qualified_key.as_str();
         if k == 0 || k % 32 != 0 || parts.is_empty()
             || parts.iter().any(|p| p.n == 0 || p.bt_ggml_type != GGML_TYPE_BF16)
         {
             return Err("gpu_weight_cache_ensure_q8_0_concat_bf16_keyed invalid shape/dtype".into());
         }
-        if parts.iter().any(|p| qualified_key == p.cache_key) {
+        if parts.iter().any(|p| qualified_key == p.cache_key.as_str()) {
             return Err("Q8_0 destination must differ from the BF16 source key".into());
         }
         let n = parts.iter().try_fold(0usize, |sum, p| sum.checked_add(p.n))
@@ -11177,13 +8840,13 @@ mod imp {
             for part in parts {
                 let raw_bytes = part.n.checked_mul(k).and_then(|v| v.checked_mul(2))
                     .ok_or("Q8_0 source size overflow")?;
-                let (source, source_bytes) = backend.weight_ptr(part.cache_key)?;
+                let (source, source_bytes) = backend.weight_ptr(part.cache_key.as_str())?;
                 if source_bytes != raw_bytes {
-                    return Err(format!("Q8_0 source {}: {source_bytes} bytes, expected {raw_bytes}", part.cache_key));
+                    return Err(format!("Q8_0 source {}: {source_bytes} bytes, expected {raw_bytes}", part.cache_key.as_str()));
                 }
                 let part_blocks = part.n * (k / 32);
                 gpu_check(unsafe {
-                    makepad_cuda_quant_bf16_q8_0(
+                    crate::splash_quant::quant_bf16_q8_0(
                         source.cast::<u16>(), buffer.ptr.as_ptr().cast::<u8>().add(offset),
                         part_blocks as u32, status.ptr.as_ptr().cast::<u32>(), backend.stream,
                     )
@@ -11195,7 +8858,8 @@ mod imp {
             if status.read_u32s(1, backend.stream)?[0] != 0 {
                 return Err(format!("nonfinite Q8_0 source for {qualified_key}"));
             }
-            backend.weight_buffers.insert(qualified_key.to_owned(), buffer);
+            backend.dead_owners.holds(qualified_key);
+            backend.weight_buffers.insert(qualified_key.to_owned(), buffer.into());
             Ok(())
         })
     }
@@ -11242,17 +8906,31 @@ mod imp {
         }
     }
 
-    fn quant_part_key(cache_namespace: &str, cache_key: &str, ggml_type: u32) -> String {
+    fn validate_pairs_header(ty: u32, n: usize, k: usize, bytes: &[u8]) -> Result<(), String> {
+        let prescale = match ty {
+            GGML_TYPE_H3_NVFP4_PAIRS => 0,
+            GGML_TYPE_H3_NVFP4_PAIRS_PRESCALE => 1,
+            _ => return Ok(()),
+        };
+        let expected = [crate::quant::H3_NVFP4_PAIRS_MAGIC, u32::try_from(n).map_err(|_| "H3 row overflow")?,
+            u32::try_from(k).map_err(|_| "H3 column overflow")?, prescale];
+        if !bytes.iter().take(16).copied().eq(expected.into_iter().flat_map(u32::to_le_bytes)) {
+            return Err(format!("invalid H3 NVFP4 header for {n}x{k} prescale={prescale}"));
+        }
+        Ok(())
+    }
+
+    fn quant_part_key(owner: &WeightOwner, cache_key: &str, ggml_type: u32) -> String {
         // The type rides in the key so a format change can never silently
         // reuse a stale same-size buffer cached under another layout.
-        format!("{cache_namespace}::{cache_key}::q{ggml_type}")
+        format!("{}::{cache_key}::q{ggml_type}", owner.namespace())
     }
 
     /// `gpu_weight_cache_ensure` twin for quantized linears: uploads the raw
     /// quantized payload verbatim (K-quant block stream / NVFP4 pairs blob)
     /// under the type-suffixed key the quantized gemm path looks up.
     pub fn gpu_weight_cache_ensure_quant<F>(
-        cache_namespace: &str,
+        owner: &WeightOwner,
         cache_key: &str,
         bt_ggml_type: u32,
         n: usize,
@@ -11263,7 +8941,7 @@ mod imp {
         F: FnOnce() -> Result<Vec<u8>, String>,
     {
         let payload_bytes = quant_linear_payload_bytes(bt_ggml_type, n, k)?;
-        let qualified_key = quant_part_key(cache_namespace, cache_key, bt_ggml_type);
+        let qualified_key = quant_part_key(owner, cache_key, bt_ggml_type);
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
             backend.cached_weight_buffer(&qualified_key, payload_bytes, || {
@@ -11274,64 +8952,67 @@ mod imp {
                         raw.len()
                     ));
                 }
+                validate_pairs_header(bt_ggml_type, n, k, &raw)?;
                 Ok(raw)
             })
         })
     }
 
-    /// Marks weight-cache key prefixes that must survive allocation-failure
-    /// recovery on this thread (the resident FLUX checkpoint namespaces).
-    /// Replaces the previous protected set; pass an empty vec to clear.
+    /// Marks weight owners that must survive allocation-failure
+    /// recovery on this thread (the resident checkpoint owners).
+    /// Replaces the previous protected set; pass an empty slice to clear.
     /// Protection only guards the implicit OOM eviction ladder — explicit
-    /// `gpu_weight_cache_evict_prefix` calls (model switch/unload) still
+    /// `gpu_weight_cache_evict_owner` / `gpu_weight_cache_evict_keys` calls (model switch/unload) still
     /// evict protected keys, keeping residency reporting truthful.
-    pub fn gpu_weight_cache_protect_prefixes(prefixes: Vec<String>) -> Result<(), String> {
+    pub fn gpu_weight_cache_protect(owners: &[&WeightOwner]) -> Result<(), String> {
         with_dense_linear_backend(|backend| {
-            backend.protected_prefixes = prefixes;
+            backend.protected_prefixes = owners.iter().map(|owner| owner.namespace().to_owned()).collect();
             Ok(())
         })
     }
 
-    /// Drop every cached weight buffer whose qualified key starts with
-    /// `prefix` (e.g. the H3 text-encoder namespace after its encode pass).
+    /// Drop all cached weight buffers belonging to this owner, including representations.
     /// Returns the number of buffers freed.
-    pub fn gpu_weight_cache_evict_prefix(prefix: &str) -> Result<usize, String> {
+    pub fn gpu_weight_cache_evict_owner(owner: &WeightOwner) -> Result<usize, String> {
         with_dense_linear_backend(|backend| {
-            let keys: Vec<String> = backend
-                .weight_buffers
-                .keys()
-                .filter(|key| key.starts_with(prefix))
-                .cloned()
-                .collect();
-            let count = keys.len();
-            for key in keys {
-                backend.weight_buffers.remove(&key);
-            }
-            Ok(count)
+            let before = backend.weight_buffers.len();
+            backend.weight_buffers.retain(|key, _| !key.starts_with(owner.namespace()));
+            Ok(before - backend.weight_buffers.len())
         })
     }
 
-    /// Drop cached dense-linear weights matching `prefix` without creating a
-    /// CUDA backend when this thread has never used one. Lifecycle teardown
-    /// uses this variant: unloading a cold/CPU model must not initialize a
-    /// device merely to discover that there is nothing to release.
-    pub fn gpu_weight_cache_evict_prefix_if_loaded(prefix: &str) -> Result<usize, String> {
+    /// Drop cached weight buffers whose qualified keys start with this owner's key.
+    /// Returns the number of buffers freed.
+    pub fn gpu_weight_cache_evict_keys(prefix: &WeightKey) -> Result<usize, String> {
+        with_dense_linear_backend(|backend| {
+            let before = backend.weight_buffers.len();
+            backend.weight_buffers.retain(|key, _| !key.starts_with(prefix.as_str()));
+            Ok(before - backend.weight_buffers.len())
+        })
+    }
+
+    /// Resident entries and bytes for a non-owning trace, without initializing CUDA.
+    pub fn gpu_weight_cache_resident(owner: &WeightOwnerTrace) -> Result<(usize, usize), String> {
         DENSE_LINEAR_BACKEND.with(|slot| {
             let mut slot = slot.borrow_mut();
-            let Some(backend) = slot.as_mut() else {
-                return Ok(0);
-            };
+            let Some(backend) = slot.as_mut() else { return Ok((0, 0)); };
+            backend.drain_dead_owners()?;
+            Ok(backend.weight_buffers.iter()
+                .filter(|(key, _)| key.starts_with(owner.namespace()))
+                .fold((0, 0), |(count, bytes), (_, buffer)|
+                    (count + 1, bytes + buffer.size_bytes)))
+        })
+    }
+
+    /// Drop every cached dense-linear weight without initializing a cold CUDA backend.
+    pub fn gpu_weight_cache_evict_all_if_loaded() -> Result<usize, String> {
+        DENSE_LINEAR_BACKEND.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let Some(backend) = slot.as_mut() else { return Ok(0); };
             backend.prepare_device()?;
-            let keys: Vec<String> = backend
-                .weight_buffers
-                .keys()
-                .filter(|key| key.starts_with(prefix))
-                .cloned()
-                .collect();
-            let count = keys.len();
-            for key in keys {
-                backend.weight_buffers.remove(&key);
-            }
+            backend.drain_dead_owners()?;
+            let count = backend.weight_buffers.len();
+            backend.weight_buffers.clear();
             Ok(count)
         })
     }
@@ -11349,6 +9030,7 @@ mod imp {
                 return Ok(());
             };
             backend.prepare_device()?;
+            backend.drain_dead_owners()?;
             let mut sync_error = None;
             if let Some(ring) = backend.stream_ring.as_ref() {
                 if let Err(error) = crate::synchronize_stream(ring.copy_stream) {
@@ -11368,6 +9050,7 @@ mod imp {
                 ring.resident = [-1, -1];
                 ring.upload_waited = [true, true];
             }
+            backend.fp8_lt.clear();
             // cudaFree provides the final release barrier even when the
             // explicit stream sync reported an error. Clear every reusable
             // dense buffer before returning either result.
@@ -11519,7 +9202,7 @@ mod imp {
             let v16 = gpu_pool_acquire(elems * size_of::<u16>())?;
             for (src, dst) in [(q, &q16), (k, &k16), (v, &v16)] {
                 let status = unsafe {
-                    makepad_cuda_f32_to_bf16(
+                    crate::splash_ops::f32_to_bf16(
                         src.device_ptr()?,
                         dst.ptr.as_ptr().cast::<u16>(),
                         elems as u32,
@@ -11531,7 +9214,7 @@ mod imp {
             let out = GpuTensor::from_pool(seq, hidden)?;
             let win = if window + 1 >= seq { 0 } else { window as i32 };
             let status = unsafe {
-                makepad_cuda_flash_attention2_sliding_bf16(
+                crate::splash_diff_mma::flash_attention2_sliding_bf16(
                     q16.ptr.as_ptr().cast::<u16>(),
                     k16.ptr.as_ptr().cast::<u16>(),
                     v16.ptr.as_ptr().cast::<u16>(),
@@ -11750,14 +9433,14 @@ mod imp {
                 for (src, dst) in [(q, &q16), (k, &k16), (v, &v16)] {
                     let status = unsafe {
                         if bf16 {
-                            makepad_cuda_f32_to_bf16(
+                            crate::splash_ops::f32_to_bf16(
                                 src.device_ptr()?,
                                 dst.ptr.as_ptr().cast::<u16>(),
                                 elems as u32,
                                 backend.stream,
                             )
                         } else {
-                            makepad_cuda_f32_to_f16(
+                            crate::splash_diff_core::f32_to_f16(
                                 src.device_ptr()?,
                                 dst.ptr.as_ptr().cast::<u16>(),
                                 elems as u32,
@@ -11784,7 +9467,7 @@ mod imp {
             let out = GpuTensor::from_pool(seq, hidden)?;
             let status = unsafe {
                 if bf16 {
-                    makepad_cuda_flash_attention2_causal_bf16(
+                    crate::splash_diff_mma::flash_attention2_causal_bf16(
                         q_ptr,
                         k_ptr,
                         v_ptr,
@@ -11796,7 +9479,7 @@ mod imp {
                         backend.stream,
                     )
                 } else {
-                    makepad_cuda_flash_attention2_causal_f32(
+                    crate::splash_diff_mma::flash_attention2_causal_f32(
                         q_ptr,
                         k_ptr,
                         v_ptr,
@@ -11867,14 +9550,14 @@ mod imp {
                 ] {
                     let status = unsafe {
                         if bf16 {
-                            makepad_cuda_f32_to_bf16(
+                            crate::splash_ops::f32_to_bf16(
                                 src.device_ptr()?,
                                 dst.ptr.as_ptr().cast::<u16>(),
                                 elems as u32,
                                 backend.stream,
                             )
                         } else {
-                            makepad_cuda_f32_to_f16(
+                            crate::splash_diff_core::f32_to_f16(
                                 src.device_ptr()?,
                                 dst.ptr.as_ptr().cast::<u16>(),
                                 elems as u32,
@@ -11901,7 +9584,7 @@ mod imp {
             let out = GpuTensor::from_pool(q_len, hidden)?;
             let status = unsafe {
                 if bf16 {
-                    makepad_cuda_flash_attention2_cross_bf16(
+                    crate::splash_diff_mma::flash_attention2_cross_bf16(
                         q_ptr,
                         k_ptr,
                         v_ptr,
@@ -11914,7 +9597,7 @@ mod imp {
                         backend.stream,
                     )
                 } else {
-                    makepad_cuda_flash_attention2_cross_f32(
+                    crate::splash_diff_mma::flash_attention2_cross_f32(
                         q_ptr,
                         k_ptr,
                         v_ptr,
@@ -11979,7 +9662,7 @@ mod imp {
                 (v, &v16, kv_elems),
             ] {
                 let status = unsafe {
-                    makepad_cuda_f32_to_bf16_rn(
+                    crate::splash_diff_core::f32_to_bf16_rn(
                         src.device_ptr()?,
                         dst.ptr.as_ptr().cast::<u16>(),
                         elems as u32,
@@ -11990,7 +9673,7 @@ mod imp {
             }
             let out = GpuTensor::from_pool(q_len, hidden)?;
             let status = unsafe {
-                makepad_cuda_flash_attention2_cross_bf16(
+                crate::splash_diff_mma::flash_attention2_cross_bf16(
                     q16.ptr.as_ptr().cast::<u16>(),
                     k16.ptr.as_ptr().cast::<u16>(),
                     v16.ptr.as_ptr().cast::<u16>(),
@@ -12012,7 +9695,7 @@ mod imp {
         })
     }
 
-    // Must match SPLIT_KV_CHUNK in kernels/diffusion_ops.cu for both cache
+    // Must match SPLIT_CHUNK in src/splash_diff_mma.rs for both cache
     // dtypes and both host-length and graph-replay workspace layouts.
     const ATTENTION_DECODE_SPLIT_POSITIONS: usize = 32;
 
@@ -12056,7 +9739,7 @@ mod imp {
             let workspace = GpuTensor::from_pool(head_count * splits, 130)?;
             let out = GpuTensor::from_pool(1, q.cols)?;
             let status = unsafe {
-                makepad_cuda_attention_gqa_decode_split_f32(
+                crate::splash_diff_mma::attention_gqa_decode_split_f32(
                     q.device_ptr()?,
                     k.device_ptr()?,
                     v.device_ptr()?,
@@ -12101,7 +9784,7 @@ mod imp {
             let workspace = GpuTensor::from_pool(head_count * splits, 130)?;
             let out = GpuTensor::from_pool(1, q.cols)?;
             gpu_check(unsafe {
-                makepad_cuda_attention_gqa_decode_split_device_f32(
+                crate::splash_diff_mma::attention_gqa_decode_split_device_f32(
                     q.device_ptr()?, k.device_ptr()?, v.device_ptr()?, workspace.device_ptr()?,
                     out.device_ptr()?, sequence.device_ptr()?.cast::<u32>(), k.rows as u32,
                     head_count as u32, kv_heads as u32, scale, backend.stream,
@@ -12136,7 +9819,7 @@ mod imp {
             let workspace = GpuTensor::from_pool(head_count * splits, 130)?;
             let out = GpuTensor::from_pool(1, q.cols)?;
             gpu_check(unsafe {
-                makepad_cuda_attention_gqa_decode_split_bf16(
+                crate::splash_diff_mma::attention_gqa_decode_split_bf16(
                     q.device_ptr()?, k.device_ptr_u16()?, v.device_ptr_u16()?, workspace.device_ptr()?,
                     out.device_ptr()?, sequence as u32, head_count as u32, kv_heads as u32,
                     scale, backend.stream,
@@ -12172,7 +9855,7 @@ mod imp {
             let workspace = GpuTensor::from_pool(head_count * splits, 130)?;
             let out = GpuTensor::from_pool(1, q.cols)?;
             gpu_check(unsafe {
-                makepad_cuda_attention_gqa_decode_split_device_bf16(
+                crate::splash_diff_mma::attention_gqa_decode_split_device_bf16(
                     q.device_ptr()?, k.device_ptr_u16()?, v.device_ptr_u16()?, workspace.device_ptr()?,
                     out.device_ptr()?, sequence.device_ptr()?.cast::<u32>(), k.rows as u32,
                     head_count as u32, kv_heads as u32, scale, backend.stream,
@@ -12231,7 +9914,7 @@ mod imp {
                 (v, &v16, kv_elems),
             ] {
                 let status = unsafe {
-                    makepad_cuda_f32_to_bf16_rn(
+                    crate::splash_diff_core::f32_to_bf16_rn(
                         src.device_ptr()?,
                         dst.ptr.as_ptr().cast::<u16>(),
                         elems as u32,
@@ -12242,7 +9925,7 @@ mod imp {
             }
             let out = GpuTensor::from_pool(q_len, q.cols)?;
             let status = unsafe {
-                makepad_cuda_flash_attention2_gqa_bf16(
+                crate::splash_diff_mma::flash_attention2_gqa_bf16(
                     q16.ptr.as_ptr().cast::<u16>(),
                     k16.ptr.as_ptr().cast::<u16>(),
                     v16.ptr.as_ptr().cast::<u16>(),
@@ -12309,7 +9992,7 @@ mod imp {
                 (v, &v16, kv_elems),
             ] {
                 let status = unsafe {
-                    makepad_cuda_f32_to_bf16_rn_f16(
+                    crate::splash_diff_core::f32_to_bf16_rn_f16(
                         src.device_ptr()?,
                         dst.ptr.as_ptr().cast::<u16>(),
                         elems as u32,
@@ -12320,7 +10003,7 @@ mod imp {
             }
             let out = GpuTensor::from_pool(q_len, hidden)?;
             let status = unsafe {
-                makepad_cuda_flash_attention2_cross_f32(
+                crate::splash_diff_mma::flash_attention2_cross_f32(
                     q16.ptr.as_ptr().cast::<u16>(),
                     k16.ptr.as_ptr().cast::<u16>(),
                     v16.ptr.as_ptr().cast::<u16>(),
@@ -12541,7 +10224,7 @@ mod imp {
                 let v16 = gpu_pool_acquire(elems * size_of::<u16>())?;
                 for (src, dst) in [(q, &q16), (k, &k16), (v, &v16)] {
                     let status = unsafe {
-                        makepad_cuda_f32_to_f16(
+                        crate::splash_diff_core::f32_to_f16(
                             src.device_ptr()?,
                             dst.ptr.as_ptr().cast::<u16>(),
                             elems as u32,
@@ -12566,7 +10249,7 @@ mod imp {
             };
             let out = GpuTensor::from_pool(seq, hidden)?;
             let status = unsafe {
-                makepad_cuda_flash_attention2_f32(
+                crate::splash_diff_mma::flash_attention2_f32(
                     q_ptr,
                     k_ptr,
                     v_ptr,
@@ -12672,14 +10355,14 @@ mod imp {
                 for (src, dst) in [(q, &q16), (k, &k16), (v, &v16)] {
                     let status = unsafe {
                         if precision == PackedAttentionPrecision::Bf16 {
-                            makepad_cuda_f32_to_bf16(
+                            crate::splash_ops::f32_to_bf16(
                                 src.device_ptr()?,
                                 dst.ptr.as_ptr().cast::<u16>(),
                                 elems as u32,
                                 backend.stream,
                             )
                         } else {
-                            makepad_cuda_f32_to_f16(
+                            crate::splash_diff_core::f32_to_f16(
                                 src.device_ptr()?,
                                 dst.ptr.as_ptr().cast::<u16>(),
                                 elems as u32,
@@ -12742,7 +10425,7 @@ mod imp {
             }
             let status = match mask {
                 PackedAttentionMask::Causal => unsafe {
-                    makepad_cuda_softmax_rows_causal_f32(
+                    crate::splash_ops::softmax_rows_causal_f32(
                         scores_ptr,
                         seq as u32,
                         (head_count * seq) as u32,
@@ -12756,7 +10439,7 @@ mod imp {
                     motion_tokens,
                     band_radius,
                 } => unsafe {
-                    makepad_cuda_softmax_rows_motion_text_f32(
+                    crate::splash_diff_vision::softmax_rows_motion_text_f32(
                         scores_ptr,
                         scores_ptr,
                         (head_count * seq) as u32,
@@ -12768,7 +10451,7 @@ mod imp {
                     )
                 },
                 PackedAttentionMask::None => unsafe {
-                    makepad_cuda_softmax_rows_precise_f32(
+                    crate::splash_diff_vision::softmax_rows_precise_f32(
                         scores_ptr,
                         scores_ptr,
                         (head_count * seq) as u32,
@@ -12778,7 +10461,7 @@ mod imp {
                     )
                 },
                 PackedAttentionMask::Sliding { window } => unsafe {
-                    makepad_cuda_softmax_rows_sliding_f32(
+                    crate::splash_diff_vision::softmax_rows_sliding_f32(
                         scores_ptr,
                         scores_ptr,
                         (head_count * seq) as u32,
@@ -12809,14 +10492,14 @@ mod imp {
                 let p16_dst: *mut u16 = p_ptr.cast_mut().cast::<u16>();
                 let status = unsafe {
                     if precision == PackedAttentionPrecision::Bf16 {
-                        makepad_cuda_f32_to_bf16(
+                        crate::splash_ops::f32_to_bf16(
                             scores_ptr,
                             p16_dst,
                             scores_len as u32,
                             backend.stream,
                         )
                     } else {
-                        makepad_cuda_f32_to_f16(
+                        crate::splash_diff_core::f32_to_f16(
                             scores_ptr,
                             p16_dst,
                             scores_len as u32,
@@ -12909,7 +10592,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, x.cols)?;
             let status = unsafe {
-                makepad_cuda_gelu_f32_precise(
+                crate::splash_diff_core::gelu_f32_precise(
                     x.device_ptr()?,
                     out.device_ptr()?,
                     (x.rows * x.cols) as u32,
@@ -12933,7 +10616,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool_half(x.rows, x.cols)?;
             let status = unsafe {
-                makepad_cuda_gelu_f16(
+                crate::splash_diff_core::gelu_f16(
                     x.device_ptr_u16()?,
                     bias_ptr.unwrap_or(std::ptr::null()),
                     out.device_ptr_u16()?,
@@ -12952,7 +10635,7 @@ mod imp {
     /// device-cached under the given key.
     pub fn gpu_gelu_bias_f16(
         x: &GpuTensor,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         cache_key: &str,
         bias: &[f32],
     ) -> Result<GpuTensor, String> {
@@ -12965,7 +10648,7 @@ mod imp {
         let prof_start = std::time::Instant::now();
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            let key = format!("{cache_namespace}::{cache_key}::b");
+            let key = format!("{}::{cache_key}::b", owner.namespace());
             let bias_bytes = bias.len() * size_of::<f32>();
             backend.cached_weight_buffer(&key, bias_bytes, || {
                 let raw = unsafe {
@@ -12983,7 +10666,7 @@ mod imp {
                 .cast::<f32>()
                 .cast_const();
             let status = unsafe {
-                makepad_cuda_gelu_f16(
+                crate::splash_diff_core::gelu_f16(
                     x.device_ptr_u16()?,
                     bias_ptr,
                     out.device_ptr_u16()?,
@@ -13017,7 +10700,7 @@ mod imp {
             let out = GpuTensor::from_pool_half(x.rows, x.cols)?;
             let mods_ptr = mods.device_ptr()?;
             let status = unsafe {
-                makepad_cuda_layer_norm_mul_add_f32_out16(
+                crate::splash_diff_core::layer_norm_mul_add_f32_out16(
                     x.device_ptr()?,
                     mods_ptr.add(scale_off),
                     mods_ptr.add(shift_off),
@@ -13050,7 +10733,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(a.rows, a.cols)?;
             let status = unsafe {
-                makepad_cuda_mul_f32_precise(
+                crate::splash_diff_core::mul_f32_precise(
                     a.device_ptr()?,
                     b.device_ptr()?,
                     out.device_ptr()?,
@@ -13096,7 +10779,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, x.cols)?;
             let copy_status = unsafe {
-                makepad_cuda_copy_f32(
+                crate::splash_ops::copy_f32(
                     x.device_ptr()?,
                     out.device_ptr()?,
                     len_u32,
@@ -13105,7 +10788,7 @@ mod imp {
             };
             gpu_check(copy_status)?;
             let add_status = unsafe {
-                makepad_cuda_add_planes_vec_f32(
+                crate::splash_diff_core::add_planes_vec_f32(
                     out.device_ptr()?,
                     row_bias.device_ptr()?,
                     cols_u32,
@@ -13131,7 +10814,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, x.cols)?;
             let status = unsafe {
-                makepad_cuda_add_cols_broadcast_f32(
+                crate::splash_diff_core::add_cols_broadcast_f32(
                     x.device_ptr()?,
                     bias.device_ptr()?,
                     out.device_ptr()?,
@@ -13159,7 +10842,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(a.rows, a.cols)?;
             let status = unsafe {
-                makepad_cuda_add_f32_precise(
+                crate::splash_diff_core::add_f32_precise(
                     a.device_ptr()?,
                     b.device_ptr()?,
                     out.device_ptr()?,
@@ -13191,7 +10874,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, x.cols)?;
             let status = unsafe {
-                makepad_cuda_snake_rows_f32(
+                crate::splash_diff_core::snake_rows_f32(
                     x.device_ptr()?,
                     alpha_g.device_ptr()?,
                     inv_g.device_ptr()?,
@@ -13231,7 +10914,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(out_len, out_ch)?;
             let status = unsafe {
-                makepad_cuda_tconv_stitch_f32(
+                crate::splash_diff_core::tconv_stitch_f32(
                     y_hi.device_ptr()?,
                     y_lo.device_ptr()?,
                     out.device_ptr()?,
@@ -13288,7 +10971,7 @@ mod imp {
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_add_f32_precise(
+                crate::splash_diff_core::add_f32_precise(
                     a.device_ptr()?,
                     b.device_ptr()?,
                     out.device_ptr()?,
@@ -13310,7 +10993,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(a.rows, a.cols)?;
             let status = unsafe {
-                makepad_cuda_add_bf16_f32(
+                crate::splash_diff_core::add_bf16_f32(
                     a.device_ptr()?,
                     b.device_ptr()?,
                     out.device_ptr()?,
@@ -13333,7 +11016,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, x.cols)?;
             let status = unsafe {
-                makepad_cuda_bf16_round_f32(
+                crate::splash_diff_core::bf16_round_f32(
                     x.device_ptr()?,
                     out.device_ptr()?,
                     (x.rows * x.cols) as u32,
@@ -13364,7 +11047,7 @@ mod imp {
             let out = GpuTensor::from_pool(residual.rows, residual.cols)?;
             let out_ptr = out.device_ptr()?;
             let status = unsafe {
-                makepad_cuda_mul_rows_vec_f32(
+                crate::splash_diff_core::mul_rows_vec_f32(
                     update.device_ptr()?,
                     gate_buf.ptr.as_ptr().cast::<f32>(),
                     out_ptr,
@@ -13375,7 +11058,7 @@ mod imp {
             };
             gpu_check(status)?;
             let status = unsafe {
-                makepad_cuda_add_f32_precise(
+                crate::splash_diff_core::add_f32_precise(
                     residual.device_ptr()?,
                     out_ptr,
                     out_ptr,
@@ -13420,7 +11103,7 @@ mod imp {
                 GpuTensor::from_pool(x.rows, len)?
             };
             let status = unsafe {
-                makepad_cuda_copy_submatrix_f32(
+                crate::splash_diff_core::copy_submatrix_f32(
                     x.storage_ptr()?.add(start_u),
                     out.storage_ptr()?,
                     stride_u as u32,
@@ -13460,7 +11143,7 @@ mod imp {
             for part in parts {
                 let part_u = gpu_copy_units(half, part.cols, "gpu_concat_cols")?;
                 let status = unsafe {
-                    makepad_cuda_copy_submatrix_f32(
+                    crate::splash_diff_core::copy_submatrix_f32(
                         part.storage_ptr()?,
                         out_ptr.add(col_off),
                         part_u as u32,
@@ -13530,7 +11213,7 @@ mod imp {
             let out_ptr = out.storage_ptr()?;
             for (part, row_off) in [(a, 0usize), (b, a.rows)] {
                 let status = unsafe {
-                    makepad_cuda_copy_submatrix_f32(
+                    crate::splash_diff_core::copy_submatrix_f32(
                         part.storage_ptr()?,
                         out_ptr.add(row_off * cols_u),
                         cols_u as u32,
@@ -13594,7 +11277,7 @@ mod imp {
             let mut row_off = 0usize;
             for part in parts {
                 let status = unsafe {
-                    makepad_cuda_copy_submatrix_f32(
+                    crate::splash_diff_core::copy_submatrix_f32(
                         part.storage_ptr()?,
                         out_ptr.add(row_off * cols_u),
                         cols_u as u32,
@@ -13644,7 +11327,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(parents.len() * (prior_sequence + 1), prior.cols)?;
             let status = unsafe {
-                makepad_cuda_beam_cache_reorder_append_f32(
+                crate::splash_diff_vision::beam_cache_reorder_append_f32(
                     prior.device_ptr()?,
                     step.device_ptr()?,
                     parent_gpu.device_ptr()?.cast::<u32>(),
@@ -13679,7 +11362,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, x.cols)?;
             let status = unsafe {
-                makepad_cuda_silu_f32_precise(
+                crate::splash_diff_core::silu_f32_precise(
                     x.device_ptr()?,
                     out.device_ptr()?,
                     (x.rows * x.cols) as u32,
@@ -13692,7 +11375,7 @@ mod imp {
     }
 
     /// Stride-1 "same" planar conv2d; weights are device-cached under
-    /// `{cache_namespace}::{weight_cache_key}` so warm decodes upload nothing.
+    /// `{owner.namespace()}::{weight_cache_key}` so warm decodes upload nothing.
     ///
     /// Odd kernels with matching "same" padding use implicit GEMM: the input
     /// is zero-padded + converted to f16
@@ -13705,7 +11388,7 @@ mod imp {
         x: &GpuTensor,
         width: usize,
         height: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         weight_cache_key: &str,
         weights: &[f32],
         bias: &[f32],
@@ -13733,7 +11416,7 @@ mod imp {
                 x,
                 width,
                 height,
-                cache_namespace,
+                owner,
                 weight_cache_key,
                 weights,
                 bias,
@@ -13745,7 +11428,7 @@ mod imp {
                 x,
                 width,
                 height,
-                cache_namespace,
+                owner,
                 weight_cache_key,
                 weights,
                 bias,
@@ -13759,7 +11442,7 @@ mod imp {
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
             let weight_bytes = weights.len() * size_of::<f32>();
-            let qualified_key = format!("{cache_namespace}::{weight_cache_key}");
+            let qualified_key = format!("{}::{weight_cache_key}", owner.namespace());
             backend.cached_weight_buffer(&qualified_key, weight_bytes, || {
                 let raw = unsafe {
                     std::slice::from_raw_parts(weights.as_ptr().cast::<u8>(), weight_bytes)
@@ -13773,7 +11456,7 @@ mod imp {
                 .get(&qualified_key)
                 .ok_or_else(|| format!("missing cached CUDA conv weight buffer {qualified_key}"))?;
             let status = unsafe {
-                makepad_cuda_conv2d_planar_f32(
+                crate::splash_diff_vision::conv2d_planar_f32(
                     x.device_ptr()?,
                     weight.ptr.as_ptr().cast::<f32>(),
                     bias_buf.ptr.as_ptr().cast::<f32>(),
@@ -13885,7 +11568,7 @@ mod imp {
         width: usize,
         height: usize,
         groups: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         cache_key: &str,
         gamma: &[f32],
         beta: &[f32],
@@ -13907,7 +11590,7 @@ mod imp {
                 height,
                 batch,
                 groups,
-                cache_namespace,
+                owner,
                 cache_key,
                 gamma,
                 beta,
@@ -13918,8 +11601,8 @@ mod imp {
         let prof_start = std::time::Instant::now();
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            let g_key = format!("{cache_namespace}::{cache_key}::gn_w");
-            let b_key = format!("{cache_namespace}::{cache_key}::gn_b");
+            let g_key = format!("{}::{cache_key}::gn_w", owner.namespace());
+            let b_key = format!("{}::{cache_key}::gn_b", owner.namespace());
             backend.cached_weight_buffer(&g_key, gamma.len() * size_of::<f32>(), || {
                 let raw = unsafe {
                     std::slice::from_raw_parts(
@@ -14208,7 +11891,7 @@ mod imp {
         height: usize,
         out_width: usize,
         out_height: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         weight_cache_key: &str,
         weights: &[f32],
         bias: &[f32],
@@ -14244,7 +11927,7 @@ mod imp {
                 channels,
                 width,
                 height,
-                cache_namespace,
+                owner,
                 weight_cache_key,
                 weights,
                 bias,
@@ -14260,7 +11943,7 @@ mod imp {
                 height,
                 out_width,
                 out_height,
-                cache_namespace,
+                owner,
                 weight_cache_key,
                 weights,
                 bias,
@@ -14344,14 +12027,14 @@ mod imp {
                     })?
                 };
                 let w_key = if x.half {
-                    format!("{cache_namespace}::{weight_cache_key}::nchw16")
+                    format!("{}::{weight_cache_key}::nchw16", owner.namespace())
                 } else {
-                    format!("{cache_namespace}::{weight_cache_key}")
+                    format!("{}::{weight_cache_key}", owner.namespace())
                 };
                 let bias_key = if x.half {
-                    format!("{cache_namespace}::{weight_cache_key}::bias16")
+                    format!("{}::{weight_cache_key}::bias16", owner.namespace())
                 } else {
-                    format!("{cache_namespace}::{weight_cache_key}::bias")
+                    format!("{}::{weight_cache_key}::bias", owner.namespace())
                 };
                 if x.half {
                     backend.cached_weight_buffer(
@@ -14443,27 +12126,12 @@ mod imp {
         }
     }
 
-    /// Round-to-nearest-even f16 packing — bit-matches torch `.half()`
-    /// weight casts.  The RealESRGAN parity lock is calibrated against it;
-    /// the truncating [`pack_f16_bytes`] stays for consumers whose dumps
-    /// were recorded with it.
-    fn pack_f16_bytes_rn(values: &[f32]) -> Vec<u8> {
-        let mut packed = vec![0u16; values.len()];
-        for (dst, src) in packed.iter_mut().zip(values) {
-            *dst = crate::quant::f32_to_f16_rn(*src);
-        }
-        unsafe {
-            std::slice::from_raw_parts(packed.as_ptr().cast::<u8>(), packed.len() * size_of::<u16>())
-                .to_vec()
-        }
-    }
-
     fn gpu_conv2d_1x1_nchw_packed_f16(
         x: &GpuTensor,
         channels: usize,
         width: usize,
         height: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         weight_cache_key: &str,
         weights: &[f32],
         bias: &[f32],
@@ -14477,7 +12145,7 @@ mod imp {
         let prof_start = std::time::Instant::now();
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            let w_key = format!("{cache_namespace}::{weight_cache_key}::nchw16");
+            let w_key = format!("{}::{weight_cache_key}::nchw16", owner.namespace());
             backend.cached_weight_buffer(&w_key, weights.len() * size_of::<u16>(), || {
                 Ok(pack_f16_bytes(weights))
             })?;
@@ -14517,7 +12185,7 @@ mod imp {
                 )
                 .map_err(|err| format!("packed nchw 1x1 gemm: {err}"))?;
             }
-            let bias_key = format!("{cache_namespace}::{weight_cache_key}::bias16");
+            let bias_key = format!("{}::{weight_cache_key}::bias16", owner.namespace());
             backend.cached_weight_buffer(&bias_key, bias.len() * size_of::<u16>(), || {
                 Ok(pack_f16_bytes(bias))
             })?;
@@ -14546,7 +12214,7 @@ mod imp {
         batch: usize,
         width: usize,
         height: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         weight_cache_key: &str,
         weights: &[f32],
         bias: &[f32],
@@ -14563,7 +12231,7 @@ mod imp {
             height,
             width,
             height,
-            cache_namespace,
+            owner,
             weight_cache_key,
             weights,
             bias,
@@ -14585,7 +12253,7 @@ mod imp {
         height: usize,
         out_width: usize,
         out_height: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         weight_cache_key: &str,
         weights: &[f32],
         bias: &[f32],
@@ -14614,7 +12282,7 @@ mod imp {
         if kw == 1 && kh == 1 && pad_x == 0 && pad_y == 0 && stride_x == 1 && stride_y == 1 {
             return gpu_conv2d_1x1_nhwc_f16(
                 x,
-                cache_namespace,
+                owner,
                 weight_cache_key,
                 weights,
                 bias,
@@ -14683,7 +12351,7 @@ mod imp {
                         Ok(slot.as_ref().unwrap().ptr.as_ptr())
                     })?
                 };
-                let w_key = format!("{cache_namespace}::{weight_cache_key}::nhwc16");
+                let w_key = format!("{}::{weight_cache_key}::nhwc16", owner.namespace());
                 backend.cached_weight_buffer(&w_key, weights.len() * size_of::<u16>(), || {
                     let packed = pack_filter_nhwc_f16(weights, out_channels, in_channels, kh, kw);
                     let raw = unsafe {
@@ -14708,7 +12376,7 @@ mod imp {
                     ws_ptr,
                     backend.stream,
                 )?;
-                let bias_key = format!("{cache_namespace}::{weight_cache_key}::bias16");
+                let bias_key = format!("{}::{weight_cache_key}::bias16", owner.namespace());
                 backend.cached_weight_buffer(&bias_key, bias.len() * size_of::<u16>(), || {
                     let mut packed = vec![0u16; bias.len()];
                     for (dst, src) in packed.iter_mut().zip(bias) {
@@ -14743,7 +12411,7 @@ mod imp {
 
     fn gpu_conv2d_1x1_nhwc_f16(
         x: &GpuTensor,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         weight_cache_key: &str,
         weights: &[f32],
         bias: &[f32],
@@ -14755,7 +12423,7 @@ mod imp {
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
             // W NHWC 1x1 is [oc, ic] row-major = same as [oc, ic] planar.
-            let w_key = format!("{cache_namespace}::{weight_cache_key}::imcf16");
+            let w_key = format!("{}::{weight_cache_key}::imcf16", owner.namespace());
             backend.cached_weight_buffer(&w_key, weights.len() * size_of::<u16>(), || {
                 let mut packed = vec![0u16; weights.len()];
                 for (dst, src) in packed.iter_mut().zip(weights) {
@@ -14811,7 +12479,7 @@ mod imp {
                 )
                 .map_err(|err| format!("nhwc 1x1 gemm: {err}"))?;
             }
-            let bias_key = format!("{cache_namespace}::{weight_cache_key}::bias16");
+            let bias_key = format!("{}::{weight_cache_key}::bias16", owner.namespace());
             backend.cached_weight_buffer(&bias_key, bias.len() * size_of::<u16>(), || {
                 let mut packed = vec![0u16; bias.len()];
                 for (dst, src) in packed.iter_mut().zip(bias) {
@@ -14853,7 +12521,7 @@ mod imp {
         batch: usize,
         width: usize,
         height: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         weight_cache_key: &str,
         weights: &[f32],
         bias: &[f32],
@@ -14870,7 +12538,7 @@ mod imp {
             height,
             width,
             height,
-            cache_namespace,
+            owner,
             weight_cache_key,
             weights,
             bias,
@@ -14892,7 +12560,7 @@ mod imp {
         height: usize,
         out_width: usize,
         out_height: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         weight_cache_key: &str,
         weights: &[f32],
         bias: &[f32],
@@ -14922,7 +12590,7 @@ mod imp {
                 x,
                 width,
                 batch * height,
-                cache_namespace,
+                owner,
                 weight_cache_key,
                 weights,
                 bias,
@@ -14944,7 +12612,7 @@ mod imp {
                 height,
                 out_width,
                 out_height,
-                cache_namespace,
+                owner,
                 weight_cache_key,
                 weights,
                 bias,
@@ -14968,7 +12636,7 @@ mod imp {
                 &x32,
                 width,
                 batch * height,
-                cache_namespace,
+                owner,
                 weight_cache_key,
                 weights,
                 bias,
@@ -14984,7 +12652,7 @@ mod imp {
             x,
             width,
             batch * height,
-            cache_namespace,
+            owner,
             weight_cache_key,
             weights,
             bias,
@@ -15000,7 +12668,7 @@ mod imp {
         x: &GpuTensor,
         width: usize,
         height: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         weight_cache_key: &str,
         weights: &[f32],
         bias: &[f32],
@@ -15011,7 +12679,7 @@ mod imp {
                 x,
                 width,
                 height,
-                cache_namespace,
+                owner,
                 weight_cache_key,
                 weights,
                 bias,
@@ -15022,7 +12690,7 @@ mod imp {
                 x,
                 width,
                 height,
-                cache_namespace,
+                owner,
                 weight_cache_key,
                 weights,
                 bias,
@@ -15069,7 +12737,7 @@ mod imp {
         height: usize,
         out_width: usize,
         out_height: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         weight_cache_key: &str,
         weights: &[f32],
         bias: &[f32],
@@ -15145,9 +12813,9 @@ mod imp {
                     })?
                 };
                 let w_key = if half {
-                    format!("{cache_namespace}::{weight_cache_key}::imcf16")
+                    format!("{}::{weight_cache_key}::imcf16", owner.namespace())
                 } else {
-                    format!("{cache_namespace}::{weight_cache_key}")
+                    format!("{}::{weight_cache_key}", owner.namespace())
                 };
                 if half {
                     backend.cached_weight_buffer(&w_key, weights.len() * size_of::<u16>(), || {
@@ -15202,7 +12870,7 @@ mod imp {
                     backend.stream,
                 )?;
                 if half {
-                    let bias_key = format!("{cache_namespace}::{weight_cache_key}::bias16");
+                    let bias_key = format!("{}::{weight_cache_key}::bias16", owner.namespace());
                     backend.cached_weight_buffer(&bias_key, bias.len() * size_of::<u16>(), || {
                         let mut packed = vec![0u16; bias.len()];
                         for (dst, src) in packed.iter_mut().zip(bias) {
@@ -15230,7 +12898,7 @@ mod imp {
                         backend.stream,
                     )?;
                 } else {
-                    let bias_key = format!("{cache_namespace}::{weight_cache_key}::bias");
+                    let bias_key = format!("{}::{weight_cache_key}::bias", owner.namespace());
                     backend.cached_weight_buffer(&bias_key, bias.len() * size_of::<f32>(), || {
                         let raw = unsafe {
                             std::slice::from_raw_parts(
@@ -15245,7 +12913,7 @@ mod imp {
                         .get(&bias_key)
                         .ok_or_else(|| format!("missing cached CUDA conv bias buffer {bias_key}"))?;
                     gpu_check(unsafe {
-                        makepad_cuda_add_planes_vec_f32(
+                        crate::splash_diff_core::add_planes_vec_f32(
                             out.device_ptr()?,
                             bias_buf.ptr.as_ptr().cast::<f32>(),
                             out_plane as u32,
@@ -15271,7 +12939,7 @@ mod imp {
         in_height: usize,
         out_width: usize,
         out_height: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         weight_cache_key: &str,
         weights: &[f32],
         bias: &[f32],
@@ -15299,7 +12967,7 @@ mod imp {
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
             let weight_bytes = weights.len() * size_of::<f32>();
-            let qualified_key = format!("{cache_namespace}::{weight_cache_key}");
+            let qualified_key = format!("{}::{weight_cache_key}", owner.namespace());
             backend.cached_weight_buffer(&qualified_key, weight_bytes, || {
                 let raw = unsafe {
                     std::slice::from_raw_parts(weights.as_ptr().cast::<u8>(), weight_bytes)
@@ -15313,7 +12981,7 @@ mod imp {
                 .get(&qualified_key)
                 .ok_or_else(|| format!("missing cached CUDA conv weight buffer {qualified_key}"))?;
             let status = unsafe {
-                makepad_cuda_conv2d_planar_strided_f32(
+                crate::splash_diff_vision::conv2d_planar_strided_f32(
                     x.device_ptr()?,
                     weight.ptr.as_ptr().cast::<f32>(),
                     bias_buf.ptr.as_ptr().cast::<f32>(),
@@ -15344,7 +13012,7 @@ mod imp {
         x: &GpuTensor,
         width: usize,
         height: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         weight_cache_key: &str,
         weights: &[f32],
         bias: &[f32],
@@ -15358,7 +13026,7 @@ mod imp {
         let prof_start = std::time::Instant::now();
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            let qualified_key = format!("{cache_namespace}::{weight_cache_key}::imcf16");
+            let qualified_key = format!("{}::{weight_cache_key}::imcf16", owner.namespace());
             backend.cached_weight_buffer(&qualified_key, weights.len() * size_of::<u16>(), || {
                 let mut packed = vec![0u16; weights.len()];
                 for (dst, src) in packed.iter_mut().zip(weights) {
@@ -15378,7 +13046,7 @@ mod imp {
                 .ok_or_else(|| format!("missing cached CUDA conv 1x1 buffer {qualified_key}"))?;
             let x16 = gpu_pool_acquire(in_channels * plane * size_of::<u16>())?;
             gpu_check(unsafe {
-                makepad_cuda_f32_to_f16(
+                crate::splash_diff_core::f32_to_f16(
                     x.device_ptr()?,
                     x16.ptr.as_ptr().cast::<u16>(),
                     (in_channels * plane) as u32,
@@ -15417,7 +13085,7 @@ mod imp {
                 .map_err(|err| format!("gpu_conv2d 1x1 gemm failed (oc={out_channels} ic={in_channels}): {err}"))?;
             }
             gpu_pool_release(x16);
-            let bias_key = format!("{cache_namespace}::{weight_cache_key}::bias");
+            let bias_key = format!("{}::{weight_cache_key}::bias", owner.namespace());
             backend.cached_weight_buffer(&bias_key, bias.len() * size_of::<f32>(), || {
                 let raw = unsafe {
                     std::slice::from_raw_parts(
@@ -15432,7 +13100,7 @@ mod imp {
                 .get(&bias_key)
                 .ok_or_else(|| format!("missing cached CUDA conv bias buffer {bias_key}"))?;
             gpu_check(unsafe {
-                makepad_cuda_add_planes_vec_f32(
+                crate::splash_diff_core::add_planes_vec_f32(
                     out.device_ptr()?,
                     bias_buf.ptr.as_ptr().cast::<f32>(),
                     plane as u32,
@@ -15449,7 +13117,7 @@ mod imp {
         x: &GpuTensor,
         width: usize,
         height: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         weight_cache_key: &str,
         weights: &[f32],
         bias: &[f32],
@@ -15463,7 +13131,7 @@ mod imp {
         let prof_start = std::time::Instant::now();
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            let qualified_key = format!("{cache_namespace}::{weight_cache_key}::imcf16");
+            let qualified_key = format!("{}::{weight_cache_key}::imcf16", owner.namespace());
             backend.cached_weight_buffer(&qualified_key, weights.len() * size_of::<u16>(), || {
                 let mut packed = vec![0u16; weights.len()];
                 for (dst, src) in packed.iter_mut().zip(weights) {
@@ -15514,7 +13182,7 @@ mod imp {
                     format!("gpu_conv2d 1x1 f16 gemm failed (oc={out_channels} ic={in_channels}): {err}")
                 })?;
             }
-            let bias_key = format!("{cache_namespace}::{weight_cache_key}::bias16");
+            let bias_key = format!("{}::{weight_cache_key}::bias16", owner.namespace());
             backend.cached_weight_buffer(&bias_key, bias.len() * size_of::<u16>(), || {
                 let mut packed = vec![0u16; bias.len()];
                 for (dst, src) in packed.iter_mut().zip(bias) {
@@ -15563,7 +13231,7 @@ mod imp {
         x: &GpuTensor,
         width: usize,
         height: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         weight_cache_key: &str,
         weights: &[f32],
         bias: &[f32],
@@ -15580,7 +13248,7 @@ mod imp {
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
 
-            let qualified_key = format!("{cache_namespace}::{weight_cache_key}::imcf16");
+            let qualified_key = format!("{}::{weight_cache_key}::imcf16", owner.namespace());
             backend.cached_weight_buffer(&qualified_key, weights.len() * size_of::<u16>(), || {
                 let mut packed = vec![0u16; weights.len()];
                 for (dst, src) in packed.iter_mut().zip(weights) {
@@ -15614,7 +13282,7 @@ mod imp {
             while p0 < plane {
                 let m_chunk = m_chunk_cap.min(plane - p0);
                 let status = unsafe {
-                    makepad_cuda_im2col_planar_f32_to_f16(
+                    crate::splash_diff_vision::im2col_planar_f32_to_f16(
                         x.device_ptr()?,
                         slab_ptr,
                         width as u32,
@@ -15671,7 +13339,7 @@ mod imp {
 
             // The bias is model-constant: cache it on device — every-call
             // pageable uploads hit the WDDM slow path under VRAM pressure.
-            let bias_key = format!("{cache_namespace}::{weight_cache_key}::bias");
+            let bias_key = format!("{}::{weight_cache_key}::bias", owner.namespace());
             backend.cached_weight_buffer(&bias_key, bias.len() * size_of::<f32>(), || {
                 let raw = unsafe {
                     std::slice::from_raw_parts(
@@ -15686,7 +13354,7 @@ mod imp {
                 .get(&bias_key)
                 .ok_or_else(|| format!("missing cached CUDA conv bias buffer {bias_key}"))?;
             let status = unsafe {
-                makepad_cuda_add_planes_vec_f32(
+                crate::splash_diff_core::add_planes_vec_f32(
                     out.device_ptr()?,
                     bias_buf.ptr.as_ptr().cast::<f32>(),
                     plane as u32,
@@ -15710,7 +13378,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, x.cols)?;
             gpu_check(unsafe {
-                makepad_cuda_birefnet_relu_f32(
+                crate::splash_diff_vision::birefnet_relu_f32(
                     x.device_ptr()?,
                     out.device_ptr()?,
                     x.rows * x.cols,
@@ -15731,7 +13399,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, x.cols)?;
             gpu_check(unsafe {
-                makepad_cuda_realesrgan_lrelu_f32(
+                crate::splash_diff_vision::realesrgan_lrelu_f32(
                     x.device_ptr()?,
                     out.device_ptr()?,
                     x.rows * x.cols,
@@ -15762,7 +13430,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(base.rows, base.cols)?;
             gpu_check(unsafe {
-                makepad_cuda_realesrgan_scale_add_f32(
+                crate::splash_diff_vision::realesrgan_scale_add_f32(
                     base.device_ptr()?,
                     delta.device_ptr()?,
                     out.device_ptr()?,
@@ -15784,8 +13452,9 @@ mod imp {
         })
     }
 
-    /// cuDNN f16 3x3 stride-1 "same" convolution, batch 1, planar rows.
-    /// Reads the first `in_channels` rows of `input` and writes
+    /// An f16 3x3 stride-1 "same" convolution on our tensor cores
+    /// (f32 sums), batch 1, planar rows. Reads the first `in_channels` (a
+    /// multiple of 16) rows of `input` and writes
     /// `out_channels` raw (biasless) rows of `output` starting at
     /// `out_row_offset` — with batch 1 a planar row block is exactly a
     /// contiguous NCHW tensor, so dense-block concats become pointer offsets.
@@ -15795,7 +13464,7 @@ mod imp {
         in_channels: usize,
         width: usize,
         height: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         weight_cache_key: &str,
         weights: &[f32],
         out_channels: usize,
@@ -15820,84 +13489,166 @@ mod imp {
         if weights.len() != out_channels * in_channels * 9 {
             return Err("gpu_realesrgan_conv3x3_f16 weight length mismatch".into());
         }
-        if !crate::cudnn::available() {
-            return Err("gpu_realesrgan_conv3x3_f16 requires cuDNN".into());
-        }
         let prof_start = std::time::Instant::now();
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            let key = (
-                1u32,
-                in_channels as u32,
-                out_channels as u32,
+            let x_ptr = input.device_ptr_u16()?;
+            let y_ptr = unsafe { output.device_ptr_u16()?.add(out_row_offset * plane) };
+            let conv = Conv3x3 { in_channels, out_channels, width, height };
+            realesrgan_conv3x3_f16_mma(backend, conv, &format!("{}::{weight_cache_key}", owner.namespace()), weights, x_ptr, y_ptr)?;
+            gpu_prof(backend.stream, crate::prof::CAT_CONV2D, prof_start, 0);
+            Ok(())
+        })
+    }
+
+    /// The shape of a stride-1 "same" 3x3 planar conv, batch 1.
+    #[derive(Clone, Copy)]
+    struct Conv3x3 {
+        in_channels: usize,
+        out_channels: usize,
+        width: usize,
+        height: usize,
+    }
+
+    /// A 3x3 conv of a planar f32 map on f16 tensor cores, as an implicit
+    /// GEMM in one pass (sm_80 and later; nothing beside CUDA). `stride` 1 is
+    /// the "same" conv (pad 1 all round); `stride` 2 is a downsample whose
+    /// taps past the right and bottom edges read zero (pad 0 on the left
+    /// and top, 1 on the right and bottom). The input and weights round to
+    /// f16, the sums are f32, and the bias is added in f32 to an f32
+    /// output. The input's channels must be a multiple of 16. The weights
+    /// and bias are cached under `weight_key`. Returns the output and its
+    /// width and height.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_conv3x3_planar_f16_mma(
+        x: &GpuTensor,
+        width: usize,
+        height: usize,
+        stride: usize,
+        weight_key: &WeightKey,
+        weights: &[f32],
+        bias: &[f32],
+        out_channels: usize,
+    ) -> Result<(GpuTensor, usize, usize), String> {
+        let weight_key = weight_key.as_str();
+        let (in_channels, plane) = (x.rows, width * height);
+        if x.half || x.cols != plane {
+            return Err(format!("gpu_conv3x3_planar_f16_mma wants f32 {in_channels}x{plane}, got {}x{} half={}", x.rows, x.cols, x.half));
+        }
+        if in_channels == 0 || in_channels % 16 != 0 {
+            return Err(format!("gpu_conv3x3_planar_f16_mma wants input channels in sixteens, got {in_channels}"));
+        }
+        if weights.len() != out_channels * in_channels * 9 || bias.len() != out_channels {
+            return Err("gpu_conv3x3_planar_f16_mma weight/bias shape mismatch".into());
+        }
+        let pads = match stride {
+            1 => 2,
+            2 => 1,
+            _ => return Err(format!("gpu_conv3x3_planar_f16_mma takes stride 1 or 2, got {stride}")),
+        };
+        if width + pads < 3 || height + pads < 3 {
+            return Err(format!("gpu_conv3x3_planar_f16_mma: a {width}x{height} plane is smaller than its kernel"));
+        }
+        let (out_width, out_height) = ((width + pads - 3) / stride + 1, (height + pads - 3) / stride + 1);
+        let prof_start = std::time::Instant::now();
+        with_dense_linear_backend(|backend| {
+            backend.prepare_device()?;
+            let packed_ptr = conv3x3_mma_weights(backend, weight_key, weights, in_channels, out_channels)?;
+            let bias_key = format!("{weight_key}::bias");
+            backend.cached_weight_buffer(&bias_key, bias.len() * size_of::<f32>(), || {
+                Ok(bias.iter().flat_map(|b| b.to_le_bytes()).collect())
+            })?;
+            let bias_ptr = backend
+                .weight_buffers
+                .get(&bias_key)
+                .ok_or_else(|| format!("missing cached conv bias {bias_key}"))?
+                .ptr
+                .as_ptr();
+            let out = GpuTensor::from_pool(out_channels, out_width * out_height)?;
+            gpu_check(unsafe {
+                crate::splash_diff_mma::conv3x3_planar_f16_mma(
+                    x.device_ptr()?,
+                    packed_ptr,
+                    bias_ptr.cast::<f32>(),
+                    out.device_ptr()?,
+                    width as u32,
+                    height as u32,
+                    out_width as u32,
+                    out_height as u32,
+                    in_channels as u32,
+                    out_channels as u32,
+                    stride as u32,
+                    backend.stream,
+                )
+            })?;
+            gpu_prof(backend.stream, crate::prof::CAT_CONV2D, prof_start, 0);
+            Ok((out, out_width, out_height))
+        })
+    }
+
+    /// `weights` (`[out][in][3][3]` f32) as the tensor-core conv reads them,
+    /// cached under `{key}::mma16`: `[in / 16][out rounded up to 64][9
+    /// taps][16]` f16 rounded to nearest even (torch's `.half()`), the
+    /// padding zero.
+    fn conv3x3_mma_weights(
+        backend: &mut CudaDenseLinearBackend,
+        key: &str,
+        weights: &[f32],
+        in_channels: usize,
+        out_channels: usize,
+    ) -> Result<*const u16, String> {
+        let packed_key = format!("{key}::mma16");
+        let co_pad = out_channels.div_ceil(64) * 64;
+        backend.cached_weight_buffer(&packed_key, in_channels * co_pad * 9 * size_of::<u16>(), || {
+            let mut packed = vec![0u16; in_channels * co_pad * 9];
+            for co in 0..out_channels {
+                for ci in 0..in_channels {
+                    for tap in 0..9 {
+                        let at = (((ci / 16) * co_pad + co) * 9 + tap) * 16 + ci % 16;
+                        packed[at] = crate::quant::f32_to_f16_rn(weights[(co * in_channels + ci) * 9 + tap]);
+                    }
+                }
+            }
+            Ok(packed.iter().flat_map(|h| h.to_le_bytes()).collect())
+        })?;
+        backend
+            .weight_buffers
+            .get(&packed_key)
+            .map(|buffer| buffer.ptr.as_ptr().cast::<u16>().cast_const())
+            .ok_or_else(|| format!("missing cached conv weights {packed_key}"))
+    }
+
+    /// [`gpu_realesrgan_conv3x3_f16`]'s contract on our tensor-core conv:
+    /// the first `in_channels` rows of `input` in, `out_channels` raw
+    /// (biasless) f16 rows of `output` from `out_row_offset` out.
+    fn realesrgan_conv3x3_f16_mma(
+        backend: &mut CudaDenseLinearBackend,
+        conv: Conv3x3,
+        key: &str,
+        weights: &[f32],
+        input: *const u16,
+        output: *mut u16,
+    ) -> Result<(), String> {
+        let Conv3x3 { in_channels, out_channels, width, height } = conv;
+        if in_channels % 16 != 0 {
+            return Err(format!("realesrgan conv on tensor cores wants input channels in sixteens, got {in_channels}"));
+        }
+        let packed = conv3x3_mma_weights(backend, key, weights, in_channels, out_channels)?;
+        gpu_check(unsafe {
+            crate::splash_diff_mma::conv3x3_planar_f16_mma_half(
+                input,
+                packed,
+                std::ptr::null(),
+                output,
+                width as u32,
                 height as u32,
                 width as u32,
                 height as u32,
-                3u32,
-                1u32,
-                1u32,
-                0x30u32,
-                crate::cudnn::CUDNN_DATA_HALF as u32,
-            );
-            CUDNN_DESCS.with(|cell: &RefCell<CudnnDescMap>| {
-                let mut map = cell.borrow_mut();
-                if !map.contains_key(&key) {
-                    let desc = crate::cudnn::prepare_nchw_strided_f16(
-                        1,
-                        in_channels as i32,
-                        out_channels as i32,
-                        height as i32,
-                        width as i32,
-                        3,
-                        3,
-                        1,
-                        1,
-                        backend.stream,
-                    )?;
-                    map.insert(key, desc);
-                }
-                let desc = map.get(&key).expect("just inserted");
-                let ws_bytes = crate::cudnn::workspace_bytes(desc);
-                let ws_ptr = if ws_bytes == 0 {
-                    std::ptr::null_mut()
-                } else {
-                    CUDNN_WS.with(|ws| -> Result<*mut std::ffi::c_void, String> {
-                        let mut slot = ws.borrow_mut();
-                        let need_new = match slot.as_ref() {
-                            Some(buf) => buf.size_bytes < ws_bytes,
-                            None => true,
-                        };
-                        if need_new {
-                            *slot = Some(DeviceBuffer::new(gpu_pool_round(ws_bytes.max(1)))?);
-                        }
-                        Ok(slot.as_ref().unwrap().ptr.as_ptr())
-                    })?
-                };
-                let w_key = format!("{cache_namespace}::{weight_cache_key}::nchw16");
-                backend.cached_weight_buffer(
-                    &w_key,
-                    weights.len() * size_of::<u16>(),
-                    || Ok(pack_f16_bytes_rn(weights)),
-                )?;
-                let weight_ptr = backend
-                    .weight_buffers
-                    .get(&w_key)
-                    .ok_or_else(|| format!("missing packed conv {w_key}"))?
-                    .ptr
-                    .as_ptr();
-                let x_ptr = input.device_ptr_u16()?;
-                let y_ptr = unsafe { output.device_ptr_u16()?.add(out_row_offset * plane) };
-                crate::cudnn::convolution_forward_f16(
-                    desc,
-                    x_ptr.cast(),
-                    weight_ptr,
-                    y_ptr.cast(),
-                    ws_ptr,
-                    backend.stream,
-                )?;
-                gpu_prof(backend.stream, crate::prof::CAT_CONV2D, prof_start, 0);
-                Ok(())
-            })
+                in_channels as u32,
+                out_channels as u32,
+                1,
+                backend.stream,
+            )
         })
     }
 
@@ -15908,7 +13659,7 @@ mod imp {
         tensor: &GpuTensor,
         row_offset: usize,
         channels: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         bias_cache_key: &str,
         bias: &[f32],
         slope: f32,
@@ -15922,7 +13673,7 @@ mod imp {
         let plane = tensor.cols;
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            let bias_key = format!("{cache_namespace}::{bias_cache_key}::bias32");
+            let bias_key = format!("{}::{bias_cache_key}::bias32", owner.namespace());
             backend.cached_weight_buffer(&bias_key, bias.len() * size_of::<f32>(), || {
                 let raw = unsafe {
                     std::slice::from_raw_parts(
@@ -15941,7 +13692,7 @@ mod imp {
                 .cast::<f32>();
             let data = unsafe { tensor.device_ptr_u16()?.add(row_offset * plane) };
             gpu_check(unsafe {
-                makepad_cuda_realesrgan_bias_lrelu_f16(
+                crate::splash_diff_vision::realesrgan_bias_lrelu_f16(
                     data,
                     bias_ptr,
                     plane,
@@ -15963,7 +13714,7 @@ mod imp {
         in_channels: usize,
         width: usize,
         height: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         weight_cache_key: &str,
         weights: &[f32],
         out_channels: usize,
@@ -16035,7 +13786,7 @@ mod imp {
                         Ok(slot.as_ref().unwrap().ptr.as_ptr())
                     })?
                 };
-                let w_key = format!("{cache_namespace}::{weight_cache_key}::nchw32");
+                let w_key = format!("{}::{weight_cache_key}::nchw32", owner.namespace());
                 backend.cached_weight_buffer(
                     &w_key,
                     weights.len() * size_of::<f32>(),
@@ -16074,7 +13825,7 @@ mod imp {
     /// degenerates to a pure bias add for linear conv tails).
     pub fn gpu_realesrgan_bias_lrelu_f32(
         tensor: &GpuTensor,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         bias_cache_key: &str,
         bias: &[f32],
         slope: f32,
@@ -16088,7 +13839,7 @@ mod imp {
         let plane = tensor.cols;
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            let bias_key = format!("{cache_namespace}::{bias_cache_key}::bias32");
+            let bias_key = format!("{}::{bias_cache_key}::bias32", owner.namespace());
             backend.cached_weight_buffer(&bias_key, bias.len() * size_of::<f32>(), || {
                 let raw = unsafe {
                     std::slice::from_raw_parts(
@@ -16106,7 +13857,7 @@ mod imp {
                 .as_ptr()
                 .cast::<f32>();
             gpu_check(unsafe {
-                makepad_cuda_realesrgan_bias_lrelu_f32(
+                crate::splash_diff_vision::realesrgan_bias_lrelu_f32(
                     tensor.device_ptr()?,
                     bias_ptr,
                     plane,
@@ -16153,7 +13904,7 @@ mod imp {
         dst32: &GpuTensor,
         dst16: Option<(&GpuTensor, usize)>,
         channels: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         bias_cache_key: &str,
         bias: &[f32],
         scale: f32,
@@ -16192,7 +13943,7 @@ mod imp {
             let bias_ptr = if bias.is_empty() {
                 std::ptr::null()
             } else {
-                let bias_key = format!("{cache_namespace}::{bias_cache_key}::bias32");
+                let bias_key = format!("{}::{bias_cache_key}::bias32", owner.namespace());
                 backend.cached_weight_buffer(&bias_key, bias.len() * size_of::<f32>(), || {
                     let raw = unsafe {
                         std::slice::from_raw_parts(
@@ -16226,7 +13977,7 @@ mod imp {
                     Some((mirror, row)) => mirror.device_ptr_u16()?.add(row * plane),
                     None => std::ptr::null_mut(),
                 };
-                gpu_check(makepad_cuda_realesrgan_spine_axpb(
+                gpu_check(crate::splash_diff_vision::realesrgan_spine_axpb(
                     base.device_ptr()?.cast_const(),
                     delta32_ptr,
                     delta16_ptr,
@@ -16252,7 +14003,7 @@ mod imp {
             backend.prepare_device()?;
             let scratch = gpu_pool_acquire(plane * 3)?;
             gpu_check(unsafe {
-                makepad_cuda_realesrgan_quantize_rgb8_f32(
+                crate::splash_diff_vision::realesrgan_quantize_rgb8_f32(
                     x.device_ptr()?,
                     scratch.ptr.as_ptr().cast::<u8>(),
                     plane,
@@ -16266,7 +14017,7 @@ mod imp {
     }
 
     // -----------------------------------------------------------------
-    // Practical-RIFE v4.26 (kernels/rife.cu). The ops the released IFNet
+    // Practical-RIFE v4.26 (kernels/splash/model_ops.splash). The ops the released IFNet
     // needs that no other family had; everything else it uses
     // (gpu_conv2d_planar_strided, gpu_birefnet_resize_bilinear,
     // gpu_pixel_shuffle_planar, gpu_slice_rows, gpu_concat_rows_many,
@@ -16292,7 +14043,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, plane)?;
             gpu_check(unsafe {
-                makepad_cuda_rife_warp_f32(
+                crate::splash_aux::rife_warp_f32(
                     x.device_ptr()?,
                     flow.device_ptr()?,
                     out.device_ptr()?,
@@ -16314,7 +14065,7 @@ mod imp {
         x: &GpuTensor,
         in_width: usize,
         in_height: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         weight_cache_key: &str,
         weights: &[f32],
         bias: &[f32],
@@ -16339,7 +14090,7 @@ mod imp {
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
             let weight_bytes = weights.len() * size_of::<f32>();
-            let qualified_key = format!("{cache_namespace}::{weight_cache_key}");
+            let qualified_key = format!("{}::{weight_cache_key}", owner.namespace());
             backend.cached_weight_buffer(&qualified_key, weight_bytes, || {
                 let raw = unsafe {
                     std::slice::from_raw_parts(weights.as_ptr().cast::<u8>(), weight_bytes)
@@ -16353,7 +14104,7 @@ mod imp {
                 .get(&qualified_key)
                 .ok_or_else(|| format!("missing cached CUDA deconv buffer {qualified_key}"))?;
             let status = unsafe {
-                makepad_cuda_rife_conv_transpose2d_f32(
+                crate::splash_aux::rife_conv_transpose2d_f32(
                     x.device_ptr()?,
                     weight.ptr.as_ptr().cast::<f32>(),
                     bias_buf.ptr.as_ptr().cast::<f32>(),
@@ -16397,7 +14148,7 @@ mod imp {
             let out = GpuTensor::from_pool(conv.rows, conv.cols)?;
             let beta_buf = gpu_upload_small(backend, beta)?;
             let status = unsafe {
-                makepad_cuda_rife_res_conv_f32(
+                crate::splash_aux::rife_res_conv_f32(
                     conv.device_ptr()?,
                     residual.device_ptr()?,
                     beta_buf.ptr.as_ptr().cast::<f32>(),
@@ -16423,7 +14174,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, x.cols)?;
             gpu_check(unsafe {
-                makepad_cuda_rife_scale_f32(
+                crate::splash_aux::rife_scale_f32(
                     x.device_ptr()?,
                     out.device_ptr()?,
                     x.rows * x.cols,
@@ -16458,7 +14209,7 @@ mod imp {
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(uv.rows, v.cols)?;
-            gpu_check(unsafe { makepad_cuda_pixal_naf_sample_f32(
+            gpu_check(unsafe { crate::splash_aux::pixal_naf_sample_f32(
                 q.device_ptr()?,k.device_ptr()?,v.device_ptr()?,uv.device_ptr()?,out.device_ptr()?,
                 uv.rows as u32,width as u32,height as u32,low_width as u32,low_height as u32,
                 heads as u32,q.cols as u32,v.cols as u32,kernel as u32,backend.stream,
@@ -16476,7 +14227,7 @@ mod imp {
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
             let out=GpuTensor::from_pool(width*height,256)?;
-            gpu_check(unsafe {makepad_cuda_pixal_rope_f32(x.device_ptr()?,periods.device_ptr()?,out.device_ptr()?,
+            gpu_check(unsafe {crate::splash_aux::pixal_rope_f32(x.device_ptr()?,periods.device_ptr()?,out.device_ptr()?,
                 width as u32,height as u32,backend.stream)})?;
             Ok(out)
         })
@@ -16493,7 +14244,7 @@ mod imp {
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
             let out=GpuTensor::from_pool(x.rows,out_width*out_height)?;
-            gpu_check(unsafe { makepad_cuda_pixal_pool_f32(x.device_ptr()?,out.device_ptr()?,
+            gpu_check(unsafe { crate::splash_aux::pixal_pool_f32(x.device_ptr()?,out.device_ptr()?,
                 width as u32,height as u32,out_width as u32,out_height as u32,x.rows as u32,backend.stream) })?;
             Ok(out)
         })
@@ -16528,7 +14279,7 @@ mod imp {
             let cos = GpuTensor::from_pool(delta.rows, head_count * pairs)?;
             let sin = GpuTensor::from_pool(delta.rows, head_count * pairs)?;
             gpu_check(unsafe {
-                makepad_cuda_splat_repo3d_tables_f32(
+                crate::splash_aux::splat_repo3d_tables_f32(
                     delta.device_ptr()?,
                     freqs.device_ptr()?,
                     cos.device_ptr()?,
@@ -16574,7 +14325,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, x.cols)?;
             gpu_check(unsafe {
-                makepad_cuda_splat_rope_pairs_per_head_f32(
+                crate::splash_aux::splat_rope_pairs_per_head_f32(
                     x.device_ptr()?,
                     cos_table.device_ptr()?,
                     sin_table.device_ptr()?,
@@ -16599,7 +14350,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(rows, cols)?;
             gpu_check(unsafe {
-                makepad_cuda_rife_fill_f32(out.device_ptr()?, rows * cols, value, backend.stream)
+                crate::splash_aux::rife_fill_f32(out.device_ptr()?, rows * cols, value, backend.stream)
             })?;
             Ok(out)
         })
@@ -16638,7 +14389,7 @@ mod imp {
             backend.prepare_device()?;
             let scratch = gpu_pool_acquire(width * height * 3)?;
             gpu_check(unsafe {
-                makepad_cuda_rife_merge_rgb8_f32(
+                crate::splash_aux::rife_merge_rgb8_f32(
                     warped0.device_ptr()?,
                     warped1.device_ptr()?,
                     mask.device_ptr()?,
@@ -16673,7 +14424,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, out_width.saturating_mul(out_height))?;
             gpu_check(unsafe {
-                makepad_cuda_birefnet_resize_bilinear_f32(
+                crate::splash_diff_vision::birefnet_resize_bilinear_f32(
                     x.device_ptr()?,
                     out.device_ptr()?,
                     in_width as u32,
@@ -16698,7 +14449,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.cols, x.rows)?;
             gpu_check(unsafe {
-                makepad_cuda_paint_transpose_f32(
+                crate::splash_geom_paint::paint_transpose_f32(
                     x.device_ptr()?,
                     out.device_ptr()?,
                     x.rows as u32,
@@ -16739,7 +14490,7 @@ mod imp {
             let o_alb = GpuTensor::from_pool(q_len, hidden)?;
             let o_mr = GpuTensor::from_pool(q_len, hidden)?;
             gpu_check(unsafe {
-                makepad_cuda_paint_ref_attn_wide_v_f32(
+                crate::splash_geom_paint::paint_ref_attn_wide_v_f32(
                     q.device_ptr()?,
                     k.device_ptr()?,
                     v_alb.device_ptr()?,
@@ -16795,7 +14546,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(q.rows, hidden)?;
             gpu_check(unsafe {
-                makepad_cuda_paint_attn_batched_self_f32(
+                crate::splash_geom_paint::paint_attn_batched_self_f32(
                     q.device_ptr()?,
                     k.device_ptr()?,
                     v.device_ptr()?,
@@ -16840,7 +14591,7 @@ mod imp {
                 (v, &v_pack),
             ] {
                 gpu_check(unsafe {
-                    makepad_cuda_paint_pack_heads_f32(
+                    crate::splash_geom_paint::paint_pack_heads_f32(
                         src.device_ptr()?,
                         dst.ptr.as_ptr().cast::<f32>(),
                         batch as u32,
@@ -16857,7 +14608,7 @@ mod imp {
             let p16 = gpu_pool_acquire(scores_len * size_of::<u16>())?;
             for (src, dst) in [(&q_pack, &q16), (&k_pack, &k16), (&v_pack, &v16)] {
                 gpu_check(unsafe {
-                    makepad_cuda_f32_to_f16(
+                    crate::splash_diff_core::f32_to_f16(
                         src.ptr.as_ptr().cast::<f32>(),
                         dst.ptr.as_ptr().cast::<u16>(),
                         elems as u32,
@@ -16899,7 +14650,7 @@ mod imp {
                 .map_err(|err| format!("paint batched self qk gemm failed: {err}"))?;
             }
             gpu_check(unsafe {
-                makepad_cuda_softmax_rows_precise_f32(
+                crate::splash_diff_vision::softmax_rows_precise_f32(
                     scores_ptr,
                     scores_ptr,
                     (bh * seq) as u32,
@@ -16909,7 +14660,7 @@ mod imp {
                 )
             })?;
             gpu_check(unsafe {
-                makepad_cuda_f32_to_f16(
+                crate::splash_diff_core::f32_to_f16(
                     scores_ptr,
                     p16.ptr.as_ptr().cast::<u16>(),
                     scores_len as u32,
@@ -16947,7 +14698,7 @@ mod imp {
             }
             let out = GpuTensor::from_pool(q.rows, q.cols)?;
             gpu_check(unsafe {
-                makepad_cuda_paint_unpack_heads_f32(
+                crate::splash_geom_paint::paint_unpack_heads_f32(
                     o_pack.ptr.as_ptr().cast::<f32>(),
                     out.device_ptr()?,
                     batch as u32,
@@ -16971,7 +14722,7 @@ mod imp {
         height: usize,
         batch: usize,
         groups: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         cache_key: &str,
         gamma: &[f32],
         beta: &[f32],
@@ -16989,7 +14740,7 @@ mod imp {
         }
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            let vec_key = format!("{cache_namespace}::{cache_key}::gn");
+            let vec_key = format!("{}::{cache_key}::gn", owner.namespace());
             let vec_bytes = 2 * channels * size_of::<f32>();
             backend.cached_weight_buffer(&vec_key, vec_bytes, || {
                 let mut concat = Vec::with_capacity(2 * channels);
@@ -17008,7 +14759,7 @@ mod imp {
                 .ok_or_else(|| format!("missing cached CUDA group norm buffer {vec_key}"))?;
             let gamma_ptr = vec_buf.ptr.as_ptr().cast::<f32>();
             gpu_check(unsafe {
-                makepad_cuda_paint_gn_batched_f32(
+                crate::splash_geom_paint::paint_gn_batched_f32(
                     x.device_ptr()?,
                     gamma_ptr,
                     gamma_ptr.add(channels),
@@ -17035,7 +14786,7 @@ mod imp {
         width: usize,
         height: usize,
         groups: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         cache_key: &str,
         gamma: &[f32],
         beta: &[f32],
@@ -17059,9 +14810,9 @@ mod imp {
         let gn_result = with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
             let vec_key = if x.half {
-                format!("{cache_namespace}::{cache_key}::gn_nchw16")
+                format!("{}::{cache_key}::gn_nchw16", owner.namespace())
             } else {
-                format!("{cache_namespace}::{cache_key}::gn_nchw")
+                format!("{}::{cache_key}::gn_nchw", owner.namespace())
             };
             if x.half {
                 let mut concat = Vec::with_capacity(2 * channels);
@@ -17168,7 +14919,7 @@ mod imp {
                     width,
                     height,
                     groups,
-                    cache_namespace,
+                    owner,
                     cache_key,
                     gamma,
                     beta,
@@ -17204,7 +14955,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, x.cols)?;
             gpu_check(unsafe {
-                makepad_cuda_paint_pose_rope_f32(
+                crate::splash_geom_paint::paint_pose_rope_f32(
                     x.device_ptr()?,
                     xyz.device_ptr()?.cast::<u32>(),
                     out.device_ptr()?,
@@ -17228,7 +14979,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, x.cols)?;
             gpu_check(unsafe {
-                makepad_cuda_paint_scale_f32(
+                crate::splash_geom_paint::paint_scale_f32(
                     x.device_ptr()?,
                     out.device_ptr()?,
                     scale,
@@ -17265,7 +15016,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, x.cols)?;
             gpu_check(unsafe {
-                makepad_cuda_paint_pose_rope_f32(
+                crate::splash_geom_paint::paint_pose_rope_f32(
                     x.device_ptr()?,
                     xyz_g.device_ptr()?.cast::<u32>(),
                     out.device_ptr()?,
@@ -17289,7 +15040,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.cols, x.rows)?;
             gpu_check(unsafe {
-                makepad_cuda_birefnet_tokens_to_planar_f32(
+                crate::splash_diff_vision::birefnet_tokens_to_planar_f32(
                     x.device_ptr()?,
                     out.device_ptr()?,
                     x.rows as u32,
@@ -17331,7 +15082,7 @@ mod imp {
             let out = GpuTensor::from_pool(out_channels, out_width * out_height)?;
             let bias_buf = gpu_upload_small(backend, bias)?;
             gpu_check(unsafe {
-                makepad_cuda_pixel_shuffle_planar_f32(
+                crate::splash_diff_vision::pixel_shuffle_planar_f32(
                     x.device_ptr()?,
                     bias_buf.ptr.as_ptr().cast::<f32>(),
                     out.device_ptr()?,
@@ -17357,7 +15108,7 @@ mod imp {
         in_height: usize,
         out_channels: usize,
         scale: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         bias_cache_key: &str,
         bias: &[f32],
     ) -> Result<GpuTensor, String> {
@@ -17377,7 +15128,7 @@ mod imp {
             let out_height = in_height
                 .checked_mul(scale)
                 .ok_or_else(|| "gpu_pixel_shuffle_planar height overflow".to_string())?;
-            let bias_key = format!("{cache_namespace}::{bias_cache_key}::psbias");
+            let bias_key = format!("{}::{bias_cache_key}::psbias", owner.namespace());
             backend.cached_weight_buffer(&bias_key, bias.len() * size_of::<f32>(), || {
                 let raw = unsafe {
                     std::slice::from_raw_parts(
@@ -17393,7 +15144,7 @@ mod imp {
                 .ok_or_else(|| format!("missing cached pixel-shuffle bias {bias_key}"))?;
             let out = GpuTensor::from_pool(out_channels, out_width * out_height)?;
             gpu_check(unsafe {
-                makepad_cuda_pixel_shuffle_planar_f32(
+                crate::splash_diff_vision::pixel_shuffle_planar_f32(
                     x.device_ptr()?,
                     bias_buf.ptr.as_ptr().cast::<f32>(),
                     out.device_ptr()?,
@@ -17431,7 +15182,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(out_channels, out_width * out_height)?;
             gpu_check(unsafe {
-                makepad_cuda_birefnet_image_to_patches_f32(
+                crate::splash_diff_vision::birefnet_image_to_patches_f32(
                     image.device_ptr()?,
                     out.device_ptr()?,
                     image_width as u32,
@@ -17454,7 +15205,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, 1)?;
             gpu_check(unsafe {
-                makepad_cuda_birefnet_global_avg_pool_f32(
+                crate::splash_diff_vision::birefnet_global_avg_pool_f32(
                     x.device_ptr()?,
                     out.device_ptr()?,
                     x.cols as u32,
@@ -17474,7 +15225,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, plane)?;
             gpu_check(unsafe {
-                makepad_cuda_birefnet_broadcast_f32(
+                crate::splash_diff_vision::birefnet_broadcast_f32(
                     x.device_ptr()?,
                     out.device_ptr()?,
                     plane as u32,
@@ -17497,7 +15248,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, x.cols)?;
             gpu_check(unsafe {
-                makepad_cuda_birefnet_mul_sigmoid_mask_f32(
+                crate::splash_diff_vision::birefnet_mul_sigmoid_mask_f32(
                     x.device_ptr()?,
                     logits.device_ptr()?,
                     out.device_ptr()?,
@@ -17517,7 +15268,7 @@ mod imp {
         q: &GpuTensor,
         k: &GpuTensor,
         v: &GpuTensor,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         cache_key: &str,
         relative_bias: &[f32],
         regions: Option<&GpuTensor>,
@@ -17543,7 +15294,7 @@ mod imp {
         }
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            let bias_key = format!("{cache_namespace}::{cache_key}::relbias");
+            let bias_key = format!("{}::{cache_key}::relbias", owner.namespace());
             backend.cached_weight_buffer(
                 &bias_key,
                 relative_bias.len() * size_of::<f32>(),
@@ -17567,7 +15318,7 @@ mod imp {
                 None => std::ptr::null(),
             };
             gpu_check(unsafe {
-                makepad_cuda_birefnet_swin_attention_f32(
+                crate::splash_diff_vision::birefnet_swin_attention_f32(
                     q.device_ptr()?,
                     k.device_ptr()?,
                     v.device_ptr()?,
@@ -17597,7 +15348,7 @@ mod imp {
         modulator: &GpuTensor,
         width: usize,
         height: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         weight_cache_key: &str,
         weights: &[f32],
         bias: &[f32],
@@ -17626,7 +15377,7 @@ mod imp {
         let prof_start = std::time::Instant::now();
         with_dense_linear_backend(|backend| {
             backend.prepare_device()?;
-            let weight_key = format!("{cache_namespace}::{weight_cache_key}::deform-f16");
+            let weight_key = format!("{}::{weight_cache_key}::deform-f16", owner.namespace());
             backend.cached_weight_buffer(&weight_key, weights.len() * size_of::<u16>(), || {
                 let packed: Vec<u16> = weights.iter().map(|&value| crate::quant::f32_to_f16(value)).collect();
                 let raw = unsafe {
@@ -17654,7 +15405,7 @@ mod imp {
             while p0 < plane {
                 let rows = chunk_cap.min(plane - p0);
                 gpu_check(unsafe {
-                    makepad_cuda_birefnet_deform_im2col_f32_to_f16(
+                    crate::splash_diff_vision::birefnet_deform_im2col_f32_to_f16(
                         x.device_ptr()?,
                         offset.device_ptr()?,
                         modulator.device_ptr()?,
@@ -17699,7 +15450,7 @@ mod imp {
                 }
                 p0 += rows;
             }
-            let bias_key = format!("{cache_namespace}::{weight_cache_key}::deform-bias");
+            let bias_key = format!("{}::{weight_cache_key}::deform-bias", owner.namespace());
             backend.cached_weight_buffer(&bias_key, bias.len() * size_of::<f32>(), || {
                 let raw = unsafe {
                     std::slice::from_raw_parts(
@@ -17714,7 +15465,7 @@ mod imp {
                 .get(&bias_key)
                 .ok_or_else(|| format!("missing cached deform bias {bias_key}"))?;
             gpu_check(unsafe {
-                makepad_cuda_add_planes_vec_f32(
+                crate::splash_diff_core::add_planes_vec_f32(
                     out.device_ptr()?,
                     bias_buffer.ptr.as_ptr().cast::<f32>(),
                     plane as u32,
@@ -17733,7 +15484,7 @@ mod imp {
         width: usize,
         height: usize,
         groups: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         cache_key: &str,
         gamma: &[f32],
         beta: &[f32],
@@ -17752,7 +15503,7 @@ mod imp {
             backend.prepare_device()?;
             // gamma/beta are model-constant: cache them on device as one
             // [gamma || beta] buffer instead of re-uploading every call.
-            let vec_key = format!("{cache_namespace}::{cache_key}::gn");
+            let vec_key = format!("{}::{cache_key}::gn", owner.namespace());
             let vec_bytes = 2 * channels * size_of::<f32>();
             backend.cached_weight_buffer(&vec_key, vec_bytes, || {
                 let mut concat = Vec::with_capacity(2 * channels);
@@ -17778,7 +15529,7 @@ mod imp {
                 .ok_or_else(|| format!("missing cached CUDA group norm buffer {vec_key}"))?;
             let gamma_ptr = vec_buf.ptr.as_ptr().cast::<f32>();
             let status = unsafe {
-                makepad_cuda_group_norm_planar_multi_f32(
+                crate::splash_diff_vision::group_norm_planar_multi_f32(
                     x.device_ptr()?,
                     gamma_ptr,
                     gamma_ptr.add(channels),
@@ -17814,7 +15565,7 @@ mod imp {
             backend.prepare_device()?;
             let out = GpuTensor::from_pool(x.rows, width * height * 4)?;
             let status = unsafe {
-                makepad_cuda_upsample2x_planar_f32(
+                crate::splash_diff_vision::upsample2x_planar_f32(
                     x.device_ptr()?,
                     out.device_ptr()?,
                     width as u32,
@@ -17883,7 +15634,7 @@ mod imp {
                 .map_err(|err| format!("gpu_attention_planar qk gemm failed: {err}"))?;
             }
             let status = unsafe {
-                makepad_cuda_softmax_rows_precise_f32(
+                crate::splash_diff_vision::softmax_rows_precise_f32(
                     scores_ptr,
                     scores_ptr,
                     seq as u32,
@@ -18168,6 +15919,12 @@ mod imp {
 
         pub fn begin_capture(&self) -> Result<(), String> {
             self.prepare_device()?;
+            crate::splash_diff_core::preload_diff_core(self.device)?;
+            crate::splash_diff_vision::preload_diff_vision(self.device)?;
+            crate::splash_diff_mma::preload_diff_mma(self.device)?;
+            crate::splash_aux::preload_aux_kernels(self.device)?;
+            crate::splash_affine::preload_affine_kernels(self.device)?;
+            crate::splash_ops::preload_ops(self.device)?;
             crate::begin_stream_capture(
                 self.stream,
                 crate::CUDA_STREAM_CAPTURE_MODE_RELAXED,
@@ -18194,7 +15951,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_nvfp4_get_row_f32(
+                crate::splash_quant::nvfp4_get_row_f32(
                     weights_nvfp4.inner.ptr.as_ptr().cast::<u8>(),
                     output_f32.inner.ptr.as_ptr().cast::<f32>(),
                     n_cols as u32,
@@ -18215,7 +15972,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_nvfp4_get_row_f32(
+                crate::splash_quant::nvfp4_get_row_f32(
                     weights_nvfp4.inner.ptr.as_ptr().cast::<u8>(),
                     output_f32
                         .inner
@@ -18255,7 +16012,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_nvfp4_get_row_f32_device_u32(
+                crate::splash_quant::nvfp4_get_row_f32_device_u32(
                     weights_nvfp4.inner.ptr.as_ptr().cast::<u8>(),
                     output_f32.inner.ptr.as_ptr().cast::<f32>(),
                     n_cols as u32,
@@ -18296,7 +16053,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_nvfp4_get_rows_f32_device_u32(
+                crate::splash_quant::nvfp4_get_rows_f32_device_u32(
                     weights_nvfp4.inner.ptr.as_ptr().cast::<u8>(),
                     row_indices_device_u32,
                     output_f32.inner.ptr.as_ptr().cast::<f32>(),
@@ -18317,7 +16074,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_quantize_q8_1_f32(
+                crate::splash_ops::quantize_q8_1_f32(
                     input_f32.inner.ptr.as_ptr().cast::<f32>(),
                     output_q8_1.inner.ptr.as_ptr().cast::<u8>(),
                     n as u32,
@@ -18336,7 +16093,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_quantize_q8_1_mmq_f32(
+                crate::splash_quant::quantize_q8_1_mmq_f32(
                     input_f32.inner.ptr.as_ptr().cast::<f32>(),
                     output_q8_1_mmq.inner.ptr.as_ptr().cast::<u8>(),
                     n_cols as u32,
@@ -18357,7 +16114,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_quantize_q8_1_mmq_f32_padded(
+                crate::splash_quant::quantize_q8_1_mmq_f32_padded(
                     input_f32.inner.ptr.as_ptr().cast::<f32>(),
                     output_q8_1_mmq.inner.ptr.as_ptr().cast::<u8>(),
                     n_cols as u32,
@@ -18372,7 +16129,7 @@ mod imp {
         pub fn nvfp4_q8_1_mmq_fixup_f32_len(&self) -> Result<usize, String> {
             self.prepare_device()?;
             let mut len = 0u32;
-            let status = unsafe { makepad_cuda_nvfp4_q8_1_mmq_fixup_f32_len(&mut len) };
+            let status = unsafe { crate::splash_quant::nvfp4_q8_1_mmq_fixup_f32_len(&mut len) };
             crate::check(status).map_err(|err| err.to_string())?;
             Ok(len as usize)
         }
@@ -18386,7 +16143,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_quantize_nvfp4_f32(
+                crate::splash_quant::quantize_nvfp4_f32(
                     input_f32.inner.ptr.as_ptr().cast::<f32>(),
                     input_scale,
                     output_nvfp4.inner.ptr.as_ptr().cast::<u8>(),
@@ -18407,7 +16164,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_nvfp4_q8_1_matvec(
+                crate::splash_quant::nvfp4_q8_1_matvec(
                     input_q8_1.inner.ptr.as_ptr().cast::<u8>(),
                     packed_weights_nvfp4.inner.ptr.as_ptr().cast::<u8>(),
                     output_f32.inner.ptr.as_ptr().cast::<f32>(),
@@ -18430,7 +16187,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_nvfp4_q8_1_matmul(
+                crate::splash_quant::nvfp4_q8_1_matmul(
                     input_q8_1.inner.ptr.as_ptr().cast::<u8>(),
                     packed_weights_nvfp4.inner.ptr.as_ptr().cast::<u8>(),
                     output_f32.inner.ptr.as_ptr().cast::<f32>(),
@@ -18454,7 +16211,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_nvfp4_nvfp4_matvec(
+                crate::splash_quant::nvfp4_nvfp4_matvec(
                     input_nvfp4.inner.ptr.as_ptr().cast::<u8>(),
                     packed_weights_nvfp4.inner.ptr.as_ptr().cast::<u8>(),
                     input_scale,
@@ -18479,7 +16236,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_nvfp4_nvfp4_matmul(
+                crate::splash_quant::nvfp4_nvfp4_matmul(
                     input_nvfp4.inner.ptr.as_ptr().cast::<u8>(),
                     packed_weights_nvfp4.inner.ptr.as_ptr().cast::<u8>(),
                     input_scale,
@@ -18506,7 +16263,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_nvfp4_q8_1_mmq_matmul(
+                crate::splash_quant::nvfp4_q8_1_mmq_matmul(
                     input_q8_1_mmq.inner.ptr.as_ptr().cast::<u8>(),
                     packed_weights_nvfp4.inner.ptr.as_ptr().cast::<u8>(),
                     output_f32.inner.ptr.as_ptr().cast::<f32>(),
@@ -18529,7 +16286,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_scale_f32_inplace(
+                crate::splash_ops::scale_f32_inplace(
                     values.inner.ptr.as_ptr().cast::<f32>(),
                     scale,
                     n as u32,
@@ -18548,7 +16305,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_scale_f32_inplace_device_f32_index(
+                crate::splash_ops::scale_f32_inplace_device_f32_index(
                     values.inner.ptr.as_ptr().cast::<f32>(),
                     scales.inner.ptr.as_ptr().cast::<f32>(),
                     scale_index as u32,
@@ -18567,7 +16324,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_f32_to_bf16(
+                crate::splash_ops::f32_to_bf16(
                     input.inner.ptr.as_ptr().cast::<f32>(),
                     output.inner.ptr.as_ptr().cast::<u16>(),
                     n as u32,
@@ -18590,7 +16347,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_layer_norm_mul_add_f32(
+                crate::splash_diff_core::layer_norm_mul_add_f32(
                     input.inner.ptr.as_ptr().cast::<f32>(),
                     gamma.inner.ptr.as_ptr().cast::<f32>(),
                     beta.inner.ptr.as_ptr().cast::<f32>(),
@@ -18614,7 +16371,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_add_f32_precise(
+                crate::splash_diff_core::add_f32_precise(
                     left.inner.ptr.as_ptr().cast::<f32>(),
                     right.inner.ptr.as_ptr().cast::<f32>(),
                     output.inner.ptr.as_ptr().cast::<f32>(),
@@ -18634,7 +16391,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_mul_f32_precise(
+                crate::splash_diff_core::mul_f32_precise(
                     left.inner.ptr.as_ptr().cast::<f32>(),
                     right.inner.ptr.as_ptr().cast::<f32>(),
                     output.inner.ptr.as_ptr().cast::<f32>(),
@@ -18655,7 +16412,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_mul_rows_vec_f32(
+                crate::splash_diff_core::mul_rows_vec_f32(
                     input.inner.ptr.as_ptr().cast::<f32>(),
                     vec.inner.ptr.as_ptr().cast::<f32>(),
                     output.inner.ptr.as_ptr().cast::<f32>(),
@@ -18675,7 +16432,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_gelu_f32_precise(
+                crate::splash_diff_core::gelu_f32_precise(
                     input.inner.ptr.as_ptr().cast::<f32>(),
                     output.inner.ptr.as_ptr().cast::<f32>(),
                     n as u32,
@@ -18695,7 +16452,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_softmax_rows_precise_f32(
+                crate::splash_diff_vision::softmax_rows_precise_f32(
                     logits.inner.ptr.as_ptr().cast::<f32>(),
                     probs.inner.ptr.as_ptr().cast::<f32>(),
                     row_count as u32,
@@ -18725,7 +16482,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_conv2d_planar_f32(
+                crate::splash_diff_vision::conv2d_planar_f32(
                     input.inner.ptr.as_ptr().cast::<f32>(),
                     weights.inner.ptr.as_ptr().cast::<f32>(),
                     bias.inner.ptr.as_ptr().cast::<f32>(),
@@ -18760,7 +16517,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_group_norm_planar_f32(
+                crate::splash_diff_vision::group_norm_planar_f32(
                     input.inner.ptr.as_ptr().cast::<f32>(),
                     gamma.inner.ptr.as_ptr().cast::<f32>(),
                     beta.inner.ptr.as_ptr().cast::<f32>(),
@@ -18785,7 +16542,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_silu_f32_precise(
+                crate::splash_diff_core::silu_f32_precise(
                     input.inner.ptr.as_ptr().cast::<f32>(),
                     output.inner.ptr.as_ptr().cast::<f32>(),
                     n as u32,
@@ -18845,7 +16602,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_affine_qmv_f32(
+                crate::splash_affine::affine_qmv_f32(
                     input_bf16.inner.ptr.as_ptr().cast::<u16>(),
                     packed_weights_u32
                         .inner
@@ -18927,7 +16684,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_affine_qmv_f32_precise(
+                crate::splash_affine::affine_qmv_f32_precise(
                     input_bf16.inner.ptr.as_ptr().cast::<u16>(),
                     packed_weights_u32
                         .inner
@@ -18976,7 +16733,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_affine_qmv_f32_rows_precise(
+                crate::splash_affine::affine_qmv_f32_rows_precise(
                     input_bf16.inner.ptr.as_ptr().cast::<u16>(),
                     packed_weights_u32.inner.ptr.as_ptr().cast::<u32>(),
                     scales_bf16.inner.ptr.as_ptr().cast::<u16>(),
@@ -19014,7 +16771,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_affine_q8_1_qmv_f32_precise(
+                crate::splash_affine::affine_q8_1_qmv_f32_precise(
                     input_bf16.inner.ptr.as_ptr().cast::<u16>(),
                     input_q8_1.inner.ptr.as_ptr().cast::<u8>(),
                     packed_weights_u32
@@ -19068,7 +16825,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_affine_qmv_f32_select_plane_precise(
+                crate::splash_affine::affine_qmv_f32_select_plane_precise(
                     input_bf16.inner.ptr.as_ptr().cast::<u16>(),
                     packed_weights_u32.inner.ptr.as_ptr().cast::<u32>(),
                     scales_bf16.inner.ptr.as_ptr().cast::<u16>(),
@@ -19113,7 +16870,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_affine_qmv_f32_select_plane_precise(
+                crate::splash_affine::affine_qmv_f32_select_plane_precise(
                     input_bf16
                         .inner
                         .ptr
@@ -19168,7 +16925,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_affine_qmv_f32_select_plane_rows_precise(
+                crate::splash_affine::affine_qmv_f32_select_plane_rows_precise(
                     input_bf16.inner.ptr.as_ptr().cast::<u16>(),
                     packed_weights_u32.inner.ptr.as_ptr().cast::<u32>(),
                     scales_bf16.inner.ptr.as_ptr().cast::<u16>(),
@@ -19216,7 +16973,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_affine_qmv_f32_select_plane_rows_precise(
+                crate::splash_affine::affine_qmv_f32_select_plane_rows_precise(
                     input_bf16.inner.ptr.as_ptr().cast::<u16>(),
                     packed_weights_u32.inner.ptr.as_ptr().cast::<u32>(),
                     scales_bf16.inner.ptr.as_ptr().cast::<u16>(),
@@ -19266,7 +17023,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_affine_qmv_f32_select_planes_precise(
+                crate::splash_affine::affine_qmv_f32_select_planes_precise(
                     input_bf16.inner.ptr.as_ptr().cast::<u16>(),
                     packed_weights_u32.inner.ptr.as_ptr().cast::<u32>(),
                     scales_bf16.inner.ptr.as_ptr().cast::<u16>(),
@@ -19307,7 +17064,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_affine_qmv_f32_select_planes_fixed8_known_valid_precise(
+                crate::splash_affine::affine_qmv_f32_select_planes_fixed8_known_valid_precise(
                     input_bf16.inner.ptr.as_ptr().cast::<u16>(),
                     packed_weights_u32.inner.ptr.as_ptr().cast::<u32>(),
                     scales_bf16.inner.ptr.as_ptr().cast::<u16>(),
@@ -19349,7 +17106,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_affine_qmv_f32_select_planes_input_offsets_precise(
+                crate::splash_affine::affine_qmv_f32_select_planes_input_offsets_precise(
                     input_bf16.inner.ptr.as_ptr().cast::<u16>(),
                     input_words_per_slot as u32,
                     packed_weights_u32.inner.ptr.as_ptr().cast::<u32>(),
@@ -19392,7 +17149,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_affine_qmv_f32_select_planes_input_offsets_fixed8_known_valid_precise(
+                crate::splash_affine::affine_qmv_f32_select_planes_input_offsets_fixed8_known_valid_precise(
                     input_bf16.inner.ptr.as_ptr().cast::<u16>(),
                     input_words_per_slot as u32,
                     packed_weights_u32.inner.ptr.as_ptr().cast::<u32>(),
@@ -19426,7 +17183,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_affine_get_row_f32(
+                crate::splash_affine::affine_get_row_f32(
                     packed_weights_u32.inner.ptr.as_ptr().cast::<u32>(),
                     scales_bf16.inner.ptr.as_ptr().cast::<u16>(),
                     biases_bf16.inner.ptr.as_ptr().cast::<u16>(),
@@ -19454,7 +17211,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_affine_get_row_f32_device_u32(
+                crate::splash_affine::affine_get_row_f32_device_u32(
                     packed_weights_u32.inner.ptr.as_ptr().cast::<u32>(),
                     scales_bf16.inner.ptr.as_ptr().cast::<u16>(),
                     biases_bf16.inner.ptr.as_ptr().cast::<u16>(),
@@ -19482,7 +17239,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_affine_get_row_f32_device_u32(
+                crate::splash_affine::affine_get_row_f32_device_u32(
                     packed_weights_u32.inner.ptr.as_ptr().cast::<u32>(),
                     scales_bf16.inner.ptr.as_ptr().cast::<u16>(),
                     biases_bf16.inner.ptr.as_ptr().cast::<u16>(),
@@ -19506,7 +17263,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_add_f32(
+                crate::splash_ops::add_f32(
                     left.inner.ptr.as_ptr().cast::<f32>(),
                     right.inner.ptr.as_ptr().cast::<f32>(),
                     out.inner.ptr.as_ptr().cast::<f32>(),
@@ -19527,7 +17284,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_copy_f32(
+                crate::splash_ops::copy_f32(
                     input.inner.ptr.as_ptr().cast::<f32>().add(input_offset_elems),
                     output
                         .inner
@@ -19552,7 +17309,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_weighted_sum_rows_f32(
+                crate::splash_ops::weighted_sum_rows_f32(
                     batched_inputs.inner.ptr.as_ptr().cast::<f32>(),
                     weights.inner.ptr.as_ptr().cast::<f32>(),
                     output.inner.ptr.as_ptr().cast::<f32>(),
@@ -19575,7 +17332,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_weighted_sum_rows_grouped_f32(
+                crate::splash_ops::weighted_sum_rows_grouped_f32(
                     batched_inputs.inner.ptr.as_ptr().cast::<f32>(),
                     weights.inner.ptr.as_ptr().cast::<f32>(),
                     output.inner.ptr.as_ptr().cast::<f32>(),
@@ -19598,7 +17355,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_add_scaled_rows_f32(
+                crate::splash_ops::add_scaled_rows_f32(
                     input.inner.ptr.as_ptr().cast::<f32>(),
                     scales.inner.ptr.as_ptr().cast::<f32>(),
                     output.inner.ptr.as_ptr().cast::<f32>(),
@@ -19622,7 +17379,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_add_scaled_rows_f32_indexed(
+                crate::splash_ops::add_scaled_rows_f32_indexed(
                     input.inner.ptr.as_ptr().cast::<f32>(),
                     scales.inner.ptr.as_ptr().cast::<f32>(),
                     output.inner.ptr.as_ptr().cast::<f32>(),
@@ -19645,7 +17402,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_mul_f32(
+                crate::splash_ops::mul_f32(
                     left.inner.ptr.as_ptr().cast::<f32>(),
                     right.inner.ptr.as_ptr().cast::<f32>(),
                     out.inner.ptr.as_ptr().cast::<f32>(),
@@ -19664,7 +17421,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_gelu_f32(
+                crate::splash_ops::gelu_f32(
                     input.inner.ptr.as_ptr().cast::<f32>(),
                     out.inner.ptr.as_ptr().cast::<f32>(),
                     n as u32,
@@ -19683,7 +17440,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_geglu_split_f32(
+                crate::splash_ops::geglu_split_f32(
                     gate_up.inner.ptr.as_ptr().cast::<f32>(),
                     out.inner.ptr.as_ptr().cast::<f32>(),
                     n as u32,
@@ -19705,7 +17462,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_geglu_split_f32_rows(
+                crate::splash_ops::geglu_split_f32_rows(
                     gate_up.inner.ptr.as_ptr().cast::<f32>(),
                     out.inner.ptr.as_ptr().cast::<f32>(),
                     row_count as u32,
@@ -19735,24 +17492,22 @@ mod imp {
             apply_silu: bool,
         ) -> Result<(), String> {
             self.prepare_device()?;
-            let status = unsafe {
-                makepad_cuda_ssm_conv_f32(
-                    src0.inner.ptr.as_ptr().cast::<f32>(),
-                    src1.inner.ptr.as_ptr().cast::<f32>(),
-                    dst.inner.ptr.as_ptr().cast::<f32>(),
-                    d_conv as u32,
-                    d_inner as u32,
-                    n_tokens as u32,
-                    n_seqs as u32,
-                    src0_token_stride as u32,
-                    src0_seq_stride as u32,
-                    src1_inner_stride as u32,
-                    dst_token_stride as u32,
-                    dst_seq_stride as u32,
-                    u32::from(apply_silu),
-                    self.stream,
-                )
-            };
+            let status = crate::splash_llm::ssm_conv_legacy(
+                src0.inner.ptr.as_ptr().cast::<f32>(),
+                src1.inner.ptr.as_ptr().cast::<f32>(),
+                dst.inner.ptr.as_ptr().cast::<f32>(),
+                d_conv as u32,
+                d_inner as u32,
+                n_tokens as u32,
+                n_seqs as u32,
+                src0_token_stride as u32,
+                src0_seq_stride as u32,
+                src1_inner_stride as u32,
+                dst_token_stride as u32,
+                dst_seq_stride as u32,
+                u32::from(apply_silu),
+                self.stream,
+            );
             crate::check(status).map_err(|err| err.to_string())
         }
 
@@ -19784,34 +17539,32 @@ mod imp {
             kda: bool,
         ) -> Result<(), String> {
             self.prepare_device()?;
-            let status = unsafe {
-                makepad_cuda_gated_delta_net_f32(
-                    q.inner.ptr.as_ptr().cast::<f32>(),
-                    k.inner.ptr.as_ptr().cast::<f32>(),
-                    v.inner.ptr.as_ptr().cast::<f32>(),
-                    g.inner.ptr.as_ptr().cast::<f32>(),
-                    beta.inner.ptr.as_ptr().cast::<f32>(),
-                    state.inner.ptr.as_ptr().cast::<f32>(),
-                    dst.inner.ptr.as_ptr().cast::<f32>(),
-                    sv as u32,
-                    h as u32,
-                    n_tokens as u32,
-                    n_seqs as u32,
-                    sq1 as u32,
-                    sq2 as u32,
-                    sq3 as u32,
-                    sv1 as u32,
-                    sv2 as u32,
-                    sv3 as u32,
-                    sb1 as u32,
-                    sb2 as u32,
-                    sb3 as u32,
-                    neqk1 as u32,
-                    rq3 as u32,
-                    u32::from(kda),
-                    self.stream,
-                )
-            };
+            let status = crate::splash_llm::gated_delta_net_legacy(
+                q.inner.ptr.as_ptr().cast::<f32>(),
+                k.inner.ptr.as_ptr().cast::<f32>(),
+                v.inner.ptr.as_ptr().cast::<f32>(),
+                g.inner.ptr.as_ptr().cast::<f32>(),
+                beta.inner.ptr.as_ptr().cast::<f32>(),
+                state.inner.ptr.as_ptr().cast::<f32>(),
+                dst.inner.ptr.as_ptr().cast::<f32>(),
+                sv as u32,
+                h as u32,
+                n_tokens as u32,
+                n_seqs as u32,
+                sq1 as u32,
+                sq2 as u32,
+                sq3 as u32,
+                sv1 as u32,
+                sv2 as u32,
+                sv3 as u32,
+                sb1 as u32,
+                sb2 as u32,
+                sb3 as u32,
+                neqk1 as u32,
+                rq3 as u32,
+                u32::from(kda),
+                self.stream,
+            );
             crate::check(status).map_err(|err| err.to_string())
         }
 
@@ -19843,39 +17596,37 @@ mod imp {
             kda: bool,
         ) -> Result<(), String> {
             self.prepare_device()?;
-            let status = unsafe {
-                makepad_cuda_gated_delta_net_f32(
-                    q.inner.ptr.as_ptr().cast::<f32>(),
-                    k.inner.ptr.as_ptr().cast::<f32>(),
-                    v.inner.ptr.as_ptr().cast::<f32>(),
-                    g.inner.ptr.as_ptr().cast::<f32>(),
-                    beta.inner.ptr.as_ptr().cast::<f32>(),
-                    state_and_dst
-                        .inner
-                        .ptr
-                        .as_ptr()
-                        .cast::<f32>()
-                        .add(state_offset_elems),
-                    state_and_dst.inner.ptr.as_ptr().cast::<f32>(),
-                    sv as u32,
-                    h as u32,
-                    n_tokens as u32,
-                    n_seqs as u32,
-                    sq1 as u32,
-                    sq2 as u32,
-                    sq3 as u32,
-                    sv1 as u32,
-                    sv2 as u32,
-                    sv3 as u32,
-                    sb1 as u32,
-                    sb2 as u32,
-                    sb3 as u32,
-                    neqk1 as u32,
-                    rq3 as u32,
-                    u32::from(kda),
-                    self.stream,
-                )
-            };
+            let status = crate::splash_llm::gated_delta_net_legacy(
+                q.inner.ptr.as_ptr().cast::<f32>(),
+                k.inner.ptr.as_ptr().cast::<f32>(),
+                v.inner.ptr.as_ptr().cast::<f32>(),
+                g.inner.ptr.as_ptr().cast::<f32>(),
+                beta.inner.ptr.as_ptr().cast::<f32>(),
+                state_and_dst
+                    .inner
+                    .ptr
+                    .as_ptr()
+                    .cast::<f32>()
+                    .wrapping_add(state_offset_elems),
+                state_and_dst.inner.ptr.as_ptr().cast::<f32>(),
+                sv as u32,
+                h as u32,
+                n_tokens as u32,
+                n_seqs as u32,
+                sq1 as u32,
+                sq2 as u32,
+                sq3 as u32,
+                sv1 as u32,
+                sv2 as u32,
+                sv3 as u32,
+                sb1 as u32,
+                sb2 as u32,
+                sb3 as u32,
+                neqk1 as u32,
+                rq3 as u32,
+                u32::from(kda),
+                self.stream,
+            );
             crate::check(status).map_err(|err| err.to_string())
         }
 
@@ -19889,7 +17640,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_rms_norm_row_weighted_f32(
+                crate::splash_ops::rms_norm_row_weighted_f32(
                     input.inner.ptr.as_ptr().cast::<f32>(),
                     weights_bf16.inner.ptr.as_ptr().cast::<u16>(),
                     output.inner.ptr.as_ptr().cast::<f32>(),
@@ -19911,7 +17662,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_rms_norm_row_weighted_f32_f32weights(
+                crate::splash_ops::rms_norm_row_weighted_f32_f32weights(
                     input.inner.ptr.as_ptr().cast::<f32>(),
                     weights_f32.inner.ptr.as_ptr().cast::<f32>(),
                     output.inner.ptr.as_ptr().cast::<f32>(),
@@ -19933,7 +17684,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_rms_norm_row_weighted_f32_f32weights_precise(
+                crate::splash_ops::rms_norm_row_weighted_f32_f32weights_precise(
                     input.inner.ptr.as_ptr().cast::<f32>(),
                     weights_f32.inner.ptr.as_ptr().cast::<f32>(),
                     output.inner.ptr.as_ptr().cast::<f32>(),
@@ -19956,7 +17707,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_rms_norm_row_weighted_f32(
+                crate::splash_ops::rms_norm_row_weighted_f32(
                     input
                         .inner
                         .ptr
@@ -19984,7 +17735,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_rms_norm_row_weighted_f32_f32weights(
+                crate::splash_ops::rms_norm_row_weighted_f32_f32weights(
                     input
                         .inner
                         .ptr
@@ -20013,7 +17764,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_rms_norm_rows_weighted_f32(
+                crate::splash_ops::rms_norm_rows_weighted_f32(
                     input.inner.ptr.as_ptr().cast::<f32>(),
                     weights_bf16.inner.ptr.as_ptr().cast::<u16>(),
                     output.inner.ptr.as_ptr().cast::<f32>(),
@@ -20039,7 +17790,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_rms_norm_rows_weighted_f32_f32weights(
+                crate::splash_ops::rms_norm_rows_weighted_f32_f32weights(
                     input.inner.ptr.as_ptr().cast::<f32>(),
                     weights_f32.inner.ptr.as_ptr().cast::<f32>(),
                     output.inner.ptr.as_ptr().cast::<f32>(),
@@ -20065,7 +17816,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_rms_norm_rows_weighted_f32_f32weights_precise(
+                crate::splash_ops::rms_norm_rows_weighted_f32_f32weights_precise(
                     input.inner.ptr.as_ptr().cast::<f32>(),
                     weights_f32.inner.ptr.as_ptr().cast::<f32>(),
                     output.inner.ptr.as_ptr().cast::<f32>(),
@@ -20093,7 +17844,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_rms_norm_rows_weighted_f32(
+                crate::splash_ops::rms_norm_rows_weighted_f32(
                     input
                         .inner
                         .ptr
@@ -20131,7 +17882,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_rms_norm_rows_weighted_f32_f32weights(
+                crate::splash_ops::rms_norm_rows_weighted_f32_f32weights(
                     input
                         .inner
                         .ptr
@@ -20166,7 +17917,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_rms_norm_rows_no_scale_f32(
+                crate::splash_ops::rms_norm_rows_no_scale_f32(
                     input.inner.ptr.as_ptr().cast::<f32>(),
                     output.inner.ptr.as_ptr().cast::<f32>(),
                     row_count as u32,
@@ -20190,7 +17941,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_rms_norm_rows_no_scale_f32_precise(
+                crate::splash_ops::rms_norm_rows_no_scale_f32_precise(
                     input.inner.ptr.as_ptr().cast::<f32>(),
                     output.inner.ptr.as_ptr().cast::<f32>(),
                     row_count as u32,
@@ -20216,7 +17967,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_rms_norm_rows_no_scale_f32(
+                crate::splash_ops::rms_norm_rows_no_scale_f32(
                     input
                         .inner
                         .ptr
@@ -20252,7 +18003,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_rope_rows_f32(
+                crate::splash_ops::rope_rows_f32(
                     input.inner.ptr.as_ptr().cast::<f32>(),
                     output.inner.ptr.as_ptr().cast::<f32>(),
                     row_count as u32,
@@ -20280,7 +18031,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_rope_rows_f32_device_u32(
+                crate::splash_ops::rope_rows_f32_device_u32(
                     input.inner.ptr.as_ptr().cast::<f32>(),
                     output.inner.ptr.as_ptr().cast::<f32>(),
                     row_count as u32,
@@ -20336,7 +18087,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_kv_append_f32(
+                crate::splash_ops::kv_append_f32(
                     keys.inner.ptr.as_ptr().cast::<f32>().add(key_offset_elems),
                     values
                         .inner
@@ -20369,7 +18120,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_kv_append_f32_device_u32(
+                crate::splash_ops::kv_append_f32_device_u32(
                     keys.inner.ptr.as_ptr().cast::<f32>(),
                     values.inner.ptr.as_ptr().cast::<f32>(),
                     key_cache.inner.ptr.as_ptr().cast::<u16>(),
@@ -20425,7 +18176,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_kv_append_f32_device_u32(
+                crate::splash_ops::kv_append_f32_device_u32(
                     keys.inner.ptr.as_ptr().cast::<f32>().add(key_offset_elems),
                     values
                         .inner
@@ -20468,7 +18219,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_qkv_norm_rope_cache_f32(
+                crate::splash_ops::qkv_norm_rope_cache_f32(
                     qkv.inner.ptr.as_ptr().cast::<f32>(),
                     q_weights_bf16.inner.ptr.as_ptr().cast::<u16>(),
                     k_weights_bf16.inner.ptr.as_ptr().cast::<u16>(),
@@ -20520,7 +18271,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_qkv_norm_rope_cache_rows_f32(
+                crate::splash_ops::qkv_norm_rope_cache_rows_f32(
                     qkv.inner.ptr.as_ptr().cast::<f32>(),
                     q_weights_bf16.inner.ptr.as_ptr().cast::<u16>(),
                     k_weights_bf16.inner.ptr.as_ptr().cast::<u16>(),
@@ -20612,7 +18363,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_qkv_norm_rope_cache_f32_device_u32(
+                crate::splash_ops::qkv_norm_rope_cache_f32_device_u32(
                     qkv.inner.ptr.as_ptr().cast::<f32>(),
                     q_weights_bf16.inner.ptr.as_ptr().cast::<u16>(),
                     k_weights_bf16.inner.ptr.as_ptr().cast::<u16>(),
@@ -20663,7 +18414,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_qkv_norm_rope_cache_rows_f32_device_u32(
+                crate::splash_ops::qkv_norm_rope_cache_rows_f32_device_u32(
                     qkv.inner.ptr.as_ptr().cast::<f32>(),
                     q_weights_bf16.inner.ptr.as_ptr().cast::<u16>(),
                     k_weights_bf16.inner.ptr.as_ptr().cast::<u16>(),
@@ -20707,7 +18458,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_attention_logits_seq_f32(
+                crate::splash_ops::attention_logits_seq_f32(
                     q.inner.ptr.as_ptr().cast::<f32>(),
                     key_cache.inner.ptr.as_ptr().cast::<u16>(),
                     logits.inner.ptr.as_ptr().cast::<f32>(),
@@ -20741,7 +18492,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_attention_logits_seq_f32_device_u32(
+                crate::splash_ops::attention_logits_seq_f32_device_u32(
                     q.inner.ptr.as_ptr().cast::<f32>(),
                     key_cache.inner.ptr.as_ptr().cast::<u16>(),
                     logits.inner.ptr.as_ptr().cast::<f32>(),
@@ -20776,7 +18527,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_attention_logits_seq_f32_device_u32(
+                crate::splash_ops::attention_logits_seq_f32_device_u32(
                     q.inner.ptr.as_ptr().cast::<f32>(),
                     key_cache.inner.ptr.as_ptr().cast::<u16>(),
                     logits.inner.ptr.as_ptr().cast::<f32>(),
@@ -20804,7 +18555,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_softmax_rows_f32(
+                crate::splash_ops::softmax_rows_f32(
                     logits.inner.ptr.as_ptr().cast::<f32>(),
                     probs.inner.ptr.as_ptr().cast::<f32>(),
                     row_count as u32,
@@ -20826,7 +18577,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_softmax_rows_f32_device_u32(
+                crate::splash_ops::softmax_rows_f32_device_u32(
                     logits.inner.ptr.as_ptr().cast::<f32>(),
                     probs.inner.ptr.as_ptr().cast::<f32>(),
                     row_count as u32,
@@ -20849,7 +18600,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_softmax_rows_causal_f32(
+                crate::splash_ops::softmax_rows_causal_f32(
                     logits.inner.ptr.as_ptr().cast::<f32>(),
                     query_count as u32,
                     row_count as u32,
@@ -20873,7 +18624,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_softmax_rows_causal_f32_device_u32(
+                crate::splash_ops::softmax_rows_causal_f32_device_u32(
                     logits.inner.ptr.as_ptr().cast::<f32>(),
                     query_count as u32,
                     row_count as u32,
@@ -20898,7 +18649,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_softmax_rows_causal_bf16(
+                crate::splash_ops::softmax_rows_causal_bf16(
                     logits.inner.ptr.as_ptr().cast::<f32>(),
                     probs.inner.ptr.as_ptr().cast::<u16>(),
                     query_count as u32,
@@ -20924,7 +18675,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_softmax_rows_causal_bf16_device_u32(
+                crate::splash_ops::softmax_rows_causal_bf16_device_u32(
                     logits.inner.ptr.as_ptr().cast::<f32>(),
                     probs.inner.ptr.as_ptr().cast::<u16>(),
                     query_count as u32,
@@ -20954,7 +18705,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_softmax_rows_causal_vision_bf16(
+                crate::splash_ops::softmax_rows_causal_vision_bf16(
                     logits.inner.ptr.as_ptr().cast::<f32>(),
                     probs.inner.ptr.as_ptr().cast::<u16>(),
                     query_count as u32,
@@ -21414,7 +19165,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_attention_weighted_sum_f32(
+                crate::splash_ops::attention_weighted_sum_f32(
                     probs.inner.ptr.as_ptr().cast::<f32>(),
                     value_cache.inner.ptr.as_ptr().cast::<u16>(),
                     out.inner.ptr.as_ptr().cast::<f32>(),
@@ -21451,7 +19202,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_attention_weighted_sum_f32(
+                crate::splash_ops::attention_weighted_sum_f32(
                     probs.inner.ptr.as_ptr().cast::<f32>(),
                     value_cache.inner.ptr.as_ptr().cast::<u16>(),
                     out.inner
@@ -21490,7 +19241,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_attention_weighted_sum_f32_device_u32(
+                crate::splash_ops::attention_weighted_sum_f32_device_u32(
                     probs.inner.ptr.as_ptr().cast::<f32>(),
                     value_cache.inner.ptr.as_ptr().cast::<u16>(),
                     out.inner.ptr.as_ptr().cast::<f32>(),
@@ -21525,7 +19276,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_attention_softmax_weighted_sum_f32(
+                crate::splash_ops::attention_softmax_weighted_sum_f32(
                     logits.inner.ptr.as_ptr().cast::<f32>(),
                     value_cache.inner.ptr.as_ptr().cast::<u16>(),
                     out.inner.ptr.as_ptr().cast::<f32>(),
@@ -21562,7 +19313,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_attention_softmax_weighted_sum_f32(
+                crate::splash_ops::attention_softmax_weighted_sum_f32(
                     logits.inner.ptr.as_ptr().cast::<f32>(),
                     value_cache.inner.ptr.as_ptr().cast::<u16>(),
                     out.inner
@@ -21602,7 +19353,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_attention_softmax_weighted_sum_f32_device_u32(
+                crate::splash_ops::attention_softmax_weighted_sum_f32_device_u32(
                     logits.inner.ptr.as_ptr().cast::<f32>(),
                     value_cache.inner.ptr.as_ptr().cast::<u16>(),
                     out.inner.ptr.as_ptr().cast::<f32>(),
@@ -21639,7 +19390,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_attention_softmax_weighted_sum_f32_device_u32(
+                crate::splash_ops::attention_softmax_weighted_sum_f32_device_u32(
                     logits.inner.ptr.as_ptr().cast::<f32>(),
                     value_cache.inner.ptr.as_ptr().cast::<u16>(),
                     out.inner.ptr.as_ptr().cast::<f32>(),
@@ -21675,7 +19426,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_attention_seq_softmax_weighted_sum_f32(
+                crate::splash_ops::attention_seq_softmax_weighted_sum_f32(
                     q.inner.ptr.as_ptr().cast::<f32>(),
                     key_cache.inner.ptr.as_ptr().cast::<u16>(),
                     value_cache.inner.ptr.as_ptr().cast::<u16>(),
@@ -21713,7 +19464,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_attention_seq_softmax_weighted_sum_rows_f32(
+                crate::splash_ops::attention_seq_softmax_weighted_sum_rows_f32(
                     q.inner.ptr.as_ptr().cast::<f32>(),
                     key_cache.inner.ptr.as_ptr().cast::<u16>(),
                     value_cache.inner.ptr.as_ptr().cast::<u16>(),
@@ -21751,7 +19502,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_attention_seq_softmax_weighted_sum_f32(
+                crate::splash_ops::attention_seq_softmax_weighted_sum_f32(
                     q.inner.ptr.as_ptr().cast::<f32>(),
                     key_cache.inner.ptr.as_ptr().cast::<u16>(),
                     value_cache.inner.ptr.as_ptr().cast::<u16>(),
@@ -21820,7 +19571,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_attention_seq_softmax_weighted_sum_f32_device_u32(
+                crate::splash_ops::attention_seq_softmax_weighted_sum_f32_device_u32(
                     q.inner.ptr.as_ptr().cast::<f32>(),
                     key_cache.inner.ptr.as_ptr().cast::<u16>(),
                     value_cache.inner.ptr.as_ptr().cast::<u16>(),
@@ -21857,7 +19608,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_attention_seq_softmax_weighted_sum_rows_f32_device_u32(
+                crate::splash_ops::attention_seq_softmax_weighted_sum_rows_f32_device_u32(
                     q.inner.ptr.as_ptr().cast::<f32>(),
                     key_cache.inner.ptr.as_ptr().cast::<u16>(),
                     value_cache.inner.ptr.as_ptr().cast::<u16>(),
@@ -21890,7 +19641,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_flash_attn_f32_packed(
+                crate::splash_ops::flash_attn_f32_packed(
                     q.inner.ptr.as_ptr().cast::<f32>(),
                     k.inner.ptr.as_ptr().cast::<f32>(),
                     v.inner.ptr.as_ptr().cast::<f32>(),
@@ -21913,7 +19664,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_argmax_f32(
+                crate::splash_ops::argmax_f32(
                     logits.inner.ptr.as_ptr().cast::<f32>(),
                     out_index.inner.ptr.as_ptr().cast::<u32>(),
                     n as u32,
@@ -21931,7 +19682,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_argmax_f32(
+                crate::splash_ops::argmax_f32(
                     logits.inner.ptr.as_ptr().cast::<f32>(),
                     out_index_device_u32,
                     n as u32,
@@ -21954,7 +19705,7 @@ mod imp {
             }
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_masked_argmax_f32(
+                crate::splash_ops::masked_argmax_f32(
                     logits.inner.ptr.as_ptr().cast::<f32>(),
                     disallowed_token_ids.inner.ptr.as_ptr().cast::<u32>(),
                     disallowed_count as u32,
@@ -21993,7 +19744,7 @@ mod imp {
         ) -> Result<(), String> {
             self.prepare_device()?;
             let status = unsafe {
-                makepad_cuda_masked_argmax_f32_device_u32(
+                crate::splash_ops::masked_argmax_f32_device_u32(
                     logits.inner.ptr.as_ptr().cast::<f32>(),
                     disallowed_token_ids.inner.ptr.as_ptr().cast::<u32>(),
                     disallowed_count_device_u32,
@@ -22023,9 +19774,9 @@ mod imp {
 
     pub fn try_affine_quantized_matmul_bf16<FW, FS, FB>(
         spec: AffineQuantizedMatmulSpec<'_>,
-        weight_cache_key: &str,
-        scales_cache_key: &str,
-        biases_cache_key: &str,
+        weight_cache_key: &WeightKey,
+        scales_cache_key: &WeightKey,
+        biases_cache_key: &WeightKey,
         load_weight_bytes: FW,
         load_scales_bytes: FS,
         load_biases_bytes: FB,
@@ -22035,6 +19786,9 @@ mod imp {
         FS: FnOnce() -> Result<Vec<u8>, String>,
         FB: FnOnce() -> Result<Vec<u8>, String>,
     {
+        let weight_cache_key = weight_cache_key.as_str();
+        let scales_cache_key = scales_cache_key.as_str();
+        let biases_cache_key = biases_cache_key.as_str();
         thread_local! {
             static AFFINE_CUDA_BACKEND: RefCell<Option<CudaAffineBackend>> = const { RefCell::new(None) };
         }
@@ -22061,9 +19815,9 @@ mod imp {
 
     pub fn try_affine_quantized_matmul_bf16_rows<FW, FS, FB>(
         spec: AffineQuantizedMatmulRowsSpec<'_>,
-        weight_cache_key: &str,
-        scales_cache_key: &str,
-        biases_cache_key: &str,
+        weight_cache_key: &WeightKey,
+        scales_cache_key: &WeightKey,
+        biases_cache_key: &WeightKey,
         load_weight_bytes: FW,
         load_scales_bytes: FS,
         load_biases_bytes: FB,
@@ -22073,6 +19827,9 @@ mod imp {
         FS: FnOnce() -> Result<Vec<u8>, String>,
         FB: FnOnce() -> Result<Vec<u8>, String>,
     {
+        let weight_cache_key = weight_cache_key.as_str();
+        let scales_cache_key = scales_cache_key.as_str();
+        let biases_cache_key = biases_cache_key.as_str();
         thread_local! {
             static AFFINE_CUDA_BACKEND: RefCell<Option<CudaAffineBackend>> = const { RefCell::new(None) };
         }
@@ -22111,9 +19868,9 @@ mod imp {
             if backend.is_none() {
                 *backend = Some(CudaDenseLinearBackend::load()?);
             }
-            f(backend
-                .as_mut()
-                .expect("dense CUDA linear backend was just initialized"))
+            let backend = backend.as_mut().expect("dense CUDA linear backend was just initialized");
+            backend.drain_dead_owners()?;
+            f(backend)
         })
     }
 
@@ -22142,7 +19899,7 @@ mod imp {
         layers: &[WhisperEncLayerQ8<'_>],
         final_ln_w: &[f32],
         final_ln_b: &[f32],
-        cache_namespace: &str,
+        owner: &WeightOwner,
     ) -> Result<Vec<f32>, String> {
         if n_state == 0 || n_head == 0 || n_state % n_head != 0 || n_state % 32 != 0 {
             return Err("CUDA Whisper encoder has invalid state/head dimensions".to_string());
@@ -22234,7 +19991,7 @@ mod imp {
                 // the dense cache may evict unprotected weights on OOM.
                 for (index, layer) in layers.iter().enumerate() {
                     for (name, bytes, _, _) in layer.matrices(n_state) {
-                        let key = format!("{cache_namespace}::enc{index}::{name}::q8");
+                        let key = format!("{}::enc{index}::{name}::q8", owner.namespace());
                         backend.cached_weight_buffer(&key, bytes.len(), || Ok(bytes.to_vec()))?;
                     }
                 }
@@ -22264,26 +20021,26 @@ mod imp {
                 for index in 0..layers.len() {
                     let param = |slot| unsafe { pp.add((12 * index + slot) * n_state) };
                     let gemm = |input, output, name: &str, k, n| {
-                        let key = format!("{cache_namespace}::enc{index}::{name}::q8");
+                        let key = format!("{}::enc{index}::{name}::q8", owner.namespace());
                         let weight = backend.weight_buffers.get(&key).ok_or_else(|| {
                             format!("missing cached CUDA Whisper weight {key}")
                         })?;
                         gpu_check(unsafe {
-                            mkq8_gemm_nt(
+                            crate::splash_quant::mkq8_gemm_nt(
                                 input, weight.ptr.as_ptr().cast::<u8>(), output, m, k, n, stream,
                             )
                         })
                         .map_err(|err| format!("CUDA Whisper encoder layer {index} {name}: {err}"))
                     };
                     unsafe {
-                        gpu_check(mkwe_layer_norm(xp, param(0), param(1), tp, m, hidden, stream))?;
+                        gpu_check(crate::splash_aux::mkwe_layer_norm(xp, param(0), param(1), tp, m, hidden, stream))?;
                     }
                     gemm(tp, qp, "q", hidden, hidden)?;
                     gemm(tp, kp, "k", hidden, hidden)?;
                     gemm(tp, vp, "v", hidden, hidden)?;
                     unsafe {
-                        gpu_check(mkwe_bias_add(qp, param(2), m, hidden, stream))?;
-                        gpu_check(mkwe_bias_add(vp, param(3), m, hidden, stream))?;
+                        gpu_check(crate::splash_aux::mkwe_bias_add(qp, param(2), m, hidden, stream))?;
+                        gpu_check(crate::splash_aux::mkwe_bias_add(vp, param(3), m, hidden, stream))?;
 
                         // Column-major views of packed [seq, heads, dim]:
                         // scores[h][i][j] = scale * dot(q[i][h], k[j][h]).
@@ -22315,7 +20072,7 @@ mod imp {
                             crate::CUBLAS_GEMM_DEFAULT,
                         )
                         .map_err(|err| format!("CUDA Whisper encoder QK gemm failed: {err}"))?;
-                        gpu_check(mkwe_softmax(sp, score_rows, m, stream))?;
+                        gpu_check(crate::splash_aux::mkwe_softmax(sp, score_rows, m, stream))?;
                         // tmp[i][h][d] = sum_j scores[h][i][j] * v[j][h][d].
                         crate::cublas_gemm_strided_batched_ex(
                             backend.blas,
@@ -22346,23 +20103,23 @@ mod imp {
                     }
                     gemm(tp, qp, "out", hidden, hidden)?;
                     unsafe {
-                        gpu_check(mkwe_bias_add(qp, param(4), m, hidden, stream))?;
-                        gpu_check(mkwe_residual_add(xp, qp, m, hidden, stream))?;
-                        gpu_check(mkwe_layer_norm(xp, param(5), param(6), tp, m, hidden, stream))?;
+                        gpu_check(crate::splash_aux::mkwe_bias_add(qp, param(4), m, hidden, stream))?;
+                        gpu_check(crate::splash_aux::mkwe_residual_add(xp, qp, m, hidden, stream))?;
+                        gpu_check(crate::splash_aux::mkwe_layer_norm(xp, param(5), param(6), tp, m, hidden, stream))?;
                     }
                     gemm(tp, fp, "fc1", hidden, ff)?;
                     unsafe {
-                        gpu_check(mkwe_bias_gelu_tanh(fp, param(7), m, ff, stream))?;
+                        gpu_check(crate::splash_aux::mkwe_bias_gelu_tanh(fp, param(7), m, ff, stream))?;
                     }
                     gemm(fp, qp, "fc2", ff, hidden)?;
                     unsafe {
-                        gpu_check(mkwe_bias_add(qp, param(11), m, hidden, stream))?;
-                        gpu_check(mkwe_residual_add(xp, qp, m, hidden, stream))?;
+                        gpu_check(crate::splash_aux::mkwe_bias_add(qp, param(11), m, hidden, stream))?;
+                        gpu_check(crate::splash_aux::mkwe_residual_add(xp, qp, m, hidden, stream))?;
                     }
                 }
                 unsafe {
                     let final_w = pp.add(12 * layers.len() * n_state);
-                    gpu_check(mkwe_layer_norm(
+                    gpu_check(crate::splash_aux::mkwe_layer_norm(
                         xp, final_w, final_w.add(n_state), tp, m, hidden, stream,
                     ))?;
                 }
@@ -22387,7 +20144,7 @@ mod imp {
         m: usize,
         k: usize,
         n: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         bt_cache_key: &str,
         load_q8_bytes: F,
     ) -> Result<Vec<f32>, String>
@@ -22430,7 +20187,7 @@ mod imp {
             let prof_on = crate::prof::enabled();
             let t_weight = std::time::Instant::now();
             backend.prepare_device()?;
-            let qualified_key = format!("{cache_namespace}::{bt_cache_key}::q8");
+            let qualified_key = format!("{}::{bt_cache_key}::q8", owner.namespace());
             // The cache validates the closure's byte length on a miss.
             backend.cached_weight_buffer(&qualified_key, weight_bytes, load_q8_bytes)?;
             crate::prof::record(crate::prof::CAT_DENSE_WEIGHT_UPLOAD, t_weight, 0);
@@ -22463,7 +20220,7 @@ mod imp {
 
             let t_gemm = std::time::Instant::now();
             let status = unsafe {
-                mkq8_gemm_nt(
+                crate::splash_quant::mkq8_gemm_nt(
                     input.ptr.as_ptr().cast::<f32>(),
                     weight.ptr.as_ptr().cast::<u8>(),
                     output.ptr.as_ptr().cast::<f32>(),
@@ -22492,30 +20249,15 @@ mod imp {
         })
     }
 
-    // Kokoro f32 kernels (kernels/kokoro_ops.cu). Kept on the dense
-    // backend's stream and allocator, including the per-timestep launches.
-    unsafe extern "C" {
-        fn mkko_conv1d(
-            x: *const f32, weight: *const f32, bias: *const f32, y: *mut f32,
-            in_ch: i32, time: i32, out_ch: i32, kernel: i32, out_time: i32,
-            pad: i32, stride: i32, dilation: i32, stream: cudaStream_t,
-        ) -> cudaError_t;
-        fn mkko_lstm_input(
-            x: *const f32, weight: *const f32, bias_ih: *const f32, bias_hh: *const f32,
-            gates: *mut f32, time: i32, input: i32, hidden: i32, stream: cudaStream_t,
-        ) -> cudaError_t;
-        fn mkko_lstm_recurrent(
-            gates: *const f32, weight: *const f32, c: *mut f32, y: *mut f32,
-            time: i32, hidden: i32, reverse: i32, stream: cudaStream_t,
-        ) -> cudaError_t;
-    }
-
     /// Shared by Kokoro's linear, convolution, and LSTM paths. Keys use the
     /// caller's existing content fingerprint plus the f32 element count.
     #[derive(Default)]
     pub struct KokoroWeightCache {
         weights: HashMap<(u64, usize), GpuTensor>,
         resident_bytes: usize,
+        /// Weight bytes put on the device, and the time it took, since [`Self::take_uploads`].
+        uploaded_bytes: usize,
+        upload_time: std::time::Duration,
     }
 
     impl KokoroWeightCache {
@@ -22525,6 +20267,19 @@ mod imp {
         pub fn clear(&mut self) {
             self.weights.clear();
             self.resident_bytes = 0;
+        }
+
+        /// The weight bytes uploaded and the time spent on it since the last call.
+        pub fn take_uploads(&mut self) -> (usize, std::time::Duration) {
+            (std::mem::take(&mut self.uploaded_bytes), std::mem::take(&mut self.upload_time))
+        }
+
+        fn upload(&mut self, values: &[f32], rows: usize, cols: usize) -> Result<GpuTensor, String> {
+            let started = std::time::Instant::now();
+            let tensor = gpu_upload(values, rows, cols)?;
+            self.uploaded_bytes += values.len() * size_of::<f32>();
+            self.upload_time += started.elapsed();
+            Ok(tensor)
         }
 
         pub fn weight(
@@ -22542,14 +20297,15 @@ mod imp {
             // Match the original Kokoro linear cache: large operands are
             // transient, and crossing the resident cap evicts the cache.
             if bytes > Self::MAX_CACHED_OPERAND_BYTES {
-                return gpu_upload(values, rows, cols);
+                return self.upload(values, rows, cols);
             }
             let key = (fingerprint, values.len());
             if !self.weights.contains_key(&key) {
                 if self.resident_bytes + bytes > Self::MAX_RESIDENT_BYTES {
                     self.clear();
                 }
-                self.weights.insert(key, gpu_upload(values, rows, cols)?);
+                let tensor = self.upload(values, rows, cols)?;
+                self.weights.insert(key, tensor);
                 self.resident_bytes += bytes;
             }
             let weight = &self.weights[&key];
@@ -22622,7 +20378,7 @@ mod imp {
             let out = GpuTensor::from_pool(out_ch, out_time)?;
             let result = (|| {
                 let status = unsafe {
-                    mkko_conv1d(
+                    crate::splash_aux::mkko_conv1d(
                         xd.device_ptr()?, wd.device_ptr()?, bd.device_ptr()?, out.device_ptr()?,
                         in_ch as i32, time as i32, out_ch as i32, kernel as i32, out_time as i32,
                         pad as i32, stride as i32, dilation as i32, backend.stream,
@@ -22685,7 +20441,7 @@ mod imp {
             let out = GpuTensor::from_pool(time, hidden)?;
             let result = (|| {
                 let status = unsafe {
-                    mkko_lstm_input(
+                    crate::splash_aux::mkko_lstm_input(
                         xd.device_ptr()?, ih.device_ptr()?, bi.device_ptr()?, bh.device_ptr()?,
                         projected.device_ptr()?, time as i32, input as i32, hidden as i32,
                         backend.stream,
@@ -22693,7 +20449,7 @@ mod imp {
                 };
                 gpu_check(status).map_err(|err| format!("CUDA Kokoro LSTM input GEMM failed: {err}"))?;
                 let status = unsafe {
-                    mkko_lstm_recurrent(
+                    crate::splash_aux::mkko_lstm_recurrent(
                         projected.device_ptr()?, hh.device_ptr()?, cell.device_ptr()?,
                         out.device_ptr()?, time as i32, hidden as i32, reverse as i32,
                         backend.stream,
@@ -22716,7 +20472,7 @@ mod imp {
         m: usize,
         k: usize,
         n: usize,
-        cache_namespace: &str,
+        owner: &WeightOwner,
         bt_cache_key: &str,
         load_bt_bytes: F,
     ) -> Result<Vec<f32>, String>
@@ -22735,7 +20491,7 @@ mod imp {
                     m,
                     k,
                     n,
-                    cache_namespace,
+                    owner,
                     bt_cache_key,
                     load_bt_bytes,
                 )
@@ -22760,7 +20516,7 @@ mod imp {
                     m,
                     k,
                     n,
-                    cache_namespace,
+                    owner,
                     bt_cache_key,
                     load_bt_bytes,
                 )
@@ -22869,66 +20625,12 @@ mod imp {
         }
     }
 
-    pub fn try_matmul_nt_ggml_bytes_cached_bf16_words<F>(
-        input_bf16_words: &[u16],
-        bt_ggml_type: u32,
-        m: usize,
-        k: usize,
-        n: usize,
-        cache_namespace: &str,
-        bt_cache_key: &str,
-        load_bt_bytes: F,
-    ) -> Result<Vec<f32>, String>
-    where
-        F: FnOnce() -> Result<Vec<u8>, String>,
-    {
-        if bt_ggml_type == GGML_TYPE_BF16 {
-            return with_dense_linear_backend(|backend| {
-                backend.matmul_nt_half_cached(
-                    None,
-                    Some(input_bf16_words),
-                    bt_ggml_type,
-                    m,
-                    k,
-                    n,
-                    cache_namespace,
-                    bt_cache_key,
-                    load_bt_bytes,
-                )
-            });
-        }
-
-        thread_local! {
-            static GGML_CUDA_BACKEND: RefCell<Option<CudaGgmlBackend>> = const { RefCell::new(None) };
-        }
-
-        GGML_CUDA_BACKEND.with(|backend| {
-            let mut backend = backend.borrow_mut();
-            if backend.is_none() {
-                *backend = Some(CudaGgmlBackend::load()?);
-            }
-            backend
-                .as_mut()
-                .expect("ggml CUDA backend was just initialized")
-                .matmul_nt_ggml_bytes_cached_bf16_words(
-                    input_bf16_words,
-                    bt_ggml_type,
-                    m,
-                    k,
-                    n,
-                    cache_namespace,
-                    bt_cache_key,
-                    load_bt_bytes,
-                )
-        })
-    }
-
     pub fn try_get_rows_ggml_bytes_cached<F>(
         src_ggml_type: u32,
         n_cols: usize,
         n_rows: usize,
         row_indices: &[i32],
-        cache_namespace: &str,
+        owner: &WeightOwner,
         src_cache_key: &str,
         load_src_bytes: F,
     ) -> Result<Vec<f32>, String>
@@ -22946,7 +20648,7 @@ mod imp {
                     n_cols,
                     n_rows,
                     row_indices,
-                    cache_namespace,
+                    owner,
                     src_cache_key,
                     load_src_bytes,
                 )
@@ -22970,7 +20672,7 @@ mod imp {
                     n_cols,
                     n_rows,
                     row_indices,
-                    cache_namespace,
+                    owner,
                     src_cache_key,
                     load_src_bytes,
                 )
@@ -23009,10 +20711,214 @@ mod imp {
     }
 
     use std::mem::size_of;
+
+    /// A graph capture that is the first use of the aux, affine and ops kernel
+    /// families: the capture path loads them before it begins, so no launch
+    /// inside meets a missing module (status 900). Kernel builds only.
+    #[cfg(test)]
+    mod capture_preload_tests {
+        use super::*;
+
+        #[test]
+        fn a_first_capture_finds_the_aux_affine_and_ops_kernels_loaded() {
+            let counter = gpu_upload_u32(&[41]).expect("counter");
+            let zeros = gpu_upload(&[0.0; 64], 1, 64).expect("zeros");
+            let out = gpu_upload(&[0.0; 64], 1, 64).expect("out");
+            let (graph, ()) = gpu_graph_capture(|| {
+                gpu_increment_u32(&counter, 1)?;
+                with_dense_linear_backend(|backend| {
+                    let (src, dst) = (zeros.device_ptr()?, out.device_ptr()?);
+                    gpu_check(unsafe { crate::splash_ops::rms_norm_rows_no_scale_f32(src, dst, 1, 64, 64, 1e-6, backend.stream) })?;
+                    // 64 inputs in one group of 4-bit weights (8 words), one output row.
+                    gpu_check(unsafe {
+                        crate::splash_affine::affine_qmv_f32(src.cast(), src.cast(), src.cast(), src.cast(), dst, 64, 8, 1, 1, 4, backend.stream)
+                    })
+                })
+            })
+            .expect("a launch of each family inside the first capture");
+            gpu_graph_launch(&graph).expect("replay");
+            assert_eq!(gpu_download_u32_scalar(&counter).unwrap(), 42, "the replay ran the captured increment once");
+        }
+    }
+
+    /// The bf16 operand staging (`splash_ops::f32_to_bf16`, ahead of every
+    /// bf16 GEMM and the bf16 flash attention) against a host conversion
+    /// written from the definition. Kernel builds only: it needs a device.
+    #[cfg(test)]
+    mod bf16_staging_tests {
+        use super::*;
+
+        #[test]
+        fn dropped_owner_retires_cached_weight_on_next_backend_entry() {
+            let owner = makepad_ai_loader::WeightOwner::new("cuda-retirement");
+            let trace = owner.trace();
+            let key = owner.key("w");
+            with_dense_linear_backend(|backend| {
+                backend.prepare_device()?;
+                backend.cached_weight_buffer(key.as_str(), 16, || Ok(vec![0; 16]))?;
+                Ok(())
+            }).unwrap();
+            assert_eq!(gpu_weight_cache_resident(&trace).unwrap(), (1, 16), "owner weight was cached");
+            std::thread::spawn(move || drop(owner)).join().unwrap();
+            assert_eq!(gpu_weight_cache_resident(&trace).unwrap(), (0, 0), "next entry drains dropped owner's weight");
+        }
+
+        fn is_nan_word(word: u16) -> bool {
+            word & 0x7f80 == 0x7f80 && word & 0x007f != 0
+        }
+
+        /// Round to nearest, ties to even, from the definition: of the two
+        /// bf16 values around a finite `value` (toward zero, and one step
+        /// further from zero), the nearer; on a tie the one with an even last
+        /// bit. One step past the largest finite bf16 is infinity, taken as
+        /// 2^128 for the distance, so values from halfway up overflow as in
+        /// IEEE. Infinities stay; NaN becomes some NaN.
+        fn host_bf16(value: f32) -> u16 {
+            let bits = value.to_bits();
+            if value.is_nan() {
+                return 0x7fc0;
+            }
+            let toward_zero = (bits >> 16) as u16;
+            if value.is_infinite() {
+                return toward_zero;
+            }
+            let away = toward_zero + 1;
+            let magnitude = |word: u16| -> f64 {
+                if word & 0x7fff == 0x7f80 {
+                    2f64.powi(128)
+                } else {
+                    f64::from(f32::from_bits(u32::from(word & 0x7fff) << 16))
+                }
+            };
+            let exact = f64::from(value.abs());
+            let below = exact - magnitude(toward_zero);
+            let above = magnitude(away) - exact;
+            if below < above || (below == above && toward_zero & 1 == 0) {
+                toward_zero
+            } else {
+                away
+            }
+        }
+
+        fn staged(values: &[f32]) -> Vec<u16> {
+            let n = values.len();
+            let input = gpu_upload(values, 1, n).expect("upload");
+            let output = with_dense_linear_backend(|backend| {
+                backend.prepare_device()?;
+                let words = gpu_pool_acquire(n * size_of::<u16>())?;
+                let out = GpuTensor::from_pool(1, n)?;
+                gpu_check(unsafe {
+                    crate::splash_ops::f32_to_bf16(input.device_ptr()?, words.ptr.as_ptr().cast::<u16>(), n as u32, backend.stream)
+                })?;
+                gpu_check(unsafe {
+                    crate::splash_ops::bf16_to_f32(words.ptr.as_ptr().cast::<u16>().cast_const(), out.device_ptr()?, n as u32, backend.stream)
+                })?;
+                gpu_pool_release(words);
+                Ok(out)
+            })
+            .expect("staging");
+            gpu_download(&output).expect("download").iter().map(|value| (value.to_bits() >> 16) as u16).collect()
+        }
+
+        #[test]
+        fn bf16_staging_rounds_to_nearest_even_and_keeps_nan_infinity_and_denormals() {
+            // (f32 bits, the bf16 word), each also checked against the host conversion.
+            let cases: [(u32, u16); 24] = [
+                (0x3f80_8000, 0x3f80), // 1 + 2^-8: a tie, the even neighbour is below
+                (0x3f81_8000, 0x3f82), // 1 + 3 * 2^-8: a tie, the even neighbour is above
+                (0xbf80_8000, 0xbf80), // the same ties, negative
+                (0xbf81_8000, 0xbf82),
+                (0x3f80_7fff, 0x3f80), // just under a tie
+                (0x3f80_8001, 0x3f81), // just over a tie
+                (0x3f80_0000, 0x3f80), // exact
+                (0x0000_0000, 0x0000), // +0
+                (0x8000_0000, 0x8000), // -0
+                (0x7f80_0000, 0x7f80), // +inf
+                (0xff80_0000, 0xff80), // -inf
+                (0x7f7f_7fff, 0x7f7f), // just under halfway past the largest finite bf16
+                (0x7f7f_8000, 0x7f80), // halfway (odd neighbour): overflows to inf
+                (0x7f7f_ffff, 0x7f80), // f32::MAX
+                (0xff7f_ffff, 0xff80), // -f32::MAX
+                (0x0001_2345, 0x0001), // a denormal
+                (0x0000_8000, 0x0000), // a denormal tie down to even zero
+                (0x0001_8000, 0x0002), // a denormal tie up to even
+                (0x8001_2345, 0x8001), // a negative denormal
+                (0x0000_0001, 0x0000), // the smallest denormal
+                (0x007f_ffff, 0x0080), // the largest denormal rounds up to the smallest normal
+                (0x4049_0fdb, 0x4049), // pi
+                (0xc049_0fdb, 0xc049), // -pi
+                (0x3dcc_cccd, 0x3dcd), // 0.1
+            ];
+            let nans: [u32; 5] = [0x7fc0_0000, 0x7f80_0001, 0x7fff_ffff, 0xff80_0001, 0xffff_ffff];
+            let mut values: Vec<f32> = cases.iter().map(|&(bits, _)| f32::from_bits(bits)).collect();
+            values.extend(nans.iter().map(|&bits| f32::from_bits(bits)));
+            // A sweep over every exponent and sign, with low bits around the rounding point.
+            let mut state = 0x9e37_79b9_7f4a_7c15u64;
+            for _ in 0..1 << 14 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                values.push(f32::from_bits((state >> 32) as u32));
+            }
+            let words = staged(&values);
+            for (&(bits, expected), &word) in cases.iter().zip(&words) {
+                assert_eq!(host_bf16(f32::from_bits(bits)), expected, "host reference for {bits:#010x}");
+                assert_eq!(word, expected, "staged {bits:#010x}");
+            }
+            for (&bits, &word) in nans.iter().zip(&words[cases.len()..]) {
+                assert!(is_nan_word(word), "NaN {bits:#010x} staged to {word:#06x}");
+                assert_eq!(word & 0x8000, ((bits >> 16) & 0x8000) as u16, "NaN sign {bits:#010x}");
+            }
+            for (&value, &word) in values.iter().zip(&words).skip(cases.len() + nans.len()) {
+                if value.is_nan() {
+                    assert!(is_nan_word(word), "NaN {:#010x} staged to {word:#06x}", value.to_bits());
+                } else {
+                    assert_eq!(word, host_bf16(value), "staged {:#010x}", value.to_bits());
+                }
+            }
+        }
+
+        /// BF16 weights on the keyed dense path take bf16-rounded activations,
+        /// as every CUDA BF16 linear does (Flux's conditioning MLPs on dense
+        /// BF16 checkpoints included). Bound per output, against the exact
+        /// product of the f32 activations and the bf16 weights: rounding an
+        /// activation to bf16 moves it by at most 2^-9 of its magnitude and the
+        /// f32 sum adds at most k * 2^-24, so
+        /// |y - exact| <= (2^-9 + k * 2^-24) * sum_i |a_i * w_i|, asserted with a 2x margin.
+        #[test]
+        fn keyed_bf16_matmul_is_within_bf16_input_rounding() {
+            let (m, k, n) = (3usize, 256usize, 8usize);
+            let mut state = 0x2545_f491_4f6c_dd1du64;
+            let mut next = || {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+            };
+            let a: Vec<f32> = (0..m * k).map(|_| next() * 3.0).collect();
+            let words: Vec<u16> = (0..n * k).map(|_| host_bf16(next())).collect();
+            let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            let owner = makepad_ai_loader::WeightOwner::new("cuda-bf16-keyed");
+            let got = try_matmul_nt_ggml_bytes_cached(&a, GGML_TYPE_BF16, m, k, n, &owner, "w", || Ok(bytes))
+                .expect("keyed BF16 matmul");
+            assert_eq!(got.len(), m * n, "output extent");
+            for row in 0..m {
+                for col in 0..n {
+                    let (mut exact, mut magnitude) = (0f64, 0f64);
+                    for i in 0..k {
+                        let weight = f32::from_bits(u32::from(words[col * k + i]) << 16);
+                        let product = f64::from(a[row * k + i]) * f64::from(weight);
+                        exact += product;
+                        magnitude += product.abs();
+                    }
+                    let bound = 2.0 * (2f64.powi(-9) + k as f64 * 2f64.powi(-24)) * magnitude;
+                    let error = (f64::from(got[row * n + col]) - exact).abs();
+                    assert!(error <= bound, "row {row} col {col}: |{} - {exact}| = {error} exceeds the bf16 bound {bound}", got[row * n + col]);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(not(all(any(target_os = "linux", target_os = "windows"), makepad_ai_cuda_kernels)))]
 mod imp {
+    use makepad_ai_loader::WeightOwner;
     #[allow(clippy::too_many_arguments)]
     pub fn whisper_encoder_stack_q8(
         _x: &[f32],
@@ -23022,7 +20928,7 @@ mod imp {
         _layers: &[super::WhisperEncLayerQ8<'_>],
         _final_ln_w: &[f32],
         _final_ln_b: &[f32],
-        _cache_namespace: &str,
+        _owner: &WeightOwner,
     ) -> Result<Vec<f32>, String> {
         Err("CUDA kernels are not compiled into this build".to_string())
     }

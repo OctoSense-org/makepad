@@ -25,7 +25,7 @@ impl WfPredicates<'_, '_> {
     fn require_sized(&mut self, ty: TyId) {
         let tcx = self.infcx.tcx;
         if !tcx.tys.has_vars_bound_at_or_above(ty, 0) {
-            if let Some(def) = tcx.lang_items.get(crate::lang_items::LangItem::Sized) { self.out.push(Goal { param_env: self.env.clone(), predicate: collect::trait_predicate(def, vec![GenericArg::Type(ty)]) }); }
+            if let Some(def) = tcx.lang_items.get(crate::lang_items::LangItem::Sized) { self.out.push(Goal { param_env: self.env.clone(), predicate: collect::trait_predicate(&self.infcx.tcx.tys, def, &[GenericArg::Type(ty)]) }); }
         }
     }
     fn nominal_obligations(&mut self, def: DefId, args: &[GenericArg]) {
@@ -55,7 +55,7 @@ impl WfPredicates<'_, '_> {
             if let Some(self_ty) = self_ty {
                 let imp = self.prog.def(def).parent;
                 full = self.infcx.fresh_args_for_item(self.prog, imp);
-                let impl_ty = tcx.instantiate_ty(self.prog, imp, &full, tcx.impl_self[&imp]);
+                let impl_ty = tcx.instantiate_ty(self.prog, imp, &full, tcx.impl_self(self.prog, imp).expect("collected impl"));
                 match self.infcx.at(self.prog, self.env.clone()).eq(self_ty, impl_ty) {
                     Ok(goals) => self.out.extend(goals),
                     Err(_) => { self.failed = true; }
@@ -80,10 +80,15 @@ impl TypeFolder for WfPredicates<'_, '_> {
             }
             TyKind::Adt(d, args, rs) | TyKind::FnDef(d, args, rs) => {
                 let args = tcx.complete_args(self.prog, *d, tys.list(*args), *rs);
+                // (a closure's or coroutine's parent marker is the FnDef of its owner item, which
+                // is a const or a static for one in a const's value: `const START: fn() -> _ =
+                // || Box::pin(async { 7 })` has no signature to walk, only the owner's predicates;
+                // relax issue 44)
                 if matches!(tys.kind(t), TyKind::FnDef(..)) {
-                    let sig = tcx.fn_item_sig(self.prog, *d).expect("function signature");
-                    let ret = tcx.instantiate_ty(self.prog, *d, &args, sig.ret);
-                    self.fold_ty(tys, ret, depth);
+                    if let Some(sig) = tcx.fn_item_sig(self.prog, *d) {
+                        let ret = tcx.instantiate_ty(self.prog, *d, &args, sig.ret);
+                        self.fold_ty(tys, ret, depth);
+                    }
                 }
                 self.nominal_obligations(*d, &args);
             }
@@ -147,9 +152,9 @@ impl TypeFolder for WfPredicates<'_, '_> {
             ConstKind::Alias(_, a) if !tys.has_vars_bound_at_or_above(tys.intern(TyKind::Const(ct)), 0) => {
                 if matches!(a.kind, AliasConstKind::Anon { .. }) { self.push(PredicateKind::Clause(ClauseKind::ConstEvaluatable(ct))); }
                 if matches!(a.kind, AliasConstKind::InherentSelf { .. } | AliasConstKind::InherentImpl { .. }) {
-                    self.add_wf_preds_for_inherent_projection(a.kind.def_id(), &a.args, matches!(a.kind, AliasConstKind::InherentImpl { .. })); return ct;
+                    self.add_wf_preds_for_inherent_projection(a.kind.def_id(), tys.list(a.args), matches!(a.kind, AliasConstKind::InherentImpl { .. })); return ct;
                 }
-                self.nominal_obligations(a.kind.def_id(), &a.args);
+                self.nominal_obligations(a.kind.def_id(), tys.list(a.args));
             }
             ConstKind::Infer(_) => self.push(PredicateKind::Clause(ClauseKind::WellFormed(Term::Const(ct)))),
             _ => {}

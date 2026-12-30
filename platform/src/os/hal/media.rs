@@ -15,23 +15,473 @@ use crate::{
     midi::{MidiData, MidiPortDesc, MidiPortId, MidiPortType, MidiPortsEvent},
     permission::{Permission, PermissionResult, PermissionStatus},
     texture::{Texture, TextureFormat, TextureId},
+    video_file::PicturePlane,
 };
 use makepad_hal::{media, HalEvent, Id};
+use std::any::Any;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::rc::Rc;
 
-#[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+#[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
 use crate::{
     event::game_input::{PressLatch, ForceTarget, GameInputConnectedEvent, GameInputForce, GameInputInfo, GameInputOutput, GameInputState, GamepadHapticCapabilities, GamepadHapticPulse, GamepadState, JoystickState, WheelState},
     game_input::CxGameInputApi,
     makepad_math::Vec2,
 };
-#[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+#[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
 use makepad_hal::media::{game, game_output};
+
+/// A stream's pictures that may wait for the GPU before the stream takes no more. Two frames
+/// are in flight at most and one recording may still name the picture it shows, so a GPU that
+/// completes its frames never holds this many.
+const PICTURES_BEHIND: usize = 4;
+
+/// One stream's pictures on the GPU. A picture is imported when the stream shows it and
+/// nothing is kept between pictures, so its surface is the decoder's again as soon as the GPU
+/// is done with it and the decoder cycles through its own few.
+///
+/// A picture that leaves the stream (the next one, [`Self::clear`], the stream's end) goes back
+/// at once when no recording sampled it. One a recording sampled ([`Self::mark_drawn`]) waits
+/// on the Cx, which outlives the stream and its window, until no recording names its textures
+/// and the GPU has completed every frame submitted while one did
+/// ([`Cx::poll_picture_retirement`]). Nothing else releases it: not a full queue, a closed
+/// window or a stalled GPU. A stream whose GPU has fallen behind takes no new picture instead
+/// ([`Self::admits`]); what was never shown stays the decoder's.
+#[derive(Default)]
+pub struct PictureImports {
+    shown: Option<ShownPicture>,
+    /// This stream's pictures that wait for the GPU.
+    retiring: Rc<Cell<usize>>,
+    held_back: Cell<bool>,
+}
+
+struct ShownPicture {
+    textures: [Option<Texture>; 2],
+    hold: Option<Box<dyn Any>>,
+    drawn: Cell<bool>,
+    queue: PictureRetirement,
+}
+
+impl PictureImports {
+    /// The stream's picture leaves it: its format or pool changed, or it ended.
+    pub fn clear(&mut self) {
+        let Some(shown) = self.shown.take() else { return };
+        // No recording sampled it, so no frame can read it.
+        if !shown.drawn.get() { return; }
+        shown.queue.0.borrow_mut().push(RetiredPicture {
+            textures: shown.textures,
+            _hold: shown.hold,
+            receipt: None,
+            _stream: Waiting::new(&self.retiring),
+        });
+    }
+
+    /// One plane of the picture `handle` as a texture over its memory, imported now.
+    pub fn plane(&mut self, cx: &mut Cx, handle: u64, plane: PicturePlane) -> Texture {
+        cx.import_picture_plane(handle, plane)
+    }
+
+    /// Whether the stream may show another picture. While `PICTURES_BEHIND` of its pictures
+    /// wait for frames the GPU has not completed it may not: the caller keeps the picture it
+    /// shows and gives the new one back to its decoder unimported.
+    pub fn admits(&self, cx: &mut Cx) -> bool {
+        if self.retiring.get() >= PICTURES_BEHIND { cx.poll_picture_retirement(); }
+        let behind = self.retiring.get() >= PICTURES_BEHIND;
+        if behind != self.held_back.replace(behind) {
+            if behind {
+                crate::log!("video: the GPU has not completed the frames of {} pictures; the stream keeps its picture until it does", self.retiring.get());
+            } else {
+                crate::log!("video: the GPU caught up; the stream shows new pictures again");
+            }
+        }
+        !behind
+    }
+
+    /// The stream shows a picture: the textures over its memory (none for pixels copied into a
+    /// texture of the caller's) and what keeps that memory the picture's (`hold`: the decoded
+    /// picture, kept from its decoder). Each texture belongs to this picture alone. The
+    /// picture shown before leaves.
+    pub fn show(&mut self, cx: &mut Cx, textures: [Option<Texture>; 2], hold: Option<Box<dyn Any>>) {
+        self.clear();
+        cx.poll_picture_retirement();
+        self.shown = Some(ShownPicture { textures, hold, drawn: Cell::new(false), queue: cx.global::<PictureRetirement>().clone() });
+    }
+
+    /// A recording samples the shown picture: frames submitted from now on may read it.
+    pub fn mark_drawn(&self) {
+        if let Some(shown) = &self.shown { shown.drawn.set(true); }
+    }
+
+    /// This stream's pictures that wait for the GPU.
+    pub fn retiring(&self) -> usize {
+        self.retiring.get()
+    }
+}
+
+impl Drop for PictureImports {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// The pictures of a Cx that left their streams while a recording named them or a submitted
+/// frame could still read them.
+#[derive(Clone, Default)]
+struct PictureRetirement(Rc<RefCell<Vec<RetiredPicture>>>);
+
+struct RetiredPicture {
+    textures: [Option<Texture>; 2],
+    _hold: Option<Box<dyn Any>>,
+    /// The last submitted serial, read once no recording held a texture: no later frame can
+    /// read the picture, and every frame that could has this serial or an earlier one.
+    receipt: Option<u64>,
+    _stream: Waiting,
+}
+
+/// One picture in its stream's count of waiting ones.
+struct Waiting(Rc<Cell<usize>>);
+
+impl Waiting {
+    fn new(count: &Rc<Cell<usize>>) -> Self {
+        count.set(count.get() + 1);
+        Self(count.clone())
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
+
+impl PictureRetirement {
+    /// Gives the pictures whose receipt is at or below `completed` back; how many still wait.
+    fn release(&self, submitted: u64, completed: u64) -> usize {
+        let mut done = Vec::new();
+        let waiting = {
+            let mut waiting = self.0.borrow_mut();
+            let mut next = 0;
+            while next < waiting.len() {
+                let picture = &mut waiting[next];
+                // A draw call holds the textures it samples: only this queue does now.
+                if picture.receipt.is_none() && picture.textures.iter().flatten().all(|texture| texture.readers() == 1) {
+                    picture.receipt = Some(submitted);
+                }
+                if picture.receipt.is_some_and(|receipt| receipt <= completed) {
+                    done.push(waiting.swap_remove(next));
+                } else {
+                    next += 1;
+                }
+            }
+            waiting.len()
+        };
+        // A hold may run its decoder's code: outside the queue's borrow.
+        drop(done);
+        waiting
+    }
+}
+
+impl Cx {
+    /// Gives the pictures that left their streams back to their decoders once the GPU has
+    /// completed every frame that could read them (`DeviceReset` completes the frames the lost
+    /// device dropped). Never waits. Returns how many still wait: poll again on a later beat
+    /// while any do, also when nothing repaints.
+    pub fn poll_picture_retirement(&mut self) -> usize {
+        if !self.has_global::<PictureRetirement>() { return 0; }
+        let queue = self.get_global::<PictureRetirement>().clone();
+        if queue.0.borrow().is_empty() { return 0; }
+        let submitted = self.frame_submission_serial();
+        let completed = self.frame_completion_serial();
+        queue.release(submitted, completed)
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// What the model's decoder and GPU see.
+    #[derive(Default)]
+    struct World {
+        /// The completed serial the decoder goes by when a picture comes back.
+        completed: Cell<u64>,
+        /// The decoder's free surfaces: it takes the one given back last.
+        free: RefCell<Vec<u64>>,
+        surfaces: Cell<u64>,
+        returned: Cell<usize>,
+        /// Pictures that came back while a submitted frame that read them was not done.
+        premature: Cell<usize>,
+    }
+
+    /// A decoded picture, kept from its decoder: dropping it frees its surface for the next.
+    struct Lease {
+        handle: u64,
+        /// The last submitted frame that read the picture.
+        read_by: Rc<Cell<u64>>,
+        world: Rc<World>,
+    }
+
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            if self.read_by.get() > self.world.completed.get() {
+                self.world.premature.set(self.world.premature.get() + 1);
+            }
+            self.world.returned.set(self.world.returned.get() + 1);
+            self.world.free.borrow_mut().push(self.handle);
+        }
+    }
+
+    /// A `<video>` as its store and painter run it.
+    #[derive(Default)]
+    struct Stream {
+        imports: PictureImports,
+        /// The store's frame: its planes and its read marker.
+        shown: Option<([Texture; 2], Rc<Cell<u64>>)>,
+        /// The planes the recorded quad's draw call holds, with their picture's read marker.
+        recording: Option<([Texture; 2], Rc<Cell<u64>>)>,
+        refused: usize,
+    }
+
+    impl Stream {
+        /// The decoder's next picture arrives; false when the stream took none.
+        fn present(&mut self, cx: &mut Cx, world: &Rc<World>) -> bool {
+            let reused = world.free.borrow_mut().pop();
+            let handle = reused.unwrap_or_else(|| {
+                world.surfaces.set(world.surfaces.get() + 1);
+                world.surfaces.get()
+            });
+            if !self.imports.admits(cx) {
+                world.free.borrow_mut().push(handle);
+                self.refused += 1;
+                return false;
+            }
+            let planes = [PicturePlane::Luma, PicturePlane::Chroma].map(|plane| self.imports.plane(cx, handle, plane));
+            let read_by = Rc::new(Cell::new(0));
+            let lease = Lease { handle, read_by: read_by.clone(), world: world.clone() };
+            // The store lets go of the frame it showed as it takes the new one.
+            self.shown = None;
+            self.imports.show(cx, planes.clone().map(Some), Some(Box::new(lease)));
+            self.shown = Some((planes, read_by));
+            true
+        }
+
+        /// The painter binds the shown picture into its recorded quad.
+        fn draw(&mut self) {
+            self.imports.mark_drawn();
+            self.recording = self.shown.clone();
+        }
+    }
+
+    /// The frame goes to the GPU: it reads what each recording names now.
+    fn submit(cx: &mut Cx, streams: &[&Stream]) -> u64 {
+        let serial = cx.textures.1.serials.submit();
+        for stream in streams {
+            if let Some((_, read_by)) = &stream.recording { read_by.set(serial); }
+        }
+        serial
+    }
+
+    fn complete(cx: &mut Cx, world: &World, serial: u64) {
+        cx.textures.1.serials.complete(serial);
+        world.completed.set(cx.frame_completed_serial());
+    }
+
+    fn waiting_textures(cx: &mut Cx) -> usize {
+        cx.global::<PictureRetirement>().0.borrow().iter().map(|picture| picture.textures.iter().flatten().count()).sum()
+    }
+
+    #[test]
+    fn imports_keep_nothing_between_pictures() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut imports = PictureImports::default();
+        let mut seen = std::collections::HashSet::new();
+        for handle in 0..100u64 {
+            let luma = imports.plane(&mut cx, handle % 8, PicturePlane::Luma);
+            assert_eq!(luma.readers(), 1, "the stream kept a plane of surface {}", handle % 8);
+            assert!(seen.insert(luma.texture_id()), "a returning surface got an earlier texture");
+            imports.show(&mut cx, [Some(luma.clone()), None], None);
+            imports.show(&mut cx, [None, None], None);
+            assert_eq!(luma.readers(), 1, "a picture no recording sampled outlived its presentation");
+        }
+        assert_eq!((imports.retiring(), cx.poll_picture_retirement()), (0, 0));
+    }
+
+    #[test]
+    fn five_thousand_frames_on_reused_surfaces_stay_within_a_few_textures() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let world = Rc::new(World::default());
+        let mut stream = Stream::default();
+        let (mut most, mut most_waiting) = (0, 0);
+        for beat in 0..5000u64 {
+            assert!(stream.present(&mut cx, &world));
+            // Every seventh beat the page is not painted: the quad keeps the picture before.
+            if beat % 7 != 6 { stream.draw(); }
+            let serial = submit(&mut cx, &[&stream]);
+            // Two frames are in flight.
+            complete(&mut cx, &world, serial.saturating_sub(2));
+            cx.poll_picture_retirement();
+            most = most.max(2 + waiting_textures(&mut cx));
+            most_waiting = most_waiting.max(stream.imports.retiring());
+            assert_eq!(world.premature.get(), 0, "beat {beat}: a picture left before the frame that read it was done");
+        }
+        assert!(most <= 16, "{most} textures alive at once");
+        assert!(most_waiting < PICTURES_BEHIND && stream.refused == 0, "a GPU two frames behind held the stream back");
+        assert!(world.surfaces.get() <= 6, "the decoder needed {} surfaces", world.surfaces.get());
+        assert!(world.returned.get() >= 4990, "only {} pictures went back to the decoder", world.returned.get());
+    }
+
+    #[test]
+    fn a_picture_a_recording_names_outlives_the_frames_already_completed() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let world = Rc::new(World::default());
+        let mut stream = Stream::default();
+        for _ in 0..41 { submit(&mut cx, &[]); }
+        complete(&mut cx, &world, 41);
+        // Picture A is recorded while 41 is the last submitted serial; B replaces it.
+        stream.present(&mut cx, &world);
+        stream.draw();
+        stream.present(&mut cx, &world);
+        assert_eq!((cx.poll_picture_retirement(), world.returned.get()), (1, 0), "serial 41 released a picture recorded after it");
+        // Submission 42 still reads A, and so may any later one until the quad is bound again.
+        assert_eq!(submit(&mut cx, &[&stream]), 42);
+        complete(&mut cx, &world, 42);
+        assert_eq!((cx.poll_picture_retirement(), world.returned.get()), (1, 0), "a picture its recording still names left");
+        stream.draw();
+        assert_eq!(submit(&mut cx, &[&stream]), 43);
+        assert_eq!((cx.poll_picture_retirement(), world.returned.get()), (1, 0), "a picture left before its receipt completed");
+        complete(&mut cx, &world, 43);
+        assert_eq!((cx.poll_picture_retirement(), world.returned.get(), world.premature.get()), (0, 1, 0));
+    }
+
+    #[test]
+    fn a_gpu_twenty_frames_behind_releases_nothing_early_and_everything_when_it_catches_up() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let world = Rc::new(World::default());
+        let mut stream = Stream::default();
+        let mut shown = 0;
+        for beat in 0..20 {
+            if stream.present(&mut cx, &world) {
+                shown += 1;
+                stream.draw();
+            }
+            assert_eq!(submit(&mut cx, &[&stream]), beat + 1);
+            cx.poll_picture_retirement();
+            assert_eq!(world.returned.get(), 0, "beat {beat}: a picture left while no frame had completed");
+        }
+        // The stream took no picture past the ones the GPU could still be reading.
+        assert_eq!((shown, stream.refused, stream.imports.retiring()), (PICTURES_BEHIND + 1, 20 - shown, PICTURES_BEHIND));
+        assert_eq!(2 + waiting_textures(&mut cx), 2 + 2 * PICTURES_BEHIND);
+        assert_eq!(world.surfaces.get(), PICTURES_BEHIND as u64 + 2, "refused pictures took surfaces of their own");
+        // One frame completes: only the picture whose receipt it is leaves.
+        complete(&mut cx, &world, 2);
+        assert_eq!((cx.poll_picture_retirement(), world.returned.get()), (PICTURES_BEHIND - 1, 1));
+        complete(&mut cx, &world, 20);
+        assert_eq!((cx.poll_picture_retirement(), world.returned.get(), world.premature.get()), (0, PICTURES_BEHIND, 0));
+        assert_eq!(stream.imports.retiring(), 0);
+        assert!(stream.present(&mut cx, &world), "the stream stayed held back after the GPU caught up");
+    }
+
+    #[test]
+    fn concurrent_streams_retire_independently() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let world = Rc::new(World::default());
+        let mut streams: [Stream; 3] = Default::default();
+        let mut most = 0;
+        let mut lag = VecDeque::from([0u64, 3, 1, 2, 2, 0, 1]);
+        for beat in 0..1200u64 {
+            for (index, stream) in streams.iter_mut().enumerate() {
+                // The streams run at 60, 30 and 20 pictures a second.
+                if beat % (index as u64 + 1) != 0 { continue; }
+                assert!(stream.present(&mut cx, &world), "beat {beat}: stream {index} was held back");
+                // The third stream's page is not painted for a while: its quad keeps one picture.
+                if index != 2 || !(300..360).contains(&beat) { stream.draw(); }
+            }
+            let serial = submit(&mut cx, &[&streams[0], &streams[1], &streams[2]]);
+            lag.rotate_left(1);
+            complete(&mut cx, &world, serial.saturating_sub(lag[0]));
+            cx.poll_picture_retirement();
+            most = most.max(6 + waiting_textures(&mut cx));
+            assert_eq!(world.premature.get(), 0, "beat {beat}");
+            // The picture the unpainted quad names does not hold the other streams' back.
+            if (310..360).contains(&beat) {
+                assert_eq!(streams[2].imports.retiring(), 1);
+                assert!(streams[0].imports.retiring() < PICTURES_BEHIND);
+            }
+        }
+        assert!(most <= 3 * 10, "{most} textures alive at once");
+        assert!(world.surfaces.get() <= 3 * 6, "the decoders needed {} surfaces", world.surfaces.get());
+        assert!(streams.iter().all(|stream| stream.refused == 0));
+    }
+
+    #[test]
+    fn a_closed_window_leaves_its_pictures_to_the_cx_until_their_frames_complete() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let world = Rc::new(World::default());
+        let mut closing = Stream::default();
+        let mut open = Stream::default();
+        for stream in [&mut closing, &mut open] {
+            stream.present(&mut cx, &world);
+            stream.draw();
+        }
+        assert_eq!(submit(&mut cx, &[&closing, &open]), 1);
+        // The window closes with its frame in flight: its store, stream and draw lists go.
+        drop(closing);
+        assert_eq!((cx.poll_picture_retirement(), world.returned.get()), (1, 0), "closing the window dropped a picture its frame reads");
+        // The window left open keeps presenting; the closed one's picture still waits for serial 1.
+        open.present(&mut cx, &world);
+        open.draw();
+        assert_eq!(submit(&mut cx, &[&open]), 2);
+        assert_eq!((cx.poll_picture_retirement(), world.returned.get()), (2, 0));
+        complete(&mut cx, &world, 1);
+        assert_eq!((cx.poll_picture_retirement(), world.returned.get()), (1, 1));
+        complete(&mut cx, &world, 2);
+        assert_eq!((cx.poll_picture_retirement(), world.returned.get(), world.premature.get()), (0, 2, 0));
+
+        // A stream removed while its recording stays: the picture waits for the recording too.
+        let mut removed = Stream::default();
+        removed.present(&mut cx, &world);
+        removed.draw();
+        let recording = removed.recording.take();
+        drop(removed);
+        assert_eq!(submit(&mut cx, &[]), 3);
+        complete(&mut cx, &world, 3);
+        assert_eq!((cx.poll_picture_retirement(), world.returned.get()), (1, 2), "a picture a recording names left with its stream");
+        drop(recording);
+        assert_eq!((cx.poll_picture_retirement(), world.returned.get(), world.premature.get()), (0, 3, 0));
+    }
+
+    #[test]
+    fn a_device_reset_retires_pictures_by_the_frames_it_completes() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let world = Rc::new(World::default());
+        let mut streams: [Stream; 2] = Default::default();
+        for round in 0..3 {
+            for (index, stream) in streams.iter_mut().enumerate() {
+                stream.present(&mut cx, &world);
+                // The second stream's quad keeps its first picture.
+                if round == 0 || index == 0 { stream.draw(); }
+            }
+            submit(&mut cx, &[&streams[0], &streams[1]]);
+        }
+        // The device is lost with three frames in flight: no frame completes, nothing leaves.
+        assert_eq!((cx.poll_picture_retirement(), world.returned.get()), (3, 1), "only the picture no recording sampled may leave");
+        assert_eq!(world.premature.get(), 0);
+        cx.hal_intake(0, HalEvent::DeviceReset { generation: 1 });
+        world.completed.set(cx.frame_completed_serial());
+        assert_eq!(world.completed.get(), 3, "the HAL completes the frames the lost device dropped");
+        // The first stream's two pictures leave; the picture the second stream's quad names stays.
+        assert_eq!((cx.poll_picture_retirement(), world.returned.get(), world.premature.get()), (1, 3, 0));
+        streams[1].draw();
+        assert_eq!((cx.poll_picture_retirement(), world.returned.get(), world.premature.get()), (0, 4, 0));
+    }
+}
 
 /// The controllers the HAL told the session about, in the HAL's order (the order
 /// `game_input_states` has), with their latest states.
-#[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+#[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
 #[derive(Default)]
 pub(crate) struct GameClient {
     infos: Vec<GameInputInfo>,
@@ -43,8 +493,46 @@ pub(crate) struct GameClient {
     devices: Vec<game::GameDevice>,
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+#[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
 impl GameClient {
+    // MakepadOS can have a local controller while running a hosted session.
+    // Keep Studio's forwarded state as the fallback when the last one leaves.
+    fn use_forwarded(&self, hosted: bool) -> bool {
+        if cfg!(makepad_os) { self.devices.is_empty() } else { hosted && !cfg!(all(target_os = "linux", not(target_env = "ohos"))) }
+    }
+
+    fn output(&self, id: LiveId, session: u32, submit: impl Fn(&makepad_hal::CmdWriter) + Send + Sync + 'static) -> Option<GameInputOutput> {
+        let device = self.devices.iter().find(|d| d.id == id.0 && (d.vendor != 0 || d.output != game_output::NONE))?;
+        let (vendor, product) = (device.vendor, device.product);
+        Some(match device.output {
+            // an output report goes to the HAL at once, from the thread of the app's force loop
+            game_output::REPORTS => GameInputOutput::new(
+                id,
+                vendor,
+                product,
+                std::sync::Arc::new(move |report_id: u8, data: &[u8]| -> bool {
+                    let mut w = makepad_hal::CmdWriter::new(session);
+                    w.game_out(id.0, makepad_hal::media::game_op::REPORT, report_id as u32, 0, 0, 0, data);
+                    submit(&w);
+                    true
+                }),
+            ),
+            // the platform's force effects: each target the app sets goes to the HAL at once
+            game_output::FORCE => GameInputOutput::with_force(
+                id,
+                vendor,
+                product,
+                GameInputForce::forwarding(std::sync::Arc::new(move |t: ForceTarget| {
+                    let mut w = makepad_hal::CmdWriter::new(session);
+                    w.game_out(id.0, makepad_hal::media::game_op::FORCE, t.constant.to_bits(), t.spring.to_bits(), t.damper.to_bits(), 0, &[]);
+                    submit(&w);
+                })),
+            ),
+            // a device the app cannot drive: its identity only, writes fail
+            _ => GameInputOutput::new(id, vendor, product, std::sync::Arc::new(|_, _| false)),
+        })
+    }
+
     /// A frame was delivered to the app: the taps it saw as held are released.
     pub(crate) fn frame_end(&mut self) {
         for ((latch, truth), state) in self.latches.iter_mut().zip(&self.truth).zip(&mut self.states) {
@@ -54,7 +542,7 @@ impl GameClient {
     }
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+#[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
 fn cx_state(s: game::GameState) -> GameInputState {
     match s {
         game::GameState::Gamepad(p) => GameInputState::Gamepad(GamepadState {
@@ -104,12 +592,14 @@ pub(crate) struct InputCtx {
 fn audio_entry_buffer() -> AudioBuffer {
     // Linux and Android transports split every negotiated period into this scratch quantum. Allocate
     // before registering the entry so resize in a realtime callback only changes the length.
-    #[cfg(target_os = "linux")]
-    { AudioBuffer::new_with_size(makepad_hal::backend::linux::media::AUDIO_BLOCK_FRAMES, 2) }
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
+    { AudioBuffer::new_with_size(makepad_hal::linux::AUDIO_BLOCK_FRAMES, 2) }
     #[cfg(target_os = "android")]
-    { AudioBuffer::new_with_size(makepad_hal::backend::android::media::AUDIO_BLOCK_FRAMES, 2) }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    { AudioBuffer::default() }
+    { AudioBuffer::new_with_size(makepad_hal::android::AUDIO_BLOCK_FRAMES, 2) }
+    // Elsewhere the device picks the period: room for 8192 frames of 8 channels up front, so
+    // the callback's resize only changes the length (a larger period grows it once).
+    #[cfg(not(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android")))]
+    { AudioBuffer::new_with_size(8192, 8) }
 }
 
 /// When an audio entry's real-time code is compiled (Relax; nothing to wait for in a rustc build).
@@ -162,7 +652,7 @@ extern "C" fn audio_output_entry(ctx: *mut c_void, block: *mut media::AudioBlock
         let b = unsafe { &mut *block };
         let (frames, channels) = (b.frames as usize, b.channels as usize);
         ctx.buffer.resize(frames, channels);
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android", target_env = "ohos"))]
         ctx.buffer.data.fill(0.0);
         (ctx.f)(block_info(b), &mut ctx.buffer);
         for c in 0..channels {
@@ -189,13 +679,16 @@ extern "C" fn audio_input_entry(ctx: *mut c_void, block: *mut media::AudioBlock)
     }));
 }
 
-fn permission_code(p: Permission) -> u32 {
-    match p {
-        Permission::AudioInput => media::permission_kind::AUDIO_INPUT,
-        Permission::Camera => media::permission_kind::CAMERA,
-        Permission::HeadsetCamera => media::permission_kind::HEADSET_CAMERA,
-        Permission::SceneAccess => media::permission_kind::SCENE_ACCESS,
-        Permission::Location => media::permission_kind::LOCATION,
+impl Permission {
+    pub(crate) fn hal_code(self) -> u32 {
+        match self {
+            Permission::AudioInput => media::permission_kind::AUDIO_INPUT,
+            Permission::Camera => media::permission_kind::CAMERA,
+            Permission::HeadsetCamera => media::permission_kind::HEADSET_CAMERA,
+            Permission::SceneAccess => media::permission_kind::SCENE_ACCESS,
+            Permission::Location => media::permission_kind::LOCATION,
+            Permission::ScreenCapture => media::permission_kind::SCREEN_CAPTURE,
+        }
     }
 }
 
@@ -205,18 +698,77 @@ fn permission_of(code: u32) -> Permission {
         media::permission_kind::CAMERA => Permission::Camera,
         media::permission_kind::HEADSET_CAMERA => Permission::HeadsetCamera,
         media::permission_kind::SCENE_ACCESS => Permission::SceneAccess,
+        media::permission_kind::SCREEN_CAPTURE => Permission::ScreenCapture,
         _ => Permission::Location,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn permission_screen_capture_wire_round_trip() {
+    let code = Permission::ScreenCapture.hal_code();
+    assert_eq!(code, 5);
+    assert_eq!(permission_of(code), Permission::ScreenCapture);
+    assert_eq!(crate::hosted_relay::permission_from_name("screen_capture"), Some(permission_of(code)));
+}
+
+#[cfg(all(test, any(makepad_os, target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(target_env = "ohos")))))]
+#[test]
+fn game_input_device_state_and_force_round_trip() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    let id = LiveId(0x1_0000_0007);
+    let device = game::GameDevice {
+        id: id.0, name: "Controller".into(), announce: true, haptics: Default::default(),
+        vendor: 1, product: 2, output: game_output::FORCE,
+    };
+    let state = game::pack_state(&game::GameState::Wheel(game::WheelState {
+        steering: -0.5, throttle: 0.25, brake: 0.75, clutch: 1.0, buttons: 3, ..Default::default()
+    }));
+    cx.hal_media_event(HalEvent::GameDevices { devices: &game::pack_devices(&[device]) });
+    cx.hal_media_event(HalEvent::GameInput { device: id.0, state: &state });
+    assert_eq!(cx.game_input_infos(), vec![GameInputInfo { id, name: "Controller".into() }]);
+    let wheel = GameInputState::Wheel(WheelState {
+        steering: -0.5, throttle: 0.25, brake: 0.75, clutch: 1.0, buttons: 3, ..Default::default()
+    });
+    assert_eq!(cx.game_input_state(0), Some(&wheel));
+    assert!(cx.game_input_output(id).unwrap().force().is_some());
+    let count = Arc::new(AtomicUsize::new(0));
+    let sent = count.clone();
+    let output = cx.hal.game.output(id, 17, move |w| {
+        assert_eq!(w.session(), 17);
+        assert_eq!(w.len(), 1);
+        let Some(makepad_hal::HalCmd::GameOut { id: dest, op, a, b, c, d, data }) = w.cmds()[0].decode(w.arena())
+            else { panic!("expected GameOut") };
+        assert_eq!((dest, op), (id.0, media::game_op::FORCE));
+        assert_eq!((a, b, c, d), ((-0.5f32).to_bits(), 1.0f32.to_bits(), 0, 0));
+        assert!(data.is_empty());
+        sent.fetch_add(1, Ordering::Relaxed);
+    }).unwrap();
+    assert!(!output.send_report(0, &[]));
+    output.force().unwrap().set(ForceTarget { constant: -0.5, spring: 2.0, damper: f32::NAN });
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+
+    cx.in_makepad_studio = true;
+    let remote = GameInputState::Gamepad(GamepadState::default());
+    cx.game_input_remote.push(remote.clone());
+    let local = cfg!(any(makepad_os, all(target_os = "linux", not(target_env = "ohos"))));
+    assert_eq!(cx.game_input_state_mut(0).as_deref(), Some(if local { &wheel } else { &remote }));
+    cx.hal_media_event(HalEvent::GameDevices { devices: &[] });
+    cx.hal_media_event(HalEvent::GameInput { device: id.0, state: &state });
+    assert!(cx.game_input_infos().is_empty());
+    assert!(cx.game_input_output(id).is_none());
+    assert_eq!(cx.game_input_state(0), if cfg!(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))) { None } else { Some(&remote) });
 }
 
 impl Cx {
     /// A permission check or request: the status arrives as `Event::PermissionResult`.
     pub(crate) fn hal_permission(&mut self, op: u32, permission: Permission, request_id: i32) {
-        self.hal.frames.w.permission(op, permission_code(permission), request_id as u32);
+        self.hal.frames.w.permission(op, permission.hal_code(), request_id as u32);
     }
 
     /// A system haptic (`media::haptic_kind::*`).
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     pub(crate) fn hal_haptic(&mut self, kind: crate::cx_api::HapticFeedback) {
         use crate::cx_api::HapticFeedback;
         self.hal.frames.w.haptic(match kind {
@@ -325,15 +877,26 @@ impl Cx {
     /// picture's own memory: nothing is copied (macOS: `handle` is the picture's global
     /// IOSurface id; luma samples as R8, chroma as RG8 at half size). The app keeps the picture
     /// alive while frames that draw the texture may still run on the GPU.
-    pub fn import_picture_plane(&mut self, handle: u64, plane: crate::video_file::PicturePlane) -> Texture {
-        let texture = Texture::new_with_format(self, TextureFormat::VideoYuvPlane);
-        let id = self.hal_external_texture(texture.texture_id());
+    pub fn import_picture_plane(&mut self, handle: u64, plane: PicturePlane) -> Texture {
         let kind = match plane {
-            crate::video_file::PicturePlane::Luma => makepad_hal::texture_handle::LUMA,
-            crate::video_file::PicturePlane::Chroma => makepad_hal::texture_handle::CHROMA,
+            PicturePlane::Luma => makepad_hal::texture_handle::LUMA,
+            PicturePlane::Chroma => makepad_hal::texture_handle::CHROMA,
         };
-        self.hal.frames.w.texture_import(id, handle, kind);
-        texture
+        self.import_image_handle(handle, kind)
+    }
+
+    /// Import a frame's scene depth as R32F. Sample .r for linear metres along the
+    /// camera's -z axis. Keep the frame's sequence among the four newest pictures while
+    /// a draw may still read the texture.
+    pub fn import_depth_image(&mut self, handle: u64) -> Texture {
+        self.import_image_handle(handle, makepad_hal::texture_handle::DEPTH_METRES)
+    }
+
+    /// Import a frame's confidence map as R8Unorm. Sampling .r gives the UInt8 code
+    /// divided by 255. Keep the frame's sequence among the four newest pictures while
+    /// a draw may still read the texture.
+    pub fn import_confidence_image(&mut self, handle: u64) -> Texture {
+        self.import_image_handle(handle, makepad_hal::texture_handle::CONFIDENCE)
     }
 
     /// A decoder's whole picture the app holds (`DecodedPicture::handle` of a GPU stream
@@ -342,9 +905,27 @@ impl Cx {
     /// (.g = Y', .b = Cb, .r = Cr). Nothing is copied. The app keeps the picture alive while
     /// frames that draw the texture may still run on the GPU.
     pub fn import_picture(&mut self, handle: u64) -> Texture {
+        self.import_image_handle(handle, makepad_hal::texture_handle::VIDEO)
+    }
+
+    /// A BGRA8 picture another GPU device shares (`handle`: its native export handle, on macOS an
+    /// IOSurface id), as a texture over its memory: nothing is copied. The sharer keeps the
+    /// picture alive while frames that draw the texture may still run on the GPU.
+    pub fn import_shared_bgra(&mut self, handle: u64, width: u32, height: u32) -> Texture {
+        let texture = Texture::new_with_format(self, TextureFormat::SharedBGRAu8 {
+            id: crate::shared_framebuf::PresentableImageId::alloc(), width: width as usize, height: height as usize, initial: true,
+        });
+        let id = texture.texture_id();
+        self.textures[id].alloc_shared();
+        let hal = self.hal_external_texture(id);
+        self.hal.frames.w.texture_import(hal, handle, makepad_hal::texture_handle::NATIVE);
+        texture
+    }
+
+    fn import_image_handle(&mut self, handle: u64, kind: u32) -> Texture {
         let texture = Texture::new_with_format(self, TextureFormat::VideoYuvPlane);
         let id = self.hal_external_texture(texture.texture_id());
-        self.hal.frames.w.texture_import(id, handle, makepad_hal::texture_handle::VIDEO);
+        self.hal.frames.w.texture_import(id, handle, kind);
         texture
     }
 
@@ -352,9 +933,9 @@ impl Cx {
     /// textures are made here and announced with `VideoYuvTexturesReady`, as every backend does.
     pub(crate) fn hal_prepare_video(&mut self, video_id: LiveId, source: VideoSource, texture: Option<TextureId>, autoplay: bool, looping: bool, camera_preview: CameraPreviewMode) {
         // Linux always delivers camera frames as textures: the preview mode is not consulted
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         let _ = camera_preview;
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         if source.is_adaptive_manifest() && std::env::var_os("MAKEPAD_FORCE_SOFTWARE_VIDEO").is_some() {
             self.call_event_handler(&Event::VideoDecodingError(VideoDecodingErrorEvent {
                 video_id, error: "MAKEPAD_FORCE_SOFTWARE_VIDEO cannot decode HLS/DASH manifests; unset it or use a progressive URL".into(),
@@ -381,8 +962,8 @@ impl Cx {
             VideoSource::Camera(input, format) => {
                 // a native preview: a native view shows the camera, no textures. Linux and Android
                 // also deliver camera frames as textures; the other platforms only have the view.
-                #[cfg(not(target_os = "linux"))]
-                if camera_preview == CameraPreviewMode::Native || cfg!(not(target_os = "android")) {
+                #[cfg(any(not(all(target_os = "linux", not(target_env = "ohos"))), makepad_os))]
+                if camera_preview == CameraPreviewMode::Native || cfg!(not(any(target_os = "android", target_env = "ohos"))) {
                     self.hal_prepare_camera_preview(video_id, *input, *format);
                     return;
                 }
@@ -390,12 +971,13 @@ impl Cx {
                 camera_source = media::pack_u64s(&[input.0 .0, format.0 .0]);
                 (media::src_kind::MEMORY, &camera_source)
             }
+            // Unreachable: session sources returned through hal_start_software_video above.
             VideoSource::PlaybackSession(..) | VideoSource::Session(..) => return,
         };
         if let Some(mut old) = self.hal.software_videos.remove(&video_id) {
             old.cleanup();
         }
-        self.hal.native_videos.insert(video_id, super::software_video::NativeVideo { texture, source: source.clone(), autoplay, looping, waiting_since: None, swallow_release: false });
+        self.hal.native_videos.insert(video_id, super::software_video::NativeVideo::new(texture, source.clone(), autoplay, looping));
         mode |= kind << media::video_mode::SRC_SHIFT;
         let Some(texture) = texture else {
             self.hal.frames.w.video_prepare(Id::NONE, mode | media::video_mode::AUDIO_ONLY, video_id.0, Id::NONE, Id::NONE, Id::NONE, bytes);
@@ -414,8 +996,15 @@ impl Cx {
         if self.hal_software_video_control(video_id, op, arg) {
             return;
         }
-        if op == media::video_op::CLEANUP {
-            self.hal_release_camera_preview(video_id);
+        match op {
+            media::video_op::PLAY | media::video_op::RESUME | media::video_op::PAUSE => {
+                if let Some(native) = self.hal.native_videos.get_mut(&video_id) {
+                    native.playing = op != media::video_op::PAUSE;
+                    native.settle(std::time::Instant::now());
+                }
+            }
+            media::video_op::CLEANUP => self.hal_release_camera_preview(video_id),
+            _ => {}
         }
         self.hal.frames.w.video_control(video_id.0, op, arg);
     }
@@ -432,14 +1021,10 @@ impl Cx {
         match event {
             HalEvent::VideoPrepared { video, size, duration_ms, seekable, tracks } => {
                 crate::trace!("media", "VideoPrepared video {video:x} {}x{} {duration_ms} ms seekable {seekable}", size[0], size[1]);
-                // a native player with a picture to show owes a frame soon
                 if let Some(native) = self.hal.native_videos.get_mut(&LiveId(video)) {
-                    // GStreamer owns its negotiation/fallback timing on Linux, including
-                    // paused and live sources. The AVFoundation watchdog stays on macOS.
-                    #[cfg(not(target_os = "linux"))]
-                    { native.waiting_since = (size[0] > 0 && size[1] > 0).then(std::time::Instant::now); }
-                    #[cfg(target_os = "linux")]
-                    { native.waiting_since = None; }
+                    // GStreamer owns its negotiation and fallback timing on Linux.
+                    native.owes_picture = !cfg!(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))) && size[0] > 0 && size[1] > 0;
+                    native.settle(std::time::Instant::now());
                 }
                 let (video_tracks, audio_tracks) = media::read_tracks(tracks);
                 self.call_event_handler(&Event::VideoPlaybackPrepared(VideoPlaybackPreparedEvent {
@@ -461,7 +1046,8 @@ impl Cx {
                     }
                 }
                 if let Some(native) = self.hal.native_videos.get_mut(&LiveId(video)) {
-                    native.waiting_since = None;
+                    native.owes_picture = false;
+                    native.settle(std::time::Instant::now());
                 }
                 self.call_event_handler(&Event::VideoTextureUpdated(VideoTextureUpdatedEvent {
                     video_id: LiveId(video),
@@ -482,7 +1068,7 @@ impl Cx {
                 let video_id = LiveId(video);
                 match kind {
                     // the native player failed to prepare: the app's decoder tries
-                    media::video_status::ERROR if self.hal.native_videos.get(&video_id).is_some_and(|n| !matches!(n.source, VideoSource::Camera(..)) && !(cfg!(target_os = "linux") && n.source.is_adaptive_manifest())) => {
+                    media::video_status::ERROR if self.hal.native_videos.get(&video_id).is_some_and(|n| !matches!(n.source, VideoSource::Camera(..)) && !(cfg!(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))) && n.source.is_adaptive_manifest())) => {
                         let reason = String::from_utf8_lossy(text).into_owned();
                         self.hal_switch_to_software(video_id, &reason);
                     }
@@ -558,7 +1144,7 @@ impl Cx {
                 };
                 self.call_event_handler(&Event::PermissionResult(PermissionResult { permission: permission_of(kind), request_id: req as i32, status }));
             }
-            #[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+            #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
             HalEvent::GameDevices { devices } => {
                 let list = game::read_devices(devices);
                 let old: Vec<GameInputInfo> = std::mem::take(&mut self.hal.game.infos);
@@ -603,7 +1189,7 @@ impl Cx {
                     self.call_event_handler(&Event::GameInputConnected(GameInputConnectedEvent::Connected(info)));
                 }
             }
-            #[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+            #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
             HalEvent::GameInput { device, state } => {
                 if let (Some(index), Some(state)) = (self.hal.game.infos.iter().position(|i| i.id.0 == device), game::read_state(state)) {
                     let truth = cx_state(state);
@@ -637,9 +1223,9 @@ impl Cx {
                 crate::screen_capture::deliver_capture_surface(Some(window.index as usize), surface);
             }
             HalEvent::MidiData { .. } => {}
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
             HalEvent::ScreenSurface { window, size: _, handle } => {
-                let lease = makepad_hal::backend::linux::media::capture_surface::take_lease(self.hal.frames.w.session(), handle);
+                let lease = makepad_hal::linux::capture_surface::take_lease(self.hal.frames.w.session(), handle);
                 if lease.found() {
                     let (width, height) = (lease.width(), lease.height());
                     crate::screen_capture::deliver_capture_surface(Some(window.index as usize), crate::screen_capture::ScreenCaptureSurface {
@@ -652,40 +1238,32 @@ impl Cx {
     }
 }
 
-#[cfg(target_os = "linux")]
-impl crate::screen_capture::MappedCapture for makepad_hal::backend::linux::media::capture_surface::CaptureLease {
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
+impl crate::screen_capture::MappedCapture for makepad_hal::linux::capture_surface::CaptureLease {
     fn bytes(&self) -> &[u8] { self.bytes() }
     fn stride(&self) -> usize { self.width() as usize * 4 }
     fn bgra(&self) -> bool { self.bgra() }
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+#[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
 impl CxGameInputApi for Cx {
     fn game_input_state(&mut self, index: usize) -> Option<&GameInputState> {
-        if self.in_makepad_studio && !cfg!(target_os = "linux") {
-            return self.game_input_remote.get(index);
-        }
-        self.hal.game.states.get(index)
+        self.game_input_states().get(index)
     }
 
     fn game_input_state_mut(&mut self, index: usize) -> Option<&mut GameInputState> {
-        if self.in_makepad_studio && !cfg!(target_os = "linux") {
-            return self.game_input_remote.get_mut(index);
-        }
-        self.hal.game.states.get_mut(index)
+        self.game_input_states_mut().get_mut(index)
     }
 
     fn game_input_states(&mut self) -> &[GameInputState] {
-        // Apple/Windows hosted apps use forwarded input. Linux reads evdev in each
-        // process, including hosted apps; each app owns its focus/muting policy.
-        if self.in_makepad_studio && !cfg!(target_os = "linux") {
+        if self.hal.game.use_forwarded(self.in_makepad_studio) {
             return &self.game_input_remote;
         }
         &self.hal.game.states
     }
 
     fn game_input_states_mut(&mut self) -> &mut [GameInputState] {
-        if self.in_makepad_studio && !cfg!(target_os = "linux") {
+        if self.hal.game.use_forwarded(self.in_makepad_studio) {
             return &mut self.game_input_remote;
         }
         &mut self.hal.game.states
@@ -696,35 +1274,7 @@ impl CxGameInputApi for Cx {
     }
 
     fn game_input_output(&mut self, id: LiveId) -> Option<GameInputOutput> {
-        let device = self.hal.game.devices.iter().find(|d| d.id == id.0 && (d.vendor != 0 || d.output != game_output::NONE))?;
-        let (vendor, product, session) = (device.vendor, device.product, self.hal.frames.w.session());
-        Some(match device.output {
-            // an output report goes to the HAL at once, from the thread of the app's force loop
-            game_output::REPORTS => GameInputOutput::new(
-                id,
-                vendor,
-                product,
-                std::sync::Arc::new(move |report_id: u8, data: &[u8]| -> bool {
-                    let mut w = makepad_hal::CmdWriter::new(session);
-                    w.game_out(id.0, makepad_hal::media::game_op::REPORT, report_id as u32, 0, 0, 0, data);
-                    makepad_hal::hal_submit(&w.buf());
-                    true
-                }),
-            ),
-            // the platform's force effects: each target the app sets goes to the HAL at once
-            game_output::FORCE => GameInputOutput::with_force(
-                id,
-                vendor,
-                product,
-                GameInputForce::forwarding(std::sync::Arc::new(move |t: ForceTarget| {
-                    let mut w = makepad_hal::CmdWriter::new(session);
-                    w.game_out(id.0, makepad_hal::media::game_op::FORCE, t.constant.to_bits(), t.spring.to_bits(), t.damper.to_bits(), 0, &[]);
-                    makepad_hal::hal_submit(&w.buf());
-                })),
-            ),
-            // a device the app cannot drive: its identity only, writes fail
-            _ => GameInputOutput::new(id, vendor, product, std::sync::Arc::new(|_, _| false)),
-        })
+        self.hal.game.output(id, self.hal.frames.w.session(), |w| makepad_hal::hal_submit(&w.buf()))
     }
 
     fn gamepad_haptic_capabilities(&mut self, id: LiveId) -> GamepadHapticCapabilities {

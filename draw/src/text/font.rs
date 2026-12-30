@@ -1,8 +1,11 @@
 use {
     super::{
-        font_face::FontFace,
+        font_face::{FontFace, ParsedFontFace},
+        glyph_raster_image::GlyphRasterImage,
         rasterizer::{RasterizedGlyph, Rasterizer},
     },
+    fxhash::FxHashMap,
+    harfrust::UnicodeBuffer,
     makepad_font_core::font::Font as CoreFont,
     std::{
         cell::RefCell,
@@ -20,6 +23,9 @@ pub use makepad_font_core::font::{FontId, GlyphId};
 #[derive(Debug)]
 pub struct Font {
     core: CoreFont,
+    has_color_bitmaps: bool,
+    /// The emoji clusters asked of this colour face, and whether it draws each ([`Self::draws_emoji`]).
+    emoji_clusters: RefCell<FxHashMap<Box<str>, bool>>,
     rasterizer: Rc<RefCell<Rasterizer>>,
 }
 
@@ -55,10 +61,57 @@ impl Font {
         ascender_fudge_in_ems: f32,
         descender_fudge_in_ems: f32,
     ) -> Self {
+        let has_color_bitmaps = face.with_ttf_parser_face(has_color_bitmaps);
         Self {
+            has_color_bitmaps,
+            emoji_clusters: RefCell::default(),
             core: CoreFont::new(id, face, ascender_fudge_in_ems, descender_fudge_in_ems),
             rasterizer,
         }
+    }
+
+    pub(super) fn has_color_bitmaps(&self) -> bool {
+        self.has_color_bitmaps
+    }
+
+    /// Whether this face draws the emoji cluster `cluster` in colour ([`draws_emoji_in_colour`]):
+    /// each cluster is shaped once per face.
+    pub(super) fn draws_emoji(&self, cluster: &str) -> bool {
+        if !self.has_color_bitmaps {
+            return false;
+        }
+        if let Some(&draws) = self.emoji_clusters.borrow().get(cluster) {
+            return draws;
+        }
+        let draws = draws_emoji_in_colour(self.face().parsed(), cluster);
+        self.emoji_clusters.borrow_mut().insert(cluster.into(), draws);
+        draws
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(super) fn web_glyph_style(&self, prefer_emoji: bool) -> super::web_fallback::WebGlyphStyle {
+        let (weight, italic) = self.with_ttf_parser_face(|face| (face.weight().to_number(), face.is_italic() || face.is_oblique()));
+        let mut style = super::web_fallback::WebGlyphStyle { weight, italic, prefer_emoji };
+        for (tag, value) in self.variation_coords() {
+            match &tag.to_be_bytes() {
+                b"wght" => style.weight = value.round().clamp(100.0, 900.0) as u16,
+                b"ital" | b"slnt" => style.italic |= value != 0.0,
+                _ => {}
+            }
+        }
+        style
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn rasterize_web_fallback(&self, id: super::web_fallback::WebFallbackGlyphId, dpxs_per_em: f32) -> Option<RasterizedGlyph> {
+        let mut rasterizer = self.rasterizer.borrow_mut();
+        let image = rasterizer.rasterize_web_fallback(id, dpxs_per_em);
+        // Empty ink is intentional. When Canvas readback or allocation fails,
+        // draw the primary .notdef for now; a later preparation can retry.
+        if image.is_none() && !rasterizer.web_fallback_is_empty(id, dpxs_per_em) {
+            return rasterizer.rasterize_glyph(self, 0, dpxs_per_em);
+        }
+        image
     }
 
     pub fn rasterize_glyph(&self, glyph_id: GlyphId, dpxs_per_em: f32) -> Option<RasterizedGlyph> {
@@ -80,6 +133,38 @@ impl PartialEq for Font {
     fn eq(&self, other: &Self) -> bool {
         self.core.id() == other.core.id()
     }
+}
+
+/// Whether `face` holds colour bitmap glyphs (emoji): the shaper draws a cluster of emoji
+/// presentation with such a face where it has one.
+pub(super) fn has_color_bitmaps(face: &ttf_parser::Face<'_>) -> bool {
+    face.tables().cbdt.is_some() || face.tables().sbix.is_some()
+}
+
+/// Whether the glyphs the emoji cluster `cluster` was shaped into draw it in colour: none is
+/// .notdef and one has a colour bitmap (a flag or keycap may only have one after substitution).
+/// A skin-tone modifier or a flag's regional indicators draw whole only substituted into one
+/// colour glyph: a face that leaves them apart (`👯` `🏽`, `🇺` `🇸`) draws part of the emoji.
+pub(super) fn is_colour_emoji(face: &ttf_parser::Face<'_>, cluster: &str, mut glyph_ids: impl Iterator<Item = u16> + Clone) -> bool {
+    if glyph_ids.clone().any(|id| id == 0) {
+        return false;
+    }
+    let is_colour = |&id: &u16| face.glyph_raster_image(ttf_parser::GlyphId(id), u16::MAX).and_then(GlyphRasterImage::from_raster_glyph_image).is_some();
+    let regional_indicators = cluster.chars().filter(|ch| matches!(ch, '\u{1F1E6}'..='\u{1F1FF}')).count();
+    if regional_indicators > 1 || cluster.chars().any(|ch| matches!(ch, '\u{1F3FB}'..='\u{1F3FF}' | '\u{200D}')) {
+        // Counted by colour: a selector left over after a sequence (`🏌🏽‍♂️`) stays a blank glyph.
+        return glyph_ids.filter(is_colour).count() == 1;
+    }
+    glyph_ids.any(|id| is_colour(&id))
+}
+
+/// Whether the colour face `face` draws the emoji cluster `cluster` in colour, shaped whole as
+/// the shaper draws it: `#⃣` and `#️⃣`, or `🇺🇸` and `🇺🇳`, share a first character, not a glyph.
+pub(super) fn draws_emoji_in_colour(face: &ParsedFontFace, cluster: &str) -> bool {
+    let mut buffer = UnicodeBuffer::new();
+    buffer.push_str(cluster);
+    let shaped = face.shape(&[], buffer);
+    is_colour_emoji(face.face(), cluster, shaped.glyph_infos().iter().map(|glyph| glyph.glyph_id as u16))
 }
 
 #[cfg(test)]
@@ -183,6 +268,29 @@ mod tests {
                 .rasterize_glyph(glyph_id, dpxs_per_em)
                 .expect("emoji glyph should rasterize");
             assert_eq!(rasterized.atlas_kind, AtlasKind::Color);
+        }
+    }
+
+    /// Noto Color Emoji has `👯` and `🏽` but no glyph for the two together: drawn apart, they are
+    /// part of the emoji, and a face that draws it whole is looked for. The same applies to an
+    /// unsubstituted regional-indicator pair (`🇺`, `🇸`), whereas substituted flags, modifiers, and
+    /// keycaps draw whole in colour.
+    #[test]
+    fn an_emoji_drawn_in_parts_is_not_drawn_in_colour() {
+        let font = make_font(bundled_emoji_font_path());
+        for parts in ["\u{1F46F}\u{1F3FD}", "\u{1F9D1}\u{200D}\u{1FA70}"] {
+            assert!(!font.draws_emoji(parts), "{parts}");
+        }
+        font.with_ttf_parser_face(|face| {
+            let (u, s) = (face.glyph_index('\u{1F1FA}').unwrap().0, face.glyph_index('\u{1F1F8}').unwrap().0);
+            assert!(!super::is_colour_emoji(face, "\u{1F1FA}\u{1F1F8}", [u, s].into_iter()));
+        });
+        for whole in [
+            "\u{1F600}", "\u{1F3FD}", "\u{1F44D}\u{1F3FD}", "\u{261D}\u{1F3FD}",
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", "\u{1F3CC}\u{1F3FD}\u{200D}\u{2642}\u{FE0F}",
+            "\u{1F1FA}\u{1F1F8}", "\u{1F1FA}\u{1F1F3}", "#\u{20E3}",
+        ] {
+            assert!(font.draws_emoji(whole), "{whole}");
         }
     }
 

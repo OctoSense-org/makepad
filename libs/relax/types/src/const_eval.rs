@@ -16,7 +16,11 @@ pub(crate) struct ConstEvalKey {
 pub enum ErrorHandled { TooGeneric, Reported(ValTreeCreationError) }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ValTreeCreationError { NonSupportedType(crate::types::TyId), NodesOverflow, CyclicConst, ErrorHandled(&'static str) }
+pub enum ValTreeCreationError {
+    NonSupportedType(crate::types::TyId), NodesOverflow, CyclicConst, ErrorHandled(&'static str),
+    /// the constant's body has type errors, which are the report (rustc's AlreadyReported)
+    Tainted,
+}
 
 pub type EvalToValTreeResult = Result<ValTree, ErrorHandled>;
 
@@ -25,6 +29,10 @@ pub type EvalToValTreeResult = Result<ValTree, ErrorHandled>;
 pub(crate) fn eval_to_valtree(tcx: &Tcx, prog: &Program, key: &ConstEvalKey) -> EvalToValTreeResult {
     match fold_to_valtree(tcx, prog, key, false) {
         Folded::Value(value) => value,
+        // rustc_const_eval interpret/eval_context.rs load_mir: a body tainted by errors is not
+        // evaluated (throw_inval!(AlreadyReported)). Whether another evaluation ran it first, and on
+        // which thread its errors were emitted, then changes nothing in the output.
+        Folded::Execute(key) if tainted_body(tcx, prog, key.def) => Err(ErrorHandled::Reported(ValTreeCreationError::Tainted)),
         Folded::Execute(key) => match tcx.const_eval_provider {
             Some(provider) => (provider.evaluate)(provider.context, key.typing_env, key.def, &key.args),
             None => Err(evaluation_error()),
@@ -33,6 +41,14 @@ pub(crate) fn eval_to_valtree(tcx: &Tcx, prog: &Program, key: &ConstEvalKey) -> 
 }
 
 enum Folded { Value(EvalToValTreeResult), Execute(ConstEvalKey) }
+
+/// A body of a checked crate with type errors: the check reports them as that body owner's
+/// (anonymous constants included), so no evaluation of it runs or reports. Outside the checked
+/// crates a body's build is its report (`makepad run` notes the errors of the code it builds),
+/// so it is evaluated as before.
+pub fn tainted_body(tcx: &Tcx, prog: &Program, def: DefId) -> bool {
+    tcx.validates(prog, prog.def(def).file) && !tcx.typeck(prog, def).errors.is_empty()
+}
 
 /// RELOAD' (lead design, round 33): the value of `def` by const folding alone, never by the
 /// executable provider -- named constants it reads are folded the same way, not through the
@@ -84,9 +100,47 @@ fn fold_to_valtree(tcx: &Tcx, prog: &Program, key: &ConstEvalKey, fold_only: boo
             GenericArg::Const(ct) => compact.push(tcx.tys.intern(TyKind::Const(ct))),
         }
     }
-    state.const_generic_frame.replace(Some((env, compact)));
+    state.const_generic_frame.replace(Some((key.def, env, compact)));
     let Ok(ty) = tcx.type_of(prog, key.def) else { return Folded::Value(Err(evaluation_error())) };
     let ty = tcx.instantiate_ty(prog, key.def, &key.args, ty);
+    let ty = if !fold_only
+        && !key.typing_env.mode.is_erased_not_coherence()
+        && !key.typing_env.mode.is_coherence()
+        && matches!(tcx.tys.kind(ty), TyKind::Alias(..))
+    {
+        match tcx.try_normalize_erasing_regions(prog, key.typing_env, ty) {
+            Ok(norm) => norm,
+            Err(_) => {
+                if tcx.tys.flags(ty).intersects(crate::types::TypeFlags::HAS_TY_PARAM) {
+                    return Folded::Value(Err(ErrorHandled::TooGeneric));
+                }
+                match key.typing_env.mode {
+                    crate::tcx::TypingMode::PostAnalysis | crate::tcx::TypingMode::Codegen => {
+                        return Folded::Value(Err(ErrorHandled::Reported(ValTreeCreationError::NonSupportedType(ty))));
+                    }
+                    _ => ty,
+                }
+            }
+        }
+    } else {
+        ty
+    };
+    if !fold_only {
+        if tcx.tys.flags(ty).intersects(crate::types::TypeFlags::HAS_TY_PARAM) {
+            return Folded::Value(Err(ErrorHandled::TooGeneric));
+        }
+        if matches!(tcx.tys.kind(ty), TyKind::Alias(..)) {
+            match key.typing_env.mode {
+                crate::tcx::TypingMode::PostAnalysis | crate::tcx::TypingMode::Codegen => {
+                    return Folded::Value(Err(ErrorHandled::Reported(ValTreeCreationError::NonSupportedType(ty))));
+                }
+                crate::tcx::TypingMode::Coherence => {
+                    return Folded::Value(Err(ErrorHandled::TooGeneric));
+                }
+                _ => {}
+            }
+        }
+    }
     let value = crate::const_fold::eval_query_expr(&cx, prog, tcx, def.file, def.scope, body, ty);
     let value = match value {
         Some(value) => value,
@@ -115,8 +169,8 @@ pub fn const_body(prog: &Program, def: DefId) -> Option<relax_front::ast::ExprId
     use relax_front::def_collector::NodeId;
     let d = prog.def(def);
     match d.kind {
-        DefKind::AnonConst => match prog.def_id_to_node_id.get(&def) {
-            Some((_, NodeId::AnonConst(expr) | NodeId::InlineConst(expr))) => Some(*expr),
+        DefKind::AnonConst => match prog.def_node(def) {
+            Some((_, NodeId::AnonConst(expr) | NodeId::InlineConst(expr))) => Some(expr),
             _ => None,
         },
         DefKind::Const | DefKind::AssocConst | DefKind::Static => prog.const_body(d.file, d.item).ok().flatten(),

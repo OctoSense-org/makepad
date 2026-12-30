@@ -1,7 +1,8 @@
 //! regalloc::sink_increments (a counter's step moves down to the next read of the counter, past
-//! bounds-check side exits where the counter is dead) and regalloc::sink_branch_compares (a
-//! branch's one-use compare moves to the end of its block): where they move things, where they
-//! must not, and that the host backend's code computes the same sums.
+//! bounds-check side exits where the counter is dead) and regalloc::compares_into_readers (a
+//! branch reads its one-use compare in place, and the mask it tests moves to the end of its
+//! block): where they move things, where they must not, and that the host backend's code computes
+//! the same sums.
 #![cfg(any(all(target_arch = "x86_64", unix), all(target_arch = "aarch64", unix)))]
 use relax_backend::{exec::Code, regalloc, rir::*};
 
@@ -9,16 +10,26 @@ use relax_backend::{exec::Code, regalloc, rir::*};
 fn compile(f: &Func) -> Vec<u8> {
     let mut o = relax_session::Options::default();
     o.cpu = relax_backend::x64::detect_cpu(&o);
-    let env = relax_backend::x64::Env { slots: SlotsPtr::NONE, tls_key: 0, tls_slow: 0, resume: 0, opt_regs: true, syms: 0, sym_class: 0, near: false };
+    let env = relax_backend::x64::Env::standalone(true);
     let c = relax_backend::x64::compile(&o, f, &env).unwrap();
     c.code[..c.text_len as usize].to_vec()
 }
 
 #[cfg(target_arch = "aarch64")]
 fn compile(f: &Func) -> Vec<u8> {
-    let env = relax_backend::arm64::Env { slots: SlotsPtr::NONE, tls_key: 0, tls_slow: 0, resume: 0, opt_regs: true, syms: 0, sym_class: 0, near: false };
+    let env = relax_backend::arm64::Env::standalone(true);
     let c = relax_backend::arm64::compile(&relax_session::Options::default(), f, &env).unwrap();
     c.code[..c.text_len as usize].to_vec()
+}
+
+/// The rewritten copy, or None when no step moves.
+fn sink_increments(o: &relax_session::Options, f: &Func) -> Option<Func> {
+    let mut cur = std::borrow::Cow::Borrowed(f);
+    regalloc::sink_increments_cow(o, &mut cur);
+    match cur {
+        std::borrow::Cow::Owned(g) => Some(g),
+        std::borrow::Cow::Borrowed(_) => None,
+    }
 }
 
 fn push(f: &mut Func, b: u32, i: Inst) {
@@ -68,7 +79,7 @@ fn step_block(f: &Func) -> usize {
 fn step_moves_past_dead_side_exits_to_the_latch() {
     let o = relax_session::Options::default();
     let f = build(false);
-    let g = regalloc::sink_increments(&o, &f).expect("the step moves");
+    let g = sink_increments(&o, &f).expect("the step moves");
     g.verify().unwrap();
     assert_eq!(step_block(&g), 5, "the step lands in the latch");
     // the copy `old = i` stays where it was (the allocator joins it)
@@ -79,7 +90,7 @@ fn step_moves_past_dead_side_exits_to_the_latch() {
 fn step_stays_when_a_side_exit_reads_the_counter() {
     let o = relax_session::Options::default();
     let f = build(true);
-    let g = regalloc::sink_increments(&o, &f);
+    let g = sink_increments(&o, &f);
     // it may move inside b2, never past the exit that returns i
     assert_eq!(step_block(g.as_ref().unwrap_or(&f)), 2);
 }
@@ -98,7 +109,7 @@ fn moved_steps_compute_the_same_sums() {
 }
 
 #[test]
-fn branch_compare_moves_to_the_block_end() {
+fn branch_compare_moves_into_the_branch() {
     let o = relax_session::Options::default();
     let mut f = Func::new("brc".into(), 0);
     let (a, b) = (f.vreg(Cls::I), f.vreg(Cls::I));
@@ -116,10 +127,12 @@ fn branch_compare_moves_to_the_block_end() {
     f.blocks[1].term = Term::Ret(vec![r]);
     f.blocks[2].term = Term::Ret(vec![a]);
     f.verify().unwrap();
-    let g = regalloc::sink_branch_compares(&o, &f).expect("moved");
+    let g = regalloc::compares_into_readers(&o, &f, |_, _| true).expect("moved");
     g.verify().unwrap();
     let ins = &g.blocks[0].insts;
-    assert!(matches!(ins[ins.len() - 1], Inst::ICmpI(..)) && matches!(ins[ins.len() - 2], Inst::IBinI(IOp::And, ..)), "{:?}", ins);
+    assert!(matches!(g.blocks[0].term, Term::BranchCmp(Cmp::K(Cond::Eq, false, t, 0), 1, 2) if t == m), "{:?}", g.blocks[0].term);
+    assert!(!ins.iter().any(|i| matches!(i, Inst::ICmpI(..))), "the compare is the branch's: {:?}", ins);
+    assert!(matches!(ins[ins.len() - 1], Inst::IBinI(IOp::And, ..)), "{:?}", ins);
     type Entry = extern "C" fn(u64, u64) -> u64;
     let code = Code::new(&compile(&f)).unwrap();
     let run: Entry = unsafe { std::mem::transmute(code.ptr()) };
@@ -148,7 +161,7 @@ fn two_steps_before_a_common_reader_terminate() {
     push(&mut f, 0, Inst::IBin(IOp::Add, U64, r, x, y));
     f.blocks[0].term = Term::Ret(vec![r]);
     f.verify().unwrap();
-    let g = regalloc::sink_increments(&o, &f).expect("both move past the constant");
+    let g = sink_increments(&o, &f).expect("both move past the constant");
     let ins = &g.blocks[0].insts;
     assert!(matches!(ins[4], Inst::Iconst(..)), "{:?}", ins);
 }

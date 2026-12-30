@@ -199,43 +199,11 @@ impl FleetRoles {
     }
 }
 
-/// Host part of a base URL, lowercased and without scheme, port or path.
-pub(crate) fn host_of(base_url: &str) -> String {
-    let base_url = base_url.trim();
-    let rest = base_url
-        .split_once("://")
-        .map_or(base_url, |(_, rest)| rest);
-    let rest = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    // Credentials belong to transport configuration, never to routing labels
-    // or user-facing errors.
-    let rest = rest.rsplit('@').next().unwrap_or(rest);
-    // IPv6 literals lose their brackets; a bare IPv6 address has no port.
-    let host = match rest.strip_prefix('[') {
-        Some(inner) => inner.split(']').next().unwrap_or(inner),
-        None if rest.parse::<std::net::Ipv6Addr>().is_ok() => rest,
-        None => rest.split(':').next().unwrap_or(rest),
-    };
-    host.trim().to_ascii_lowercase()
-}
-
-/// A machine name for people: IP addresses become a node's last octet or hex
-/// group, loopback is "this machine", and host names keep their name. An empty
-/// host is "unknown node".
-pub fn node_label(base_url: &str) -> String {
-    let host = host_of(base_url);
-    if host.is_empty() {
-        "unknown node".to_string()
-    } else if host == "localhost" {
-        "this machine".to_string()
-    } else {
-        match host.parse::<std::net::IpAddr>() {
-            Ok(ip) if ip.is_loopback() => "this machine".to_string(),
-            Ok(std::net::IpAddr::V4(ip)) => format!("node {}", ip.octets()[3]),
-            Ok(std::net::IpAddr::V6(ip)) => format!("node {:x}", ip.segments()[7]),
-            Err(_) => host,
-        }
-    }
-}
+// The URL-to-host reading and the people-facing node name are shared with
+// crates that must not link the hub (the flow engine's lineage records the
+// node that made a value): one implementation, in `makepad-core-util`.
+pub use makepad_core_util::node_label::node_label;
+pub(crate) use makepad_core_util::node_label::host_of;
 
 /// Process-wide roles, read once from the environment.
 pub fn fleet_roles() -> &'static FleetRoles {
@@ -287,6 +255,71 @@ fn role_standing(base_url: &str, domain: &str, affinity: u32) -> (bool, bool, bo
 // ---------------------------------------------------------------------------
 // Snapshots: what discovery learned about one box
 // ---------------------------------------------------------------------------
+
+/// Which boxes a model's host memory fits, for routing (`crate::ram`): now (the box's free
+/// memory holds the model's estimate and its reserve), or once memory frees there (its free
+/// memory and what its hub's idle models hold do: the job unloads them there). Never memory other
+/// processes hold: that may not free at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostTier {
+    Now,
+    Freed,
+}
+
+/// Keeps the newest measured host peak of each model that `snapshots` carry (each box's
+/// `/models`) in this process's table under that box's OS (`/health` `os`), so a measurement
+/// made on any box counts on every box of the same OS. A box that does not name its OS (an older
+/// hub) gives none.
+pub fn adopt_host_peaks(snapshots: &[BoxSnapshot]) {
+    for snapshot in snapshots {
+        let Some(os) = snapshot.health.as_ref().and_then(|health| health.os.as_deref()) else { continue };
+        for model in &snapshot.models {
+            if let (Some(mb), Some(measured_ms)) = (model.ram_mb, model.ram_measured_ms) {
+                if crate::ram::peaks().adopt(&model.id, os, crate::ram::Peak { mb, measured_ms }) {
+                    eprintln!("host memory: {} takes {mb} MB at its peak on {os}, as measured on another box", model.id);
+                }
+            }
+        }
+    }
+}
+
+/// `snapshots` with only the models whose host memory fits their box at `tier`. A model's
+/// estimate is the newest peak measured for it on any box of the box's OS ([`adopt_host_peaks`]
+/// first), else the box's own (its declared load path, or its files). Always fitting: a model resident on its
+/// box, one that counts nothing, and every model of a box that does not wait for host memory
+/// (no `ram_reserve_mb`: macOS, older hubs).
+pub fn host_tier(snapshots: &[BoxSnapshot], tier: HostTier) -> Vec<BoxSnapshot> {
+    snapshots
+        .iter()
+        .map(|snapshot| {
+            let mut snapshot = snapshot.clone();
+            if let Some(health) = snapshot.health.as_ref() {
+                if let Some(reserve_mb) = health.ram_reserve_mb {
+                    let health = health.clone();
+                    snapshot.models.retain(|model| host_fits(&health, model, reserve_mb, tier));
+                }
+            }
+            snapshot
+        })
+        .collect()
+}
+
+fn host_fits(health: &HealthJson, model: &ModelInfoJson, reserve_mb: u64, tier: HostTier) -> bool {
+    if model.state == crate::protocol::MODEL_STATE_LOADED || health.models_loaded.iter().any(|id| id == &model.id) {
+        return true;
+    }
+    let measured_mb = health.os.as_deref().and_then(|os| crate::ram::peaks().get(&model.id, os)).map(|peak| peak.mb);
+    let estimate_mb = measured_mb.or(model.ram_mb).unwrap_or(0);
+    if estimate_mb == 0 {
+        return true;
+    }
+    let need_mb = estimate_mb.saturating_add(reserve_mb);
+    let room_mb = match tier {
+        HostTier::Now => health.ram_free_mb,
+        HostTier::Freed => health.ram_free_mb.map(|free_mb| free_mb.saturating_add(health.ram_idle_mb.unwrap_or(0))),
+    };
+    room_mb.is_none_or(|room_mb| need_mb <= room_mb)
+}
 
 /// The latest discovery result for one live box. `health == None` means
 /// the box has not answered this poll yet — it stays while its beacon is
@@ -483,13 +516,34 @@ pub fn vram_admission_for_model(snapshot: &BoxSnapshot, model: &ModelInfoJson) -
     vram_admission(snapshot, model, 0)
 }
 
+fn exceeded_video_canvas(model: &ModelInfoJson, request: &GenerateRequestJson) -> Option<(u64, u64)> {
+    use crate::protocol::{video_max_pixel_frames, DEFAULT_FRAMES, DEFAULT_HEIGHT, DEFAULT_WIDTH};
+
+    if model.domain != "video" {
+        return None;
+    }
+    let spec = crate::registry::embedded_registry().find(&model.id)?;
+    let limit = video_max_pixel_frames(spec)?;
+    let dimension = |value: Option<u32>, default| u64::from(value.filter(|&n| n > 0).unwrap_or(default));
+    let requested = dimension(request.width, DEFAULT_WIDTH)
+        .saturating_mul(dimension(request.height, DEFAULT_HEIGHT))
+        .saturating_mul(dimension(request.frames, DEFAULT_FRAMES));
+    (requested > limit).then_some((requested, limit))
+}
+
 /// Request-specific admission: model baseline + request workspace + service
-/// reserve must fit the node's usable ceiling.
+/// reserve must fit the node's usable ceiling, and video must fit its tier's canvas.
 pub fn vram_admission_for_request(
     snapshot: &BoxSnapshot,
     model: &ModelInfoJson,
     request: &GenerateRequestJson,
 ) -> VramAdmission {
+    if exceeded_video_canvas(model, request).is_some() {
+        let total_mb = snapshot.health.as_ref()
+            .and_then(|health| health.vram_usable_mb.or(health.vram_total_mb))
+            .unwrap_or(0);
+        return VramAdmission::Incompatible { required_total_mb: total_mb.saturating_add(1), total_mb };
+    }
     vram_admission(snapshot, model, request_workspace_mb(model, request))
 }
 
@@ -506,6 +560,9 @@ fn vram_admission(
         // the advertised memory contract.
         return VramAdmission::Admitted;
     };
+    if health.vram_unified == Some(true) {
+        return VramAdmission::Admitted;
+    }
     // `vram_reserve_mb` doubles as the capability marker for services that
     // actually enforce residency: a v0.2+ node publishes it and retires
     // co-resident models plus byte-gates every load before a job runs. A
@@ -517,7 +574,7 @@ fn vram_admission(
     let enforcing = health.vram_reserve_mb.is_some();
     let reserve_mb = health
         .vram_reserve_mb
-        .unwrap_or(crate::residency::DEFAULT_RESERVE_MB);
+        .unwrap_or(crate::protocol::DEFAULT_RESERVE_MB);
     let workspace_and_reserve_mb = request_workspace_mb.saturating_add(reserve_mb);
     let required_total_mb = estimate_mb.saturating_add(workspace_and_reserve_mb);
     // New nodes publish the ceiling measured with every service resident
@@ -749,6 +806,9 @@ fn gpu_class(total_mb: u64) -> Option<&'static (u64, u32, f64)> {
 /// Total VRAM of the GPU a box names, if it names one.
 fn reported_gpu_total_mb(snapshot: &BoxSnapshot) -> Option<u64> {
     let health = snapshot.health.as_ref()?;
+    if health.vram_unified == Some(true) {
+        return None;
+    }
     health.gpu.as_ref()?;
     health.vram_total_mb
 }
@@ -1052,10 +1112,14 @@ fn preferred_on_disk(model: &ModelInfoJson, score: u32) -> bool {
 /// Python/Torch oracle could silently outrank the canonical native runtime.
 /// `pick_box*` remains the explicit model-pin path and does not apply this
 /// filter.
-fn is_explicit_only(model: &ModelInfoJson) -> bool {
+pub(crate) fn is_explicit_only(model: &ModelInfoJson) -> bool {
     // claude-cli runs on someone's own Claude account: only a client that
-    // names it gets it (crate::claude_cli).
-    model.backend.ends_with("-oracle") || model.backend == crate::claude_cli::BACKEND
+    // names it gets it (crate::claude_cli). MRT3 accompanies live input: an
+    // unnamed music request (a song from a prompt) must never land on it.
+    model.explicit_only()
+        || model.backend.ends_with("-oracle")
+        || crate::chat_wire::is_fleet_cli(&model.backend)
+        || matches!(model.backend.as_str(), "mrt3" | "mrt3-test")
 }
 
 #[derive(Clone, Copy)]
@@ -1499,6 +1563,23 @@ pub fn pick_for_domain_eta_request_label(
     })
 }
 
+/// Keep installed offers for a pinned model, or every installed, automatically
+/// routable model in the domain when the caller allows model mixing.
+pub fn retain_installed_for_domain(mut snapshots: Vec<BoxSnapshot>, domain: &str, wanted: &str) -> Vec<BoxSnapshot> {
+    snapshots.retain_mut(|snapshot| {
+        snapshot.models.retain(|info| {
+            info.available && matches!(info.state.as_str(), "ready" | "loaded")
+                && if wanted.is_empty() {
+                    info.domain == domain && !is_synthetic_fallback(info) && !is_explicit_only(info)
+                } else {
+                    info.id == wanted
+                }
+        });
+        !snapshot.models.is_empty()
+    });
+    snapshots
+}
+
 /// The readiness filter: a job goes only to nodes that already have its
 /// model ready or loaded, so it never makes a node download weights.
 /// Returns the model to run and the nodes that do not have it. `wanted`
@@ -1507,8 +1588,13 @@ pub fn pick_for_domain_eta_request_label(
 pub fn installed_model(snapshots: &[BoxSnapshot], domain: &str, wanted: &str) -> Option<(String, Vec<String>)> {
     let offers: Vec<(&str, Vec<(&str, bool)>)> = snapshots.iter().map(|snapshot| {
         (snapshot.base_url.as_str(), snapshot.models.iter()
-            .filter(|info| info.available && (info.domain == domain || (!wanted.is_empty() && info.id == wanted))
-                && matches!(info.state.as_str(), "ready" | "loaded"))
+            .filter(|info| info.available && matches!(info.state.as_str(), "ready" | "loaded")
+                && if wanted.is_empty() {
+                    // Unnamed: only the domain's automatically routable models.
+                    info.domain == domain && !is_synthetic_fallback(info) && !is_explicit_only(info)
+                } else {
+                    info.domain == domain || info.id == wanted
+                })
             .map(|info| (info.id.as_str(), info.state == "loaded")).collect())
     }).collect();
     let model = if wanted.is_empty() {
@@ -1589,6 +1675,13 @@ pub fn unroutable_request_error(
                 ));
                 continue;
             }
+            if let Some((requested, limit)) = exceeded_video_canvas(model, request) {
+                reasons.push(format!(
+                    "{node}: {} exceeds canvas ceiling ({requested} > {limit} pixel-frames); use draft/standard or a larger GPU",
+                    model.id
+                ));
+                continue;
+            }
             let workspace_mb = request_workspace_mb(model, request);
             let request_hint = if workspace_mb == 0 {
                 String::new()
@@ -1631,6 +1724,429 @@ pub fn unroutable_request_error(
             "no node can take this request for {target}: {}",
             reasons.join(", ")
         )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sticky-session fleet routing (multi-slot KV / DeltaNet affinity)
+// ---------------------------------------------------------------------------
+
+/// Default stickiness TTL for [`StickySessionRouter`].
+pub const DEFAULT_STICKY_SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Live decode-slot headroom read from a node's `/health.lanes` snapshot.
+/// Nodes that omit `lanes` advertise single-lane capacity (1 free slot when
+/// idle, 0 when busy).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotHeadroom {
+    pub slots_free: u64,
+    pub lanes_active: u64,
+    pub slots_total: u64,
+    pub queue_depth: u64,
+}
+
+pub fn slot_headroom(snapshot: &BoxSnapshot) -> SlotHeadroom {
+    if let Some(lanes) = snapshot.health.as_ref().and_then(|h| h.lanes.as_ref()) {
+        let slots_free = if lanes.slots_free > 0 || lanes.slots_claimed > 0 {
+            lanes.slots_free.min(lanes.slots_total)
+        } else {
+            lanes.slots_total.saturating_sub(lanes.lanes_active)
+        };
+        return SlotHeadroom {
+            slots_free,
+            lanes_active: lanes.lanes_active,
+            slots_total: lanes.slots_total,
+            queue_depth: lanes.queue_depth.saturating_add(snapshot.jobs_pending()),
+        };
+    }
+    let pending = snapshot.jobs_pending();
+    SlotHeadroom {
+        slots_free: u64::from(pending == 0),
+        lanes_active: u64::from(pending > 0),
+        slots_total: 1,
+        queue_depth: pending,
+    }
+}
+
+/// Result of a sticky-session fleet route decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StickyRoute {
+    pub index: usize,
+    pub base_url: String,
+    pub model: String,
+    /// True when the request stayed pinned to its previous healthy node.
+    pub sticky_hit: bool,
+}
+
+fn normalized_base(base: &str) -> &str {
+    base.trim().trim_end_matches('/')
+}
+
+fn sticky_tiebreak_hash(key: &str, base_url: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in key.as_bytes().iter().chain(b"|").chain(normalized_base(base_url).as_bytes()) {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    hash
+}
+
+fn sticky_model_matches_domain(model: &ModelInfoJson, domain: &str) -> bool {
+    if model.domain == domain {
+        return true;
+    }
+    domain == "chat" && model.domain == "text" && model.backend == "llm"
+}
+
+fn sticky_candidate_on_snapshot<'a>(
+    snapshot: &'a BoxSnapshot,
+    model_id: Option<&str>,
+    domain: &str,
+    request: Option<&GenerateRequestJson>,
+) -> Option<(&'a ModelInfoJson, u32)> {
+    if !snapshot.is_up() || !snapshot.activity_admission_open() {
+        return None;
+    }
+    if let Some(id) = model_id.map(str::trim).filter(|id| !id.is_empty()) {
+        let model = snapshot.model(id)?;
+        if !role_allows(&snapshot.base_url, &model.domain)
+            || model.state == crate::protocol::MODEL_STATE_TOO_SMALL
+            || !candidate_admission(snapshot, model, request).is_admitted()
+        {
+            return None;
+        }
+        let score = affinity_of_model(model)?;
+        return Some((model, score));
+    }
+    let mut best: Option<(&ModelInfoJson, u32, bool)> = None;
+    for model in &snapshot.models {
+        if !sticky_model_matches_domain(model, domain)
+            || is_synthetic_fallback(model)
+            || is_explicit_only(model)
+            || !role_allows(&snapshot.base_url, &model.domain)
+            || model.state == crate::protocol::MODEL_STATE_TOO_SMALL
+        {
+            continue;
+        }
+        let Some(score) = affinity_of_model(model) else {
+            continue;
+        };
+        if !candidate_admission(snapshot, model, request).is_admitted() {
+            continue;
+        }
+        let pref = preferred_on_disk(model, score);
+        if best.is_none_or(|(_, best_score, best_pref)| (pref, score) > (best_pref, best_score)) {
+            best = Some((model, score, pref));
+        }
+    }
+    best.map(|(model, score, _)| (model, score))
+}
+
+/// Pure sticky-session picker over [`BoxSnapshot`]s.
+///
+/// 1. When `pinned_base` names a healthy, admitted worker that can serve the
+///    requested model/domain, stays pinned there (`sticky_hit: true`) to keep
+///    the conversation's KV / recurrent state warm on that card.
+/// 2. Otherwise (new session or failover from an unhealthy / closed / missing
+///    pinned worker), chooses the best eligible worker ranked by:
+///    role standing -> on-disk readiness (`loaded`/`ready`) -> has free decode
+///    slot -> highest `slots_free` -> lowest `lanes_active` -> shallowest
+///    queue -> faster GPU -> deterministic tiebreak (FNV-1a hash of
+///    `routing_key` when provided so concurrent sessions spread across
+///    identical cards, else config order).
+pub fn pick_sticky_box(
+    snapshots: &[BoxSnapshot],
+    model_id: Option<&str>,
+    domain: &str,
+    pinned_base: Option<&str>,
+    routing_key: Option<&str>,
+    request: Option<&GenerateRequestJson>,
+) -> Option<StickyRoute> {
+    if let Some(pinned) = pinned_base.map(normalized_base).filter(|s| !s.is_empty()) {
+        for (index, snapshot) in snapshots.iter().enumerate() {
+            if normalized_base(&snapshot.base_url) != pinned {
+                continue;
+            }
+            if let Some((model, _)) =
+                sticky_candidate_on_snapshot(snapshot, model_id, domain, request)
+            {
+                return Some(StickyRoute {
+                    index,
+                    base_url: snapshot.base_url.clone(),
+                    model: model.id.clone(),
+                    sticky_hit: true,
+                });
+            }
+        }
+    }
+
+    let routing_key = routing_key.map(str::trim).filter(|s| !s.is_empty());
+    let mut best: Option<(
+        (bool, bool, bool, bool), // role standing
+        bool,                     // weights on disk (loaded or ready)
+        u32,                      // affinity score
+        bool,                     // has at least one free decode slot
+        u64,                      // slots_free
+        std::cmp::Reverse<u64>,   // lanes_active
+        std::cmp::Reverse<u64>,   // queue_depth
+        u32,                      // gpu_rank
+        u64,                      // deterministic tiebreak
+        usize,
+        &BoxSnapshot,
+        &ModelInfoJson,
+    )> = None;
+
+    for (index, snapshot) in snapshots.iter().enumerate() {
+        let Some((model, affinity)) =
+            sticky_candidate_on_snapshot(snapshot, model_id, domain, request)
+        else {
+            continue;
+        };
+        let headroom = slot_headroom(snapshot);
+        let standing = role_standing(&snapshot.base_url, &model.domain, affinity);
+        let on_disk = affinity >= 3;
+        let has_free = headroom.slots_free > 0;
+        let speed = gpu_rank(snapshot);
+        let tiebreak = match routing_key {
+            Some(key) => sticky_tiebreak_hash(key, &snapshot.base_url),
+            None => u64::MAX - (index as u64),
+        };
+        let rank = (
+            standing,
+            on_disk,
+            affinity,
+            has_free,
+            headroom.slots_free,
+            std::cmp::Reverse(headroom.lanes_active),
+            std::cmp::Reverse(headroom.queue_depth),
+            speed,
+            tiebreak,
+        );
+        if best.as_ref().is_none_or(|current| {
+            rank > (
+                current.0, current.1, current.2, current.3, current.4, current.5, current.6,
+                current.7, current.8,
+            )
+        }) {
+            best = Some((
+                standing,
+                on_disk,
+                affinity,
+                has_free,
+                headroom.slots_free,
+                std::cmp::Reverse(headroom.lanes_active),
+                std::cmp::Reverse(headroom.queue_depth),
+                speed,
+                tiebreak,
+                index,
+                snapshot,
+                model,
+            ));
+        }
+    }
+
+    best.map(|(_, _, _, _, _, _, _, _, _, index, snapshot, model)| StickyRoute {
+        index,
+        base_url: snapshot.base_url.clone(),
+        model: model.id.clone(),
+        sticky_hit: false,
+    })
+}
+
+#[derive(Clone, Debug)]
+struct StickyBinding {
+    base_url: String,
+    updated_at: std::time::Instant,
+}
+
+#[derive(Default)]
+struct StickySessionState {
+    sessions: std::collections::HashMap<String, StickyBinding>,
+    prefixes: std::collections::HashMap<String, StickyBinding>,
+}
+
+/// Stateful sticky-session router for multi-turn swarms sharing a GPU fleet.
+///
+/// Keeps each `session_id` pinned to its chosen worker while that worker stays
+/// healthy and eligible, uses optional `prefix_id` affinity to place new
+/// sessions onto a warm prefix worker that still has free decode slots, and
+/// fails over deterministically to the healthiest worker with the most free
+/// slots / lowest load when a pinned worker becomes unhealthy or unavailable.
+pub struct StickySessionRouter {
+    ttl: std::time::Duration,
+    state: std::sync::Mutex<StickySessionState>,
+}
+
+impl Default for StickySessionRouter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StickySessionRouter {
+    pub fn new() -> Self {
+        Self::with_ttl(DEFAULT_STICKY_SESSION_TTL)
+    }
+
+    pub fn with_ttl(ttl: std::time::Duration) -> Self {
+        Self {
+            ttl,
+            state: std::sync::Mutex::new(StickySessionState::default()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, StickySessionState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn pinned_node(&self, session_id: &str) -> Option<String> {
+        let key = session_id.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let state = self.lock();
+        state
+            .sessions
+            .get(key)
+            .filter(|binding| binding.updated_at.elapsed() < self.ttl)
+            .map(|binding| binding.base_url.clone())
+    }
+
+    pub fn forget_session(&self, session_id: &str) {
+        let key = session_id.trim();
+        if !key.is_empty() {
+            self.lock().sessions.remove(key);
+        }
+    }
+
+    pub fn invalidate_node(&self, base_url: &str) {
+        let target = normalized_base(base_url);
+        if target.is_empty() {
+            return;
+        }
+        let mut state = self.lock();
+        state
+            .sessions
+            .retain(|_, binding| normalized_base(&binding.base_url) != target);
+        state
+            .prefixes
+            .retain(|_, binding| normalized_base(&binding.base_url) != target);
+    }
+
+    pub fn route(
+        &self,
+        snapshots: &[BoxSnapshot],
+        session_id: Option<&str>,
+        prefix_id: Option<&str>,
+        model_id: Option<&str>,
+        domain: &str,
+        request: Option<&GenerateRequestJson>,
+    ) -> Option<StickyRoute> {
+        let session = session_id.map(str::trim).filter(|s| !s.is_empty());
+        let prefix = prefix_id.map(str::trim).filter(|s| !s.is_empty());
+        let now = std::time::Instant::now();
+
+        let (pinned_session, pinned_prefix) = {
+            let state = self.lock();
+            let s = session
+                .and_then(|key| state.sessions.get(key))
+                .filter(|b| now.saturating_duration_since(b.updated_at) < self.ttl)
+                .map(|b| b.base_url.clone());
+            let p = prefix
+                .and_then(|key| state.prefixes.get(key))
+                .filter(|b| now.saturating_duration_since(b.updated_at) < self.ttl)
+                .map(|b| b.base_url.clone());
+            (s, p)
+        };
+
+        // 1. Honor existing healthy session pin unconditionally for KV/DeltaNet warmth.
+        if let Some(base) = pinned_session.as_deref() {
+            if let Some(route) =
+                pick_sticky_box(snapshots, model_id, domain, Some(base), session.or(prefix), request)
+            {
+                if route.sticky_hit {
+                    self.record_binding(session, prefix, &route.base_url, now, false);
+                    return Some(route);
+                }
+            }
+        }
+
+        // 2. For a cold session (or a prefix-only request), prefer a warm prefix
+        //    worker only while it still has free decode slots so many workers
+        //    sharing one repo prefix do not oversubscribe a small card.
+        if let Some(prefix_base) = pinned_prefix.as_deref() {
+            if let Some(mut route) = pick_sticky_box(
+                snapshots,
+                model_id,
+                domain,
+                Some(prefix_base),
+                session.or(prefix),
+                request,
+            ) {
+                if route.sticky_hit && slot_headroom(&snapshots[route.index]).slots_free > 0 {
+                    if session.is_some() {
+                        route.sticky_hit = false;
+                    }
+                    self.record_binding(session, prefix, &route.base_url, now, false);
+                    return Some(route);
+                }
+            }
+        }
+
+        // 3. Cold placement or failover from an unhealthy/closed/missing pinned worker.
+        let route =
+            pick_sticky_box(snapshots, model_id, domain, None, session.or(prefix), request)?;
+        self.record_binding(session, prefix, &route.base_url, now, true);
+        Some(route)
+    }
+
+    pub fn route_request(
+        &self,
+        snapshots: &[BoxSnapshot],
+        domain: &str,
+        request: &GenerateRequestJson,
+    ) -> Option<StickyRoute> {
+        let model_id = (!request.model.is_empty()).then_some(request.model.as_str());
+        self.route(
+            snapshots,
+            request.chat_session.as_deref(),
+            request.prefix_id.as_deref(),
+            model_id,
+            domain,
+            Some(request),
+        )
+    }
+
+    fn record_binding(
+        &self,
+        session: Option<&str>,
+        prefix: Option<&str>,
+        base_url: &str,
+        now: std::time::Instant,
+        replace_prefix: bool,
+    ) {
+        let mut state = self.lock();
+        state
+            .sessions
+            .retain(|_, b| now.saturating_duration_since(b.updated_at) < self.ttl);
+        state
+            .prefixes
+            .retain(|_, b| now.saturating_duration_since(b.updated_at) < self.ttl);
+        if let Some(key) = session {
+            state.sessions.insert(
+                key.to_string(),
+                StickyBinding { base_url: base_url.to_string(), updated_at: now },
+            );
+        }
+        if let Some(key) = prefix {
+            let should_insert = replace_prefix || !state.prefixes.contains_key(key);
+            if should_insert {
+                state.prefixes.insert(
+                    key.to_string(),
+                    StickyBinding { base_url: base_url.to_string(), updated_at: now },
+                );
+            }
+        }
     }
 }
 
@@ -1979,6 +2495,8 @@ mod tests {
             license_summary: None,
             license_restriction: None,
             license_sha256: None,
+            ram_mb: None,
+            ram_measured_ms: None,
         }
     }
 
@@ -1995,6 +2513,7 @@ mod tests {
                 vram_free_mb: Some(free_mb),
                 vram_total_mb: Some(total_mb),
                 vram_usable_mb: None,
+                vram_unified: None,
                 models_loaded: Vec::new(),
                 jobs_pending: Some(0),
                 node_id: None,
@@ -2002,12 +2521,16 @@ mod tests {
                 started_ms: None,
                 capabilities: None,
                 vram_reserve_mb: Some(1024),
+                ram_free_mb: None,
+                ram_total_mb: None,
+                ram_reserve_mb: None,
+                ram_idle_mb: None,
+                os: None,
                 llm_context_configured: None,
                 llm_context_loaded: None,
                 llm_context_max: None,
                 llm_kv: None,
                 llm_kv_loaded: None,
-                queue_limit: Some(8),
                 max_job_body_bytes: None,
                 fleet: None,
                 realtime: None,
@@ -2016,6 +2539,30 @@ mod tests {
             }),
             models: Vec::new(),
         }
+    }
+
+    #[test]
+    fn unified_memory_routes_despite_small_figures_and_has_unknown_speed() {
+        let mut node = snap("http://192.0.2.1", 0, 1);
+        let mut model = m("image-model", "image", MODEL_STATE_READY, 90.0);
+        for reserve in [None, Some(2048)] {
+            let health = node.health.as_mut().unwrap();
+            health.vram_unified = Some(true);
+            health.vram_usable_mb = Some(0);
+            health.vram_reserve_mb = reserve;
+            health.gpu = Some("unified GPU".to_string());
+            for state in [MODEL_STATE_READY, MODEL_STATE_LOADED] {
+                model.state = state.to_string();
+                node.models = vec![model.clone()];
+                assert!(matches!(vram_admission(&node, &model, 4096), VramAdmission::Admitted));
+            }
+        }
+        // A large recommended set must not turn shared RAM into a CUDA speed class.
+        node.health.as_mut().unwrap().vram_total_mb = Some(128 * 1024);
+        assert_eq!(gpu_rank(&node), 0);
+        assert_eq!(gpu_throughput_of(&node), UNKNOWN_GPU_RELATIVE_THROUGHPUT);
+        node.health.as_mut().unwrap().vram_unified = Some(false);
+        assert!(matches!(vram_admission(&node, &model, 4096), VramAdmission::Incompatible { .. }));
     }
 
 
@@ -2040,6 +2587,8 @@ mod tests {
             license_summary: None,
             license_restriction: None,
             license_sha256: None,
+            ram_mb: None,
+            ram_measured_ms: None,
         }
     }
 
@@ -2056,6 +2605,7 @@ mod tests {
                 vram_free_mb: None,
                 vram_total_mb: None,
                 vram_usable_mb: None,
+                vram_unified: None,
                 models_loaded: Vec::new(),
                 jobs_pending: Some(pending),
                 node_id: None,
@@ -2063,12 +2613,16 @@ mod tests {
                 started_ms: None,
                 capabilities: None,
                 vram_reserve_mb: None,
+                ram_free_mb: None,
+                ram_total_mb: None,
+                ram_reserve_mb: None,
+                ram_idle_mb: None,
+                os: None,
                 llm_context_configured: None,
                 llm_context_loaded: None,
                 llm_context_max: None,
                 llm_kv: None,
                 llm_kv_loaded: None,
-                queue_limit: None,
                 max_job_body_bytes: None,
                 fleet: None,
                 realtime: None,
@@ -2418,6 +2972,41 @@ mod tests {
     }
 
     #[test]
+    fn video_hd_skips_q4_24g_ceiling() {
+        let nvfp4 = "minimax-h3-nvfp4-32g";
+        let q4 = "fasth3-4step-q4-24g";
+        let mut h3 = model(nvfp4, "video", MODEL_STATE_LOADED, true);
+        h3.backend = "h3".to_string();
+        let mut fast = model(q4, "video", MODEL_STATE_READY, true);
+        fast.backend = "fast".to_string();
+        fast.progress_total = Some(80_000_000_000);
+        let fleet = vec![
+            with_vram(snapshot("http://warm-h3", 0, vec![h3]), 32 * 1024, 32 * 1024, 0),
+            with_vram(snapshot("http://cold-fast", 0, vec![fast]), 24 * 1024, 24 * 1024, 0),
+        ];
+
+        assert_eq!(
+            pick_for_domain_eta_request(&fleet, "video", &GenerateRequestJson::default())
+                .map(|(i, model, _)| (i, model)),
+            Some((1, q4.to_string())),
+            "the preferred on-disk backend wins at the default canvas"
+        );
+        let hd = GenerateRequestJson {
+            width: Some(1280), height: Some(704), frames: Some(124), ..Default::default()
+        };
+        assert!(matches!(model_admission_for_request(&fleet[1], q4, &hd), Some(VramAdmission::Incompatible { .. })));
+        assert!(pick_for_model_eta(&fleet, q4, &hd).is_none());
+        assert_eq!(
+            pick_for_domain_eta_request(&fleet, "video", &hd).map(|(i, model, _)| (i, model)),
+            Some((0, nvfp4.to_string()))
+        );
+        let reason = unroutable_request_error(&fleet[1..], "video", &hd);
+        assert!(reason.contains(&format!("{q4} exceeds canvas ceiling")), "{reason}");
+        let default_frames = GenerateRequestJson { frames: Some(0), ..hd };
+        assert!(pick_for_model_eta(&fleet, q4, &default_frames).is_none(), "zero frames uses the backend default");
+    }
+
+    #[test]
     fn eta_pick_never_returns_a_synthetic_backend() {
         let mut synthetic = model("testpattern", "image", MODEL_STATE_LOADED, true);
         synthetic.backend = "testpattern".to_string();
@@ -2444,7 +3033,6 @@ mod tests {
             lanes_active: 2,
             context_per_slot: 4_096,
             queue_depth: 0,
-            queue_max: 8,
         });
         let idle = snapshot(
             "http://idle",
@@ -2590,6 +3178,55 @@ mod tests {
         );
         // A user/tool can still explicitly pin the oracle by its exact id.
         assert_eq!(pick_box(&snaps, "hy-motion-oracle"), Some(0));
+    }
+
+    #[test]
+    fn explicit_only_never_auto_picked() {
+        let mut sr = model("kandinsky-imagesr-2", "upscale", MODEL_STATE_LOADED, true);
+        sr.backend = "kandinsky-sr".into();
+        let mut esr = model("realesrgan-x4plus", "upscale", MODEL_STATE_READY, true);
+        esr.backend = "upscale-native".into();
+        let snapshots = vec![snapshot("http://gpu", 0, vec![sr.clone(), esr.clone()])];
+        assert_eq!(pick_for_domain(&snapshots, "upscale"), Some((0, esr.id.clone())));
+        assert_eq!(installed_model(&snapshots, "upscale", ""), Some((esr.id.clone(), Vec::new())));
+        assert_eq!(pick_box(&snapshots, &sr.id), Some(0));
+        let missing = vec![snapshot("http://gpu", 0, vec![esr])];
+        assert_eq!(pick_box(&missing, &sr.id), None);
+        let alone = vec![snapshot("http://gpu", 0, vec![sr])];
+        assert_eq!(pick_for_domain(&alone, "upscale"), None);
+    }
+
+    /// MRT3 accompanies live input: a resident `mrt3-base` must never take
+    /// an unnamed music request (a song from a prompt), on any routing path,
+    /// while a client that names it still gets it.
+    #[test]
+    fn explicit_only_excludes_mrt3_from_unnamed_music_routing() {
+        let mut mrt3 = model("mrt3-base", "music", MODEL_STATE_LOADED, true);
+        mrt3.backend = "mrt3".to_string();
+        let mut synthetic = model("mrt3-test", "music", MODEL_STATE_LOADED, true);
+        synthetic.backend = "mrt3-test".to_string();
+        let mut music3 = model("minimax-music3", "music", MODEL_STATE_READY, true);
+        music3.backend = "music3".to_string();
+        assert!(is_explicit_only(&mrt3) && is_explicit_only(&synthetic) && !is_explicit_only(&music3));
+        let models = vec![mrt3, synthetic, music3];
+        let snaps = vec![snapshot("http://gpu", 0, models.clone())];
+
+        assert_eq!(crate::job::ordinary_model(&models, "music").map(|m| m.id.as_str()), Some("minimax-music3"), "ordinary_model");
+        assert_eq!(pick_for_domain(&snaps, "music"), Some((0, "minimax-music3".to_string())), "pick_for_domain");
+        assert_eq!(installed_model(&snaps, "music", ""), Some(("minimax-music3".to_string(), Vec::new())), "installed_model");
+        let kept = retain_installed_for_domain(snaps.clone(), "music", "");
+        let kept_ids: Vec<&str> = kept.iter().flat_map(|s| s.models.iter().map(|m| m.id.as_str())).collect();
+        assert_eq!(kept_ids, ["minimax-music3"], "retain_installed_for_domain");
+
+        // Named explicitly, it is routed like any model.
+        assert_eq!(installed_model(&snaps, "music", "mrt3-base"), Some(("mrt3-base".to_string(), Vec::new())));
+        let kept = retain_installed_for_domain(snaps.clone(), "music", "mrt3-base");
+        assert_eq!(kept[0].models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["mrt3-base"]);
+        assert_eq!(pick_box(&snaps, "mrt3-base"), Some(0));
+        // With MRT3 alone on the box an unnamed music request finds nothing.
+        let alone = vec![snapshot("http://gpu", 0, models[..2].to_vec())];
+        assert_eq!(installed_model(&alone, "music", ""), None);
+        assert_eq!(pick_for_domain(&alone, "music"), None);
     }
 
     #[test]
@@ -3049,5 +3686,123 @@ mod tests {
             pick_for_domain(&[legacy], "image"),
             Some((0, "flux1-schnell".to_string()))
         );
+    }
+
+    fn qwen4_worker(
+        url: &str,
+        model_id: &str,
+        vram_mb: u64,
+        slots_total: u64,
+        slots_claimed: u64,
+        lanes_active: u64,
+    ) -> BoxSnapshot {
+        let mut s = snap(url, vram_mb, vram_mb);
+        let mut info = model(model_id, "text", MODEL_STATE_LOADED, true);
+        info.vram_gb = Some(20.0);
+        info.backend = "llm".to_string();
+        s.models = vec![info];
+        let health = s.health.as_mut().unwrap();
+        health.lanes = Some(LanesJson {
+            model: model_id.to_string(),
+            slots_total,
+            slots_claimed,
+            slots_free: slots_total.saturating_sub(slots_claimed),
+            lanes_active,
+            context_per_slot: 65_536,
+            queue_depth: 0,
+        });
+        s
+    }
+
+    #[test]
+    fn sticky_session_router_pins_sessions_spreads_load_and_fails_over_on_unhealthy_node() {
+        let router = StickySessionRouter::new();
+        let mut fleet = vec![
+            qwen4_worker("http://192.0.2.10:8123", "qwen4-35b-a3b-q8", 96 * 1024, 12, 2, 1),
+            qwen4_worker("http://192.0.2.11:8123", "qwen4-35b-a3b-q4", 32 * 1024, 4, 1, 1),
+            qwen4_worker("http://192.0.2.12:8123", "qwen4-35b-a3b-iq4xs", 24 * 1024, 2, 0, 0),
+        ];
+
+        // Cold session lands on the worker with the highest free decode slots (10 free).
+        let turn1 = router
+            .route(&fleet, Some("agent-1"), Some("repo-prefix-a"), None, "chat", None)
+            .expect("route turn 1");
+        assert_eq!(turn1.base_url, "http://192.0.2.10:8123");
+        assert!(!turn1.sticky_hit);
+        assert_eq!(router.pinned_node("agent-1").as_deref(), Some("http://192.0.2.10:8123"));
+
+        // Even when the pinned worker gets busier than peers, turn 2 stays pinned to keep KV warm.
+        fleet[0].health.as_mut().unwrap().lanes.as_mut().unwrap().slots_claimed = 11;
+        fleet[0].health.as_mut().unwrap().lanes.as_mut().unwrap().slots_free = 1;
+        fleet[0].health.as_mut().unwrap().lanes.as_mut().unwrap().lanes_active = 4;
+        let turn2 = router
+            .route(&fleet, Some("agent-1"), Some("repo-prefix-a"), None, "chat", None)
+            .expect("route turn 2");
+        assert_eq!(turn2.base_url, "http://192.0.2.10:8123");
+        assert!(turn2.sticky_hit, "healthy pinned node must stay sticky across turns");
+
+        // A second cold session sharing the same prefix_id uses the warm prefix node while it still has free slots.
+        let agent2_turn1 = router
+            .route(&fleet, Some("agent-2"), Some("repo-prefix-a"), None, "chat", None)
+            .expect("agent-2 turn 1");
+        assert_eq!(agent2_turn1.base_url, "http://192.0.2.10:8123");
+
+        // Once the warm prefix node has 0 free slots, a third cold session spills to the next highest-free-slot worker.
+        fleet[0].health.as_mut().unwrap().lanes.as_mut().unwrap().slots_claimed = 12;
+        fleet[0].health.as_mut().unwrap().lanes.as_mut().unwrap().slots_free = 0;
+        let agent3_turn1 = router
+            .route(&fleet, Some("agent-3"), Some("repo-prefix-a"), None, "chat", None)
+            .expect("agent-3 turn 1");
+        assert_eq!(agent3_turn1.base_url, "http://192.0.2.11:8123", "3 free slots beats 2 free slots");
+
+        // Failover: if agent-1's pinned node goes offline, agent-1 fails over cleanly and re-pins.
+        fleet[0].health = None;
+        let failover = router
+            .route(&fleet, Some("agent-1"), Some("repo-prefix-a"), None, "chat", None)
+            .expect("failover route");
+        assert_ne!(failover.base_url, "http://192.0.2.10:8123");
+        assert!(!failover.sticky_hit);
+        assert_eq!(failover.base_url, "http://192.0.2.11:8123");
+        assert_eq!(router.pinned_node("agent-1").as_deref(), Some("http://192.0.2.11:8123"));
+
+        // Subsequent turn after failover stays sticky on the new node.
+        let turn4 = router
+            .route(&fleet, Some("agent-1"), None, None, "chat", None)
+            .expect("post-failover sticky turn");
+        assert_eq!(turn4.base_url, "http://192.0.2.11:8123");
+        assert!(turn4.sticky_hit);
+
+        // Local-use admission closure also triggers automatic failover.
+        fleet[1] = with_activity(fleet[1].clone(), "busy", false);
+        let failover_local_use = router
+            .route(&fleet, Some("agent-1"), None, None, "chat", None)
+            .expect("failover past local-use");
+        assert_eq!(failover_local_use.base_url, "http://192.0.2.12:8123");
+        assert!(!failover_local_use.sticky_hit);
+    }
+
+    #[test]
+    fn sticky_routing_spreads_cold_sessions_deterministically_across_identical_workers() {
+        let fleet: Vec<BoxSnapshot> = (1..=5)
+            .map(|i| {
+                qwen4_worker(
+                    &format!("http://192.0.2.{}:8123", 20 + i),
+                    "qwen4-35b-a3b-iq4xs",
+                    24 * 1024,
+                    2,
+                    0,
+                    0,
+                )
+            })
+            .collect();
+        let mut chosen = std::collections::HashSet::new();
+        for i in 0..20 {
+            let key = format!("swarm-worker-{i}");
+            let first = pick_sticky_box(&fleet, None, "chat", None, Some(&key), None).unwrap();
+            let second = pick_sticky_box(&fleet, None, "chat", None, Some(&key), None).unwrap();
+            assert_eq!(first.base_url, second.base_url, "deterministic tiebreak per session key");
+            chosen.insert(first.base_url);
+        }
+        assert!(chosen.len() >= 3, "distinct cold sessions should spread across identical workers, got {chosen:?}");
     }
 }

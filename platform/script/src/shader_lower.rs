@@ -5,7 +5,7 @@
 //! collection on `ShaderOutput`, scope uniforms, table constants and live
 //! literals, function memoisation and the loop-cost accounting are the
 //! text compiler's, unchanged.
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 
 use crate::makepad_error_log::*;
 use crate::mod_shader::*;
@@ -85,6 +85,15 @@ impl IrScope {
 }
 
 impl IrVar {
+    /// Why `id`, bound to this, takes no assignment.
+    pub fn not_assignable(&self, id: LiveId) -> String {
+        match self {
+            IrVar::Local(..) | IrVar::CooperativeMatrix(..) => format!("cannot assign to let binding {id:?}"),
+            IrVar::Param(..) => format!("cannot assign to parameter {id:?}"),
+            IrVar::IoSelf(_) | IrVar::ScopeObject(_) | IrVar::PodType(_) => format!("cannot assign to {id:?}: it is not a variable"),
+        }
+    }
+
     pub fn pod(&self) -> ScriptPodType {
         match self {
             IrVar::Param(_, t) | IrVar::Local(_, t, _) | IrVar::PodType(t) => *t,
@@ -168,7 +177,7 @@ pub(crate) enum IrMe {
     },
 }
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 pub(crate) struct IrLoopFrame {
     pub literal: Option<u64>,
     /// The `_mp_iter` charge literal, patched when the loop closes.
@@ -203,7 +212,7 @@ pub struct IrFnCompiler {
     pub(crate) ns_input_mark: Option<NsInputMark>,
 }
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Clone, Copy)]
 pub(crate) struct NsInputMark {
     pub tex: ExprId,
@@ -331,14 +340,21 @@ impl IrFnCompiler {
             IrLit::AbstractFloat(f) => f as i64,
             _ => 0,
         };
-        let (nl, nt) = match s {
-            IrScalar::F32 => (IrLit::F32(v as f32), TY_F32),
-            IrScalar::F16 => (IrLit::F16(v as f32), TY_F16),
-            IrScalar::I32 => (IrLit::I32(int as i32), TY_I32),
-            IrScalar::U32 => (IrLit::U32(int as u32), TY_U32),
-            IrScalar::Bool => (IrLit::Bool(v != 0.0), TY_BOOL),
+        let lit = match s {
+            IrScalar::Bool => IrLit::Bool(v != 0.0),
+            IrScalar::F32 => IrLit::F32(v as f32),
+            IrScalar::F16 => IrLit::F16(v as f32),
+            IrScalar::BF16 => IrLit::BF16(v as f32),
+            IrScalar::I8 => IrLit::I8(int as i8),
+            IrScalar::U8 => IrLit::U8(int as u8),
+            IrScalar::I16 => IrLit::I16(int as i16),
+            IrScalar::U16 => IrLit::U16(int as u16),
+            IrScalar::I32 => IrLit::I32(int as i32),
+            IrScalar::U32 => IrLit::U32(int as u32),
+            IrScalar::I64 => IrLit::I64(int),
+            IrScalar::U64 => IrLit::U64(int as u64),
         };
-        self.f.exprs[e as usize] = Expr { kind: ExprKind::Lit(nl), ty: nt };
+        self.f.exprs[e as usize] = Expr { kind: ExprKind::Lit(lit), ty: s.ty_id() };
     }
 
     /// Abstract to its default (i32 / f32).
@@ -730,6 +746,29 @@ impl IrFnCompiler {
         script_err_shader!(self.trap, "no matching shader type");
     }
 
+    /// A `PUSH_CONST` literal with all of its bits: a typed one keeps its
+    /// type (`0xffu8` is a u8), an unsuffixed one above 40 bits is an
+    /// abstract int while i64 holds it, else a u64.
+    fn push_const_scalar(&mut self, vm: &ScriptVm, c: crate::parser::ConstScalar) {
+        use crate::parser::ConstScalar;
+        let pods = &vm.bx.code.builtins.pod;
+        let (pod, lit, ty) = match c {
+            ConstScalar::U8(v) => (pods.pod_u8, IrLit::U8(v), TY_U8),
+            ConstScalar::I8(v) => (pods.pod_i8, IrLit::I8(v), TY_I8),
+            ConstScalar::U16(v) => (pods.pod_u16, IrLit::U16(v), TY_U16),
+            ConstScalar::I16(v) => (pods.pod_i16, IrLit::I16(v), TY_I16),
+            ConstScalar::U64(v) => (pods.pod_u64, IrLit::U64(v), TY_U64),
+            ConstScalar::I64(v) => (pods.pod_i64, IrLit::I64(v), TY_I64),
+            ConstScalar::AbstractU64(v) if v <= i64::MAX as u64 => {
+                let e = self.expr(ExprKind::Lit(IrLit::AbstractInt(v as i64)), TY_AINT);
+                return self.push(ShaderType::AbstractInt, e);
+            }
+            ConstScalar::AbstractU64(v) => (pods.pod_u64, IrLit::U64(v), TY_U64),
+        };
+        let e = self.expr(ExprKind::Lit(lit), ty);
+        self.push(ShaderType::Pod(pod), e);
+    }
+
     /// Const-table / live-literal mode (the text compiler's
     /// `try_push_table_const`): a lifted literal reads its scope-uniform
     /// slot.
@@ -926,7 +965,7 @@ impl IrFnCompiler {
             Opcode::OR => self.handle_arithmetic(vm, output, opargs, BinOp::BitOr, true),
             Opcode::XOR => self.handle_arithmetic(vm, output, opargs, BinOp::BitXor, true),
 
-            Opcode::SLOTS_FRAME | Opcode::ARGS_TO_SLOTS => {}
+            Opcode::NOP | Opcode::SLOTS_FRAME | Opcode::ARGS_TO_SLOTS => {}
             Opcode::NIL_ARM => {}
             Opcode::PUSH_SLOT => {
                 let name = {
@@ -934,7 +973,7 @@ impl IrFnCompiler {
                     let body = &bodies[self.trap.ip.body as usize];
                     let ip = self.trap.ip.index;
                     let mut found = None;
-                    for (frame_ip, names) in body.parser.slot_frames.iter().rev() {
+                    for (frame_ip, names, _, _) in body.parser.slot_frames.iter().rev() {
                         if *frame_ip < ip {
                             found = names.get(opargs.to_u32() as usize).copied();
                             break;
@@ -946,6 +985,19 @@ impl IrFnCompiler {
                     self.push_immediate(vm, output, ScriptValue::from_id(name));
                 } else {
                     script_err_shader!(self.trap, "PUSH_SLOT: no slot name table for shader");
+                }
+            }
+            Opcode::PUSH_CONST => {
+                let c = {
+                    let bodies = vm.bx.code.bodies.borrow();
+                    bodies[self.trap.ip.body as usize].parser.const_scalar(opargs.to_u32())
+                };
+                match c {
+                    Some(c) => self.push_const_scalar(vm, c),
+                    None => {
+                        let err = script_err_shader!(self.trap, "PUSH_CONST: no such constant in this body");
+                        self.push(ShaderType::Error(err), NO_EXPR);
+                    }
                 }
             }
             Opcode::LET_SLOT => self.handle_let_dyn(vm, output, OpcodeArgs::NONE, false),

@@ -311,6 +311,22 @@ pub struct VorbisDecoder<'a> {
     tags: Tags,
 }
 
+/// Recover the two channel values from a square-polar magnitude and angle.
+#[inline]
+pub fn decouple(mag: f32, ang: f32) -> (f32, f32) {
+    if mag > 0.0 {
+        if ang > 0.0 {
+            (mag, mag - ang)
+        } else {
+            (mag + ang, mag)
+        }
+    } else if ang > 0.0 {
+        (mag, mag + ang)
+    } else {
+        (mag - ang, mag)
+    }
+}
+
 /// Everything that is not the container reader, kept apart from it so a packet
 /// can borrow the reader while the decoder writes its own buffers.
 struct Core {
@@ -392,9 +408,8 @@ impl<'a> VorbisDecoder<'a> {
         }
         let setup = setup.ok_or(AudioError::Truncated)?;
 
-        // The last page's granule is the stream's exact length in frames, and
-        // the first page that carries one pins the encoder delay to discard
-        // from the front. Both are read from the container, not the audio.
+        // The final granule gives the frame count. Only an earlier audio
+        // granule can signal additional encoder delay at the front.
         let total = ogg::last_page(bytes, reader.serial())
             .map(|p| p.granule)
             .filter(|&g| g != ogg::GRANULE_NONE);
@@ -553,8 +568,7 @@ impl Core {
         self.have_prev = true;
         self.prev_n = n;
         if self.front_trim.is_none() {
-            // No page reported a granule, so nothing says samples were trimmed:
-            // valid PCM starts at the first block's centre.
+            // Without a front trim, valid PCM starts at the first block's centre.
             self.front_trim = Some(self.center);
         }
         self.lap(n);
@@ -644,17 +658,7 @@ impl Core {
             for i in 0..half {
                 let mag = self.spectra[mb + i];
                 let ang = self.spectra[ab + i];
-                let (new_m, new_a) = if mag > 0.0 {
-                    if ang > 0.0 {
-                        (mag, mag - ang)
-                    } else {
-                        (mag + ang, mag)
-                    }
-                } else if ang > 0.0 {
-                    (mag, mag + ang)
-                } else {
-                    (mag - ang, mag)
-                };
+                let (new_m, new_a) = decouple(mag, ang);
                 self.spectra[mb + i] = new_m;
                 self.spectra[ab + i] = new_a;
             }
@@ -814,8 +818,8 @@ impl Core {
     }
 }
 
-/// Walk the head of the stream for the first page that reports a granule, and
-/// turn it into the timeline position where valid PCM starts.
+/// Find the first non-final audio granule and turn it into the timeline
+/// position where valid PCM starts.
 ///
 /// Vorbis carries the encoder delay there: the page says how many samples
 /// should have been output by its end, and whatever the decoder produced beyond
@@ -840,7 +844,11 @@ fn scan_front_trim(reader: &PacketReader<'_>, ident: &Ident, setup: &Setup) -> O
     // walk a whole file that never reports one.
     for _ in 0..4096 {
         let packet = probe.next_packet().ok()??;
-        let granule = packet.granule;
+        if packet.end_of_stream {
+            // On a single audio page the entire surplus is end padding.
+            // The frame limit in take_into already discards it.
+            return None;
+        }
         if let Some(n) = block_size(packet.data, ident, setup) {
             center = if have { center + ((prev_n + n) / 4) as u64 } else { (n / 2) as u64 };
             if !have {
@@ -848,7 +856,7 @@ fn scan_front_trim(reader: &PacketReader<'_>, ident: &Ident, setup: &Setup) -> O
             }
             prev_n = n;
             have = true;
-            if let Some(g) = granule {
+            if let Some(g) = packet.granule {
                 return Some(center.saturating_sub(g).max(first_center));
             }
         }

@@ -43,6 +43,9 @@ pub enum What {
     Landing,
     Quiet,
     Inbox,
+    Held,
+    Restart,
+    Prebuilds,
 }
 
 impl What {
@@ -59,6 +62,9 @@ impl What {
             What::Landing => "LANDING",
             What::Quiet => "QUIET",
             What::Inbox => "INBOX",
+            What::Held => "HELD",
+            What::Restart => "RESTART",
+            What::Prebuilds => "PREBUILD",
         }
     }
 }
@@ -134,8 +140,9 @@ pub fn needs(f: &Fleet) -> Vec<Need> {
         n.job = job;
         v.push(n);
     }
-    // the queue: heads waiting over 10 min, and requests later ones overtook
-    for r in f.rows.iter().filter(|r| r.state == "queued" && !r.lane.starts_with(PREBUILD_LANE_PREFIX)) {
+    // the queue: heads waiting over 10 min, and requests later ones overtook; neither a lane's
+    // leases queued behind its own lease (its serial plan) nor the boxes' prebuilds
+    for r in f.rows.iter().filter(|r| r.state == "queued" && r.own_wait.is_empty() && !r.lane.starts_with(PREBUILD_LANE_PREFIX)) {
         let waited = f.wait_ms(r);
         let overtook = f
             .rows
@@ -159,6 +166,16 @@ pub fn needs(f: &Fleet) -> Vec<Need> {
         let mut n = need(sev, what, format!("{} {} of {} (#{} in its queue)", r.id, r.kind, r.lane, r.pos.max(1)), detail, waited);
         n.lease = Some(r.id.clone());
         n.act = vec![format!("{DH} why-queued {}", r.id), format!("{DH} job bump {}", r.id)];
+        v.push(n);
+    }
+    // the boxes' prebuilds waiting 10 min or more: a line of their own, never starvation (a box
+    // where one never fits, beside a live session, stays in sight)
+    let pre = f.long_waits().prebuilds;
+    if let Some(first) = pre.first() {
+        let detail = pre.iter().map(|r| format!("{} {}: {}", r.lane, dur(f.wait_ms(r)), if r.reason.is_empty() { "waiting" } else { r.reason.as_str() })).collect::<Vec<_>>().join("; ");
+        let mut n = need(Sev::Info, What::Prebuilds, if pre.len() == 1 { "1 prebuild waiting".into() } else { format!("{} prebuilds waiting", pre.len()) }, detail, pre.iter().map(|r| f.wait_ms(r)).max().unwrap_or(0));
+        n.lease = Some(first.id.clone());
+        n.act = vec![format!("{DH} why-queued {}", first.id)];
         v.push(n);
     }
     // hubs: unreachable, or a self-update that does not finish
@@ -221,6 +238,22 @@ pub fn needs(f: &Fleet) -> Vec<Need> {
         n.act = vec![format!("{DH} lane list"), format!("{DH} land status {}", l.branch)];
         v.push(n);
     }
+    // a show held at its pair while the checkout's tip is not proven for its app: its row says
+    // why, once, and goes when it takes the tip (never a popup)
+    for x in f.shows.iter().filter(|x| x.active() && !x.held.is_empty()) {
+        let app = x.app.strip_prefix("makepad-app-").or_else(|| x.app.strip_prefix("makepad-")).unwrap_or(&x.app);
+        let mut n = need(Sev::Info, What::Held, format!("show {app} on {}", x.device), x.held.clone(), 0);
+        n.act = vec![format!("{DH} shows")];
+        v.push(n);
+    }
+    // a show whose JIT holds landed edits for the person's restart (devhub never restarts it):
+    // its row says since which sha and what waits, once
+    for x in f.shows.iter().filter(|x| x.active() && !x.restart.is_empty()) {
+        let app = x.app.strip_prefix("makepad-app-").or_else(|| x.app.strip_prefix("makepad-")).unwrap_or(&x.app);
+        let mut n = need(Sev::Info, What::Restart, format!("show {app} on {}", x.device), x.restart.clone(), 0);
+        n.act = vec![format!("{DH} shows")];
+        v.push(n);
+    }
     // the inbox's recent errors and warnings that name nothing above
     let named: Vec<String> = v.iter().filter_map(|n| n.lease.clone()).collect();
     for e in f.inbox_list.iter().filter(|e| now.saturating_sub(e.last_ms) <= INBOX_RECENT_MS) {
@@ -264,5 +297,49 @@ mod tests {
         assert!(v.iter().all(|n| !n.act.is_empty() && n.act.iter().all(|a| a.starts_with(DH))), "each says what to run");
         let stalled = v.iter().find(|n| n.what == What::Stalled).unwrap();
         assert!(stalled.lease.as_deref().and_then(|l| f.row(l)).is_some_and(|r| r.ended_ms.is_none()), "a stall names its running lease");
+    }
+
+    /// A lane's leases queued behind its own lease are no queue need and count once among the
+    /// long waits; a prebuild waiting long is a line of its own, counted with none of them.
+    #[test]
+    fn a_serial_plan_counts_once_and_prebuilds_wait_apart() {
+        use makepad_devhub::lease::panel::Row;
+        const MIN: u64 = 60_000;
+        let now = 1_800_000_000_000;
+        let row = |id: &str, lane: &str, pos: u32, waited: u64, own: &str| std::sync::Arc::new(Row { id: id.into(), lane: lane.into(), kind: "test".into(), state: "queued".into(), asked_ms: now - waited, pos, reason: format!("why {id}"), own_wait: own.into(), ..Default::default() });
+        let f = Fleet { now_ms: now, rows: vec![row("L2", "sweep", 1, 20 * MIN, "L1"), row("L3", "sweep", 2, 20 * MIN, "L1"), row("L4", "other", 1, 15 * MIN, ""), row("L5", "prebuild-node-b", 1, 26 * MIN, ""), row("L6", "short", 3, 2 * MIN, "")], ..Default::default() };
+        let lw = f.long_waits();
+        assert_eq!((lw.count(), lw.starved.len(), lw.serial.len(), lw.prebuilds.len()), (2, 1, 1, 1), "{lw:?}");
+        let v = needs(&f);
+        let heads: Vec<&str> = v.iter().filter(|n| matches!(n.what, What::QueueHead | What::Overtaken)).filter_map(|n| n.lease.as_deref()).collect();
+        assert_eq!(heads, ["L4"], "only the starved head: {v:?}");
+        let pre: Vec<&Need> = v.iter().filter(|n| n.what == What::Prebuilds).collect();
+        assert_eq!(pre.len(), 1, "{v:?}");
+        assert!(pre[0].sev == Sev::Info && pre[0].title == "1 prebuild waiting" && pre[0].detail.starts_with("prebuild-node-b ") && pre[0].detail.ends_with(": why L5"), "{:?}", pre[0]);
+        assert_eq!(crate::queue::prebuilds_said(1), " \u{b7} 1 prebuild over 10 min");
+    }
+
+    /// A show held at its pair says why in its row, a quiet one; one that took the tip or ended says nothing.
+    #[test]
+    fn a_held_show_says_why_in_its_row() {
+        use makepad_devhub::state::Show;
+        let held = "held at aaaaaaaaaa,ffffffffff: tip bbbbbbbbbb,ffffffffff waits for the fast bucket (its run of it since 22:10)";
+        let show = |id: &str, app: &str, state: &str, held: &str| Show { id: id.into(), app: app.into(), device: "mac".into(), state: state.into(), held: held.into(), ..Default::default() };
+        let f = Fleet { shows: vec![show("V1", "makepad-app-synth", "running", held), show("V2", "makepad-app-notes", "running", ""), show("V3", "makepad-app-paint", "closed", held)], ..Default::default() };
+        let v: Vec<Need> = needs(&f).into_iter().filter(|n| n.what == What::Held).collect();
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!((v[0].sev, v[0].title.as_str(), v[0].detail.as_str()), (Sev::Info, "show synth on mac", held));
+    }
+
+    /// A show whose JIT holds landed edits for a restart says so in its row, a quiet one.
+    #[test]
+    fn a_show_with_a_restart_pending_says_so_in_its_row() {
+        use makepad_devhub::state::Show;
+        let restart = "restart pending since b518cd2ffb: 2 landed edits not running (first: 1 files changed: band.rs: the type alias `Found` changed)";
+        let show = |id: &str, state: &str, restart: &str| Show { id: id.into(), app: "makepad-app-synth".into(), device: "boxa".into(), state: state.into(), restart: restart.into(), ..Default::default() };
+        let f = Fleet { shows: vec![show("V1", "running", restart), show("V2", "running", ""), show("V3", "closed", restart)], ..Default::default() };
+        let v: Vec<Need> = needs(&f).into_iter().filter(|n| n.what == What::Restart).collect();
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!((v[0].sev, v[0].title.as_str(), v[0].detail.as_str()), (Sev::Info, "show synth on boxa", restart));
     }
 }

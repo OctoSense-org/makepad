@@ -18,7 +18,7 @@
 //! `engine-requests` and writes `engine-reply` over the local socket, and offers only those two
 //! things to the network.
 
-use super::{json_str, now_ms, Out, Req};
+use super::json_str;
 use relax_session::sync::Mutex;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -37,23 +37,50 @@ const KEEP_REPLIES: usize = 512;
 pub const STATUSES: &[&str] = &["received", "working", "deployed", "declined", "note"];
 
 struct Request {
-    seq: u64,
-    id: String,
-    summary: String,
+    pub seq: u64,
+    pub id: String,
+    pub summary: String,
     /// the whole request as one JSON object (what `engine-requests` and the event carry)
-    json: String,
+    pub json: String,
 }
 
 struct Reply {
-    seq: u64,
-    json: String,
+    pub seq: u64,
+    pub json: String,
 }
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
-static REQUESTS: Mutex<VecDeque<Request>> = Mutex::new(VecDeque::new());
-static REPLIES: Mutex<VecDeque<Reply>> = Mutex::new(VecDeque::new());
+// Keep the sequence process-wide so a reused domain id cannot accept
+// replies from an earlier incarnation. The queues die with their lease.
+#[derive(Default)]
+pub(crate) struct History {
+    requests: Mutex<VecDeque<Request>>,
+    replies: Mutex<VecDeque<Reply>>,
+}
 
-fn cut(s: &str, max: usize) -> String {
+static PROCESS: History = History { requests: Mutex::new(VecDeque::new()), replies: Mutex::new(VecDeque::new()) };
+
+fn with_history<T>(f: impl FnOnce(&History, Option<u32>) -> T) -> T {
+    match crate::domain::lease_engine() {
+        Some((id, history)) => f(&history, Some(id)),
+        None => f(&PROCESS, None),
+    }
+}
+
+pub fn requests_after(after: u64) -> Vec<String> {
+    with_history(|h, _| h.requests.lock().unwrap_or_else(|e| e.into_inner()).iter()
+        .filter(|r| r.seq > after).map(|r| r.json.clone()).collect())
+}
+
+fn emit(domain: Option<u32>, kind: &'static str, key: &str, fields: &str) {
+    if let Some(id) = domain {
+        super::events::emit(kind, key, &format!(r#""domain":{id},{fields}"#));
+    } else {
+        super::events::emit(kind, key, fields);
+    }
+}
+
+pub fn cut(s: &str, max: usize) -> String {
     let s = s.replace('\0', "");
     if s.len() <= max {
         return s;
@@ -103,15 +130,20 @@ fn os_hostname() -> String {
 /// Posts a request. `record`: `game \0 summary \0 details \0 context \0 route` (the program's
 /// typed fields, std::relax::EngineRequest). Returns the request id, or why it was refused.
 pub fn post(text: &str) -> Result<String, String> {
+    with_history(|h, domain| post_in(h, domain, text))
+}
+
+fn post_in(h: &History, domain: Option<u32>, text: &str) -> Result<String, String> {
     let mut parts = text.split('\0');
     let mut next = |max| cut(parts.next().unwrap_or(""), max);
     let (game, summary, details, context, route) = (next(MAX_GAME), next(MAX_SUMMARY), next(MAX_DETAILS), next(MAX_CONTEXT), next(MAX_ROUTE));
     if summary.trim().is_empty() {
         return Err("an engine request needs a summary".into());
     }
-    let app = super::APP.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let app = domain.and_then(crate::domain::info).map(|d| d.package)
+        .unwrap_or_else(|| super::APP.lock().unwrap_or_else(|e| e.into_inner()).clone());
     let node = node_name();
-    let pid = std::process::id();
+    let pid = domain.unwrap_or_else(std::process::id);
     let seq = SEQ.fetch_add(1, Relaxed) + 1;
     let id = format!("{node}.{pid}.{seq}");
     // the event's envelope already names the pid and app (and its own seq / at_ms)
@@ -127,30 +159,34 @@ pub fn post(text: &str) -> Result<String, String> {
         wall_ms()
     );
     {
-        let mut q = REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = h.requests.lock().unwrap_or_else(|e| e.into_inner());
         if q.len() >= KEEP_REQUESTS {
             q.pop_front();
         }
         q.push_back(Request { seq, id: id.clone(), summary: summary.clone(), json: format!("{{\"seq\":{seq},\"app\":{},\"pid\":{pid},{fields}}}", json_str(&app)) });
     }
-    record(&id, "posted", &summary, "");
+    record(h, &id, "posted", &summary, "");
     // the observation channel: `events`, `watch` and `--agent` see it like any other event
-    super::events::emit("engine_request", &id, &fields);
+    emit(domain, "engine_request", &id, &fields);
     Ok(id)
 }
 
 /// Records an answer to request `id` (from the relay or a local agent).
 pub fn reply(id: &str, status: &str, message: &str) -> Result<u64, String> {
+    with_history(|h, domain| reply_in(h, domain, id, status, message))
+}
+
+fn reply_in(h: &History, domain: Option<u32>, id: &str, status: &str, message: &str) -> Result<u64, String> {
     if !STATUSES.contains(&status) {
         return Err(format!("status {status}: one of {}", STATUSES.join(", ")));
     }
-    let summary = match REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|r| r.id == id) {
+    let summary = match h.requests.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|r| r.id == id) {
         Some(r) => r.summary.clone(),
         None => return Err(format!("no engine request {id} in this process")),
     };
     let message = cut(message, MAX_MESSAGE);
-    let seq = record(id, status, &summary, &message);
-    super::events::emit("engine_reply", &format!("{id}#{seq}"), &event_fields(seq, id, status, &summary, &message));
+    let seq = record(h, id, status, &summary, &message);
+    emit(domain, "engine_reply", &format!("{id}#{seq}"), &event_fields(seq, id, status, &summary, &message));
     Ok(seq)
 }
 
@@ -160,7 +196,7 @@ fn event_fields(seq: u64, id: &str, status: &str, summary: &str, message: &str) 
 }
 
 /// One record of the program's reply stream; returns its seq.
-fn record(id: &str, status: &str, summary: &str, message: &str) -> u64 {
+fn record(h: &History, id: &str, status: &str, summary: &str, message: &str) -> u64 {
     let seq = SEQ.fetch_add(1, Relaxed) + 1;
     let json = format!(
         "{{\"seq\":{seq},\"id\":{},\"status\":{},\"summary\":{},\"message\":{},\"at_ms\":{}}}",
@@ -170,7 +206,7 @@ fn record(id: &str, status: &str, summary: &str, message: &str) -> u64 {
         json_str(message),
         wall_ms()
     );
-    let mut q = REPLIES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut q = h.replies.lock().unwrap_or_else(|e| e.into_inner());
     if q.len() >= KEEP_REPLIES {
         q.pop_front();
     }
@@ -181,50 +217,31 @@ fn record(id: &str, status: &str, summary: &str, message: &str) -> u64 {
 /// A live edit was applied to this process (`how`: `patched`, or `restart` when it applies by
 /// an in-place restart; `what`: the files). Only a process that posted requests hears of it.
 pub fn code_update(how: &str, what: &str, changed: u64) {
-    if REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+    with_history(|h, domain| update_in(h, domain, how, what, changed))
+}
+
+fn update_in(h: &History, domain: Option<u32>, how: &str, what: &str, changed: u64) {
+    if h.requests.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
         return;
     }
     let message = cut(&format!("{how}: {what} ({changed} item{})", if changed == 1 { "" } else { "s" }), MAX_MESSAGE);
-    let seq = record("", "code_update", "", &message);
-    super::events::emit("engine_code_update", &format!("code#{seq}"), &event_fields(seq, "", "code_update", "", &message));
+    let seq = record(h, "", "code_update", "", &message);
+    emit(domain, "engine_code_update", &format!("code#{seq}"), &event_fields(seq, "", "code_update", "", &message));
 }
 
 /// The replies after `after`, one JSON object per line.
 pub fn replies_after(after: u64) -> String {
-    let q = REPLIES.lock().unwrap_or_else(|e| e.into_inner());
+    with_history(|h, _| replies_in(h, after))
+}
+
+fn replies_in(h: &History, after: u64) -> String {
+    let q = h.replies.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = String::new();
     for r in q.iter().filter(|r| r.seq > after) {
         s.push_str(&r.json);
         s.push('\n');
     }
     s
-}
-
-/// `engine-requests [after=<seq>]`: the requests kept, oldest first; `engine-reply` answers one.
-pub fn cmd_requests(req: &Req, out: &mut Out) {
-    let after = req.num("after", 0);
-    let q = REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
-    let lines: Vec<String> = q.iter().filter(|r| r.seq > after).map(|r| r.json.clone()).collect();
-    drop(q);
-    out.always(&format!("{{\"engine_requests\":{},\"node\":{},\"now_ms\":{}}}", lines.len(), json_str(&node_name()), now_ms()));
-    for l in lines {
-        // a request is up to ~25 KB: never cut one off at the reply limit
-        out.always(&l);
-    }
-}
-
-/// `engine-reply id=<id> status=<status> message=<text>` (or the same as one JSON object).
-pub fn cmd_reply(req: &Req, out: &mut Out) {
-    let id = req.get("id").or(req.pos.first().map(String::as_str)).unwrap_or("");
-    let status = req.get("status").or(req.pos.get(1).map(String::as_str)).unwrap_or("");
-    let message = match req.get("message") {
-        Some(m) => m.to_string(),
-        None => req.pos.get(2..).map(|w| w.join(" ")).unwrap_or_default(),
-    };
-    match reply(id, status, &message) {
-        Ok(seq) => out.line(&format!("{{\"replied\":{},\"status\":{},\"seq\":{seq}}}", json_str(id), json_str(status))),
-        Err(e) => out.err(&e),
-    }
 }
 
 // ---- the program's entries (std::relax), by name through jit::loader_symbol
@@ -268,8 +285,21 @@ pub fn symbol(name: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn replies_follow_the_lease_incarnation() {
+        let first = super::History::default();
+        let other = super::History::default();
+        let id = super::post_in(&first, Some(41), "app\0add a tool").unwrap();
+        assert!(id.contains(".41."));
+        assert!(super::reply_in(&other, Some(41), &id, "received", "late").is_err());
+        assert!(super::replies_in(&other, 0).is_empty());
+        super::reply_in(&first, Some(41), &id, "received", "ack").unwrap();
+        assert!(super::replies_in(&first, 0).contains("ack"));
+        assert!(!super::replies_after(0).contains(&id));
+    }
+
+    #[test]
     fn post_reply_and_read_back() {
-        let id = super::post("pips-leap\0add a grappling hook verb\0game.grapple(target)\0player: can I swing?\0chat:1").unwrap();
+        let id = super::post("game-a\0add a grappling hook verb\0game.grapple(target)\0player: can I swing?\0chat:1").unwrap();
         assert!(id.ends_with(&format!(".{}.1", std::process::id())) || id.contains('.'));
         assert!(super::post("g\0 \0d\0c\0r").is_err(), "a summary is required");
         assert!(super::reply(&id, "shipped", "x").is_err(), "unknown status");

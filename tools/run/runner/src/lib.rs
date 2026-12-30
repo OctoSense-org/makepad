@@ -1,6 +1,6 @@
 //! The runner (the `makepad` binary, tools/run, is this plus its [`Host`]; the `relax` binary,
 //! bin/relax.rs, is this with none; the Android host library, tools/run/android_host, is the
-//! `makepad` one as a shared object): Relax (the Rust JIT; makepad's proc macros JIT-compiled by
+//! `makepad` one as a shared object): Relax (the JIT for Rust code; makepad's proc macros JIT-compiled by
 //! its host, macros.rs sets the lexer's `script_mod!` extension). Same commands and flags as `makepad` (`run <package> [cargo flags]
 //! [-- args]` in a workspace), plus `run <git url>[#ref] [--mount <dir>=<git url>[#ref]]...
 //! [--cached] <package> ...` and `fetch <spec>` (generic git fetching, fetch.rs). Which
@@ -9,7 +9,7 @@
 
 // macros.rs names Relax's lexer by this path
 // Diagnostics never panic: std's print macros panic when a write fails (ENOSPC on the session
-// log in a full tmpfs /tmp aborted a fleet Sandbox inside a lazy compile, 2026-10-23), so in this
+// log in a full tmpfs /tmp aborted a fleet run inside a lazy compile, 2026-10-23), so in this
 // crate every print is a write whose error is dropped. Test builds keep std's captured macros.
 #[cfg(not(test))]
 #[allow(unused_macros)]
@@ -34,6 +34,10 @@ macro_rules! print {
     ($($t:tt)+) => {{ use ::std::io::Write as _; let _ = ::std::io::stdout().write_fmt(format_args!($($t)+)); }};
 }
 
+use makepad_filesystem_watcher::{FileSystemEventKind, FileSystemWatcher, WatchRoot};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
 mod lexer {
     pub use relax_compiler::lexer::*;
 }
@@ -45,22 +49,28 @@ mod macros;
 pub mod remote;
 
 /// What a runner binary adds to the bare runner. The `makepad` binary (tools/run) provides crates
-/// built into it and hosts HAL programs on the main thread; the `relax` binary adds nothing (no
-/// host), so every crate of a program, the HAL and Splash included, is JIT-compiled from source.
+/// built into it and hosts HAL programs on the main thread; the `relax` binary links the bare
+/// host, so every crate of a program, the HAL and Splash included, is JIT-compiled from source.
 pub struct Host {
-    /// what this binary was built from (its build.rs; the linked compiler's own stamp is
-    /// relax_compiler::PROVENANCE)
-    pub provenance: &'static str,
+    /// what the `makepad` loader was built from (tools/run/build.rs), for its `--version`; None:
+    /// the bare runner, whose `--version` names its binary by the linker's id (binary_id)
+    pub provenance: Option<&'static str>,
     /// once, before anything else (the compute crate's kernel store)
     pub init: fn(),
-    /// before a session is made: registers the provided crates and the main-thread run host
+    /// registers the provided crates, including for a headless compiler session
     pub provide: fn(),
+    /// the HAL's host and the main-thread run host (the window, the run's end) without the
+    /// provided crates, before the program's source is had: an app's start opens its window
+    /// first
+    pub run_host: fn(),
     /// how much the JIT compiles ahead of the program's calls when neither `--ahead=` nor
-    /// MAKEPAD_RUN_AHEAD says (jit::AheadPolicy): the entry point's default
+    /// RELAX_AHEAD says (jit::AheadPolicy): the entry point's default
     pub ahead: relax_compiler::options::AheadLevel,
-    /// which proc-macro crates may use `unsafe` and std capabilities (pmhost::Policy): `relax`
-    /// runs crates.io macros as cargo does, `makepad` sandboxes third-party ones
-    pub proc_macros: relax_compiler::pmhost::Policy,
+    /// what third-party packages' compile-time code may do (sandbox::Policy): `relax` runs a
+    /// registry or git package's proc macros and build scripts with the person's rights, as cargo
+    /// does; `makepad` confines them (proc macros today: pmhost.rs's module doc). Run-time code is
+    /// not covered: the program runs with the person's rights under either.
+    pub compile_time_code: relax_compiler::sandbox::Policy,
     /// what `makepad` with no arguments runs when no launch record says (launch.rs): None prints
     /// the usage
     pub default_launch: Option<fn() -> Option<launch::Launch>>,
@@ -69,34 +79,228 @@ pub struct Host {
     /// into it (reload::host)
     pub package: &'static str,
     pub manifest: &'static str,
+    /// the commands this binary adds to the runner's: listed in its help, run before anything of
+    /// the runner's own
+    pub commands: &'static [HostCommand],
+    /// the native proc-macro sets this binary links (relax_native_macros::Set), registered before
+    /// the compiler reads them; a macro of no set is JIT-compiled and hosted (pmhost.rs)
+    pub native_sets: &'static [&'static relax_native_macros::Set],
+    /// fn-like macros whose bodies are another language: the lexer keeps each body as one token
+    /// (relax-lex lexer.rs register_raw_body)
+    pub raw_body_macros: &'static [&'static str],
+    /// the build scripts this binary answers natively (relax-front unitgraph.rs ScriptAnswer):
+    /// none of them starts a process; the bare runner runs every kept script
+    pub script_answers: &'static [&'static relax_compiler::unitgraph::ScriptAnswer],
+    /// proc-macro crates this binary vouches for as pure token transforms (macro_reg.rs
+    /// set_pure_crates): their hosted expansions are reused across edits; the bare runner
+    /// vouches for none
+    pub pure_macro_crates: &'static [&'static str],
+    /// the program's own variables relax sets for an unseen or offline child, or drops from a
+    /// detached one (relax-base progenv.rs HostEnv); the bare runner names none
+    pub env: relax_compiler::progenv::HostEnv,
+    /// the command this binary is run as, for titles, usage lines and the hints that say what
+    /// to type next (relax-base set_tool_name)
+    pub tool: &'static str,
+}
+
+/// A command a host adds to its binary: its word, its row on the main help page, its own help
+/// page and its entry (the arguments after the word; the exit code).
+pub struct HostCommand {
+    pub name: &'static str,
+    /// the main page's row: the usage and the line beside it
+    pub row: (&'static str, &'static str),
+    /// `help <name>`: what the page's title says the command does, then its lines
+    pub title: &'static str,
+    pub page: &'static [HelpLine],
+    pub main: fn(&[String]) -> i32,
+}
+
+/// A line of a host command's help page, styled as the runner's own pages are.
+pub enum HelpLine {
+    Blank,
+    Usage(&'static str),
+    Text(&'static str),
+    Section(&'static str),
+    /// a name and its description (`\n` continues the description on the next line)
+    Row(&'static str, &'static str),
 }
 
 /// The bare runner (bin `relax`): provides nothing; tests, checks and agents' boots compile only
 /// what runs.
-pub const BARE: Host = Host { provenance: env!("RELAX_RUNNER_PROVENANCE"), init: || {}, provide: || {}, ahead: relax_compiler::options::AheadLevel::Minimal, proc_macros: relax_compiler::pmhost::Policy::Open, default_launch: None, package: env!("CARGO_PKG_NAME"), manifest: concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml") };
+pub static BARE: Host = Host { provenance: None, init: || {}, provide: || {}, run_host: || {}, ahead: relax_compiler::options::AheadLevel::Minimal, compile_time_code: relax_compiler::sandbox::Policy::Open, default_launch: None, package: env!("CARGO_PKG_NAME"), manifest: concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"), commands: &[], native_sets: &[], raw_body_macros: &[], script_answers: &[], pure_macro_crates: &[], env: relax_compiler::progenv::HostEnv { unseen: &[], offline: &[], detached_remove: &[], recorded: &[] }, tool: "relax" };
+
+#[doc(hidden)]
+pub use relax_base as __relax_base;
+#[doc(hidden)]
+pub use relax_native_macros;
+
+/// Declare the host whose facts the first reader in this binary will apply.
+#[macro_export]
+macro_rules! linked_host {
+    ($host:path) => {
+        #[cfg(not(target_arch = "wasm32"))]
+        const _: () = {
+            fn apply() { $crate::apply_host(&$host); }
+
+            #[used]
+            #[cfg_attr(target_vendor = "apple", link_section = "__DATA,__relax_host")]
+            #[cfg_attr(all(not(target_vendor = "apple"), not(windows)), link_section = "relax_host")]
+            #[cfg_attr(windows, link_section = ".relaxhost$m")]
+            static ENTRY: $crate::__relax_base::host::Entry = $crate::__relax_base::host::Entry {
+                name: $host.tool,
+                apply: Some(apply),
+            };
+        };
+    };
+}
 
 static HOST: std::sync::OnceLock<&'static Host> = std::sync::OnceLock::new();
 
 fn host() -> &'static Host {
+    relax_base::host::init();
     HOST.get().copied().unwrap_or(&BARE)
 }
 
-/// The runner's host, once, before `main`/`init_embedded`/`run_checkout`.
-pub fn set_host(host: &'static Host) {
-    if HOST.set(host).is_ok() {
-        // MAKEPAD_RUN_TRUST_PROC_MACROS=1: run third-party proc macros unsandboxed, as cargo and
-        // bare `relax` do. For an app whose dependencies already run that way in its cargo build
-        // (zerocopy-derive's `unsafe`): the sandbox otherwise refuses them before anything compiles.
-        let trust = std::env::var("MAKEPAD_RUN_TRUST_PROC_MACROS").is_ok_and(|v| !v.is_empty() && v != "0");
-        relax_compiler::pmhost::set_policy(if trust { relax_compiler::pmhost::Policy::Open } else { host.proc_macros });
-        relax_compiler::reload::set_loader_package(host.package, host.manifest);
-        // the entry point's ahead level, unless the environment names one; MAKEPAD_RUN_AHEAD
+/// Register the linked host's compile-time facts on their first read.
+#[doc(hidden)]
+pub fn apply_host(host: &'static Host) {
+    assert!(HOST.set(host).is_ok(), "the runner's host was already registered");
+    for &set in host.native_sets {
+        relax_native_macros::register(set);
+    }
+    for &a in host.script_answers {
+        relax_compiler::unitgraph::register_script_answer(a);
+    }
+    // FORK: RELAX_TRUST_PROC_MACROS=1 runs third-party compile-time code (proc macros,
+    // build scripts) as host code, as cargo and bare `relax` run it. For an app whose
+    // dependencies already run that way in its cargo build (zerocopy-derive's `unsafe`): the
+    // sandbox otherwise refuses them before anything compiles. The switch still answers to
+    // the name it had before the rename of the environment (LEGACY_TRUST).
+    let on = |name: &str| std::env::var(name).is_ok_and(|v| !v.is_empty() && v != "0");
+    let trust = on("RELAX_TRUST_PROC_MACROS") || on(LEGACY_TRUST);
+    relax_compiler::sandbox::set_policy(if trust { relax_compiler::sandbox::Policy::Open } else { host.compile_time_code });
+    relax_compiler::macro_reg::set_pure_crates(host.pure_macro_crates);
+    relax_compiler::progenv::set_host_env(host.env);
+    relax_compiler::set_tool_name(host.tool);
+    relax_compiler::reload::set_loader_package(host.package, host.manifest);
+    relax_compiler::reload::host::set_save_wait(wait_for_save);
+}
+
+/// Whether a source file under `roots` (`.rs` or `.toml`, the watcher's own filter; no `target` or
+/// hidden folder) was modified after `since`: a save the watcher that starts now would not tell.
+pub fn changed_since(roots: &[WatchRoot], since: SystemTime) -> bool {
+    fn walk(dir: &Path, since: SystemTime) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else { return false };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path();
+            if kind.is_dir() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name == "target" || name.starts_with('.') {
+                    continue;
+                }
+                if walk(&path, since) {
+                    return true;
+                }
+            } else if kind.is_file()
+                && matches!(path.extension().and_then(|e| e.to_str()), Some("rs" | "toml"))
+                && entry.metadata().and_then(|m| m.modified()).is_ok_and(|m| m > since)
+            {
+                return true;
+            }
+        }
+        false
+    }
+    roots.iter().any(|root| walk(&root.path, since))
+}
+
+/// Arm the recursive watcher before looking for a save made during the failed boot.
+fn wait_for_save(mut dirs: Vec<PathBuf>, since: SystemTime) -> Result<(), String> {
+    dirs.sort();
+    let mut roots = Vec::<WatchRoot>::new();
+    for dir in dirs {
+        if !roots.iter().any(|r| dir.starts_with(&r.path)) {
+            roots.push(WatchRoot { mount: roots.len().to_string(), path: dir });
+        }
+    }
+    let source = |p: &Path| matches!(p.extension().and_then(|e| e.to_str()), Some("rs" | "toml"));
+    // One notification suffices even if a save produces several events.
+    let (saved, rx) = std::sync::mpsc::sync_channel(1);
+    let watched = roots.clone();
+    let _watcher = FileSystemWatcher::start(roots.clone(), move |event| {
+        let changed = match event.kind {
+            // lost events: re-inventory the roots, as the watcher asks (no save, no restart)
+            FileSystemEventKind::RescanRequired { .. } => changed_since(&watched, since),
+            FileSystemEventKind::Renamed { from } => source(&from) || source(&event.path),
+            // The macOS fallback reports changes at the root, including periodic hints.
+            FileSystemEventKind::Changed if watched.iter().any(|r| r.path == event.path) => changed_since(&watched, since),
+            _ => source(&event.path),
+        };
+        if changed { let _ = saved.try_send(()); }
+    })?;
+    if !changed_since(&roots, since) {
+        rx.recv().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::{changed_since, WatchRoot};
+
+    /// A save made after a failed build began, before the watcher that covers its folder was up,
+    /// is found by one walk of the roots: a source file after `since`, in no `target` or hidden
+    /// folder. A file before it, or a file that is no source, is not.
+    #[test]
+    fn a_save_since_the_build_began_is_found_in_the_roots() {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("relax-changed-since-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("dep");
+        for sub in ["src", "target/debug", ".git"] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        // since is the file system's own clock: the marker's mtime; every file's time is set from it
+        let marker = dir.join("marker");
+        std::fs::write(&marker, "").unwrap();
+        let since = std::fs::metadata(&marker).unwrap().modified().unwrap();
+        let write = |rel: &str, after: bool| {
+            let path = root.join(rel);
+            std::fs::write(&path, "x").unwrap();
+            let time = if after { since + Duration::from_secs(60) } else { since - Duration::from_secs(60) };
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        };
+        let roots = [WatchRoot { mount: "app-0".into(), path: root.clone() }];
+        write("src/lib.rs", false);
+        assert!(!changed_since(&roots, since), "a source file written before the build began is not a save");
+        write("README.md", true);
+        write("target/debug/build.rs", true);
+        write(".git/config.toml", true);
+        assert!(!changed_since(&roots, since), "a file that is no source, or lies under target or a hidden folder, is not a save");
+        write("src/lib.rs", true);
+        assert!(changed_since(&roots, since), "a source file written after the build began is a save");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Start the linked host once the entry point has prepared its environment.
+pub fn start_host(host: &'static Host) {
+    relax_base::host::init();
+    let linked = HOST.get().copied().expect("no host is linked into this binary (relax_runner::linked_host!)");
+    assert!(std::ptr::eq(linked, host), "this binary links host `{}`; it was started as `{}`", linked.tool, host.tool);
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        // before any run starts its endpoint
+        relax_inspect::install();
+        relax_compiler::reload::snapshot_loader();
+        // the entry point's ahead level, unless the environment names one; RELAX_AHEAD
         // carries it to the session (options.rs) and to every process this one starts
-        if std::env::var_os("MAKEPAD_RUN_AHEAD").is_none() {
-            std::env::set_var("MAKEPAD_RUN_AHEAD", host.ahead.name());
+        if std::env::var_os("RELAX_AHEAD").is_none() {
+            std::env::set_var("RELAX_AHEAD", host.ahead.name());
         }
         (host.init)();
-    }
+    });
 }
 
 fn provided() {
@@ -110,9 +314,39 @@ pub(crate) fn loader_exe() -> Option<std::path::PathBuf> {
     static EXE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     EXE.get_or_init(|| {
         let _kept = relax_compiler::zone_alloc::kept();
-        Some(plain(std::env::current_exe().and_then(|e| e.canonicalize()).ok()?))
+        let exe = plain(std::env::current_exe().and_then(|e| e.canonicalize()).ok()?);
+        // a run's own executable (a test's run of itself, a shell's launch of it): a spawn of it
+        // runs that run's program; a link its starter named after the program it runs (a launch
+        // link, an app bundle's executable): nothing of the loader is beside it. This loader goes
+        // by the one its starter named, else (a program that relaunched itself with a cleared
+        // environment) by the one recorded beside the link; never by a run's link: every spawn of
+        // "the loader" would run that program again (without end, or waiting for a build script's
+        // claim its parent holds)
+        let link = relax_compiler::selfexe::is_link(&exe);
+        if let Some(l) = std::env::var_os("RELAX_LOADER").map(std::path::PathBuf::from).filter(|l| l.is_file() && !relax_compiler::selfexe::is_link(l)) {
+            if link || same_file(&exe, &l) {
+                return Some(l);
+            }
+        }
+        if link {
+            return relax_compiler::dirs::recorded_loader(&exe);
+        }
+        Some(exe)
     })
     .clone()
+}
+
+/// Whether `a` and `b` are one file (a hard link of it). Never on Windows.
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return a.dev() == b.dev() && a.ino() == b.ino();
+        }
+    }
+    let _ = (a, b);
+    false
 }
 
 /// Windows: canonicalize answers a verbatim path (`\\?\C:\...`), in which `/` is no separator, so
@@ -134,78 +368,102 @@ fn plain(p: std::path::PathBuf) -> std::path::PathBuf {
 
 /// The runner on this process's command line, with `host` added.
 pub fn main(host: &'static Host) {
-    relax_compiler::memstat::tune_malloc();
-    set_host(host);
+    raise_open_file_limit();
+    // a package binary above a test's deps/ (Windows): its run, with the environment its .cmd
+    // would give it, before anything reads the environment
+    let bin = relax_compiler::selfexe::bin_start(&relax_compiler::os::proc::args_bytes());
+    // a run's own executable launched by a shell or a C library: that run's program again, built
+    // with the build environment that run handed a launch of its link (selfexe.rs)
+    let relaunch = if bin.is_none() { relax_compiler::selfexe::relaunched(&relax_compiler::os::proc::args_bytes()) } else { None };
+    // a self-exec child: the program values its parent passed, before anything reads the
+    // environment (relax-base progenv.rs); a provided crate's read of the program's environment
+    // (relax-api env) answers with them. A test's package binary that a launcher clearing the
+    // environment started builds with its test's run's build environment (selfexe.rs prepared_build).
+    // A run Relax std's spawn started takes its parent's by the descriptor it names (spawned_build).
+    // Some child starts carry the build in the environment (including Windows); a prepared
+    // package wrapper sets ARG0 even if its build descriptor did not reach the child.
+    let installation_start = host.tool == "makepad" && bin.is_none() && relaunch.is_none()
+        && ["RELAX_BUILD_ENV", "RELAX_BUILD_FD", "RELAX_ARG0", "RELAX_AS_RUSTC", "RELAX_RESTART_PARENT"]
+            .iter().all(|key| std::env::var_os(key).is_none());
+    let handed = match &relaunch {
+        Some(_) => relax_compiler::selfexe::relaunch_build(),
+        None if bin.is_none() => relax_compiler::selfexe::spawned_build().or_else(|| relax_compiler::selfexe::prepared_build(&relax_compiler::os::proc::args_bytes())),
+        None => None,
+    };
+    let installation_start = installation_start && handed.is_none();
+    relax_compiler::progenv::init_handed(handed);
+    relax_api::env::set_program_read(relax_compiler::progenv::program_var_os);
+    if let Some(args) = bin.or(relaunch) {
+        relax_compiler::os::proc::set_args(args);
+    }
+    start_host(host);
+    warn_legacy_env();
     relax_compiler::wasm_export::startup();
-    run(relax_compiler::os::proc::args_bytes())
+    run(relax_compiler::os::proc::args_bytes(), installation_start)
+}
+
+/// FORK: the trust switch's name before the environment was renamed; `apply_host` still reads it.
+const LEGACY_TRUST: &str = concat!("MAKEPAD_", "RUN_TRUST_PROC_MACROS");
+
+/// Warn about legacy environment names still carried in people's notes.
+fn warn_legacy_env() {
+    const OLD_PREFIX: &str = concat!("MAKEPAD_", "RUN_");
+    if std::env::var_os("RELAX_SELF_EXEC").is_some() {
+        return;
+    }
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy();
+        if let Some(rest) = name.strip_prefix(OLD_PREFIX) {
+            if name == LEGACY_TRUST {
+                eprintln!("relax: {name} still works; its name is now RELAX_{rest}");
+                continue;
+            }
+            eprintln!("relax: {name} is ignored; it is now RELAX_{rest}");
+        }
+    }
 }
 
 /// What the loader sets up before it runs a package, for an embedder whose process is not the
 /// loader's executable (the Android host library in an Activity's process): `exe` is Relax's own
-/// executable, which build scripts and `MAKEPAD_RUN_LOADER` programs run as.
+/// executable, which build scripts and `RELAX_LOADER` programs run as.
 pub fn init_embedded(exe: &std::path::Path, host: &'static Host) {
-    relax_compiler::memstat::tune_malloc();
-    set_host(host);
+    start_host(host);
     relax_compiler::unitgraph::set_self_exe(exe.to_path_buf());
     // the program's argv[0] / current_exe: the embedder has no command line of its own
     relax_compiler::os::proc::set_args(vec![exe.as_os_str().as_encoded_bytes().to_vec()]);
-    std::env::set_var("MAKEPAD_RUN_LOADER", exe);
-    macros::register();
+    std::env::set_var("RELAX_LOADER", exe);
+    macros::register(host.raw_body_macros);
 }
 
 /// The loader's command line as an embedder gives it. A host library loaded into another process
 /// (the Android APK's executable dlopens it for build scripts) has no process arguments of its
 /// own; this names them for everything that reads them (relax_compiler::os::proc::args_bytes).
 pub fn run_with_args(args: Vec<Vec<u8>>) {
+    relax_compiler::progenv::init();
+    relax_api::env::set_program_read(relax_compiler::progenv::program_var_os);
     relax_compiler::os::proc::set_args(args.clone());
-    run(args)
+    run(args, false)
 }
 
-/// NVIDIA's shader disk cache (GL and Vulkan) for every program this loader runs. The driver keys
-/// its files by the executable's path, and every JIT build is a new executable: each binary's first
-/// runs compiled every pipeline cold (Stage held its first frame 9 s for 109 pipelines), so they
-/// all take one name. And a folder of their own, `$XDG_CACHE_HOME/makepad/nvidia`: the driver's
-/// shared folder takes no entry once it holds its 1 GB, and every other program's per-path keys
-/// fill it (a pool box at 1025 MB: every cold Fab compiled its pipelines again, the first frame
-/// held 20.5 s for 177 pipelines; in a folder of its own 0.3 s). The driver trims neither: past
-/// 3/4 of its cap this one is emptied, and the next runs fill it again. It is renamed away before
-/// it is removed, so a start beside this one finds the full folder or a new empty one, never one
-/// half removed, and a running program's open files go with the old one (its writes are lost, not
-/// mixed into the new folder).
-#[cfg(target_os = "linux")]
-fn nvidia_shader_cache() {
-    if std::env::var_os("__GL_SHADER_DISK_CACHE_APP_NAME").is_none() {
-        std::env::set_var("__GL_SHADER_DISK_CACHE_APP_NAME", "makepad");
-    }
-    if std::env::var_os("__GL_SHADER_DISK_CACHE_PATH").is_some() {
-        return;
-    }
-    let abs = |v: Option<std::ffi::OsString>| v.map(std::path::PathBuf::from).filter(|p| p.is_absolute());
-    let Some(base) = abs(std::env::var_os("XDG_CACHE_HOME")).or_else(|| abs(std::env::var_os("HOME")).map(|h| h.join(".cache"))) else {
-        return;
+/// Settle before launch::resolve reads a Runner record. Windows shortcuts name their home
+/// on the app command line; all other starts use the usual loader home.
+fn settle_installation(words: &[String], exe: Option<&std::path::Path>) -> launch::RunnerStart {
+    let home = match words {
+        [app, flag, dir, _, ..] if app == "app" && flag == "--home" && !dir.is_empty() => PathBuf::from(dir),
+        _ => fetch::home(),
     };
-    let dir = base.join("makepad").join("nvidia");
-    fn bytes(dir: &std::path::Path) -> u64 {
-        let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
-        entries.flatten().map(|e| match e.file_type() {
-            Ok(t) if t.is_dir() => bytes(&e.path()),
-            _ => e.metadata().map_or(0, |m| m.len()),
-        }).sum()
+    let root = home.join("cache/loader");
+    if words.first().is_some_and(|cmd| cmd == "recover") {
+        std::process::exit(makepad_loader_switch::recover_command(&root, &words[1..]));
     }
-    if bytes(&dir) > 768 << 20 {
-        // (one name: what a killed removal left goes with the next one)
-        let old = dir.with_extension("old");
-        let _ = std::fs::remove_dir_all(&old);
-        if std::fs::rename(&dir, &old).is_ok() {
-            let _ = std::fs::remove_dir_all(&old);
-        }
+    let start = launch::RunnerStart::for_loader(&home, exe);
+    if !start.trial {
+        if let Err(e) = makepad_loader_switch::settle(&root) { eprintln!("makepad: loader switch recovery: {e}"); }
     }
-    if std::fs::create_dir_all(&dir).is_ok() {
-        std::env::set_var("__GL_SHADER_DISK_CACHE_PATH", &dir);
-    }
+    start
 }
 
-fn run(raw_args: Vec<Vec<u8>>) {
+fn run(raw_args: Vec<Vec<u8>>, installation_start: bool) {
     {
         let _k = relax_compiler::zone_alloc::kept();
         // A connected zero-capacity receive enters std's persistent mpmc context before
@@ -213,8 +471,6 @@ fn run(raw_args: Vec<Vec<u8>>) {
         let (_tx, rx) = std::sync::mpsc::sync_channel::<()>(0);
         let _ = rx.recv_timeout(std::time::Duration::ZERO);
     }
-    // the boot thread compiles: its allocations go to the compiler arena (JIT calls switch back)
-    let _phase = relax_compiler::zone_alloc::compiler();
     relax_compiler::clock::mark_process_start();
     // A build script's CARGO / RUSTC calls are answered before normal loader commands.
     if cargo::dispatch(&raw_args) || relax_compiler::relax_as_rustc() {
@@ -224,27 +480,46 @@ fn run(raw_args: Vec<Vec<u8>>) {
     if let Some(code) = relax_compiler::native::wrapper() {
         std::process::exit(code);
     }
+    // a parent run's mount (relax-base progenv.rs MOUNT: its virtual workspace, mount table and
+    // edits folder) serves this run only when this run's workspace lies in it; a launch record,
+    // a git URL or a --workspace-dir elsewhere name their own, before a record's environment
+    // applies. An export of a git URL keeps RELAX_EDITS: the edits folder its invoker gave it.
+    let words: Vec<String> = raw_args.iter().skip(1).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+    let start = installation_start.then(|| settle_installation(&words, relax_compiler::dirs::loader_exe().ok().as_deref()));
+    for n in fetch::dropped_mount_names(&words, &std::env::var("RELAX_VFS").unwrap_or_default()) {
+        std::env::remove_var(std::str::from_utf8(n).unwrap());
+    }
     // `makepad app <id>` and `makepad` alone: the launch record's command line (launch.rs), with
     // its folder and environment applied before anything reads them
-    let raw_args = match launch::resolve(&raw_args, host().default_launch) {
+    let raw_args = match launch::resolve_for_start(&raw_args, host().default_launch, start) {
         None => raw_args,
         Some(Ok(words)) => {
             relax_compiler::os::proc::set_args(words.clone());
             words
         }
         Some(Err(e)) => {
-            eprintln!("makepad: {e}");
+            eprintln!("relax: {e}");
             std::process::exit(2);
         }
     };
-    // Windows has no exec: a run that can restart becomes the child of this process, which waits
-    #[cfg(windows)]
+    // The host keeps the invocation and session across live restarts. A checkout
+    // run enters the compiler arena in cmd_run_inner only on a pool miss.
+    let _phase = if raw_args.get(1).is_some_and(|word| word == b"run" || word == b"precompile") {
+        relax_compiler::zone_alloc::kept()
+    } else {
+        relax_compiler::zone_alloc::compiler()
+    };
+    // a run that can restart becomes the child of this process, which waits: Windows has no exec,
+    // and on macOS an exec keeps a pid the window server has marked as exiting (restart_parent.rs)
+    #[cfg(any(windows, target_os = "macos"))]
     relax_compiler::restart_parent::enter(&raw_args);
     // a child started in a virtual folder of a git repository run gets the mount table
     if let Err(e) = relax_compiler::vfs::mount_from_env() {
-        eprintln!("makepad: MAKEPAD_RUN_VFS: {e}");
+        eprintln!("relax: RELAX_VFS: {e}");
         std::process::exit(2);
     }
+    // (before any thread: it sets RELAX_STD back)
+    relax_compiler::run::canonical_std_env();
     let mut raw_args = raw_args;
     if take_privileged(&mut raw_args) {
         PRIVILEGED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -252,21 +527,37 @@ fn run(raw_args: Vec<Vec<u8>>) {
     }
     let args: Vec<String> = raw_args.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
     if args.get(1).map(String::as_str) == Some("--version") {
-        println!("makepad {} (compiler: {})", host().provenance, relax_compiler::PROVENANCE);
+        if help::bare() {
+            // build: the linker's id of this binary, so two binaries never print one id;
+            // compiler: the codegen identity, the key of every stored build (codegen_id.rs)
+            println!("{tool} {} (experimental): runs a Rust crate from source through the Relax JIT (build {}, compiler {:032x})", env!("CARGO_PKG_VERSION"), relax_compiler::os::proc::binary_id(), relax_compiler::codegen_id::id(), tool = relax_compiler::tool_name());
+        } else {
+            println!("{tool} {} (compiler: {})", host().provenance.unwrap_or(relax_compiler::os::proc::binary_id()), relax_compiler::PROVENANCE, tool = relax_compiler::tool_name());
+        }
         return;
     }
     // every program this loader runs (and every program those start) finds it here: a program
-    // runs under the loader when its own executable is this file (std::env::current_exe), and
-    // starts other apps with `$MAKEPAD_RUN_LOADER run ...` (std process.rs: a spawn of the loader
-    // with `run` arguments is a launch, never a re-run of the program)
-    if let Some(e) = loader_exe() {
-        std::env::set_var("MAKEPAD_RUN_LOADER", e);
+    // runs under the loader with its own hard link of this file as its executable
+    // (std::env::current_exe, relax-compiler selfexe.rs), and starts other apps with
+    // `$RELAX_LOADER run ...` (std process_unix.rs: a spawn of the loader by this name runs as
+    // written, never the program again)
+    match loader_exe() {
+        Some(e) => std::env::set_var("RELAX_LOADER", e),
+        // a run's link with no loader beside it: a spawn of the loader is an error
+        // (dirs::loader_exe), never one of the link a starter named
+        None => {
+            if std::env::var_os("RELAX_LOADER").is_some_and(|l| relax_compiler::selfexe::is_link(std::path::Path::new(&l))) {
+                std::env::remove_var("RELAX_LOADER");
+            }
+        }
     }
     // the programs it runs (the runner app) keep their launch records in the same home
-    std::env::set_var("MAKEPAD_RUN_HOME", fetch::home());
-    #[cfg(target_os = "linux")]
-    nvidia_shader_cache();
-    macros::register();
+    std::env::set_var("RELAX_HOME", fetch::home());
+    macros::register(host().raw_body_macros);
+    // a command the host adds: its own, no compiler started here
+    if let Some(c) = args.get(1).and_then(|w| host().commands.iter().find(|c| c.name == w)) {
+        std::process::exit((c.main)(&args[2..]));
+    }
     match args.get(1).map(String::as_str) {
         None => {
             help::print_main(help::Stream::Err);
@@ -278,26 +569,16 @@ fn run(raw_args: Vec<Vec<u8>>) {
         }
         Some("help") => std::process::exit(help::help(&args[2..])),
         // `inspect <pid|app|all|list> <command>`: ask a running app (no compiler started here)
-        Some("inspect") => std::process::exit(relax_compiler::inspect::client::main(&args[2..])),
+        Some("inspect") => std::process::exit(relax_inspect::client::main(&args[2..])),
         // the remote hub: `hub [--listen <addr>]`, `remote-relay [--dial ..]`, `remote add|pair|list`
         Some("hub") => std::process::exit(remote::hub(&args[2..])),
-        // `devhub` (or `observe`) `stream|ls|inspect|reply|inbox|hubs`: the local devhub (every JIT
-        // on the LAN from the master), its own binary
-        Some("devhub" | "observe") => {
-            if args.get(2).map(String::as_str) == Some("ci") {
-                eprintln!("use `makepad ci`");
-                std::process::exit(2);
-            }
-            std::process::exit(devhub(&args[2..]));
-        }
-        Some("ci") => std::process::exit(devhub(&args[1..])),
         Some("remote-relay") => std::process::exit(remote::relay(&args[2..])),
         Some("remote") => std::process::exit(remote::remote(&args[2..])),
         // `pack-src [--target <triple>] <out.store> <package>...`: the source archive `run --src` runs from
         Some("pack-src") => match relax_compiler::packsrc::parse_args(&args[2..]).and_then(relax_compiler::packsrc::run) {
             Ok(()) => std::process::exit(0),
             Err(e) => {
-                eprintln!("makepad pack-src: {e}");
+                eprintln!("relax pack-src: {e}");
                 std::process::exit(1);
             }
         },
@@ -315,7 +596,7 @@ fn run(raw_args: Vec<Vec<u8>>) {
         Some("run") => match fetch::split_args(&args[2..]) {
             None => {}
             Some(Err(e)) => {
-                eprintln!("makepad: {e}");
+                eprintln!("relax: {e}");
                 std::process::exit(2);
             }
             Some(Ok((opts, spec, cached, rest))) => relax_compiler::os::proc::exit(run_spec(opts, &spec, cached, rest)),
@@ -330,26 +611,26 @@ fn run(raw_args: Vec<Vec<u8>>) {
                     std::process::exit(0)
                 }
                 Err(e) => {
-                    eprintln!("makepad: {e}");
+                    eprintln!("relax: {e}");
                     std::process::exit(1)
                 }
             },
             Some(Err(e)) => {
-                eprintln!("makepad: {e}");
+                eprintln!("relax: {e}");
                 std::process::exit(2);
             }
             _ => {
-                eprintln!("usage: makepad fetch <git url>[#ref] [--mount <dir>=<git url>[#ref]]...");
+                eprintln!("usage: {tool} fetch <git url>[#ref] [--mount <dir>=<git url>[#ref]]...", tool = relax_compiler::tool_name());
                 std::process::exit(2);
             }
         },
         Some("export") if args.get(2).is_some_and(|a| a == "--mounted") => {
             let [out] = &args[3..] else {
-                eprintln!("usage: makepad export --mounted <folder>");
+                eprintln!("usage: {tool} export --mounted <folder>", tool = relax_compiler::tool_name());
                 std::process::exit(2);
             };
-            let table = std::env::var("MAKEPAD_RUN_VFS").unwrap_or_default();
-            let workspace = std::env::var("MAKEPAD_RUN_WORKSPACE").unwrap_or_default();
+            let table = std::env::var("RELAX_VFS").unwrap_or_default();
+            let workspace = std::env::var("RELAX_WORKSPACE").unwrap_or_default();
             export_to(fetch::mounted(&table, &workspace), out)
         }
         Some("export") => match fetch::split_args(&args[2..]) {
@@ -358,25 +639,89 @@ fn run(raw_args: Vec<Vec<u8>>) {
                 export_to(if cached { fetch::cached(&home, &spec) } else { fetch::fetch(&home, &spec) }, &rest[0])
             }
             Some(Err(e)) => {
-                eprintln!("makepad: {e}");
+                eprintln!("relax: {e}");
                 std::process::exit(2);
             }
             _ => {
-                eprintln!("usage: makepad export <git url>[#ref] [--mount <dir>=<git url>[#ref]]... [--cached] <folder>");
+                eprintln!("usage: {tool} export <git url>[#ref] [--mount <dir>=<git url>[#ref]]... [--cached] <folder>", tool = relax_compiler::tool_name());
                 std::process::exit(2);
             }
         },
         Some(w) if !w.starts_with('-') && !help::COMMANDS.contains(&w) => std::process::exit(help::unknown(w)),
         _ => {}
     }
-    // `run <package>` in a checkout: the package's run-env first (it decides what is provided)
-    if args.get(1).map(String::as_str) == Some("run") {
-        if let (Some(pkg), Ok(cwd)) = (run_package(&args[2..]), std::env::current_dir()) {
-            apply_run_env(&cwd.display().to_string(), &pkg);
+    // The provided crates register while the session is made (neither reads the other's).
+    // A precompile needs the same provided ABI but must leave the HAL uninitialized.
+    let loader_ms = relax_compiler::clock::ms_since_process_start();
+    if args.get(1).map(String::as_str) != Some("precompile") {
+        (host().run_host)();
+    }
+    // An app's run is O3-only and links its whole O3 cache before main (prepare_o3). The session
+    // and the precompile it starts read that from the environment, as a Runner record sets it;
+    // its restarts and the programs it starts inherit it.
+    if args.get(1).is_some_and(|c| c == "run") && run_package(&args[2..]).is_some_and(|i| o3_app_run(&args[2..], i).is_some()) {
+        std::env::set_var("RELAX_O3_ONLY", "1");
+        std::env::set_var("RELAX_PRELINK_ALL", "1");
+    }
+    let sess = std::thread::scope(|s| {
+        let prov = s.spawn(provided);
+        let sess = relax_compiler::session_from_env(&args);
+        prov.join().unwrap();
+        sess
+    });
+    let mut sess = match sess {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{tool}: {e}", tool = relax_compiler::tool_name());
+            std::process::exit(2);
+        }
+    };
+    // `run <package>` in a checkout: the package's run-env (the program's values; neither the
+    // session nor the unit graph reads them). The boot's unit graph, resolved once the provided
+    // crates are registered (feature unification reads them), names the package's folder.
+    if matches!(args.get(1).map(String::as_str), Some("run" | "precompile")) {
+        if let Some(index) = run_package(&args[2..]) {
+            let pkg = &args[2 + index];
+            if args[1] == "run" {
+                // the run's later compiles in its window (a restart in place, a retry) start from
+                // the O3 cache as this one does
+                if sess.runtime.o3_only && o3_app_run(&args[2..], index).is_some() {
+                    relax_compiler::run::set_prepare_compile(prepare_compile);
+                }
+                if let Err(e) = prepare_o3(&sess, &args[2..], index, false) {
+                    // The run can still compile on demand. Keep --ahead, but
+                    // don't make the first frame pay for each O3 build. A
+                    // restart tries the O3 cache again.
+                    eprintln!("relax: {e}, starting with tiered compilation");
+                    std::env::remove_var("RELAX_O3_ONLY");
+                    std::env::remove_var("RELAX_PRELINK_ALL");
+                    sess = with_o3_only(&sess, false);
+                    let mut words = raw_args.split_off(2);
+                    drop_o3_only(&mut words);
+                    raw_args.extend(words);
+                    relax_compiler::os::proc::set_args(raw_args);
+                }
+            }
+            let session_ms = relax_compiler::clock::ms_since_process_start();
+            let preflight = if args[1] == "run" { relax_compiler::run::preflight_hosted(&sess, &args[2..]) } else { None };
+            let applied = match preflight {
+                Some(dir) => apply_run_env_dir(&dir, pkg),
+                None => match std::env::current_dir() {
+                    Ok(cwd) => apply_run_env(&cwd.display().to_string(), pkg),
+                    Err(_) => Ok(()),
+                },
+            };
+            if let Err(e) = applied {
+                eprintln!("{tool}: {e}", tool = relax_compiler::tool_name());
+                std::process::exit(2);
+            }
+            if sess.options.verbose && std::env::var_os("RELAX_JIT_OBS").is_some()
+                && !args.iter().take_while(|a| a.as_str() != "--").any(|a| matches!(a.as_str(), "--silent" | "--json")) {
+                eprintln!("relax pool: runner at ms loader={loader_ms:.1} session={session_ms:.1} preflight={:.1}",
+                    relax_compiler::clock::ms_since_process_start());
+            }
         }
     }
-    provided();
-    let sess = relax_compiler::session_from_env(&args);
     relax_compiler::cli_main(&sess);
 }
 
@@ -407,48 +752,423 @@ fn take_privileged(raw: &mut Vec<Vec<u8>>) -> bool {
                 raw.remove(i);
                 return true;
             }
-            b"--units" | b"--report-to" | b"--entry" | b"--boundary" | b"--run-dir" | b"--workspace-dir" | b"--cfg" => i += 2,
-            w if w.starts_with(b"--") => i += 1,
+            w if w.starts_with(b"--") => i += run_option_len(w),
             _ => return false,
         }
     }
     false
 }
 
-/// The package a `run` names: the first word after its options (and their values).
-fn run_package(words: &[String]) -> Option<String> {
-    let mut i = 0;
-    while i < words.len() {
-        let w = words[i].as_str();
-        match w {
-            "--units" | "--report-to" | "--entry" | "--boundary" | "--run-dir" | "--workspace-dir" | "--cfg" => i += 2,
-            _ if w.starts_with("--") => i += 1,
-            _ => return Some(w.to_string()),
-        }
-    }
-    None
+/// An app's run (`run --ahead <package>`, what a Runner app's record runs): its O3
+/// precompile's options and the extent of its Cargo flags.
+struct O3Run<'a> {
+    args: Vec<&'a String>,
+    /// the end of the package and its cargo flags (the program's arguments follow)
+    end: usize,
 }
 
-/// The package's `[package.metadata.makepad.run-env]` (makepad resolve::run_env), for every way it
-/// is run (a checkout, the stores, the runner's tiles): set unless the environment already has it.
-fn apply_run_env(workspace: &str, package: &str) {
-    // Manifest discovery does not evaluate target predicates. Freeze compilation inputs
-    // after run-env has been applied.
-    let discovery = std::sync::Arc::new(relax_compiler::Session::default());
-    let Ok(dir) = relax_compiler::resolve::package_dir(&discovery, workspace, package) else { return };
-    let Ok(text) = relax_compiler::vfs::read_to_string(format!("{dir}/Cargo.toml")) else { return };
-    for (k, v) in relax_compiler::resolve::run_env(&text) {
-        if std::env::var_os(&k).is_none() {
-            std::env::set_var(&k, &v);
+/// `words` (after `run`) as an app's run. None: a run that tests, checks, profiles or
+/// watches, a domain's, or one that keeps its tiers (RELAX_O3_ONLY=0).
+fn o3_app_run(words: &[String], index: usize) -> Option<O3Run<'_>> {
+    let options = || run_options(&words[..index]);
+    let tiered = std::env::var_os("RELAX_O3_ONLY").is_some_and(|v| v != "1") && !options().any(|o| o[0] == "--o3-only");
+    if tiered || !(std::env::var_os("RELAX_AHEAD_O3").is_some_and(|v| v == "1") || options().any(|o| o[0] == "--ahead")) {
+        return None;
+    }
+    let mut run = O3Run { args: Vec::new(), end: words.len() };
+    for option in options() {
+        match option[0].as_str() {
+            "--units" | "--entry" | "--exports" | "--harness" | "--plain-test" | "--check" | "--watch"
+                | "--selftest" | "--profile" | "--live" | "--self-exec" | "--allow-c" => return None,
+            "--quit-after-present" => continue,
+            _ => {}
+        }
+        run.args.extend(option);
+    }
+    run.end = words[index..].iter().position(|a| a == "--").map_or(words.len(), |i| index + i);
+    if index == run.end { return None; }
+    let mut rest = words[index + 1..run.end].iter();
+    while let Some(w) = rest.next() {
+        match w.as_str() {
+            "--domain" => return None,
+            "--cfg" => { rest.next(); }
+            _ => {}
         }
     }
+    Some(run)
+}
+
+/// An app's run starts from its whole O3 cache. A cold or stale one is precompiled first, with
+/// the same parallel walk, checkpointing and progress stream as an explicit precompile. A
+/// separate loader owns that pass's compiler arena, signals and threads. The app starts only here.
+/// `in_window`: a later compile of the run, whose window shows the boot ([`prepare_compile`]): the
+/// pass reports to the boot's progress, never to the launcher that followed the run's start.
+fn prepare_o3(sess: &std::sync::Arc<relax_compiler::Session>, words: &[String], index: usize, in_window: bool) -> Result<(), String> {
+    if !sess.runtime.o3_only { return Ok(()); }
+    let Some(run) = o3_app_run(words, index) else { return Ok(()) };
+    if !relax_compiler::jit::needs_o3_precompile(sess, words)? { return Ok(()); }
+    let loader = loader_exe().ok_or("cannot locate the running loader for O3 compilation")?;
+    let mut precompile = std::process::Command::new(loader);
+    precompile.arg("precompile").env_remove("MAKEPAD_FORCE_PRECOMPILE");
+    if in_window {
+        let report = PrecompileReport::new().map_err(|e| format!("cannot make the O3 precompile's report: {e}"))?;
+        precompile.arg("--report-to").arg(report.path()).args(without_report(&run.args)).args(&words[index..run.end]);
+        return report.follow(precompile, |phase, done, total, item| relax_compiler::run_state::progress(None, phase, done, total, item),
+            relax_compiler::run::compile_called_off);
+    }
+    let status = precompile.args(run.args).args(&words[index..run.end])
+        .status().map_err(|e| format!("cannot start O3 precompile: {e}"))?;
+    if !status.success() { return Err(format!("O3 precompile failed ({status})")); }
+    Ok(())
+}
+
+#[cfg(test)]
+mod o3_run_tests {
+    use super::{o3_app_run, run_package};
+
+    /// `run --ahead <package>` is an app's run: its precompile takes the run's options and cargo
+    /// flags, never the program's arguments. A run that tests, checks, watches, profiles or edits
+    /// live is none, nor is a domain's.
+    #[test]
+    fn an_ahead_run_is_an_app_run_unless_it_tests_checks_or_watches() {
+        let words = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let run = words("--ahead --offline --report-to r app --features x -- --no-live");
+        let o3 = o3_app_run(&run, run_package(&run).unwrap()).expect("an app's run");
+        assert_eq!(o3.args, ["--ahead", "--offline", "--report-to", "r"]);
+        assert_eq!(run[4..o3.end], ["app", "--features", "x"]);
+        assert_eq!(run[o3.end..], ["--", "--no-live"]);
+        for switch in ["--no-live", "--unattended", "--silent"] {
+            let run = words(&format!("--ahead {switch} --quit-after-present app"));
+            let o3 = o3_app_run(&run, run_package(&run).unwrap()).unwrap();
+            assert_eq!(o3.args, ["--ahead", switch]);
+        }
+        for other in ["--ahead --harness app", "--ahead --watch app", "--ahead --check app", "--ahead --profile release app",
+            "--ahead --live app", "--ahead app --domain d"] {
+            let run = words(other);
+            assert!(o3_app_run(&run, run_package(&run).unwrap()).is_none(), "{other}");
+        }
+    }
+}
+
+fn run_option_len(word: &[u8]) -> usize {
+    match word {
+        b"--units" | b"--report-to" | b"--entry" | b"--boundary" | b"--run-dir" | b"--workspace-dir" | b"--cfg"
+            | b"--known-refused" | b"--subject" | b"--profile" | b"--harness-restart" => 2,
+        _ => 1,
+    }
+}
+
+/// Keep each option with its value, even when that value looks like a switch.
+fn run_options(mut words: &[String]) -> impl Iterator<Item = &[String]> {
+    std::iter::from_fn(move || {
+        let w = words.first().filter(|w| w.starts_with("--"))?;
+        let (option, tail) = words.split_at(run_option_len(w.as_bytes()).min(words.len()));
+        words = tail;
+        Some(option)
+    })
+}
+
+fn run_package(words: &[String]) -> Option<usize> {
+    let index = run_options(words).map(|o| o.len()).sum::<usize>();
+    (index < words.len()).then_some(index)
+}
+
+/// Removes `--o3-only` from among a run's options (the words before its package): the run is tiered.
+fn drop_o3_only<W: AsRef<[u8]>>(words: &mut Vec<W>) {
+    let mut pos = 0;
+    while pos < words.len() && words[pos].as_ref().starts_with(b"--") {
+        if words[pos].as_ref() == b"--o3-only" {
+            words.remove(pos);
+        } else {
+            pos += run_option_len(words[pos].as_ref());
+        }
+    }
+}
+
+/// A run's options without its `--report-to <path>`.
+fn without_report<'a>(options: &[&'a String]) -> Vec<&'a String> {
+    let mut kept = Vec::new();
+    let mut rest = options;
+    while let Some(word) = rest.first() {
+        let n = run_option_len(word.as_bytes()).min(rest.len());
+        if word.as_str() != "--report-to" {
+            kept.extend_from_slice(&rest[..n]);
+        }
+        rest = &rest[n..];
+    }
+    kept
+}
+
+/// `sess` as an O3-only run's (`on`) or a tiered one's.
+fn with_o3_only(sess: &std::sync::Arc<relax_compiler::Session>, on: bool) -> std::sync::Arc<relax_compiler::Session> {
+    if sess.runtime.o3_only == on {
+        return sess.clone();
+    }
+    let mut runtime = sess.runtime.clone();
+    runtime.o3_only = on;
+    std::sync::Arc::new(relax_compiler::Session { options: sess.options.clone(), runtime })
+}
+
+/// An app run's compile after its first, in its window (a restart in place: Reload JIT, the ring's
+/// Update ready; a retry of a build that failed): it starts as its first did (`prepare_o3`), from
+/// its whole O3 cache, which the edit made stale, precompiled first. An O3-only compile on demand
+/// of a stale cache would be the slowest start of all, and would leave the cache stale.
+fn prepare_compile(sess: &std::sync::Arc<relax_compiler::Session>, words: &[String]) -> relax_compiler::run::Compile {
+    // the run's command line as its start read it: what that start precompiled
+    let started: Vec<String> = relax_compiler::os::proc::args_bytes().iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+    let o3 = with_o3_only(sess, true);
+    let prepared = match started.get(2..).and_then(|w| Some((w, run_package(w)?))) {
+        Some((started, index)) => prepare_o3(&o3, started, index, true),
+        None => Ok(()),
+    };
+    compile_after(prepared, relax_compiler::run::compile_called_off(), sess, o3, words)
+}
+
+/// How the compile goes once its O3 cache was readied (`prepared`), or not: a precompile that failed
+/// (the edit does not compile) leaves this compile tiered, which shows the errors in the window; the
+/// run's own session stays O3-only, so the next compile readies the cache again.
+fn compile_after(prepared: Result<(), String>, called_off: bool, sess: &std::sync::Arc<relax_compiler::Session>,
+    o3: std::sync::Arc<relax_compiler::Session>, words: &[String]) -> relax_compiler::run::Compile {
+    use relax_compiler::run::Compile;
+    if called_off {
+        return Compile::CalledOff;
+    }
+    match prepared {
+        Ok(()) if sess.runtime.o3_only => Compile::AsStarted,
+        Ok(()) => Compile::With(o3, words.to_vec()),
+        Err(e) => {
+            eprintln!("relax: {e}, starting with tiered compilation");
+            let mut words = words.to_vec();
+            drop_o3_only(&mut words);
+            Compile::With(with_o3_only(sess, false), words)
+        }
+    }
+}
+
+/// How often a followed precompile's report is read: it writes its progress at most every 100 ms.
+const REPORT_LOOK: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The report of an O3 precompile its run's window follows (`prepare_o3`): a file of its own, which
+/// the precompile appends its lines to (run.rs `--report-to`), removed with this.
+pub struct PrecompileReport {
+    path: PathBuf,
+    file: std::fs::File,
+    /// a line read only in part
+    pending: Vec<u8>,
+}
+
+impl PrecompileReport {
+    pub fn new() -> std::io::Result<Self> {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("relax-o3-report-{}-{nanos}", std::process::id()));
+        let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
+        Ok(Self { path, file, pending: Vec::new() })
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// Runs `precompile` (its words name this report's path) to its end, in a process group of its
+    /// own and with no launcher's report in its environment: each line of the report goes to
+    /// `progress` as the boot's progress (o3_step). Once `called_off`, the precompile ends (its
+    /// group: it stops at its next checkpoint) and is waited for. The report goes with it.
+    pub fn follow(mut self, mut precompile: std::process::Command,
+        mut progress: impl FnMut(relax_compiler::run_state::Phase, Option<u64>, Option<u64>, &str), called_off: impl Fn() -> bool) -> Result<(), String> {
+        precompile.env_remove("RELAX_REPORT_TO").stdin(std::process::Stdio::null());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut precompile, 0);
+        let mut child = Precompile(precompile.spawn().map_err(|e| format!("cannot start O3 precompile: {e}"))?);
+        loop {
+            // (the status first: every line written before the end is read below)
+            let status = child.0.try_wait().map_err(|e| format!("O3 precompile: {e}"))?;
+            self.lines(|line| if let Some(step) = o3_step(line) { progress(step.phase, step.done, step.total, &step.item) });
+            if let Some(status) = status {
+                return if status.success() { Ok(()) } else { Err(format!("O3 precompile failed ({status})")) };
+            }
+            if called_off() {
+                return Err("the O3 precompile was called off".into());
+            }
+            std::thread::sleep(REPORT_LOOK);
+        }
+    }
+
+    /// The whole lines written since the last read.
+    fn lines(&mut self, mut each: impl FnMut(&str)) {
+        use std::io::Read;
+        let _ = self.file.read_to_end(&mut self.pending);
+        while let Some(end) = self.pending.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=end).collect();
+            each(&String::from_utf8_lossy(&line[..end]));
+        }
+    }
+}
+
+impl Drop for PrecompileReport {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A followed precompile (`PrecompileReport::follow`): however the follow ends, one still running
+/// ends with it (its group) and is waited for, so none outlives its run.
+struct Precompile(std::process::Child);
+
+impl Drop for Precompile {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            #[cfg(unix)]
+            relax_compiler::reload::host::end_group(self.0.id());
+            #[cfg(not(unix))]
+            let _ = self.0.kill();
+        }
+        let _ = self.0.wait();
+    }
+}
+
+/// A precompile's report line as the boot's progress ([`o3_step`]).
+#[derive(Debug, PartialEq)]
+struct O3Step {
+    phase: relax_compiler::run_state::Phase,
+    done: Option<u64>,
+    total: Option<u64>,
+    item: String,
+}
+
+/// What a precompile's report line (run.rs `--report-to`) says as the boot's progress. Its boot
+/// phases go as a run's own do (`boot_phase_after`); its O3 walk is the codegen, counted in O3 and
+/// fallback bodies of those reached, and its publication the link. The report never takes a count
+/// back (run.rs O3Lines), so neither does the progress. None: the line moves nothing.
+fn o3_step(line: &str) -> Option<O3Step> {
+    use relax_compiler::run_state::Phase;
+    let fields: Vec<&str> = line.split('\t').collect();
+    let count = |i: usize| fields.get(i).and_then(|f| f.parse::<u64>().ok());
+    let step = |phase, done, total, item: &str| Some(O3Step { phase, done, total, item: item.to_string() });
+    match fields[0] {
+        "phase" => match *fields.get(1)? {
+            "Compiling O3" => step(Phase::Codegen, None, None, ""),
+            "Publishing FastPage" => step(Phase::Link, None, None, "Publishing FastPage"),
+            // a pass the sources moved under: the next one starts over
+            name if name.starts_with("Sources updated") => step(Phase::Resolve, None, None, ""),
+            name => step(relax_compiler::run::boot_phase_after(name)?, None, None, ""),
+        },
+        "prep" if fields.get(1) == Some(&"load") => step(Phase::Parse, count(2), count(3), ""),
+        // built, reached, lower (fallback), ms, workers, reused
+        kind @ ("o3" | "o3_publish" | "o3_done") => {
+            let (built, reached, lower, reused) = (count(1)?, count(2)?, count(3)?, count(6)?);
+            let (phase, item) = match kind {
+                "o3" => (Phase::Codegen, format!("O3 cache ({reused} reused)")),
+                "o3_publish" => (Phase::Link, "Publishing FastPage".to_string()),
+                _ => (Phase::Link, "FastPage".to_string()),
+            };
+            step(phase, Some(built + lower), Some(reached), &item)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod relaunch_tests {
+    use super::*;
+    use relax_compiler::run::Compile;
+    use relax_compiler::run_state::Phase;
+
+    fn words(s: &str) -> Vec<String> {
+        s.split(' ').map(String::from).collect()
+    }
+
+    /// A precompile's report reads as a boot: its phases as a run's, its O3 walk as codegen with
+    /// counts that only grow, its publication as the link, with done reaching total at the end.
+    #[test]
+    fn a_precompile_report_reads_as_the_boots_progress() {
+        let report = [
+            "phase\tunit graph\t12", "prep\tload\t3\t40\t80", "phase\tbuild scripts\t90", "phase\tload+parse\t400",
+            "phase\tresolve\t600", "phase\tsignatures\t700", "phase\timage\t900", "phase\tapp check\t1500",
+            "phase\tdesktop CodeDB inputs\t1600", "phase\tCompiling O3\t1600",
+            "o3\t500\t900\t10\t1700\t8\t480", "o3\t700\t950\t20\t1800\t8\t480", "o3_publish\t930\t950\t20\t1900\t8\t480",
+            "phase\tO3 bodies\t1900", "phase\tPublishing FastPage\t1900", "phase\tFastPage\t2100",
+            "o3_done\t930\t950\t20\t2100\t8\t480", "exit\t0\t2100", "error\tE0308 mismatched types\t2100",
+        ];
+        let steps: Vec<O3Step> = report.iter().filter_map(|l| o3_step(l)).collect();
+        let phases: Vec<Phase> = steps.iter().map(|s| s.phase).collect();
+        assert_eq!(phases, [Phase::Parse, Phase::Parse, Phase::Resolve, Phase::Typecheck, Phase::Link, Phase::Codegen,
+            Phase::Codegen, Phase::Codegen, Phase::Codegen, Phase::Link, Phase::Link, Phase::Link]);
+        assert_eq!((steps[0].done, steps[0].total), (Some(3), Some(40)));
+        let counted: Vec<(u64, u64)> = steps.iter().skip(1).filter_map(|s| Some((s.done?, s.total?))).collect();
+        assert_eq!(counted, [(510, 900), (720, 950), (950, 950), (950, 950)]);
+        assert!(counted.windows(2).all(|w| w[0].0 <= w[1].0 && w[0].1 <= w[1].1), "{counted:?}");
+        assert_eq!(steps[7].item, "O3 cache (480 reused)");
+        assert_eq!(o3_step("phase\tSources updated — incrementally recompiling changed crates...\t2000").unwrap().phase, Phase::Resolve);
+        assert_eq!(o3_step("o3\t1\t2"), None);
+    }
+
+    /// A precompile that failed leaves that compile tiered, its `--o3-only` gone; the run's session
+    /// stays O3-only, so the next compile readies the O3 cache again and starts as the run did. One
+    /// called off starts nothing.
+    #[test]
+    fn a_failed_precompile_tiers_that_compile_alone() {
+        let o3 = with_o3_only(&std::sync::Arc::new(relax_compiler::Session::default()), true);
+        let run = words("--ahead --report-to --o3-only --o3-only app --features x -- --o3-only");
+        let Compile::With(tiered, tiered_words) = compile_after(Err("O3 precompile failed".into()), false, &o3, o3.clone(), &run) else { panic!("a tiered compile") };
+        assert!(!tiered.runtime.o3_only && o3.runtime.o3_only);
+        assert_eq!(tiered_words, words("--ahead --report-to --o3-only app --features x -- --o3-only"));
+        assert!(matches!(compile_after(Ok(()), false, &o3, o3.clone(), &run), Compile::AsStarted));
+        assert!(matches!(compile_after(Ok(()), true, &o3, o3.clone(), &run), Compile::CalledOff));
+        // a run whose start was tiered (its precompile failed then): O3-only once its cache is ready
+        let started_tiered = with_o3_only(&o3, false);
+        let Compile::With(next, next_words) = compile_after(Ok(()), false, &started_tiered, o3.clone(), &run) else { panic!("an O3 compile") };
+        assert!(next.runtime.o3_only && next_words == run);
+        let mut raw: Vec<Vec<u8>> = run.iter().map(|w| w.clone().into_bytes()).collect();
+        drop_o3_only(&mut raw);
+        assert_eq!(raw.len(), run.len() - 1);
+        let options: Vec<&String> = run[..run_package(&run).unwrap()].iter().collect();
+        assert_eq!(without_report(&options), ["--ahead", "--o3-only"]);
+    }
+
+    /// The followed precompile's report is its own and goes with it: a precompile that cannot start
+    /// leaves no file behind.
+    #[test]
+    fn a_precompiles_report_goes_with_it() {
+        let report = PrecompileReport::new().unwrap();
+        let path = report.path().to_path_buf();
+        assert!(path.is_file());
+        let missing = std::process::Command::new(path.with_extension("missing-loader"));
+        assert!(report.follow(missing, |_, _, _, _| {}, || false).unwrap_err().starts_with("cannot start O3 precompile"));
+        assert!(!path.exists());
+    }
+}
+
+/// The package's `[package.metadata.relax.run-env]` (resolve::run_env), for every way it is run
+/// (a checkout, the stores, the runner's tiles): values of the program's alone (progenv
+/// set_run_env), never of this process, so neither the session's options nor the tools the run
+/// starts read them; a variable the environment already sets wins. A name a package may not set
+/// (resolve::run_env_refused: RELAX_ALLOW_C, LD_PRELOAD, ..) is an error naming it and the
+/// manifest. The run says what it gave when its session starts (progenv run_env_note).
+fn apply_run_env(workspace: &str, package: &str) -> Result<(), String> {
+    // (manifest discovery does not evaluate target predicates)
+    let discovery = std::sync::Arc::new(relax_compiler::Session::default());
+    let Ok(dir) = relax_compiler::resolve::package_dir(&discovery, workspace, package) else { return Ok(()) };
+    apply_run_env_dir(&dir, package)
+}
+
+/// `apply_run_env` for the package whose manifest is in `dir`.
+fn apply_run_env_dir(dir: &str, package: &str) -> Result<(), String> {
+    let manifest = format!("{dir}/Cargo.toml");
+    let Ok(text) = relax_compiler::vfs::read_to_string(&manifest) else { return Ok(()) };
+    let values = relax_compiler::resolve::run_env(&text).map_err(|e| format!("{manifest}: {e}"))?;
+    let applied = relax_compiler::progenv::set_run_env(&values);
+    if !applied.is_empty() {
+        let list: Vec<String> = applied.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        relax_compiler::progenv::set_run_env_note(format!("{tool} run: {package}'s run-env ({manifest}) gives the program {list}", tool = relax_compiler::tool_name(), list = list.join(" ")));
+    }
+    Ok(())
 }
 
 /// Runs `spec`'s package from its repositories' stores (fetched, or the cached commits): mounted
 /// on Relax's VFS as a virtual workspace, then the normal run.
 fn run_spec(opts: Vec<String>, spec: &fetch::Spec, cached: bool, rest: Vec<String>) -> i32 {
     if rest.first().map_or(true, |p| p.starts_with('-')) {
-        eprintln!("makepad run <git url> needs a package after the URL");
+        eprintln!("{tool} run <git url> needs a package after the URL", tool = relax_compiler::tool_name());
         return 2;
     }
     let home = fetch::home();
@@ -459,10 +1179,51 @@ fn run_spec(opts: Vec<String>, spec: &fetch::Spec, cached: bool, rest: Vec<Strin
             let _ = relax_compiler::run::report_open(p);
         }
     }
+    // an app's start from its launch record (`launch::resolve` named the app): its window opens
+    // first and shows the source being had, or why it could not be
+    if std::env::var_os("MAKEPAD_APP_ID").is_some() {
+        // its window keeps its geometry in the run dir, which the mount would otherwise decide
+        let workspace = fetch::workspace(&home, spec);
+        relax_compiler::dirs::preset_virtual_workspace(&workspace);
+        // what the run says of itself is set before its window's threads run (the environment is
+        // the process's: a write while another thread reads it is a race); what only its source
+        // says follows the mount (`mount_vars`)
+        std::env::set_var("RELAX_SPEC", spec.args().join("\u{1f}"));
+        relax_compiler::progenv::set_run_fact("RELAX_WORKSPACE", &workspace);
+        let words: Vec<String> = opts.iter().chain(&rest).cloned().collect();
+        let package = rest[0].clone();
+        let (home, spec, opts, rest) = (home.clone(), spec.clone(), opts.clone(), rest.clone());
+        let prepare = move || -> Result<std::sync::Arc<relax_compiler::Session>, String> {
+            // the stores, their mounts and the run's environment live for the process, as the
+            // main thread makes them for any other run: the program's heap, not the compile
+            // thread's compiler arena (the settle swap destroys it)
+            let workspace = relax_compiler::zone_alloc::kept_with(|| -> Result<String, String> {
+                relax_compiler::options::CheckTarget::from_env_value(std::env::var_os("RELAX_CHECK_TARGET").as_deref())?;
+                let snap = if cached { fetch::cached(&home, &spec) } else { fetch::fetch(&home, &spec) }?;
+                let workspace = fetch::mount(&home, &snap)?;
+                mount_vars(&workspace, &rest[0])?;
+                std::mem::forget(snap);
+                Ok(workspace)
+            })?;
+            let (sess, words, invocation) = session(opts.clone(), rest.clone())?;
+            // compiler-arena blocks (the compile thread's allocations go there): see boot_package
+            std::mem::forget((workspace, words, invocation));
+            Ok(sess)
+        };
+        (host().run_host)();
+        if let Some(code) = relax_compiler::run::cmd_run_app(&package, words, Box::new(prepare)) {
+            return code;
+        }
+    }
+    if let Err(e) = relax_compiler::options::CheckTarget::from_env_value(std::env::var_os("RELAX_CHECK_TARGET").as_deref()) {
+        eprintln!("{tool}: {e}", tool = relax_compiler::tool_name());
+        relax_compiler::run::report_failed(&e, 2);
+        return 2;
+    }
     let snap = match if cached { fetch::cached(&home, spec) } else { fetch::fetch(&home, spec) } {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("makepad: {e}");
+            eprintln!("relax: {e}");
             relax_compiler::run::report_failed(&e, 1);
             return 1;
         }
@@ -470,13 +1231,13 @@ fn run_spec(opts: Vec<String>, spec: &fetch::Spec, cached: bool, rest: Vec<Strin
     let workspace = match fetch::mount(&home, &snap) {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("makepad: {e}");
+            eprintln!("relax: {e}");
             relax_compiler::run::report_failed(&e, 1);
             return 1;
         }
     };
     // and the spec itself (the runner names its own repositories for apps that share them)
-    std::env::set_var("MAKEPAD_RUN_SPEC", spec.args().join("\u{1f}"));
+    std::env::set_var("RELAX_SPEC", spec.args().join("\u{1f}"));
     let code = run_mounted(&workspace, opts, rest);
     // compiler-arena blocks (the boot thread compiles): see boot_package
     std::mem::forget((home, snap, workspace));
@@ -495,7 +1256,7 @@ fn run_src(words: &[String]) -> i32 {
         let n = match words[i].as_str() {
             "--src" => {
                 let Some(s) = words.get(i + 1) else {
-                    eprintln!("makepad: --src wants <store>[@<offset>+<len>]");
+                    eprintln!("relax: --src wants <store>[@<offset>+<len>]");
                     return 2;
                 };
                 src = Some(s.clone());
@@ -504,26 +1265,29 @@ fn run_src(words: &[String]) -> i32 {
             }
             "--root" => {
                 let Some(r) = words.get(i + 1) else {
-                    eprintln!("makepad: --root wants a folder");
+                    eprintln!("relax: --root wants a folder");
                     return 2;
                 };
                 root = Some(r.clone());
                 i += 2;
                 continue;
             }
-            "--units" | "--report-to" | "--entry" | "--boundary" | "--run-dir" | "--workspace-dir" | "--cfg" => 2,
-            _ => 1,
+            w => run_option_len(w.as_bytes()),
         };
         opts.extend(words[i..(i + n).min(words.len())].iter().cloned());
         i += n;
     }
     let rest = words[i..].to_vec();
     let Some(src) = src else {
-        eprintln!("makepad: --src goes before the package");
+        eprintln!("relax: --src goes before the package");
         return 2;
     };
     if rest.first().map_or(true, |p| p.starts_with('-')) {
-        eprintln!("makepad run --src <store> needs a package after the store");
+        eprintln!("{tool} run --src <store> needs a package after the store", tool = relax_compiler::tool_name());
+        return 2;
+    }
+    if let Err(e) = relax_compiler::options::CheckTarget::from_env_value(std::env::var_os("RELAX_CHECK_TARGET").as_deref()) {
+        eprintln!("{tool}: {e}", tool = relax_compiler::tool_name());
         return 2;
     }
     let (path, range) = match src.rsplit_once('@').and_then(|(p, r)| relax_compiler::vfs::parse_range(r).map(|r| (p, Some(r)))) {
@@ -538,7 +1302,7 @@ fn run_src(words: &[String]) -> i32 {
     match mounted {
         Ok(workspace) => run_mounted(&workspace, opts, rest),
         Err(e) => {
-            eprintln!("makepad: {e}");
+            eprintln!("relax: {e}");
             1
         }
     }
@@ -553,7 +1317,7 @@ pub fn mount_archive(file: &std::path::Path, offset: u64, len: u64, root: Option
     let _k = relax_compiler::zone_alloc::kept();
     let store = relax_compiler::gitstore::Store::open_range(file, offset, len)
         .map_err(|e| format!("{}: {e}", file.display()))?
-        .ok_or_else(|| format!("{}: not a makepad run git store", file.display()))?;
+        .ok_or_else(|| format!("{}: not a Relax git store", file.display()))?;
     let [(commit, _)] = store.index.tables.as_slice() else {
         return Err(format!("{}: a source archive holds exactly one commit", file.display()));
     };
@@ -566,16 +1330,16 @@ pub fn mount_archive(file: &std::path::Path, offset: u64, len: u64, root: Option
     Ok(workspace)
 }
 
-/// `makepad export`: writes a snapshot out with `$MAKEPAD_RUN_EDITS` over it, and ends the process.
+/// `makepad export`: writes a snapshot out with `$RELAX_EDITS` over it, and ends the process.
 fn export_to(snap: Result<fetch::Snapshot, String>, out: &str) -> ! {
-    let edits = std::env::var_os("MAKEPAD_RUN_EDITS").filter(|d| !d.is_empty()).map(std::path::PathBuf::from);
+    let edits = std::env::var_os("RELAX_EDITS").filter(|d| !d.is_empty()).map(std::path::PathBuf::from);
     match snap.and_then(|snap| fetch::export(&snap, edits.as_deref(), std::path::Path::new(out))) {
         Ok((files, wrote)) => {
             println!("{files} files, {wrote} written");
             std::process::exit(0)
         }
         Err(e) => {
-            eprintln!("makepad: {e}");
+            eprintln!("relax: {e}");
             std::process::exit(1)
         }
     }
@@ -585,47 +1349,58 @@ fn export_to(snap: Result<fetch::Snapshot, String>, out: &str) -> ! {
 /// in `workspace`, a virtual workspace whose stores are mounted on Relax's VFS. Also the
 /// embedder's entry (the Android host mounts the APK's source store, then runs `--exports`).
 pub fn run_mounted(workspace: &str, opts: Vec<String>, rest: Vec<String>) -> i32 {
-    let workspace = workspace.to_string();
-    std::env::set_var("MAKEPAD_RUN_WORKSPACE", &workspace);
+    if let Err(e) = mount_env(workspace, &rest[0]) {
+        eprintln!("{tool}: {e}", tool = relax_compiler::tool_name());
+        return 2;
+    }
+    boot_package(opts, rest)
+}
+
+/// What a run of the mounted workspace and the programs it starts see: the workspace and its
+/// mounts, its std, the package's run-env.
+fn mount_env(workspace: &str, package: &str) -> Result<(), String> {
+    relax_compiler::progenv::set_run_fact("RELAX_WORKSPACE", workspace);
+    mount_vars(workspace, package)
+}
+
+/// What only the mounted source says: its mounts, its std, the package's run-env (Err: a name
+/// it may not set).
+fn mount_vars(workspace: &str, package: &str) -> Result<(), String> {
     // programs it starts that run on Relax (the runner's apps) mount the same repositories
-    std::env::set_var("MAKEPAD_RUN_VFS", relax_compiler::vfs::mounts_text());
+    relax_compiler::progenv::set_run_fact("RELAX_VFS", relax_compiler::vfs::mounts_text());
     // Verify the mounted std against the compiler build before any std disk probes.
     let own = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../libs/relax/compiler/std");
-    relax_compiler::std_source::select(&workspace, &own);
+    relax_compiler::std_source::select(workspace, &own);
     // the run's own files (unit graph, build script outputs, code cache): no workspace on disk,
-    // so its relax dir is $MAKEPAD_RUN_HOME/target/<hash of the virtual workspace> (relax dirs.rs), one
+    // so its relax dir is $RELAX_HOME/target/<hash of the virtual workspace> (relax dirs.rs), one
     // per spec shape (the same across updates)
-    apply_run_env(&workspace, &rest[0]);
-    let code = boot_package(opts, rest);
+    let applied = apply_run_env(workspace, package);
     // compiler-arena blocks (the boot thread compiles): see boot_package
-    std::mem::forget((workspace, own));
-    code
+    std::mem::forget(own);
+    applied
 }
 
 /// Runs `rest` (the package and its flags) with `opts` in the current directory, a checkout:
 /// the way `makepad run <package>` does, returning instead of exiting (an embedder's call).
 pub fn run_checkout(opts: Vec<String>, rest: Vec<String>) -> i32 {
     if let Ok(cwd) = std::env::current_dir() {
-        apply_run_env(&cwd.display().to_string(), &rest[0]);
+        if let Err(e) = apply_run_env(&cwd.display().to_string(), &rest[0]) {
+            eprintln!("{tool}: {e}", tool = relax_compiler::tool_name());
+            return 2;
+        }
     }
     boot_package(opts, rest)
 }
 
 fn boot_package(opts: Vec<String>, rest: Vec<String>) -> i32 {
-    // an embedder's boot thread (the Android host) compiles like the loader's main thread: the
-    // allocations go to the compiler arena, std's mpmc context is entered in the kept heap first
-    {
-        let _k = relax_compiler::zone_alloc::kept();
-        let (_tx, rx) = std::sync::mpsc::sync_channel::<()>(0);
-        let _ = rx.recv_timeout(std::time::Duration::ZERO);
-    }
     let _phase = relax_compiler::zone_alloc::compiler();
-    provided();
-    let mut a = opts;
-    a.extend(rest);
-    let mut invocation = vec!["loader".to_string(), "run".to_string()];
-    invocation.extend_from_slice(&a);
-    let sess = relax_compiler::session_from_env(&invocation);
+    let (sess, a, invocation) = match session(opts, rest) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{tool}: {e}", tool = relax_compiler::tool_name());
+            return 2;
+        }
+    };
     let code = relax_compiler::run::cmd_run(&sess, &a);
     // made in the compiler arena (the boot thread's allocations go there), which the zone swap
     // after the first present destroyed: freeing them on the way out wrote into unmapped chunks
@@ -635,39 +1410,97 @@ fn boot_package(opts: Vec<String>, rest: Vec<String>) -> i32 {
     code
 }
 
-
-/// `makepad devhub <words>`: the `makepad-devhub` binary of the checkout this JIT came from (else
-/// the one this folder is in), as built: the devhub master swaps a landing's build in when its
-/// rebuild finishes, so a call never waits on a build lock. A checkout with none yet goes through
-/// `cargo run`, which builds it. devhub is not linked here, so its changes never rebuild the JIT.
-/// Returns only when it could not start.
-fn devhub(words: &[String]) -> i32 {
-    let exe = std::env::current_exe().ok();
-    let cwd = std::env::current_dir().ok();
-    let is_root = |d: &&std::path::Path| d.join("libs/devhub/Cargo.toml").is_file();
-    let root = exe.iter().flat_map(|e| e.ancestors()).find(is_root).or_else(|| cwd.iter().flat_map(|c| c.ancestors()).find(is_root));
-    let Some(root) = root else {
-        eprintln!("makepad devhub: no makepad checkout above {} or this folder (devhub builds from one)", exe.as_ref().map_or_else(String::new, |e| e.display().to_string()));
-        return 2;
-    };
-    let built = root.join("target/host").join(format!("makepad-devhub{}", std::env::consts::EXE_SUFFIX));
-    let mut command = if built.is_file() {
-        std::process::Command::new(built)
-    } else {
-        let cargo = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cargo/bin/cargo")).filter(|c| c.exists()).unwrap_or_else(|| "cargo".into());
-        let mut c = std::process::Command::new(cargo);
-        c.args(["run", "--profile", "host", "-q", "--manifest-path"]).arg(root.join("Cargo.toml")).args(["-p", "makepad-devhub", "--bin", "makepad-devhub", "--"]);
-        c
-    };
-    // (rustup counts its nested proxies in this one and refuses past 20: cargo -> makepad -> cargo must not count)
-    command.args(words).env_remove("RUST_RECURSION_COUNT");
-    #[cfg(unix)]
-    let e = std::os::unix::process::CommandExt::exec(&mut command);
-    #[cfg(not(unix))]
-    let e = match command.status() {
-        Ok(status) => return status.code().unwrap_or(1),
-        Err(e) => e,
-    };
-    eprintln!("makepad devhub: {}: {e}", command.get_program().to_string_lossy());
-    1
+/// The run's session, its words and its invocation, made on the thread that compiles (an
+/// embedder's boot thread, as the Android host's, compiles like the loader's main thread): its
+/// allocations go to the compiler arena, std's mpmc context is entered in the kept heap first.
+fn session(opts: Vec<String>, rest: Vec<String>) -> Result<(std::sync::Arc<relax_compiler::Session>, Vec<String>, Vec<String>), String> {
+    {
+        let _k = relax_compiler::zone_alloc::kept();
+        let (_tx, rx) = std::sync::mpsc::sync_channel::<()>(0);
+        let _ = rx.recv_timeout(std::time::Duration::ZERO);
+    }
+    (host().run_host)();
+    provided();
+    let mut a = opts;
+    a.extend(rest);
+    let mut invocation = vec!["loader".to_string(), "run".to_string()];
+    invocation.extend_from_slice(&a);
+    let sess = relax_compiler::session_from_env(&invocation)?;
+    Ok((sess, a, invocation))
 }
+
+/// Lifts this process's soft open-file limit before Relax opens cache pack/index files.
+/// On macOS, LaunchServices starts GUI app bundles (such as Makepad.app Runner and the apps it
+/// spawns) with a soft limit of 256 while `rlim_max` is `RLIM_INFINITY`, so apps that hold
+/// PoolV2 packs, Metal caches, fonts and sockets hit `EMFILE` immediately unless raised.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn raise_open_file_limit() {
+    #[cfg(target_os = "macos")]
+    type Rlim = u64;
+    #[cfg(not(target_os = "macos"))]
+    type Rlim = std::ffi::c_ulong;
+    #[repr(C)]
+    struct Rlimit { current: Rlim, max: Rlim }
+    extern "C" {
+        fn getrlimit(resource: std::ffi::c_int, limit: *mut Rlimit) -> std::ffi::c_int;
+        fn setrlimit(resource: std::ffi::c_int, limit: *const Rlimit) -> std::ffi::c_int;
+    }
+    #[cfg(target_os = "macos")]
+    const RLIMIT_NOFILE: std::ffi::c_int = 8;
+    #[cfg(not(target_os = "macos"))]
+    const RLIMIT_NOFILE: std::ffi::c_int = 7;
+
+    let mut limit = Rlimit { current: 0, max: 0 };
+    // SAFETY: `limit` is a valid writable `rlimit` struct for `getrlimit(RLIMIT_NOFILE, ...)`.
+    if unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) } != 0 { return; }
+
+    #[cfg(target_os = "macos")]
+    let target = {
+        extern "C" {
+            fn sysctlbyname(
+                name: *const std::ffi::c_char,
+                oldp: *mut std::ffi::c_void,
+                oldlenp: *mut usize,
+                newp: *mut std::ffi::c_void,
+                newlen: usize,
+            ) -> std::ffi::c_int;
+        }
+        let mut max_per_proc: std::ffi::c_int = 0;
+        let mut len = std::mem::size_of::<std::ffi::c_int>();
+        // SAFETY: `kern.maxfilesperproc` is NUL-terminated and `max_per_proc` matches `len`.
+        let cap = if unsafe {
+            sysctlbyname(
+                c"kern.maxfilesperproc".as_ptr(),
+                (&mut max_per_proc as *mut std::ffi::c_int).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        } == 0 && max_per_proc > 0 {
+            max_per_proc as Rlim
+        } else {
+            10240
+        };
+        limit.max.min(cap)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let target = limit.max;
+
+    if limit.current >= target { return; }
+    let raised = Rlimit { current: target, max: limit.max };
+    // SAFETY: `raised` is a valid `rlimit` struct with `current <= max`.
+    if unsafe { setrlimit(RLIMIT_NOFILE, &raised) } != 0 {
+        #[cfg(target_os = "macos")]
+        {
+            let fallback = limit.max.min(10240);
+            if fallback > limit.current && fallback < target {
+                let low = Rlimit { current: fallback, max: limit.max };
+                // SAFETY: `low` is a valid `rlimit` struct with `current <= max`.
+                let _ = unsafe { setrlimit(RLIMIT_NOFILE, &low) };
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn raise_open_file_limit() {}

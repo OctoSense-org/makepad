@@ -1,39 +1,22 @@
 workspace.members = [
+    "tools/arch_installer",
+    "tools/checks_probe",
     "tools/ci_merge",
     "tools/private_check",
-    "tools/uv_unwrap_corpus",
     # === app ===
     "apps/browser",
+    "apps/makepados_installer",
     "apps/browser_host",
-    "apps/terminal",
+    "apps/settings",
     "apps/wm",
-    "apps/wm-all",
     "apps/wm-phone",
-    "apps/desklink",
-    "apps/xr_remote",
-    "apps/xr_bridge",
     "libs/xr_runtime",
     "tools/xr_proton",
-    "apps/deskhost",
     "apps/aichat",
-    "apps/code",
-    "apps/code/agent",
-    "apps/code/cli",
-    "apps/finance",
-    "apps/sheets",
-    "apps/photos",
-    "apps/camera",
-    "apps/clock",
-    "apps/weather",
-    "apps/translator",
-    "apps/mail",
-    "apps/notes",
-    "apps/calendar",
-    "apps/reminders",
-    "apps/calculator",
-    "apps/synth",
+    "apps/codedb",
     "libs/wayland_server",
     "libs/xkb_keymap",
+    "libs/boot_galaxy",
     "libs/desk_link",
     "libs/a11y",
     "libs/dbus_wire",
@@ -48,26 +31,34 @@ workspace.members = [
     "libs/relax_api/macro",
     "libs/relax_api/macro_impl",
     "libs/relax_api/phase",
+    "libs/thread_local",
     "libs/civil_time",
+    "libs/loader_switch",
     "libs/wm_api",
+    "libs/file_preview",
+    "libs/qr",
+    "libs/device_pair",
+    "libs/fuzz",
+    "libs/git_oid",
+    "libs/webrtc",
+    "libs/serial",
+    "libs/usb",
     "libs/shell_kit",
     "libs/app_module",
     "libs/app_registry",
     "libs/app_host",
     "libs/browser_view",
-    "apps/task",
-    "apps/image",
-    "apps/video",
-    "apps/pdf",
-    "apps/files",
+    "libs/file_trash",
+    "libs/msh_core",
+    "libs/msh_splash",
     "libs/diskmap",
+    "libs/canvas",
     "libs/workspace",
     "libs/code_arch",
     "libs/code_language",
     "libs/search",
     "libs/lz4",
     "libs/zstd_decode",
-    "apps/route",
     "libs/flowgraph",
     # === Flow: the generation studio and graph workbench's libraries ===
     "libs/media_view",
@@ -76,13 +67,10 @@ workspace.members = [
     "libs/live_frame",
     "libs/flow_ui",
     "libs/flow_studio",
-    "apps/flow",
     "apps/ai-hub",
     "apps/aihub",
     "apps/devhub",
     "apps/devhub_panel",
-    "apps/mixer",
-    "apps/storybook",
     "libs/texcomp",
     "libs/ai/hub_ui",
     "libs/ai/hub_panel",
@@ -98,14 +86,13 @@ workspace.members = [
     "libs/ai/llm",
     "libs/ai/models/*",
     "libs/ai/hub",
+    "libs/ai/swarm_local",
     # Long-running Splash compute programs (in-process and on hub nodes).
     "libs/compute_program",
     "libs/compute_program_gpu",
     "libs/ai/livepipe",
     # Constructive solid geometry.
     "libs/csg/csg",
-    "libs/csg/csg_brep",
-    "libs/csg/csg_brep_model",
     "libs/csg/csg_cad",
     "libs/csg/csg_graph",
     "libs/csg/csg_boolean",
@@ -115,30 +102,43 @@ workspace.members = [
     "libs/csg/csg_mesh",
     "libs/csg/csg_primitives",
     "libs/csg/csg_sdf",
-    "libs/csg/csg_sculpt",
     "libs/render",
     "libs/render_kernels",
     "libs/render_kernels/tools",
     "libs/render_graph",
     "libs/effect_sim",
     "libs/render_material",
+    "libs/texture_recipe",
+    "libs/texture_baker",
     "libs/render_lines",
     "libs/geom3d",
     "libs/text_mesh",
     "libs/typography",
+    "libs/wasm_remote",
     "libs/web_pack",
+    "libs/web_test",
     "libs/web_manifest",
     "libs/font_subset",
+    "libs/pdf_write",
+    "libs/print",
+    "libs/print_ui",
+    "libs/markdown_edit",
     "libs/kinetic_type",
+    "libs/ray_bvh",
     "libs/raytrace",
     "libs/scene",
     "libs/soft_body",
+    "libs/dynamics",
     "libs/show_control",
     "libs/bounded_http",
     # zero-dependency shared primitives (SHA-256, reuse-address UDP bind)
     "libs/core_util",
+    # pictures decoded to RGBA with no platform (the app's and headless tools' one decoder)
+    "libs/image_decode",
     "libs/strict_json",
+    "libs/stack_budget",
     "libs/cell_width",
+    "libs/term",
     "libs/source_slice",
     "libs/change_report",
     "libs/toolchain",
@@ -149,6 +149,38 @@ workspace.members = [
     "libs/mesh_edit",
     "libs/uv_unwrap",
     "libs/model",
+    # === MakepadOS Web Browser ===
+    "libs/web/types",
+    "libs/web/crypto",
+    "libs/web/webauthn",
+    "libs/web/agent",
+    "libs/web/ai_host",
+    "libs/web/audio",
+    "libs/web/rtc",
+    "libs/web/media_host",
+    "libs/web/gpu_shader",
+    "libs/web/gpu_core",
+    "libs/web/webgl",
+    "libs/web/webgpu",
+    "libs/web/js",
+    "libs/web/net",
+    "libs/web/paged_store",
+    "libs/web/idb",
+    "libs/web/wasm",
+    "libs/web/wasm_jit",
+    "libs/web/js_jit",
+    "libs/web/dom",
+    "libs/web/css",
+    "libs/web/layout",
+    "libs/web/paint",
+    "libs/web/renderer",
+    "libs/web/static_html",
+    "libs/web/runtime",
+    "libs/web/wpt",
+    # === agent micro-VM: coding agents in a hardware-isolated Linux guest ===
+    "libs/agent_vm_proto",
+    "libs/agent_vm_init",
+    "libs/agent_vm",
     # === examples ===
     "examples/teamtalk",
     "examples/spritelab",
@@ -176,6 +208,8 @@ workspace.members = [
     "examples/pdf",
     "examples/shader",
     "examples/frame_probe",
+    "examples/camera_probe",
+    "examples/xr_capture_probe",
     "examples/fractal_zoom",
     "examples/material_lab",
     "examples/raytrace",
@@ -188,6 +222,7 @@ workspace.members = [
     "examples/browser",
     "examples/native_app_view",
     "examples/camera",
+    "examples/ar",
     "examples/windows_blur",
     "examples/floating_panel",
     "examples/glass",
@@ -199,12 +234,12 @@ workspace.members = [
     "examples/cad",
     "examples/box3d",
     "examples/hello_world",
+    "examples/hello_3d",
     "examples/render_to_texture",
     "examples/depth_mix",
     "examples/sdf_atlas",
     "examples/gl_interop",
     # === digital-fabrication product ===
-    "apps/fabric",
     "libs/fabric/measure",
     "libs/fabric/draft",
     # === xr app ===
@@ -221,10 +256,13 @@ workspace.members = [
     "libs/score_import",
     "libs/score_pdf",
     "libs/score_ui",
-    "apps/score",
     "libs/midi_file",
     "libs/soundfont",
+    "libs/piano_concert",
     "libs/piano_model",
+    "libs/piano_waveguide",
+    "libs/phys_dsp",
+    "libs/phys_instruments",
     "libs/drumkit",
     "libs/drumkit_phys",
     "libs/audio_synth",
@@ -248,11 +286,18 @@ workspace.members = [
     "libs/value_pickers",
     "libs/editor_panel",
     "libs/flow",
+    "libs/lock_free",
+    # === host a macOS Audio Unit instrument (offline renders and live) ===
+    "libs/audio_unit_host",
     # === own MP3 / Ogg Vorbis decoders ===
     "libs/audio_decode",
     # === own Ogg Vorbis encoder (stem side-channels) ===
     "libs/audio_encode",
+    # === own Opus codec (RFC 6716), ported from libopus 1.5.2 ===
+    "libs/opus",
     "libs/teamtalk",
+    # === calls of several people over encrypted datagram links (voice, video) ===
+    "libs/call",
     # === pictures of audio (spectrogram, wave strip, composite) ===
     "libs/audio_picture",
     "libs/milkdrop",
@@ -274,9 +319,13 @@ workspace.members = [
     "examples/image_tiles",
     # === mp4 sample index for range-streaming playback ===
     "libs/mp4_index",
+    "libs/mp4_write",
+    "libs/mp4_session",
+    "libs/webm_demux",
     # === necessary tools ===
     "platform/video",
     "tools/cargo_makepad",
+    "tools/relax_wasm_aot",
     "tools/cef_fetch",
     "libs/win_resource",
     # === OSM PBF -> tile archive + nav artifact bake passes (CLI + in-app) ===
@@ -284,7 +333,10 @@ workspace.members = [
     "tools/map_tiles",
     "tools/map_bake",
     "libs/remote",
+    "libs/remote_core",
     "libs/devhub",
+    "libs/devhub/client",
+    "libs/devhub/stores",
     "libs/devhub_conf",
     "libs/stack",
     "tools/service_host",
@@ -295,8 +347,10 @@ workspace.members = [
     # and its host crates; Relax's Rust JIT library crates live in libs/relax ===
     "tools/run",
     "tools/run/runner",
+    "tools/run/native_macros",
     "tools/run/boot",
     "tools/run/fixture/diffpkg",
+    "tools/run/fixture/diffpkg/ed2015",
     "tools/run/fixture/diffpkg/tables",
     "tools/run/fixture/cli_exit",
     "tools/run/android_host",
@@ -307,15 +361,19 @@ workspace.members = [
     "libs/prof_view",
     "libs/relax/compiler",
     "libs/relax/base",
+    "libs/relax/pool_wire",
     "libs/relax/backend",
     "libs/relax/codegen",
     "libs/relax/front",
+    "libs/relax/inspect",
     "tools/run/light_http",
     "libs/relax/native_macros",
     "libs/relax/session",
     "libs/relax/types",
     "tools/run/fixture",
+    "tools/run/fixture/provided_all",
     "tools/run/fixture/park_view",
+    "tools/run/fixture/tray_app",
     "tools/run/fixture/script_ops",
     "libs/relax/lex",
     "libs/system_speech",
@@ -327,8 +385,9 @@ workspace.members = [
     "platform/shader",
     "platform/script/test",
     "platform/script/audio_aot",
+    "platform/network_api",
     "platform/hal",
-    "platform/cpu_budget",
+    "libs/cpu_budget",
     "platform/script/compute",
     "platform/script/imports",
     "platform/script/compute_sched",
@@ -341,6 +400,7 @@ workspace.members = [
     "widgets/families/tweaker",
     "widgets/families/data",
     "widgets/families/rich_text",
+    "widgets/families/markdown_editor",
     "widgets/families/menus",
     "widgets/families/extras",
     "widgets/families/maps",
@@ -355,16 +415,68 @@ workspace.members = [
     "widgets/families/hotkeys",
     "widgets/families/editors",
     "widgets/families/fab",
-    # === private app repositories ===
-    # Every app directory with a `src/`: the public apps above, and a private
-    # repository cloned into apps/<name> whose root Cargo.toml is a package
-    # (Source Library) or a members package (apps/commercial: Stage and
-    # Scope) naming its crates as path dependencies, which makes them members
-    # too. Its crates then compile in this workspace and share its target/,
-    # profiles and patches. Cargo fails on a member path that does
-    # not exist and on a glob that matches nothing; this glob always matches
-    # the public apps, so a tree without the private repositories loads as
-    # before. Directories without a `src/` (local data) are not matched.
+    # === MakepadOS (host-tested core; boot, kernel and kvm_run are standalone) ===
+    "os/abi",
+    "os/core",
+    "os/core/boot_font",
+    "os/platforms/apple/core",
+    "os/platforms/apple/installer",
+    "os/net",
+    "os/wm",
+    "os/desklink",
+    "os/video_codec",
+    "os/vmm",
+    "os/gpu_exec",
+    "os/arm64_softvm_accel",
+    "os/arm64_softvm",
+    "os/arm64_softvm_host",
+    "os/drivers/audio/intel_hda",
+    # Source drivers of the RK3399 / DHO900 board (no_std + alloc, host-tested with mock hardware)
+    "os/platforms/rk3399/drivers/rk3399_pcie_xdma",
+    "os/platforms/rk3399/drivers/dho900_fpga",
+    "os/platforms/rk3399/drivers/rk3399_display",
+    "os/platforms/rk3399/drivers/dho900_input",
+    "os/platforms/rk3399/drivers/rk3399_net_usb",
+    "os/platforms/rk3399/drivers/rk3399_dwc3_gadget",
+    "os/drivers/usb/usb_hid",
+    "os/drivers/usb/usb_midi",
+    "os/drivers/usb/usb_cdc_acm",
+    "os/drivers/usb/usb_msc",
+    "os/drivers/usb/usb_cdc_net",
+    "os/drivers/usb/usb_printer",
+    # Source drivers of Apple Silicon M1..M5 (no_std + alloc, host-tested with mock hardware)
+    "os/platforms/apple/drivers/apple_dart",
+    "os/platforms/apple/drivers/apple_bcm57762",
+    "os/platforms/apple/drivers/apple_rtkit",
+    "os/platforms/apple/drivers/apple_agx",
+    "os/platforms/apple/drivers/apple_smc",
+    "os/platforms/apple/drivers/apple_ans_nvme",
+    "os/platforms/apple/drivers/apple_hid_display",
+    "os/platforms/apple/drivers/apple_pcie",
+    "os/platforms/apple/drivers/apple_ave",
+    "os/platforms/apple/drivers/apple_avd",
+    "os/platforms/apple/drivers/apple_scaler",
+    # Source drivers of x86_64 PC motherboards (no_std, host-tested with mock hardware)
+    "os/drivers/net/intel_nic",
+    # Intel iwlwifi Wi-Fi and USB Bluetooth for workstations and laptops (no_std + alloc, host-tested with mock hardware)
+    "os/drivers/net/wireless",
+    # On-demand JIT USB filesystem foundation crates (no_std + alloc, #![forbid(unsafe_code)])
+    "os/drivers/fs/fs_common",
+    "os/drivers/fs/fs_mpfs",
+    "os/drivers/fs/fs_part",
+    "os/drivers/fs/fs_fat",
+    "os/drivers/fs/fs_exfat",
+    "os/drivers/fs/fs_ext",
+    "os/drivers/fs/fs_iso9660",
+    "os/drivers/fs/fs_ntfs",
+    # Class-compliant USB Audio (UAC 1.0/2.0) and Video (UVC 1.1/1.5) drivers (no_std + alloc, #![forbid(unsafe_code)])
+    "os/drivers/usb/usb_audio",
+    "os/drivers/usb/usb_video",
+    # === optional app repositories ===
+    # Core apps ensure this glob always matches. Each repository cloned
+    # into apps/<name> joins through its root package and that package's
+    # path dependencies, sharing the workspace profiles, patches and target/.
+    # Directories without a src/ (local data) are not matched.
     "apps/*/src/..",
 ]
 
@@ -376,13 +488,18 @@ workspace.exclude = [
     "libs/relax/compiler/tests",
     "libs/relax/types/tests",
     "libs/relax/attr",
+    # Standalone accelerator workspaces used as path dependencies by host adapters
+    "libs/ai/accel",
+    "libs/ai/cpu_matrix",
+    "libs/ai/coreml",
     # The vendored brotli crates (and their allocators): dependencies, not members, so their
     # own test suites (which read upstream test corpora not vendored here) are not ours to run
     "libs/brotli",
-    # Private repositories cloned into apps/<name> are members through
-    # apps/*/src/.. above: Source Library, and the commercial products at
-    # apps/commercial (a members package at its root naming Stage's and
-    # Scope's crates).
+    # Repositories cloned into apps/<name> are members through apps/*/src/..
+    # above: Source Library, the open apps at apps/apps (makepad/apps: the apps
+    # and shared crates, named by a members package at its root), and the
+    # commercial products at apps/commercial (a members package at its root
+    # naming Stage's and Scope's crates; some of them use makepad/apps' crates).
     # Stage's donors are preserved sources, not built.
     "apps/commercial/stage/donors",
     "libs/terminal_core",
@@ -411,6 +528,9 @@ workspace.exclude = [
     "libs/memchr",
     "libs/pulldown-cmark",
     "libs/rustybuzz",
+    "libs/harfrust",
+    "libs/read-fonts",
+    "libs/font-types",
     "libs/sdfer",
     "libs/simd-adler32",
     "libs/smallvec",
@@ -450,7 +570,8 @@ workspace.exclude = [
     "libs/vulkan/num-traits",
     "libs/vulkan/once_cell",
     "libs/vulkan/zerocopy",
-    "libs/rapier",
+    # vendored libm: a dependency of the standalone accelerator and asm_identity workspaces
+    "libs/libm",
     # platform-specific libs
     "libs/windows/sys",
     "tools/winbind",
@@ -461,6 +582,12 @@ workspace.exclude = [
     "libs/linux/wayland-sys",
     "tools/file_router",
     "tools/wasm_strip",
+    # MakepadOS bare-metal and VMM crates: their own [workspace] and targets
+    "os/platforms/x86_64/boot",
+    "os/kernel",
+    "os/kvm_run",
+    "os/std_shim",
+    "os/jit_host",
 ]
 
 workspace.resolver = "2"
@@ -483,14 +610,18 @@ unicode-segmentation = { path = "libs/unicode/unicode-segmentation" }
 # Paths of Relax's JIT libraries (libs/relax), the host crates (tools/run), and their makepad dependencies:
 # members say `name = { workspace = true }`.
 [workspace.dependencies]
-makepad-cpu-budget = { path = "platform/cpu_budget", version = "1.0.0" }
+makepad-cpu-budget = { path = "libs/cpu_budget", version = "1.0.0" }
+makepad-serial = { path = "libs/serial", version = "1.0.0" }
+makepad-usb = { path = "libs/usb", version = "1.0.0" }
 relax-lex = { path = "libs/relax/lex", version = "0.1.0" }
-makepad-relax = { path = "libs/relax/attr", version = "1.0.0" }
+relax-attr = { path = "libs/relax/attr", version = "1.0.0" }
 relax-base = { path = "libs/relax/base", version = "0.1.0" }
 relax-backend = { path = "libs/relax/backend", version = "0.1.0" }
 relax-codegen = { path = "libs/relax/codegen", version = "0.1.0" }
 relax-compiler = { path = "libs/relax/compiler", version = "0.1.0" }
 relax-front = { path = "libs/relax/front", version = "0.1.0" }
+relax-inspect = { path = "libs/relax/inspect", version = "0.1.0" }
+relax-pool-wire = { path = "libs/relax/pool_wire", version = "0.1.0", default-features = false }
 relax-light-http = { path = "tools/run/light_http", version = "0.1.0" }
 relax-native-macros = { path = "libs/relax/native_macros", version = "0.1.0" }
 relax-session = { path = "libs/relax/session", version = "0.1.0" }
@@ -499,12 +630,14 @@ relax-provided-fixture = { path = "tools/run/fixture", version = "0.1.0" }
 makepad-live-id = { path = "libs/live_id", version = "1.0.0" }
 makepad-stack = { path = "libs/stack", version = "1.0.0" }
 makepad-remote = { path = "libs/remote", version = "0.1.0" }
+makepad-remote-core = { path = "libs/remote_core", version = "0.1.0" }
 makepad-strict-json = { path = "libs/strict_json", version = "0.1.0" }
 makepad-gpu-trace = { path = "libs/gpu_trace", version = "1.0.0" }
 makepad-prof-stream = { path = "libs/prof_stream", version = "1.0.0" }
 makepad-prof-view = { path = "libs/prof_view", version = "0.1.0" }
-makepad-relax-api = { path = "libs/relax_api", version = "1.0.0" }
-makepad-relax-api-macro-impl = { path = "libs/relax_api/macro_impl", version = "1.0.0" }
+makepad-thread-local = { path = "libs/thread_local", version = "1.0.0" }
+relax-api = { path = "libs/relax_api", version = "1.0.0" }
+relax-api-macro-impl = { path = "libs/relax_api/macro_impl", version = "1.0.0" }
 makepad-live-id-macros-impl = { path = "libs/live_id/id_macros_impl", version = "1.0.0" }
 makepad-derive-widget-impl = { path = "widgets/derive_widget_impl", version = "1.0.0" }
 makepad-micro-serde-derive-impl = { path = "libs/micro_serde/derive_impl", version = "1.0.0" }
@@ -513,6 +646,7 @@ makepad-micro-proc-macro = { path = "libs/micro_proc_macro", version = "1.0.0" }
 # (libs/relax/compiler/rwbench) runs; nothing in the workspace resolves from crates.io
 brotli = { path = "libs/brotli/brotli", version = "8.0.4" }
 rustybuzz = { path = "libs/rustybuzz", version = "0.18.0" }
+harfrust = { path = "libs/harfrust", version = "0.13.3" }
 ab_glyph_rasterizer = { path = "libs/ab_glyph_rasterizer", version = "0.1.8" }
 sdfer = { path = "libs/sdfer", version = "0.2.1" }
 pulldown-cmark = { path = "libs/pulldown-cmark", version = "0.12.2", default-features = false }
@@ -526,7 +660,11 @@ makepad-ai-llm = { path = "libs/ai/llm", version = "0.1.0" }
 makepad-widgets-core = { path = "widgets/core", version = "2.0.0" }
 makepad-widgets-sheets = { path = "widgets/sheets", version = "0.1.0" }
 makepad-mbtile-reader = { path = "libs/mbtile_reader", version = "1.0.0" }
+makepad-piano-concert = { path = "libs/piano_concert", version = "0.1.0" }
 makepad-piano-model = { path = "libs/piano_model", version = "0.1.0" }
+makepad-piano-waveguide = { path = "libs/piano_waveguide", version = "0.1.0" }
+makepad-phys-dsp = { path = "libs/phys_dsp", version = "0.1.0" }
+makepad-phys-instruments = { path = "libs/phys_instruments", version = "0.1.0" }
 makepad-audio-decode = { path = "libs/audio_decode", version = "0.1.0" }
 makepad-audio-synth = { path = "libs/audio_synth", version = "0.1.0" }
 makepad-script = { path = "platform/script", version = "1.0.0" }
@@ -545,10 +683,19 @@ debug = "line-tables-only"
 incremental = true
 lto = "off"
 
+# release-checks: every JIT test run devhub drives (`devhub test`, --live, its prebuild, CI's JIT
+# shards, the land gate, the tests bucket): release with cargo test's checks, debug assertions and
+# overflow checks on. The JIT reads it; cargo never builds it. Tests routed to cargo (native-tests,
+# measured routing, the JIT's own crates) stay `cargo test --release`: a checked cargo build would be
+# a second copy of every crate in target/. tools/checks_probe fails a run without the checks.
+[profile.release-checks]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true
+
 # host: the `makepad` JIT binary (Relax + makepad run) built for speed on the machine that runs it.
 # Output goes to target/host/ (or target/<triple>/host/), never over target/release: release stays the
 # distributable build and the build every gate, A/B and timing series uses.
-# local/agent_state/relax-campaign/build-host.sh adds -Ctarget-cpu=native and the PGO profile.
 # lto = false: LTO within each crate, no whole-program link step. On a 16-core Linux box (2026-11-05,
 # against thin LTO) a relax-compiler edit rebuilds in 33 s instead of 59 s, a relax-types edit in 47 s
 # instead of 70 s, a tools/run edit in 3 s instead of 39 s and a clean build in 73 s instead of 87 s;
@@ -582,6 +729,12 @@ opt-level = 1
 # math AOT overflows the stack.
 [profile.release.package.makepad-stitch]
 incremental = false
+
+# The dynamics engine's step in one codegen unit (measured 2026-11-09 on a Linux pool box, same
+# code back to back): chain +12%, hinge chain +5%, humanoid +6%, limited hinge chain +15% steps/s;
+# the crate's own release build goes from 8.5 s to 19 s.
+[profile.release.package.makepad-dynamics]
+codegen-units = 1
 
 #[profile.dev.package.makepad-live-tokenizer]
 #opt-level = 3
@@ -636,5 +789,9 @@ incremental = false
 incremental = false
 [profile.release.package.relax-session]
 incremental = false
+[profile.release.package.relax-inspect]
+incremental = false
 [profile.release.package.relax-native-macros]
+incremental = false
+[profile.release.package.makepad-run-native-macros]
 incremental = false

@@ -6,6 +6,7 @@
 //! module. Desk layout, focus and animation use this trait; transport-specific events stay
 //! with the view that owns their protocol.
 
+use crate::window_frame::WindowEdge;
 use makepad_app_host::ClientId;
 use makepad_widgets::*;
 
@@ -39,6 +40,9 @@ pub trait TileHost {
     fn set_fullscreen(&mut self, _on: bool) {}
     /// A drag is resizing windows (`WmState::live_resize`).
     fn set_live_resize(&mut self, _on: bool) {}
+    /// The desk shows the tile's surface as the window itself, with no capture between:
+    /// the surface draws the window's rounded edge and rim. None inside a capture.
+    fn set_window_edge(&mut self, _edge: Option<WindowEdge>) {}
     /// While closing: the quad's place inside the original tile rect.
     fn set_close_crop(&mut self, crop: Option<(Vec2d, Vec2d)>);
     /// The popin fade the desk drives during open/close (1 = solid).
@@ -48,9 +52,13 @@ pub trait TileHost {
     fn set_visible(&mut self, _cx: &mut Cx, _visible: bool) -> bool {
         false
     }
+    /// Frames the app has presented to this tile so far: a client told it shows again has drawn
+    /// afresh once this moves. 0 for a host that cannot be told (`set_visible` false).
+    fn presents(&self) -> u64 {
+        0
+    }
     /// Changes whenever the tile's content does, and None while it cannot
-    /// say (always repaint): a parked window is only re-captured when this
-    /// moved.
+    /// say (always repaint): the desk can reuse the captured window until its content changes.
     fn content_serial(&self) -> Option<u64> {
         None
     }

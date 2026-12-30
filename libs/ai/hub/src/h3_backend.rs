@@ -29,12 +29,11 @@
 //! prompt at the same canvas reuses the encoded conditioning (host-side,
 //! Send — no worker thread needed) and skips the whole TE phase; a prompt
 //! change re-encodes only the conditioning. Any failed or cancelled H3 job
-//! retires its CUDA namespaces before another job is admitted; a successful
+//! retires its device weight owners before another job is admitted; a successful
 //! bf16 job stays warm until a changed presentation or explicit unload.
 
 use crate::backend::{CancelToken, ArtifactData, BackendCtx, ContentBackend, GenerateParams, ProgressSink};
 use crate::error::AssetAiError;
-use crate::registry::ModelSpec;
 use crate::resample::{interleave_stereo_i16, resample_channel};
 use std::path::PathBuf;
 
@@ -43,23 +42,8 @@ pub const H3_FPS: u32 = 24;
 /// What platform AAC encoders accept (Windows MF: 44.1/48 kHz only).
 pub const MUX_AUDIO_RATE: u32 = 48_000;
 
-pub const DEFAULT_WIDTH: u32 = 640;
-pub const DEFAULT_HEIGHT: u32 = 352;
-pub const DEFAULT_FRAMES: u32 = 124;
+pub use crate::protocol::{video_max_pixel_frames, DEFAULT_FRAMES, DEFAULT_HEIGHT, DEFAULT_WIDTH};
 pub const DEFAULT_STEPS: u32 = 50;
-
-/// Every CUDA weight-cache namespace owned by H3. The source-specific
-/// quantized namespaces remain below these prefixes (`h3dit::gg::...`,
-/// `h3dit::nv::...`), so one teardown covers bf16 and both quant tiers.
-#[cfg(any(feature = "video", test))]
-const H3_GPU_NAMESPACE_PREFIXES: [&str; 3] = ["h3te::", "h3dit::", "h3vae::"];
-
-/// Device weight-cache namespace of a [`ROLE_DIT_BF16`] DiT: under the
-/// `h3dit::` prefix (so the unload sweep retires it) and keyed on the
-/// registry model id (so two bf16 DiTs never alias each other's tensors).
-pub fn bf16_dit_namespace(model_id: &str) -> String {
-    format!("h3dit::{model_id}")
-}
 
 /// Truthful device-residency bookkeeping kept separate from tokenizer and
 /// conditioning caches. Those small host-side helpers may survive a staged
@@ -80,18 +64,18 @@ impl H3RuntimeLifecycle {
         self.touched
     }
 
-    /// Clear the resident bit only after every namespace and scratch pool was
-    /// released successfully. A teardown error stays truthfully resident so
+    /// Clear the resident bit only after every device weight owner was retired
+    /// and scratch pools were released successfully. A teardown error stays truthfully resident so
     /// the server can surface it and retry rather than admitting another
     /// heavyweight model over leaked allocations.
     fn release_with(
         &mut self,
-        release: impl FnOnce(&[&str]) -> Result<usize, AssetAiError>,
+        release: impl FnOnce() -> Result<usize, AssetAiError>,
     ) -> Result<usize, AssetAiError> {
         if !self.touched {
             return Ok(0);
         }
-        let released = release(&H3_GPU_NAMESPACE_PREFIXES)?;
+        let released = release()?;
         self.touched = false;
         Ok(released)
     }
@@ -101,126 +85,17 @@ impl H3RuntimeLifecycle {
 // Quantized-tier manifests (data-driven from registry file ROLES)
 // ---------------------------------------------------------------------------
 
-/// Semantic file roles a quantized H3 tier manifest must carry. Their
-/// presence — not the model id — selects the weight pipeline, so new tiers
-/// are registry data, not code.
-pub const ROLE_DIT_GGUF: &str = "dit-gguf";
-pub const ROLE_TE_GGUF: &str = "te-gguf";
-pub const ROLE_DIT_NVFP4: &str = "dit-nvfp4";
-pub const ROLE_TE_NVFP4: &str = "te-nvfp4";
-pub const ROLE_VIDEO_VAE: &str = "video-vae";
-pub const ROLE_AUDIO_VAE: &str = "audio-vae";
-pub const ROLE_AUDIO_VAE_CONFIG: &str = "audio-vae-config";
-pub const ROLE_TOKENIZER_JSON: &str = "tokenizer-json";
-/// A bf16 diffusers DiT swapped under the canonical bf16 tree: the role
-/// names the shard set's `diffusion_pytorch_model.safetensors.index.json`,
-/// and its directory becomes the DiT source while the text encoder, VAEs,
-/// tokenizer and processor stay the tree's own. This is how the `fast`
-/// backend (FastVideo FastH3, a DMD2-distilled MiniMax H3 transformer with
-/// identical architecture) shares ~77 GB of unchanged components with the
-/// H3 tiers instead of duplicating them. Exclusive with the quantized DiT
-/// roles.
-pub const ROLE_DIT_BF16: &str = "dit-bf16";
 /// Auxiliary role carried by every H3 tier: the Practical-RIFE v4.26
 /// flownet used by the optional interpolation post-stage. It is a file of
 /// the video models, never a model of its own — the domain must keep
 /// exactly one selectable generator per tier.
 pub const ROLE_INTERPOLATE: &str = "interpolate";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum H3TierKind {
-    /// The canonical bf16 diffusers tree (96GB class) — legacy manifests
-    /// anchored on `model_index.json`.
-    Bf16Tree,
-    /// GGUF Q4_K family (24GB class): pruned DiT + Q4_K_M TE, staged.
-    GgufQ4,
-    /// ComfyUI/ModelOpt NVFP4 (Blackwell 32GB class), staged.
-    Nvfp4,
-    /// The canonical bf16 tree with its DiT replaced by another bf16 shard
-    /// set ([`ROLE_DIT_BF16`]) — unstaged like the tree, same VRAM class.
-    Bf16Dit,
-}
-
-/// Everything `ensure_loaded` derives from a registry entry before any file
-/// or GPU work: which weight pipeline runs and its hard canvas ceiling.
-#[derive(Clone, Copy, Debug)]
-pub struct H3TierPlan {
-    pub kind: H3TierKind,
-    /// Sequential component residency (load/unload per phase).
-    pub staged: bool,
-    /// Hard `width*height*frames` ceiling measured for the tier's VRAM
-    /// class; requests above it are refused (fail closed, no WDDM thrash).
-    pub max_pixel_frames: Option<u64>,
-}
-
-/// Measured tier ceilings (h3-tiers ladder, 2026-08-12): pruned-Q4 tops out
-/// at 960x544x124 on 24GB; the full ladder passes up to 1344x768x124 within
-/// 32GB.
-const GGUF_Q4_MAX_PIXEL_FRAMES: u64 = 960 * 544 * 124;
-const NVFP4_MAX_PIXEL_FRAMES: u64 = 1344 * 768 * 124;
-
-/// Derives the tier plan from a registry entry's file roles. Fails closed on
-/// contradictory or incomplete quantized manifests.
-pub fn tier_plan_for_spec(spec: &ModelSpec) -> Result<H3TierPlan, AssetAiError> {
-    let has = |role: &str| spec.file_by_role(role).is_some();
-    let dit_roles = [ROLE_DIT_GGUF, ROLE_DIT_NVFP4, ROLE_DIT_BF16]
-        .into_iter()
-        .filter(|role| has(role))
-        .collect::<Vec<_>>();
-    if dit_roles.len() > 1 {
-        return Err(AssetAiError::Registry(format!(
-            "model {}: {} present — a tier manifest carries exactly one DiT",
-            spec.id,
-            dit_roles.join(" and ")
-        )));
-    }
-    let quant_kind = match dit_roles.first().copied() {
-        None => {
-            return Ok(H3TierPlan {
-                kind: H3TierKind::Bf16Tree,
-                staged: false,
-                max_pixel_frames: None,
-            })
-        }
-        Some(ROLE_DIT_BF16) => {
-            // The swapped DiT streams like the tree's own; everything else
-            // IS the tree, so the tree's residency and (absent) ceiling apply.
-            return Ok(H3TierPlan {
-                kind: H3TierKind::Bf16Dit,
-                staged: false,
-                max_pixel_frames: None,
-            });
-        }
-        Some(ROLE_DIT_GGUF) => H3TierKind::GgufQ4,
-        Some(_) => H3TierKind::Nvfp4,
-    };
-    let te_role = match quant_kind {
-        H3TierKind::GgufQ4 => ROLE_TE_GGUF,
-        _ => ROLE_TE_NVFP4,
-    };
-    for role in [
-        te_role,
-        ROLE_VIDEO_VAE,
-        ROLE_AUDIO_VAE,
-        ROLE_AUDIO_VAE_CONFIG,
-        ROLE_TOKENIZER_JSON,
-    ] {
-        if !has(role) {
-            return Err(AssetAiError::Registry(format!(
-                "model {}: quantized tier manifest is missing the {role:?} file role",
-                spec.id
-            )));
-        }
-    }
-    Ok(H3TierPlan {
-        kind: quant_kind,
-        staged: true,
-        max_pixel_frames: Some(match quant_kind {
-            H3TierKind::GgufQ4 => GGUF_Q4_MAX_PIXEL_FRAMES,
-            _ => NVFP4_MAX_PIXEL_FRAMES,
-        }),
-    })
-}
+pub use crate::protocol::video_tier::{
+    tier_plan_for_spec, H3TierKind, H3TierPlan, ROLE_AUDIO_VAE, ROLE_AUDIO_VAE_CONFIG,
+    ROLE_DIT_BF16, ROLE_DIT_GGUF, ROLE_DIT_NVFP4, ROLE_TE_GGUF, ROLE_TE_NVFP4,
+    ROLE_TOKENIZER_JSON, ROLE_VIDEO_VAE,
+};
 
 /// Fail-closed GPU gate: a model carrying hard requirements refuses to load
 /// when the GPU is below them — or UNKNOWN (no nvidia-smi / unparsable):
@@ -721,7 +596,7 @@ impl ContentBackend for H3Backend {
             }
         };
 
-        cancel.check()?;
+        cancel.yield_if_preempted()?;
         progress("starting", 0.0);
         let mut clip = match &mut self.gen {
             Gen::Stub(gen) => gen(&job, progress, cancel)?,
@@ -856,7 +731,7 @@ fn expand_frames(
     let pairs = clip.num_frames.saturating_sub(1);
     let mut frames = Vec::with_capacity(clip.num_frames * factor as usize * frame_bytes);
     for index in 0..pairs {
-        cancel.check()?;
+        cancel.yield_if_preempted()?;
         let first = &clip.frames_rgb8[index * frame_bytes..(index + 1) * frame_bytes];
         let second = &clip.frames_rgb8[(index + 1) * frame_bytes..(index + 2) * frame_bytes];
         frames.extend_from_slice(first);
@@ -918,10 +793,10 @@ fn interpolate_clip(
             path.display()
         )));
     }
-    cancel.check()?;
+    cancel.yield_if_preempted()?;
     progress("interpolate load", INTERPOLATE_BASE);
     let weights = RifeWeights::load(path).map_err(rife_err)?;
-    let is_cancelled = || cancel.is_cancelled();
+    let is_cancelled = || cancel.yield_if_preempted().is_err();
     let rife = Rife::prepare_controlled(&weights, Default::default(), Some(&is_cancelled), None)
         .map_err(rife_err)?;
     let timesteps = interpolation_timesteps(factor);
@@ -965,7 +840,7 @@ mod h3_gen {
     use crate::backend::{BackendCtx, CancelToken, ProgressSink};
     use crate::error::AssetAiError;
     use makepad_ai_h3::h3_pipeline::{
-        h3_generate_with_control, H3CondCache, H3ComponentFile, H3GenerateParams, H3KeyframeInput,
+        h3_generate_with_control, H3CondCache, H3ComponentFile, H3DeviceOwners, H3GenerateParams, H3KeyframeInput,
         H3ModelSet, H3RunControl, H3WeightFormat,
     };
     use makepad_ai_h3::h3::H3KeyframeAnchor;
@@ -982,14 +857,15 @@ mod h3_gen {
         staged_residency: bool,
         tokenizer: Option<H3Tokenizer>,
         /// Warm conditioning across jobs (host-side, Send — the heavy DiT/VAE
-        /// device weight caches already persist on the worker thread). A
+        /// device weight owners keep caches warm on the worker thread). A
         /// repeat prompt at the same canvas skips the whole TE phase: the TE
-        /// namespace (~66.7GB) otherwise re-streams from disk per job and is
-        /// evicted after — measured ~42s of a 46s repeat job on the 96GB box.
+        /// weights (~66.7GB) otherwise re-stream from disk per job and their
+        /// owner is retired after — measured ~42s of a 46s repeat job on the 96GB box.
         /// Entries mutate only after a successful encode. Pipeline errors
         /// retire device residency immediately; the service-level unload
         /// then clears this host cache before the next job.
         cond_cache: H3CondCache,
+        owners: H3DeviceOwners,
         /// Device residency only. Tokenizer/conditioning state is deliberately
         /// excluded: staged 24/32 GB tiers keep those small host caches while
         /// still requiring a fresh VRAM admission check on every job.
@@ -1004,6 +880,7 @@ mod h3_gen {
                 staged_residency: false,
                 tokenizer: None,
                 cond_cache: H3CondCache::default(),
+                owners: H3DeviceOwners::new(),
                 runtime: super::H3RuntimeLifecycle::default(),
             }
         }
@@ -1047,8 +924,8 @@ mod h3_gen {
                 super::H3TierKind::Bf16Dit => {
                     // The tree supplies everything but the DiT, which
                     // streams from the shard dir the `dit-bf16` role names.
-                    // Its cache namespace is keyed on the MODEL ID so no two
-                    // bf16 DiTs ever share device-cache keys on one box.
+                    // The owner slot retires its previous checkpoint on a source
+                    // path change so no two bf16 DiTs share device-cache keys.
                     let index = ctx.spec.file_by_role(super::ROLE_DIT_BF16).ok_or_else(|| {
                         AssetAiError::Backend(format!(
                             "model {}: tier manifest lost its {:?} role",
@@ -1071,7 +948,6 @@ mod h3_gen {
                         dit: Some(H3ComponentFile {
                             path: dit_dir,
                             format: H3WeightFormat::Bf16Shards,
-                            dit_namespace: Some(super::bf16_dit_namespace(&ctx.spec.id)),
                         }),
                         ..H3ModelSet::default()
                     };
@@ -1126,12 +1002,10 @@ mod h3_gen {
                         dit: Some(H3ComponentFile {
                             path: role_path(dit_role)?,
                             format,
-                            dit_namespace: None,
                         }),
                         text_encoder: Some(H3ComponentFile {
                             path: role_path(te_role)?,
                             format,
-                            dit_namespace: None,
                         }),
                         video_vae_path: Some(role_path(super::ROLE_VIDEO_VAE)?),
                         audio_vae_dir: Some(audio_vae_dir),
@@ -1153,9 +1027,13 @@ mod h3_gen {
         }
 
         fn release_runtime(&mut self) -> Result<usize, AssetAiError> {
-            self.runtime.release_with(|prefixes| {
-                makepad_ai_common::backend::release_gpu_runtime_namespaces(prefixes)
-                    .map_err(|error| AssetAiError::Backend(format!("h3 unload: {error}")))
+            let owners = &mut self.owners;
+            self.runtime.release_with(|| {
+                let retired = owners.retire_all()
+                    .map_err(|error| AssetAiError::Backend(format!("h3 unload: {error}")))?;
+                makepad_ai_common::backend::gpu_runtime_trim()
+                    .map_err(|error| AssetAiError::Backend(format!("h3 unload: {error}")))?;
+                Ok(retired)
             })
         }
 
@@ -1246,7 +1124,7 @@ mod h3_gen {
                     progress(&stage, frac);
                 }
             };
-            let cancelled = || cancel.is_cancelled();
+            let cancelled = || cancel.yield_if_preempted().is_err();
             self.runtime.mark_touched();
             let result = {
                 let mut ctrl = H3RunControl {
@@ -1257,6 +1135,7 @@ mod h3_gen {
                 h3_generate_with_control(
                     &models_dir,
                     &params,
+                    &mut self.owners,
                     |line| println!("h3: {line}"),
                     &mut ctrl,
                 )
@@ -1814,29 +1693,24 @@ mod tests {
     }
 
     #[test]
-    fn runtime_success_then_unload_releases_exact_h3_namespaces() {
+    fn runtime_success_then_unload_retires_h3_owners() {
         let mut runtime = H3RuntimeLifecycle::default();
         assert!(!runtime.is_resident());
 
-        // A successful bf16 pipeline leaves its compute namespaces warm.
+        // A successful bf16 pipeline keeps its compute owners warm.
         runtime.mark_touched();
         assert!(runtime.is_resident());
 
-        let mut seen = Vec::<String>::new();
         let released = runtime
-            .release_with(|prefixes| {
-                seen.extend(prefixes.iter().map(|prefix| (*prefix).to_string()));
-                Ok(37)
-            })
+            .release_with(|| Ok(37))
             .unwrap();
         assert_eq!(released, 37);
-        assert_eq!(seen, ["h3te::", "h3dit::", "h3vae::"]);
         assert!(!runtime.is_resident());
 
         // Explicit unload is idempotent and must not initialize or revisit a
         // cold CUDA runtime.
         runtime
-            .release_with(|_| panic!("cold unload must not invoke CUDA release"))
+            .release_with(|| panic!("cold unload must not invoke CUDA release"))
             .unwrap();
     }
 
@@ -1845,7 +1719,7 @@ mod tests {
         let mut runtime = H3RuntimeLifecycle::default();
         runtime.mark_touched();
         let error = runtime
-            .release_with(|_| Err(AssetAiError::Backend("synthetic CUDA teardown error".into())))
+            .release_with(|| Err(AssetAiError::Backend("synthetic CUDA teardown error".into())))
             .unwrap_err();
         assert!(error.to_string().contains("synthetic CUDA teardown error"));
         assert!(
@@ -1853,7 +1727,7 @@ mod tests {
             "a failed release must not advertise leaked allocations as cold"
         );
 
-        runtime.release_with(|_| Ok(3)).unwrap();
+        runtime.release_with(|| Ok(3)).unwrap();
         assert!(!runtime.is_resident());
     }
 
@@ -1888,7 +1762,7 @@ mod tests {
                 conversion: None,
             })
             .collect();
-        ModelSpec {
+        ModelSpec { on_demand: Vec::new(), host_load: None,
             id: id.to_string(),
             domain: Domain::Video,
             backend: "h3".to_string(),
@@ -1993,7 +1867,6 @@ mod tests {
             let err = tier_plan_for_spec(&tier_spec("mixed", &[ROLE_DIT_BF16, other])).unwrap_err();
             assert!(err.to_string().contains(ROLE_DIT_BF16), "{err}");
         }
-        assert_eq!(bf16_dit_namespace("fasth3-4step"), "h3dit::fasth3-4step");
     }
 
     /// The GPU gate refuses below-spec AND unknown GPUs (fail closed) and
@@ -2006,6 +1879,7 @@ mod tests {
             vram_free_mb: None,
             vram_total_mb: vram,
             compute_cap: cap,
+            unified: false,
         };
         // No requirements: any GPU, even unknown, passes (legacy models).
         check_gpu_requirements("legacy", None, None, &GpuInfo::default()).unwrap();

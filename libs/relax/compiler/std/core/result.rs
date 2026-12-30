@@ -7,9 +7,9 @@ use crate::option::Option::{self, None, Some};
 #[derive(Copy, Clone, PartialEq, PartialOrd, Eq, Ord, Debug, Hash)]
 #[must_use]
 pub enum Result<T, E> {
-    #[cfg_attr(not(relax_check), lang = "Ok")]
+    #[lang = "Ok"]
     Ok(T),
-    #[cfg_attr(not(relax_check), lang = "Err")]
+    #[lang = "Err"]
     Err(E),
 }
 
@@ -94,7 +94,8 @@ impl<T, E> Result<T, E> {
             Err(e) => default(e),
         }
     }
-    pub fn map_or_default<U: Default, F: FnOnce(T) -> U>(self, f: F) -> U {
+    /// rustc 1.98.0 (result_option_map_or_default): maps the success value or returns the output type's default.
+    pub const fn map_or_default<U: Default, F: FnOnce(T) -> U>(self, f: F) -> U {
         match self {
             Ok(t) => f(t),
             Err(_) => U::default(),
@@ -216,16 +217,21 @@ impl<T, E> Result<T, E> {
             Err(_) => crate::hint::unreachable_unchecked(),
         }
     }
+    /// rustc 1.58.0 (option_result_unwrap_unchecked): returns the error without checking the variant.
+    ///
+    /// # Safety
+    /// The result must be `Err`.
     #[track_caller]
     pub const unsafe fn unwrap_err_unchecked(self) -> E {
         match self {
-            Ok(_) => crate::hint::unreachable_unchecked(),
+            Ok(_) => unsafe { crate::hint::unreachable_unchecked() },
             Err(e) => e,
         }
     }
 }
 
 impl<T, E> Result<Result<T, E>, E> {
+    /// rustc 1.89.0 (result_flattening): removes one level of nested result.
     pub const fn flatten(self) -> Result<T, E> {
         match self {
             Ok(inner) => inner,

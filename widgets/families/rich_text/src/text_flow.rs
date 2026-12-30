@@ -6,7 +6,7 @@ use crate::makepad_draw::text::{
     selection::{Cursor, Selection},
     shaper::ShapedText,
 };
-use crate::text_input::{mark_band_rect, DrawTextMark, TextMark, TextMarkKind, TextMarkSet};
+use crate::text_input::{mark_band_rect, DrawTextMark, DrawTextMatch, TextMark, TextMarkKind, TextMarkSet};
 use crate::{
     animator::*, html::{FollowingRoomFinder, PendingFollowingRoom, PendingTextAfterRun}, makepad_derive_widget::*,
     makepad_draw::shader::draw_text::TextOverflow, makepad_draw::turtle::{RowAlign, RowAlignRole}, makepad_draw::*,
@@ -29,6 +29,7 @@ pub(crate) fn trim_trailing_line_breaks(text: &str) -> &str {
 script_mod! {
     use mod.prelude.widgets_internal.*
     use mod.widgets.*
+    use mod.text.*
 
     let FlowBlockType = set_type_default() do #(FlowBlockType::script_api(vm))
 
@@ -210,6 +211,35 @@ script_mod! {
             font_size: theme.font_size_p
         }
 
+        text_style_serif: theme.font_regular{
+            font_family: FontFamily{
+                georgia := FontMember{system: "Georgia"}
+                liberation := FontMember{system: "Liberation Serif"}
+                latin := FontMember{res: crate_resource("makepad_widgets:resources/NewCMMath-Regular.otf")}
+            }
+        }
+        text_style_serif_bold: theme.font_bold{
+            font_family: FontFamily{
+                georgia := FontMember{system: "Georgia" weight: 700.0}
+                liberation := FontMember{system: "Liberation Serif" weight: 700.0}
+                latin := FontMember{res: crate_resource("makepad_widgets:resources/NewCMMath-Regular.otf")}
+            }
+        }
+        text_style_serif_italic: theme.font_italic{
+            font_family: FontFamily{
+                georgia := FontMember{system: "Georgia" italic: true}
+                liberation := FontMember{system: "Liberation Serif" italic: true}
+                latin := FontMember{res: crate_resource("makepad_widgets:resources/NewCMMath-Regular.otf")}
+            }
+        }
+        text_style_serif_bold_italic: theme.font_bold_italic{
+            font_family: FontFamily{
+                georgia := FontMember{system: "Georgia" weight: 700.0 italic: true}
+                liberation := FontMember{system: "Liberation Serif" weight: 700.0 italic: true}
+                latin := FontMember{res: crate_resource("makepad_widgets:resources/NewCMMath-Regular.otf")}
+            }
+        }
+
         code_layout: Layout{
             flow: Flow.Right{wrap: true}
             padding: Inset{left: theme.space_3, right: theme.space_3, top: theme.space_2, bottom: theme.space_2}
@@ -303,6 +333,43 @@ pub struct DrawFlowBlock {
     pub block_type: FlowBlockType,
 }
 
+struct RunDecoration {
+    highlight: Option<Vec4f>,
+    ink: Vec4f,
+    underline: bool,
+    strike: bool,
+}
+
+impl RunDecoration {
+    fn draw(&self, cx: &mut Cx2d, block: &mut DrawFlowBlock, rect: Rect) {
+        if rect.size.x <= 0.0 {
+            return;
+        }
+        if let Some(color) = self.highlight {
+            // The same rounded background as a code block, with no layout padding.
+            let kind = std::mem::replace(&mut block.block_type, FlowBlockType::Code);
+            let old = std::mem::replace(&mut block.code_color, color);
+            block.draw_abs(cx, Rect {
+                pos: rect.pos - dvec2(2.0, 1.0),
+                size: rect.size + dvec2(4.0, 2.0),
+            });
+            block.code_color = old;
+            block.block_type = kind;
+        }
+        if self.underline || self.strike {
+            let old = std::mem::replace(&mut block.line_color, self.ink);
+            for (enabled, kind) in [(self.underline, FlowBlockType::Underline), (self.strike, FlowBlockType::Strikethrough)] {
+                if enabled {
+                    let saved = std::mem::replace(&mut block.block_type, kind);
+                    block.draw_abs(cx, rect);
+                    block.block_type = saved;
+                }
+            }
+            block.line_color = old;
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct StackCounter(usize);
 impl StackCounter {
@@ -322,7 +389,89 @@ impl StackCounter {
     }
 }
 
-/// Which of TextFlow's five text styles a run is drawn with.
+/// Horizontal alignment of the visual lines of a paragraph.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextFlowAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+
+impl TextFlowAlign {
+    fn offset(self, slack: f64) -> f64 {
+        match self {
+            Self::Left | Self::Justify => 0.0,
+            Self::Center => slack * 0.5,
+            Self::Right => slack,
+        }
+    }
+}
+
+// Each draw may finish several rows and leave its last open to other styles.
+// The glyphs, decoration quads and hit areas share one align range per span.
+struct RowSpan {
+    entries: std::ops::Range<usize>,
+    segment: Option<usize>,
+    row: usize,
+    end_x: f64,
+    gap: f64,
+    trailing: f64,
+}
+
+#[derive(Default)]
+struct PendingRow {
+    align: TextFlowAlign,
+    right: f64,
+    y: f64,
+    spans: Vec<RowSpan>,
+}
+
+impl PendingRow {
+    fn finish(&mut self, cx: &mut Cx2d, tracker: &mut SelectionTracker, wrapped: bool) -> f64 {
+        let Some(last) = self.spans.last_mut() else { return 0.0 };
+        // Hanging white space after the last word doesn't open a gap.
+        last.gap = 0.0;
+        let slack = (self.right - last.end_x + if wrapped { last.trailing } else { 0.0 }).max(0.0);
+        let mut dx = self.align.offset(slack);
+        let extra = if wrapped && self.align == TextFlowAlign::Justify {
+            let gaps = self.spans.iter().filter(|span| span.gap > 0.0).count();
+            slack / gaps.max(1) as f64
+        } else {
+            0.0
+        };
+        for span in self.spans.drain(..) {
+            // Limit the full width of a stretched space to 2.5 times its advance.
+            let grow = extra.min(1.5 * span.gap);
+            if dx == 0.0 && grow == 0.0 {
+                continue;
+            }
+            cx.shift_align_entries(span.entries.start, span.entries.end, dx, 0.0);
+            match span.segment.and_then(|index| tracker.segments.get_mut(index)) {
+                Some(SelectionSegment::Text { laidout_text, origin, font_scale, .. }) => {
+                    if laidout_text.rows.len() == 1 && grow == 0.0 {
+                        origin.x += dx;
+                    } else {
+                        // Never mutate a cached layout. A run that spans several
+                        // rows gets its own copy on the first row that moves.
+                        let text = Rc::make_mut(laidout_text);
+                        let row = &mut text.rows[span.row];
+                        row.origin_in_lpxs.x += dx as f32 / *font_scale;
+                        row.width_in_lpxs += grow as f32 / *font_scale;
+                        text.size_in_lpxs.width = text.size_in_lpxs.width.max(row.origin_in_lpxs.x + row.width_in_lpxs);
+                    }
+                }
+                Some(SelectionSegment::Gap { rect, .. }) => rect.pos.x += dx,
+                _ => {}
+            }
+            dx += grow;
+        }
+        dx
+    }
+}
+
+/// Which of TextFlow's text styles a run is drawn with.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum TextStyleSlot {
     Normal,
@@ -330,7 +479,13 @@ enum TextStyleSlot {
     Italic,
     BoldItalic,
     Fixed,
+    Serif,
+    SerifBold,
+    SerifItalic,
+    SerifBoldItalic,
 }
+
+const STYLE_COUNT: usize = TextStyleSlot::SerifBoldItalic as usize + 1;
 
 /// The style a run of text gets from TextFlow's style stacks.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -342,9 +497,15 @@ pub(crate) struct RunStyle {
 }
 
 impl RunStyle {
-    fn get_text_style_slot(&self) -> TextStyleSlot {
-        match (self.is_fixed, self.is_bold, self.is_italic) {
-            (true, _, _) => TextStyleSlot::Fixed,
+    fn get_text_style_slot(&self, serif: bool) -> TextStyleSlot {
+        if self.is_fixed {
+            return TextStyleSlot::Fixed;
+        }
+        match (serif, self.is_bold, self.is_italic) {
+            (true, true, true) => TextStyleSlot::SerifBoldItalic,
+            (true, true, false) => TextStyleSlot::SerifBold,
+            (true, false, true) => TextStyleSlot::SerifItalic,
+            (true, false, false) => TextStyleSlot::Serif,
             (false, true, true) => TextStyleSlot::BoldItalic,
             (false, true, false) => TextStyleSlot::Bold,
             (false, false, true) => TextStyleSlot::Italic,
@@ -396,6 +557,62 @@ pub enum SelectionSegment {
         /// Length of the widget's text in the accumulated buffer
         text_len: usize,
     },
+}
+
+/// A tracked run or object in an aligned table cell: its segment, and an
+/// aligned area at its first row with that row's draw-time position.
+/// Whole cells shown selected (see [`TextFlow::set_cell_selection`]): in
+/// the `table`th table the flow draws (from zero), its `rows` (zero the
+/// header) and `columns`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellSelection {
+    pub table: usize,
+    pub rows: std::ops::Range<usize>,
+    pub columns: std::ops::Range<usize>,
+}
+
+struct CellAnchor {
+    segment: usize,
+    area: Area,
+    drawn: DVec2,
+}
+
+/// The run's layout with its rows where they were drawn. A row after the first starts on the
+/// turtle's next line, below anything taller than the text on the first row's line (a picture,
+/// a display formula), where the layout put it at the text's own pitch. The selection, the
+/// caret and the page-break bands read the run's rows, so they take these. `row_tops` holds
+/// each row's drawn top; a run drawn as one walk moves no row.
+fn rows_as_drawn(text: Rc<LaidoutText>, row_tops: &[f64], font_scale: f32) -> Rc<LaidoutText> {
+    if text.rows.len() < 2 || row_tops.len() != text.rows.len() || font_scale <= 0.0 {
+        return text;
+    }
+    let top = |row: &LaidoutRow| f64::from((row.origin_in_lpxs.y - row.ascender_in_lpxs) * font_scale);
+    let first = row_tops[0] - top(&text.rows[0]);
+    let moved: Vec<f32> = text
+        .rows
+        .iter()
+        .zip(row_tops)
+        .map(|(row, drawn)| ((drawn - first - top(row)) / f64::from(font_scale)) as f32)
+        .collect();
+    if moved.iter().all(|dy| dy.abs() < 0.01) {
+        return text;
+    }
+    let mut text = (*text).clone();
+    for (row, dy) in text.rows.iter_mut().zip(&moved) {
+        row.origin_in_lpxs.y += dy;
+    }
+    text.size_in_lpxs.height += moved.last().copied().unwrap_or(0.0);
+    Rc::new(text)
+}
+
+/// Notes a run's first row as an aligned area, which the cell's alignment
+/// moves with the run's text.
+fn anchor_run(cx: &mut Cx2d, anchor: &mut Option<(Area, DVec2)>, rect: Rect) {
+    if anchor.is_none() {
+        let mut area = Area::Empty;
+        cx.add_aligned_rect_area(&mut area, rect);
+        *anchor = Some((area, rect.pos));
+    }
 }
 
 /// Tracks all segments during drawing for selection support
@@ -456,6 +673,11 @@ impl SelectionTracker {
         self.text.push('\n');
     }
 
+    /// Separates a table row's cells in the text, as copying a table gives them.
+    pub fn push_cell_break(&mut self) {
+        self.text.push('\t');
+    }
+
     pub fn total_len(&self) -> usize {
         self.text.len()
     }
@@ -502,6 +724,15 @@ impl SelectionTracker {
                         && local_point.y >= 0.0
                         && local_point.y <= size.height
                     {
+                        // A wrapped run's widest line can reach across the
+                        // next run on its shorter, independently aligned last line.
+                        if let Some(last) = laidout_text.rows.last() {
+                            if local_point.y >= last.origin_in_lpxs.y - last.ascender_in_lpxs
+                                && local_point.x > last.origin_in_lpxs.x + last.width_in_lpxs
+                            {
+                                continue;
+                            }
+                        }
                         let cursor = laidout_text.point_in_lpxs_to_cursor(local_point);
                         return Some(text_start + cursor.index);
                     }
@@ -535,7 +766,7 @@ impl SelectionTracker {
 
     /// Find the nearest character index when point is outside all segments
     fn nearest_index(&self, cx: &Cx, point: DVec2, live: DVec2) -> Option<usize> {
-        let mut best: Option<(usize, f64)> = None;
+        let mut best: Option<(usize, (f64, f64))> = None;
 
         for segment in &self.segments {
             match segment {
@@ -599,7 +830,10 @@ impl SelectionTracker {
         best.map(|(idx, _)| idx)
     }
 
-    fn point_to_rect_distance(point: DVec2, rect: Rect) -> f64 {
+    /// How far `point` is from `rect`, vertically then horizontally: the
+    /// nearest text is on the nearest line, then the nearest along it (a
+    /// point right of a table cell's text finds that cell's row).
+    fn point_to_rect_distance(point: DVec2, rect: Rect) -> (f64, f64) {
         let dx = if point.x < rect.pos.x {
             rect.pos.x - point.x
         } else if point.x > rect.pos.x + rect.size.x {
@@ -614,7 +848,7 @@ impl SelectionTracker {
         } else {
             0.0
         };
-        (dx * dx + dy * dy).sqrt()
+        (dy, dx)
     }
 
     /// Screen-space bands for one mark: one per row the mark touches, each
@@ -687,7 +921,18 @@ impl SelectionTracker {
     pub fn selection_rects(&self, start: usize, end: usize) -> Vec<Rect> {
         let mut rects = Vec::new();
 
-        for segment in &self.segments {
+        // Justified text can have one segment per word. Skip unrelated
+        // segments when painting each occurrence of a search term.
+        let offset = |s: &SelectionSegment| match s {
+            SelectionSegment::Text { text_start, .. }
+            | SelectionSegment::Gap { text_start, .. }
+            | SelectionSegment::WidgetText { text_start, .. } => *text_start,
+        };
+        let first = self.segments.partition_point(|s| offset(s) < start).saturating_sub(1);
+        for segment in &self.segments[first..] {
+            if offset(segment) >= end {
+                break;
+            }
             match segment {
                 SelectionSegment::Text {
                     laidout_text,
@@ -749,6 +994,81 @@ impl SelectionTracker {
 
         rects
     }
+
+    /// The caret's line box at flat index `index`, zero wide, in draw-time
+    /// coordinates. On the boundary between two runs the left run's end is
+    /// taken; where a wrap separates them, `prefer_next_row` takes the next
+    /// run's start instead, as a cursor at a wrapped row's end does.
+    pub fn caret_rect(&self, index: usize, prefer_next_row: bool) -> Option<Rect> {
+        let mut left: Option<Rect> = None;
+        for segment in &self.segments {
+            let rect = match segment {
+                SelectionSegment::Text {
+                    laidout_text,
+                    origin,
+                    font_scale,
+                    text_start,
+                } => {
+                    let end = text_start + laidout_text.text.len();
+                    if index < *text_start || index > end || laidout_text.rows.is_empty() {
+                        continue;
+                    }
+                    let cursor = Cursor {
+                        index: index - text_start,
+                        prefer_next_row,
+                    };
+                    let position = laidout_text.cursor_to_position(cursor);
+                    let row = &laidout_text.rows[position.row_index];
+                    let scale = *font_scale as f64;
+                    let rect = Rect {
+                        pos: *origin
+                            + dvec2(
+                                position.x_in_lpxs as f64 * scale,
+                                (row.origin_in_lpxs.y - row.ascender_in_lpxs) as f64 * scale,
+                            ),
+                        size: dvec2(
+                            0.0,
+                            (row.ascender_in_lpxs - row.descender_in_lpxs) as f64 * scale,
+                        ),
+                    };
+                    if index < end {
+                        return Some(match left {
+                            Some(left) if !prefer_next_row || rect.pos.y <= left.pos.y + 0.5 => left,
+                            _ => rect,
+                        });
+                    }
+                    rect
+                }
+                SelectionSegment::Gap { rect, text_start } => {
+                    let end = text_start + '\u{FFFC}'.len_utf8();
+                    if index == *text_start {
+                        Rect { pos: rect.pos, size: dvec2(0.0, rect.size.y) }
+                    } else if index == end {
+                        Rect {
+                            pos: rect.pos + dvec2(rect.size.x, 0.0),
+                            size: dvec2(0.0, rect.size.y),
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+                SelectionSegment::WidgetText { .. } => continue,
+            };
+            match left {
+                // Two runs meet at `index`: the left one, unless a wrap
+                // between them and the caret prefers the next row.
+                Some(previous) => {
+                    return Some(if prefer_next_row && rect.pos.y > previous.pos.y + 0.5 {
+                        rect
+                    } else {
+                        previous
+                    });
+                }
+                None => left = Some(rect),
+            }
+        }
+        left
+    }
 }
 
 // this widget has a retained and an immediate mode api
@@ -770,6 +1090,14 @@ pub struct TextFlow {
     pub text_style_bold_italic: TextStyle,
     #[live]
     pub text_style_fixed: TextStyle,
+    #[live]
+    pub text_style_serif: TextStyle,
+    #[live]
+    pub text_style_serif_bold: TextStyle,
+    #[live]
+    pub text_style_serif_italic: TextStyle,
+    #[live]
+    pub text_style_serif_bold_italic: TextStyle,
     #[live]
     pub draw_block: DrawFlowBlock,
 
@@ -802,6 +1130,15 @@ pub struct TextFlow {
     #[rust]
     pub font_colors: SmallVec<[Vec4f; 8]>,
     #[rust]
+    pub highlight_colors: SmallVec<[Option<Vec4f>; 8]>,
+    #[rust]
+    pub serif: StackCounter,
+    /// Set at the start of a paragraph. A hard break ends its final row.
+    #[rust]
+    pub align: TextFlowAlign,
+    #[rust]
+    pending_row: PendingRow,
+    #[rust]
     pub bold: StackCounter,
     #[rust]
     pub italic: StackCounter,
@@ -816,12 +1153,11 @@ pub struct TextFlow {
     #[rust]
     pub code_block: StackCounter,
 
-    /// (Ascender, descender) in ems per style slot (normal/bold/italic/
-    /// bold_italic/fixed), probed lazily via a tiny layout call. Used to
+    /// (Ascender, descender) in ems per style slot, probed lazily via a tiny layout call. Used to
     /// baseline-align mixed runs: a 0.85x inline-code run must sit ON the
     /// line's baseline, not hang from its top.
     #[rust]
-    style_metrics_em: [Option<(f32, f32)>; 5],
+    style_metrics_em: [Option<(f32, f32)>; STYLE_COUNT],
     #[rust]
     pub item_counter: u64,
     #[rust]
@@ -872,11 +1208,13 @@ pub struct TextFlow {
     /// Where what follows our next runs starts, which we find the room for once one ends on the last line.
     #[rust]
     pending_following_room: Option<PendingFollowingRoom>,
-    /// The ellipsis width in each of our five text styles, with the font family and generation we measured it in.
+    /// The ellipsis width in each text style, with the font family and generation we measured it in.
     #[rust]
-    ellipsis_widths_in_ems: Cell<[Option<(FontFamilyId, u64, f32)>; 5]>,
+    ellipsis_widths_in_ems: Cell<[Option<(FontFamilyId, u64, f32)>; STYLE_COUNT]>,
     #[rust]
     inline_content_start_pos: DVec2,
+    #[rust]
+    inline_align_start: Option<(usize, usize)>,
     #[rust]
     was_text_drawn_in_inline_content: bool,
     #[rust]
@@ -891,6 +1229,10 @@ pub struct TextFlow {
     /// Where the last run ended and how it was laid out, while `max_lines` is set.
     #[rust]
     last_run_end: Option<(DVec2, Rc<LaidoutText>)>,
+    /// The empty space after our content on its last line, which is absolute while we draw
+    /// and relative to our area once we've ended.
+    #[rust]
+    last_line_free_space: Option<Rect>,
 
     #[rust]
     pub areas_tracker: RectAreasTracker,
@@ -927,22 +1269,42 @@ pub struct TextFlow {
     table_cell_layout: Layout,
     #[rust]
     pub table_num_columns: usize,
-    /// Horizontal text alignment applied by the layouter within the
-    /// currently active table cell. Set by `begin_table_cell`, cleared
+    /// Horizontal alignment of the currently active table cell, which its
+    /// turtle applies to each of its rows. Set by `begin_table_cell`, cleared
     /// by `end_table_cell`. Outside a cell it is always 0.0 (left).
     #[rust]
     pub cell_text_align_x: f64,
+    /// The tracked runs of the aligned cell being drawn, with where each
+    /// was drawn, until the cell aligns them.
+    #[rust]
+    cell_anchors: Vec<CellAnchor>,
+    /// The table rows drawn (top and bottom, draw-time), while the flow
+    /// tracks its text: a page break does not cut them.
+    #[rust]
+    table_rows: Vec<std::ops::Range<f64>>,
     #[rust]
     pub in_table_header: bool,
     #[rust]
     table_row_cell_rects: Vec<Rect>,
     #[rust]
-    pub table_row_is_header: bool,
-    #[rust]
     table_is_first_row: bool,
+    /// The cells shown selected, the tables begun in this draw, the row of
+    /// the open table (zero the header), and the selected cells' rects.
+    #[rust]
+    cell_selection: Option<CellSelection>,
+    #[rust]
+    tables_begun: usize,
+    #[rust]
+    table_row: usize,
+    #[rust]
+    cell_washes: Vec<Rect>,
     /// The row each table we're in has open, whose cells all start on its first line.
     #[rust]
     open_table_rows: SmallVec<[Option<TableRowLines>; 2]>,
+    /// Per open row, innermost last: the ground a header row began (`None` for a body row).
+    /// A row ends the way it began, whatever a cell or a table nested in one began meanwhile.
+    #[rust]
+    open_row_grounds: SmallVec<[Option<Area>; 2]>,
     #[live]
     pub inline_code_padding: Inset,
     #[live]
@@ -977,6 +1339,10 @@ pub struct TextFlow {
     #[live]
     pub draw_selection: DrawColor,
 
+    /// The wash under found text (a [`TextMarkKind::Match`] mark).
+    #[live]
+    pub draw_match: DrawTextMatch,
+
     #[live]
     pub draw_mark: DrawTextMark,
 
@@ -988,6 +1354,13 @@ pub struct TextFlow {
     /// Enable text selection
     #[live(false)]
     pub selectable: bool,
+
+    /// The host owns the selection: the flow tracks its text and draws the
+    /// selection the host sets ([`TextFlow::set_selection`]) as `selectable`
+    /// does, but takes no presses or key focus for it. For an editor that
+    /// hit-tests the flow and keeps its own caret.
+    #[live(false)]
+    pub host_selection: bool,
 
     /// Selection anchor (start) character index
     #[rust]
@@ -1139,6 +1512,7 @@ impl TextFlow {
         }
         self.flush_block_margin(cx);
         self.inline_content_start_pos = cx.turtle().pos();
+        self.inline_align_start = self.aligns_rows(cx).then(|| (cx.align_list_len(), self.selection_tracker.segments.len()));
         self.was_text_drawn_in_inline_content = false;
         if self.max_lines == 0 {
             return None;
@@ -1184,6 +1558,11 @@ impl TextFlow {
     fn get_row_end(cx: &Cx2d) -> f64 {
         let inner = cx.turtle().inner_rect();
         inner.pos.x + inner.size.x
+    }
+
+    fn aligns_rows(&self, cx: &Cx2d) -> bool {
+        self.align != TextFlowAlign::Left && self.cell_text_align_x == 0.0
+            && Self::get_row_end(cx).is_finite() && self.draw_text.font_scale > 0.0
     }
 
     /// Whether the turtle is on another row than the one the last item we charged ended on.
@@ -1237,6 +1616,9 @@ impl TextFlow {
     /// Counts a drawn inline widget as content on its line. If it drew nothing, the block
     /// start (and pending margin) that `begin_inline_content` used up are put back.
     pub(crate) fn end_inline_widget(&mut self, cx: &Cx2d, block_start_state: (bool, f64)) {
+        if cx.turtle().pos() != self.inline_content_start_pos {
+            self.track_last_line_end(cx);
+        }
         if !self.collapse_block_margins {
             return;
         }
@@ -1259,6 +1641,23 @@ impl TextFlow {
             // image, is atomic: a line can break on either side of it.
             if cx.turtle().pos() != self.inline_content_start_pos {
                 self.line_break_before = PrecedingContext::AFTER_ATOMIC_INLINE;
+                if let Some((start, segment)) = self.inline_align_start.take() {
+                    let pos = cx.turtle().pos();
+                    if self.pending_row.y != pos.y {
+                        self.pending_row.finish(cx, &mut self.selection_tracker, true);
+                    }
+                    self.pending_row.align = self.align;
+                    self.pending_row.right = Self::get_row_end(cx);
+                    self.pending_row.y = pos.y;
+                    self.pending_row.spans.push(RowSpan {
+                        entries: start..cx.align_list_len(),
+                        segment: (segment < self.selection_tracker.segments.len()).then_some(segment),
+                        row: 0,
+                        end_x: pos.x,
+                        gap: 0.0,
+                        trailing: 0.0,
+                    });
+                }
             }
         }
         if self.max_lines > 0 && self.has_left_uncharged_row(cx) {
@@ -1586,7 +1985,7 @@ impl Widget for TextFlow {
                 }
             }
             Hit::FingerDown(fe) if fe.is_primary_hit() => {
-                cx.set_key_focus(self.area);
+                cx.set_key_focus_from_user(self.area);
                 if fe.device.is_touch() {
                     cx.hide_clipboard_actions();
                 }
@@ -1600,6 +1999,10 @@ impl Widget for TextFlow {
                         None
                     };
                     self.is_selecting = true;
+                    // A mouse drag selects text, so no scroller around us takes it over. A touch drag still scrolls.
+                    if !fe.device.is_touch() {
+                        cx.claim_finger_drag(fe.digit_id);
+                    }
                     self.redraw(cx);
                 }
             }
@@ -1658,7 +2061,7 @@ impl Widget for TextFlow {
                 key_code: KeyCode::KeyA,
                 modifiers,
                 ..
-            }) if modifiers.is_primary() => {
+            }) if modifiers.is_edit_primary() => {
                 self.select_all();
                 self.redraw(cx);
             }
@@ -1679,6 +2082,7 @@ impl TextFlow {
         self.skipped_block_depth = 0;
         self.last_row_y = f64::NAN;
         self.last_run_end = None;
+        self.last_line_free_space = None;
         self.is_holding_inline_content = false;
         self.is_wrap_off_for_inline_content = false;
         self.overrun_start_x = None;
@@ -1705,6 +2109,10 @@ impl TextFlow {
         self.bold.clear();
         self.italic.clear();
         self.fixed.clear();
+        self.serif.clear();
+        self.highlight_colors.clear();
+        self.pending_row.spans.clear();
+        self.inline_align_start = None;
         self.underline.clear();
         self.strikethrough.clear();
         self.inline_code.clear();
@@ -1718,10 +2126,14 @@ impl TextFlow {
         self.table_num_columns = 0;
         self.in_table_header = false;
         self.table_row_cell_rects.clear();
-        self.table_row_is_header = false;
         self.table_is_first_row = false;
         self.open_table_rows.clear();
+        self.open_row_grounds.clear();
+        self.tables_begun = 0;
+        self.cell_washes.clear();
         self.cell_text_align_x = 0.0;
+        self.cell_anchors.clear();
+        self.table_rows.clear();
         self.pending_block_margin = 0.0;
         self.is_at_block_start = true;
     }
@@ -1800,6 +2212,10 @@ impl TextFlow {
             TextStyleSlot::Italic => &self.text_style_italic,
             TextStyleSlot::BoldItalic => &self.text_style_bold_italic,
             TextStyleSlot::Fixed => &self.text_style_fixed,
+            TextStyleSlot::Serif => &self.text_style_serif,
+            TextStyleSlot::SerifBold => &self.text_style_serif_bold,
+            TextStyleSlot::SerifItalic => &self.text_style_serif_italic,
+            TextStyleSlot::SerifBoldItalic => &self.text_style_serif_bold_italic,
         }
     }
 
@@ -1813,11 +2229,15 @@ impl TextFlow {
             TextStyleSlot::Italic => &mut self.text_style_italic,
             TextStyleSlot::BoldItalic => &mut self.text_style_bold_italic,
             TextStyleSlot::Fixed => &mut self.text_style_fixed,
+            TextStyleSlot::Serif => &mut self.text_style_serif,
+            TextStyleSlot::SerifBold => &mut self.text_style_serif_bold,
+            TextStyleSlot::SerifItalic => &mut self.text_style_serif_italic,
+            TextStyleSlot::SerifBoldItalic => &mut self.text_style_serif_bold_italic,
         };
         (text_style, &mut self.draw_text)
     }
 
-    /// (Ascender, descender) in ems (descender positive) of one of the five
+    /// (Ascender, descender) in ems (descender positive) of one of the
     /// run styles, probed once via a tiny layout call and cached.
     fn style_metrics_em(&mut self, cx: &mut Cx2d, slot: TextStyleSlot) -> (f32, f32) {
         if let Some(v) = self.style_metrics_em[slot as usize] {
@@ -1898,18 +2318,18 @@ impl TextFlow {
     pub(crate) fn measure_text_in_lpxs(&mut self, cx: &mut Cx2d, text: &str, style: RunStyle) -> f32 {
         self.draw_text.max_lines = 0;
         self.draw_text.text_overflow = TextOverflow::Clip;
-        self.layout_probe(cx, style.get_text_style_slot(), style.font_size, text).size_in_lpxs.width
+        self.layout_probe(cx, style.get_text_style_slot(self.serif.value() > 0), style.font_size, text).size_in_lpxs.width
     }
 
     /// Shapes `text` the way a run in `style` draws it, and returns it with the run's font size in lpxs.
     pub(crate) fn shape_text(&self, cx: &mut Cx2d, text: &str, style: RunStyle) -> (Rc<ShapedText>, f32) {
-        let shaped_text = self.get_text_style(style.get_text_style_slot()).get_or_shape(cx, text);
+        let shaped_text = self.get_text_style(style.get_text_style_slot(self.serif.value() > 0)).get_or_shape(cx, text);
         (shaped_text, style.font_size * LPXS_PER_PT)
     }
 
     /// Measures the ellipsis that a run in `style` ends with when it gets cut.
     pub(crate) fn measure_ellipsis_in_lpxs(&self, cx: &mut Cx2d, style: RunStyle) -> f32 {
-        let slot = style.get_text_style_slot();
+        let slot = style.get_text_style_slot(self.serif.value() > 0);
         let text_style = self.get_text_style(slot);
         let font_family_id = text_style.font_family_id();
         // We read this before measuring, since measuring can load a fallback font and change it.
@@ -1953,7 +2373,7 @@ impl TextFlow {
 
     /// Measures the hyphen a run in `style` draws where a row wraps after a soft hyphen.
     pub(crate) fn measure_hyphen_in_lpxs(&mut self, cx: &mut Cx2d, style: RunStyle) -> f32 {
-        let hyphen = self.get_text_style(style.get_text_style_slot()).get_hyphen(cx);
+        let hyphen = self.get_text_style(style.get_text_style_slot(self.serif.value() > 0)).get_hyphen(cx);
         self.measure_text_in_lpxs(cx, hyphen, style)
     }
 
@@ -1962,16 +2382,22 @@ impl TextFlow {
     }
 
     pub fn end(&mut self, cx: &mut Cx2d) {
+        self.finish_line(cx);
         self.draw_text.end_deferred_slug_flush(cx);
 
-        // Draw selection highlight before finishing the turtle, then the
-        // marks over it: a mark under a selected word must stay visible.
+        // Draw found text and the selection before finishing the turtle,
+        // then the other marks over them: a mark under a selected word must
+        // stay visible.
+        self.draw_found_rects(cx);
         self.draw_selection_rects(cx);
         self.draw_mark_rects(cx);
 
         cx.end_turtle_with_area(&mut self.area);
         self.drawn_pos = self.area.rect(cx).pos;
         self.items.as_mut().unwrap().retain_visible();
+        if let Some(free_space) = &mut self.last_line_free_space {
+            free_space.pos -= self.drawn_pos;
+        }
 
         // The wipe: text drawn while it runs gets its edge, and it asks for
         // frames until it is done. A finished wipe leaves the text alone.
@@ -1979,6 +2405,23 @@ impl TextFlow {
             self.draw_text.set_total_chars(cx, self.wipe.front());
             self.next_frame = cx.new_next_frame();
         }
+    }
+
+    /// Returns the empty space after our content on its last line (relative to our area), where a widget drawn
+    /// after us can sit, or `None` if the content ends in a box like a quote or a code block.
+    pub fn last_line_free_space(&self) -> Option<Rect> {
+        self.last_line_free_space
+    }
+
+    /// Notes that our content so far ends where the turtle is.
+    fn track_last_line_end(&mut self, cx: &Cx2d) {
+        let turtle = cx.turtle();
+        let pos = turtle.pos();
+        let inner = turtle.inner_rect();
+        self.last_line_free_space = Some(Rect {
+            pos,
+            size: dvec2(inner.pos.x + inner.size.x - pos.x, turtle.row_height()),
+        });
     }
 
     /// Streamed text: new chars wipe in. Call before drawing.
@@ -2011,7 +2454,7 @@ impl TextFlow {
     /// after the glyphs are placed, and neither can do that from the drawn
     /// glyphs alone. A flow with neither pays for none of it.
     fn tracks_text(&self) -> bool {
-        self.selectable || !self.marks.is_empty()
+        self.selectable || self.host_selection || !self.marks.is_empty()
     }
 
     /// Mark a stretch of this flow's text as wrong, doubtful or noteworthy,
@@ -2057,6 +2500,9 @@ impl TextFlow {
         }
         let band_height = self.draw_mark.band_height();
         for mark in self.marks.as_slice() {
+            if mark.kind == TextMarkKind::Match {
+                continue;
+            }
             self.draw_mark.mark_kind = mark.kind;
             for rect in self.selection_tracker.mark_rects(*mark, band_height) {
                 self.draw_mark.draw_abs(cx, rect);
@@ -2064,10 +2510,34 @@ impl TextFlow {
         }
     }
 
+    /// Wash the text of every Match mark, the rows it covers full height.
+    ///
+    /// The wash's layer opens here, after the flow's blocks: a table header's
+    /// or a code block's own background, drawn between the glyphs, would
+    /// cover a layer opened before them. It washes over the text as the
+    /// flow's selection does. A flow with no match opens none.
+    fn draw_found_rects(&mut self, cx: &mut Cx2d) {
+        if !self.marks.as_slice().iter().any(|mark| mark.kind == TextMarkKind::Match) {
+            return;
+        }
+        self.draw_match.new_draw_call(cx);
+        for mark in self.marks.as_slice() {
+            if mark.kind == TextMarkKind::Match {
+                for rect in self.selection_tracker.selection_rects(mark.start, mark.end) {
+                    self.draw_match.draw_abs(cx, rect);
+                }
+            }
+        }
+    }
+
     /// Draw selection highlight rectangles
     fn draw_selection_rects(&mut self, cx: &mut Cx2d) {
-        if !self.selectable {
+        if !self.selectable && !self.host_selection {
             return;
+        }
+        for index in 0..self.cell_washes.len() {
+            let rect = self.cell_washes[index];
+            self.draw_selection.draw_abs(cx, rect);
         }
 
         let start = self.selection_anchor.min(self.selection_cursor);
@@ -2171,11 +2641,18 @@ impl TextFlow {
     /// Set selection range (for external control, e.g., cross-TextFlow selection).
     /// Propagates sub-ranges to child WidgetText widgets so they draw their own selection.
     pub fn set_selection(&mut self, anchor: usize, cursor: usize) {
-        if self.selectable {
+        if self.selectable || self.host_selection {
             self.selection_anchor = anchor;
             self.selection_cursor = cursor;
             self.propagate_selection_to_children();
         }
+    }
+
+    /// Shows whole cells of a table selected, washed as a selection is (a
+    /// host that selects cells sets no text selection over them); None
+    /// shows none. It holds until changed.
+    pub fn set_cell_selection(&mut self, cells: Option<CellSelection>) {
+        self.cell_selection = cells;
     }
 
     /// Propagate the current selection range to child widgets (e.g., CodeView).
@@ -2217,6 +2694,114 @@ impl TextFlow {
             .collect()
     }
 
+    /// The caret's line box at flat index `index` of this flow's text, zero
+    /// wide, in the coordinates the flow was drawn at (see
+    /// [`SelectionTracker::caret_rect`]). Needs the flow to track its text.
+    pub fn caret_rect(&self, index: usize, prefer_next_row: bool) -> Option<Rect> {
+        self.selection_tracker.caret_rect(index, prefer_next_row)
+    }
+
+    /// The boxes flat range `start..end` of this flow's text fills, one per
+    /// row it touches, in the coordinates the flow was drawn at (see
+    /// [`SelectionTracker::selection_rects`]). Needs the flow to track its text.
+    pub fn selection_rects(&self, start: usize, end: usize) -> Vec<Rect> {
+        self.selection_tracker.selection_rects(start, end)
+    }
+
+    /// How far the flow moved since it was drawn (a scroll that did not
+    /// redraw it); add it to a draw-time rect to get where it is now.
+    pub fn drawn_shift(&self, cx: &Cx) -> DVec2 {
+        self.shift(cx)
+    }
+
+    /// Takes a line of text's height where the next run would start and
+    /// returns that place as a zero-wide rect, in draw-time coordinates: where
+    /// a caret stands on a line with no text (an empty paragraph or item).
+    pub fn draw_caret_anchor(&mut self, cx: &mut Cx2d) -> Rect {
+        self.flush_block_margin(cx);
+        let (height_in_lpxs, _) = self.get_line_height_and_baseline_in_lpxs(cx);
+        let height = height_in_lpxs as f64 * self.draw_text.font_scale as f64;
+        let mut pos = cx.turtle().pos();
+        pos.x += self.align.offset((Self::get_row_end(cx) - pos.x).max(0.0));
+        self.make_line_as_tall_as_text(cx);
+        Rect {
+            pos,
+            size: dvec2(0.0, height),
+        }
+    }
+
+    /// Holds a place in the flow's text where it drew nothing (an empty
+    /// table cell): an object character a caret stands before and after, at
+    /// where the next run would start, which a press near it finds.
+    pub fn draw_caret_place(&mut self, cx: &mut Cx2d) {
+        let rect = self.draw_caret_anchor(cx);
+        self.track_object(cx, rect);
+    }
+
+    /// Holds one object character in the flow's text for something drawn in
+    /// place of text (a picture): a caret stands before and after it, a press
+    /// on `rect` finds it, and a selection over it covers `rect`. `rect` is
+    /// where it was drawn, in this draw's coordinates.
+    pub fn track_object(&mut self, cx: &mut Cx2d, rect: Rect) {
+        if self.tracks_text() {
+            self.selection_tracker.push_gap(rect);
+            // In an aligned cell the cell's end moves it as far as it
+            // aligned what it holds.
+            if self.cell_text_align_x != 0.0 {
+                let mut area = Area::Empty;
+                cx.add_aligned_rect_area(&mut area, rect);
+                let segment = self.selection_tracker.segments.len() - 1;
+                self.cell_anchors.push(CellAnchor { segment, area, drawn: rect.pos });
+            }
+        }
+    }
+
+    /// The object (`track_object`, or a held place) drawn under `abs`: where
+    /// it stands in the flow's text. Only a press on the object itself finds
+    /// it, never one merely nearest to it.
+    pub fn object_at(&self, cx: &Cx, abs: DVec2) -> Option<usize> {
+        let point = abs - self.shift(cx);
+        self.selection_tracker.segments.iter().find_map(|segment| match segment {
+            SelectionSegment::Gap { rect, text_start } if rect.contains(point) => Some(*text_start),
+            _ => None,
+        })
+    }
+
+    /// Bands across what the flow drew last that a page break must not cut:
+    /// each line of text, each object in the text (a picture, a widget, a
+    /// held place) and each table row, from the flow's top, in no particular
+    /// order. Empty unless the flow tracks its text.
+    pub fn break_hints(&self, cx: &Cx) -> Vec<std::ops::Range<f64>> {
+        let top = self.drawn_pos.y;
+        let mut bands = Vec::new();
+        for segment in &self.selection_tracker.segments {
+            match segment {
+                SelectionSegment::Text { laidout_text, origin, font_scale, .. } => {
+                    let scale = *font_scale as f64;
+                    for row in &laidout_text.rows {
+                        let y = origin.y + (row.origin_in_lpxs.y - row.ascender_in_lpxs) as f64 * scale - top;
+                        bands.push(y..y + (row.ascender_in_lpxs - row.descender_in_lpxs) as f64 * scale);
+                    }
+                }
+                SelectionSegment::Gap { rect, .. } => bands.push(rect.pos.y - top..rect.pos.y + rect.size.y - top),
+                SelectionSegment::WidgetText { area, .. } => {
+                    // Where the widget is now, less how far the flow moved.
+                    let rect = area.rect(cx);
+                    let y = rect.pos.y - self.shift(cx).y - top;
+                    bands.push(y..y + rect.size.y);
+                }
+            }
+        }
+        bands.extend(self.table_rows.iter().map(|row| row.start - top..row.end - top));
+        bands
+    }
+
+    /// The text the flow tracks, as drawn (its flat indices index it), for a
+    /// host that steps a caret through it. Empty unless the flow tracks text.
+    pub fn tracked_text(&self) -> &str {
+        &self.selection_tracker.text
+    }
+
     /// Get the total text length
     pub fn text_len(&self) -> usize {
         self.selection_tracker.total_len()
@@ -2251,6 +2836,7 @@ impl TextFlow {
     }
 
     pub fn end_code(&mut self, cx: &mut Cx2d) {
+        self.finish_line(cx);
         if self.skip_end_of_skipped_block() {
             return;
         }
@@ -2264,8 +2850,21 @@ impl TextFlow {
         self.draw_block.draw_vars.area = area;
         self.draw_block.end(cx);
         self.end_block_box(cx, self.code_walk);
+        self.last_line_free_space = None;
         if self.tracks_text() {
             self.selection_tracker.push_newline();
+        }
+    }
+
+    /// Finishes paragraph alignment before a hard break, a block boundary,
+    /// or a host that needs final caret positions before ending the flow.
+    pub fn finish_line(&mut self, cx: &mut Cx2d) {
+        let dx = self.pending_row.finish(cx, &mut self.selection_tracker, false);
+        if dx != 0.0 {
+            if let Some(space) = &mut self.last_line_free_space {
+                space.pos.x += dx;
+                space.size.x = (space.size.x - dx).max(0.0);
+            }
         }
     }
 
@@ -2291,6 +2890,7 @@ impl TextFlow {
 
     /// Ends a block: whatever comes next starts below it, after its bottom margin.
     fn end_block_margin(&mut self, cx: &mut Cx2d, bottom: f64) {
+        self.finish_line(cx);
         cx.turtle_new_line();
         self.mark_as_line_start();
         self.is_at_block_start = false;
@@ -2300,6 +2900,7 @@ impl TextFlow {
     /// Returns the walk to begin a block box with. When collapsing,
     /// its vertical margins are handled as block margins instead.
     fn begin_block_box(&mut self, cx: &mut Cx2d, walk: Walk) -> Walk {
+        self.finish_line(cx);
         if !self.collapse_block_margins {
             return walk;
         }
@@ -2347,6 +2948,7 @@ impl TextFlow {
     }
 
     pub fn begin_list_item(&mut self, cx: &mut Cx2d, dot: &str, pad: f64) {
+        self.finish_line(cx);
         if self.skip_block_if_cut() {
             return;
         }
@@ -2403,6 +3005,7 @@ impl TextFlow {
     }
 
     pub fn end_list_item(&mut self, cx: &mut Cx2d) {
+        self.finish_line(cx);
         if self.skip_end_of_skipped_block() {
             return;
         }
@@ -2418,6 +3021,7 @@ impl TextFlow {
     }
 
     pub fn new_line_collapsed(&mut self, cx: &mut Cx2d) {
+        self.finish_line(cx);
         // Nothing's been drawn in this container yet, so there's no line to end.
         // Right after a list item's marker, that keeps the block on the marker's row.
         if self.collapse_block_margins && self.is_at_block_start {
@@ -2434,6 +3038,7 @@ impl TextFlow {
     /// gap matches the line spacing of the most recently drawn text.
     /// This is intended for `<br>` tags in HTML rendering.
     pub fn new_line_with_wrap_spacing(&mut self, cx: &mut Cx2d) {
+        self.finish_line(cx);
         if self.content_truncated {
             return;
         }
@@ -2460,6 +3065,7 @@ impl TextFlow {
     }
 
     pub fn new_line_collapsed_with_spacing(&mut self, cx: &mut Cx2d, spacing: f64) {
+        self.finish_line(cx);
         if self.collapse_block_margins {
             self.new_line_collapsed(cx);
             self.pending_block_margin = self.pending_block_margin.max(spacing);
@@ -2480,6 +3086,7 @@ impl TextFlow {
         let walk = self.begin_block_box(cx, self.sep_walk);
         self.draw_block.draw_walk(cx, walk);
         self.end_block_box(cx, self.sep_walk);
+        self.last_line_free_space = None;
     }
 
     pub fn begin_quote(&mut self, cx: &mut Cx2d) {
@@ -2496,6 +3103,7 @@ impl TextFlow {
     }
 
     pub fn end_quote(&mut self, cx: &mut Cx2d) {
+        self.finish_line(cx);
         if self.skip_end_of_skipped_block() {
             return;
         }
@@ -2506,12 +3114,15 @@ impl TextFlow {
         self.draw_block.draw_vars.area = area;
         self.draw_block.end(cx);
         self.end_block_box(cx, self.quote_walk);
+        self.last_line_free_space = None;
         if self.tracks_text() {
             self.selection_tracker.push_newline();
         }
     }
 
     pub fn begin_table(&mut self, cx: &mut Cx2d, num_columns: usize) {
+        self.tables_begun += 1;
+        self.table_row = 0;
         if self.skip_block_if_cut() {
             return;
         }
@@ -2535,6 +3146,7 @@ impl TextFlow {
         self.table_num_columns = 0;
         self.in_table_header = false;
         self.end_block_box(cx, self.table_walk);
+        self.last_line_free_space = None;
         if self.tracks_text() {
             self.selection_tracker.push_newline();
         }
@@ -2549,16 +3161,21 @@ impl TextFlow {
         self.begin_any_table_row(cx, false);
     }
 
-    fn begin_any_table_row(&mut self, cx: &mut Cx2d, is_header: bool) {
+    /// Begins a row with a ground (a header row) or without one.
+    pub(crate) fn begin_any_table_row(&mut self, cx: &mut Cx2d, is_header: bool) {
         if self.skip_block_if_cut() {
             return;
         }
-        self.table_row_is_header = is_header;
         self.table_row_cell_rects.clear();
+        // Rows after the first start a line of the text.
+        if !self.table_is_first_row && self.tracks_text() {
+            self.selection_tracker.push_newline();
+        }
         if let Some(row) = self.open_table_rows.last_mut() {
             *row = Some(TableRowLines { start_lines_drawn: self.lines_drawn, max_lines_drawn: self.lines_drawn });
         }
         if !is_header {
+            self.open_row_grounds.push(None);
             cx.begin_turtle(self.table_row_walk, self.table_row_layout);
             return;
         }
@@ -2576,6 +3193,7 @@ impl TextFlow {
         self.draw_block.table_border_color = Vec4f::default();
         self.draw_block.begin(cx, self.table_row_walk, self.table_row_layout);
         self.draw_block.table_border_color = border;
+        self.open_row_grounds.push(Some(self.draw_block.draw_vars.area));
     }
 
     pub fn end_table_row(&mut self, cx: &mut Cx2d) {
@@ -2585,15 +3203,30 @@ impl TextFlow {
         if let Some(row) = self.open_table_rows.last_mut().and_then(Option::take) {
             self.lines_drawn = row.max_lines_drawn;
         }
-        let row_rect = cx.turtle().rect();
-        if self.table_row_is_header {
+        // The rules take the finished row's height: before the row ends a
+        // fitted turtle's height is NaN, and rules drawn with it never show.
+        let ended = if let Some(Some(ground)) = self.open_row_grounds.pop() {
+            // A code box or a nested table's header in a cell began blocks of its own since.
+            self.draw_block.draw_vars.area = ground;
             self.draw_block.end(cx);
+            self.draw_block.draw_vars.area.rect(cx)
         } else {
-            cx.end_turtle();
+            cx.end_turtle()
+        };
+        self.draw_row_cell_borders(cx, ended);
+        if let Some(selection) = &self.cell_selection {
+            if selection.table + 1 == self.tables_begun && selection.rows.contains(&self.table_row) {
+                for (column, cell) in self.table_row_cell_rects.iter().enumerate() {
+                    if selection.columns.contains(&column) {
+                        self.cell_washes.push(Rect { pos: dvec2(cell.pos.x, ended.pos.y), size: dvec2(cell.size.x, ended.size.y) });
+                    }
+                }
+            }
         }
-        self.draw_row_cell_borders(cx, row_rect);
+        self.table_row += 1;
         if self.tracks_text() {
             self.selection_tracker.push_newline();
+            self.table_rows.push(ended.pos.y..ended.pos.y + ended.size.y);
         }
     }
 
@@ -2659,6 +3292,11 @@ impl TextFlow {
         if !is_in_drawn_row && self.skip_block_if_cut() {
             return;
         }
+        // Cells stay apart in the text, so the end of one and the start of
+        // the next are different places.
+        if !self.table_row_cell_rects.is_empty() && self.tracks_text() {
+            self.selection_tracker.push_cell_break();
+        }
         let cell_width = if self.table_num_columns > 0 {
             cx.turtle().inner_width() / self.table_num_columns as f64
         } else {
@@ -2685,10 +3323,21 @@ impl TextFlow {
     }
 
     pub fn end_table_cell(&mut self, cx: &mut Cx2d) {
+        self.finish_line(cx);
         if self.skip_end_of_skipped_block() {
             return;
         }
         let cell_rect = cx.end_turtle();
+        // The cell aligned its rows as it ended: its runs' text positions,
+        // recorded as they were drawn, move with them.
+        for CellAnchor { segment, area, drawn } in self.cell_anchors.drain(..) {
+            let moved = area.rect(cx).pos - drawn;
+            match self.selection_tracker.segments.get_mut(segment) {
+                Some(SelectionSegment::Text { origin, .. }) => *origin += moved,
+                Some(SelectionSegment::Gap { rect, .. }) => rect.pos += moved,
+                _ => {}
+            }
+        }
         self.table_row_cell_rects.push(cell_rect);
         if let Some(Some(row)) = self.open_table_rows.last_mut() {
             row.max_lines_drawn = row.max_lines_drawn.max(self.lines_drawn);
@@ -2901,10 +3550,43 @@ impl TextFlow {
     }
 
     pub fn draw_text(&mut self, cx: &mut Cx2d, text: &str) {
+        self.draw_text_range(cx, text);
+    }
+
+    /// Draws a run of text as [`Self::draw_text`] does, and returns the part
+    /// of `text` the flow drew and added to its text (a line's leading white
+    /// space and a run's trailing line breaks are not content), or `None`
+    /// when it drew nothing. A host that maps the flow's text back to where
+    /// the run came from records this, not the text it passed.
+    pub fn draw_text_range(&mut self, cx: &mut Cx2d, text: &str) -> Option<std::ops::Range<usize>> {
+        if self.align != TextFlowAlign::Justify || self.inline_code.value() > 0 || text.is_empty() {
+            return self.draw_run(cx, text);
+        }
+        // Justification needs independently movable words. Keep the space
+        // on the preceding word so line breaking can still hang it at wrap.
+        let mut start = None;
+        let mut end = 0;
+        let mut offset = 0;
+        for part in text.split_inclusive(is_hangable_white_space) {
+            if let Some(range) = self.draw_run(cx, part) {
+                start.get_or_insert(offset + range.start);
+                end = offset + range.end;
+            }
+            if self.content_truncated {
+                break;
+            }
+            offset += part.len();
+        }
+        start.map(|start| start..end)
+    }
+
+    fn draw_run(&mut self, cx: &mut Cx2d, text: &str) -> Option<std::ops::Range<usize>> {
+        let whole = text;
+        let mut drawn = None;
         if let Some(DrawState::Drawing) = self.draw_state.get() {
             // If we've already exceeded max_lines, skip all further text.
             if self.content_truncated {
-                return;
+                return None;
             }
 
             let is_at_line_start = self.first_thing_on_a_line || (self.collapse_block_margins && self.is_at_block_start);
@@ -2916,6 +3598,8 @@ impl TextFlow {
             } else {
                 text.trim_start()
             });
+            let drawn_start = text.as_ptr() as usize - whole.as_ptr() as usize;
+            let drawn_range = drawn_start..drawn_start + text.len();
             // Whitespace that starts a line or follows a list item's marker isn't content,
             // and neither is a run that was empty or only a line break.
             if text.is_empty() {
@@ -2923,12 +3607,12 @@ impl TextFlow {
                 if !is_at_line_start {
                     self.make_line_as_tall_as_text(cx);
                 }
-                return;
+                return None;
             }
             // A run that would start a new line past the budget is dropped before its margin applies.
             if self.collapse_block_margins && self.max_lines > 0 && self.lines_drawn >= self.max_lines && self.is_at_new_line_start(cx) {
                 self.content_truncated = true;
-                return;
+                return None;
             }
             if let Some(pending) = self.pending_text_after_run.take() {
                 pending.resolve(cx, self);
@@ -2937,7 +3621,7 @@ impl TextFlow {
 
             // Select the appropriate text style based on bold/italic/fixed state
             let style = self.get_run_style();
-            let style_slot = style.get_text_style_slot();
+            let style_slot = style.get_text_style_slot(self.serif.value() > 0);
             let text_style = self.get_text_style(style_slot).clone();
 
             let run_size = style.font_size;
@@ -2950,9 +3634,9 @@ impl TextFlow {
             // above the prose. Shift = (line ascender − run ascender), in
             // multiples of the run's own font size (temp_y_shift units).
             // Probe BEFORE the run style is applied (the probe clobbers it).
-            let baseline_shift = if style_slot == TextStyleSlot::Fixed && run_size > 0.0 {
+            let baseline_shift = if (style.is_fixed || self.serif.value() > 0) && run_size > 0.0 {
                 let (line_asc, _) = self.style_metrics_em(cx, TextStyleSlot::Normal);
-                let (run_asc, _) = self.style_metrics_em(cx, TextStyleSlot::Fixed);
+                let (run_asc, _) = self.style_metrics_em(cx, style_slot);
                 (line_asc * line_size - run_asc * run_size) / run_size
             } else {
                 0.0
@@ -2978,10 +3662,6 @@ impl TextFlow {
             self.draw_text.text_style.font_size = *font_size as _;
             self.draw_text.color = font_color;
             self.draw_text.temp_y_shift = top_drop + y_shift_scale + baseline_shift;
-            self.draw_text.layout_align = Align {
-                x: self.cell_text_align_x,
-                y: 0.0,
-            };
 
             // Widget-level max_lines: compute how many layouter rows this run is allowed. A "continuation"
             // run starts mid-line or on a row something already charged, so its first row shares that line.
@@ -3006,7 +3686,7 @@ impl TextFlow {
                 if remaining_new_lines == 0 && !is_continuation {
                     // No visual lines left and this run would start a new one.
                     self.content_truncated = true;
-                    return;
+                    return None;
                 }
                 // Continuation runs get +1 because their first row doesn't
                 // consume a new visual line (it shares the current one).
@@ -3024,6 +3704,16 @@ impl TextFlow {
 
             // A code box's right margin sits between its text and the text glued to it.
             self.draw_text.trailing_glue_width_in_lpxs = self.add_code_margin_end(self.trailing_glue_width_in_lpxs);
+            // A run in an aligned cell notes where it was drawn; the cell's
+            // end moves its tracked position as far as it aligned it.
+            let anchored = self.cell_text_align_x != 0.0 && self.tracks_text();
+            let align = self.aligns_rows(cx);
+            let decoration = RunDecoration {
+                highlight: self.highlight_colors.last().copied().flatten(),
+                ink: font_color,
+                underline: self.underline.value() > 0,
+                strike: self.strikethrough.value() > 0,
+            };
             let dt = &mut self.draw_text;
             dt.line_break_before = self.line_break_before;
             dt.line_break_after = self.line_break_after;
@@ -3036,6 +3726,19 @@ impl TextFlow {
             let mut layout_origin = dvec2(cx.turtle().inner_rect().pos.x, cx.turtle().pos().y);
             // While we hold inline content, where the run starts and the edge it's laid out against.
             let mut held_run_bounds = self.is_holding_inline_content.then(|| (cx.turtle().pos(), Self::get_row_end(cx)));
+            let mut anchor = None;
+            // Where each of the run's rows was drawn (its top).
+            let mut row_tops: SmallVec<[f64; 1]> = SmallVec::new();
+            let mut row_starts: SmallVec<[(usize, Rect); 1]> = SmallVec::new();
+            let mut start_row = |cx: &mut Cx2d, rect: Rect| {
+                row_tops.push(rect.pos.y);
+                if align {
+                    row_starts.push((cx.align_list_len(), rect));
+                }
+                if anchored {
+                    anchor_run(cx, &mut anchor, rect);
+                }
+            };
             let laidout_text = if self.inline_code.value() > 0 {
                 let db = &mut self.draw_block;
                 db.block_type = FlowBlockType::InlineCode;
@@ -3213,22 +3916,15 @@ impl TextFlow {
                 if let Some((_, row_end)) = &mut held_run_bounds {
                     *row_end = Self::get_row_end(cx);
                 }
-                // An underlined run (a hovered link) in code keeps its line.
-                let underline = (self.underline.value() > 0).then_some(font_color);
                 let laidout_text = self.pending_following_room.and_then(|pending| self.lay_out_run(cx, text, pending));
                 let (dt, db, areas_tracker) = (&mut self.draw_text, &mut self.draw_block, &mut self.areas_tracker);
                 let result = dt.draw_laidout_resumable_with_background(cx, text, laidout_text, |cx, mut rect, _| {
                     let text_rect = rect;
                     rect.pos -= self.inline_code_padding.left_top();
                     rect.size += self.inline_code_padding.size();
+                    start_row(cx, rect);
                     db.draw_abs(cx, rect);
-                    if let Some(ink) = underline {
-                        let kind = std::mem::replace(&mut db.block_type, FlowBlockType::Underline);
-                        let line = std::mem::replace(&mut db.line_color, ink);
-                        db.draw_abs(cx, text_rect);
-                        db.block_type = kind;
-                        db.line_color = line;
-                    }
+                    decoration.draw(cx, db, text_rect);
                     areas_tracker.track_rect(cx, rect);
                 });
 
@@ -3259,26 +3955,13 @@ impl TextFlow {
             } else {
                 let laidout_text = self.pending_following_room.and_then(|pending| self.lay_out_run(cx, text, pending));
                 let (dt, db, areas_tracker) = (&mut self.draw_text, &mut self.draw_block, &mut self.areas_tracker);
-                if self.strikethrough.value() > 0 {
-                    db.line_color = font_color;
-                    db.block_type = FlowBlockType::Strikethrough;
-                    dt.draw_laidout_resumable_with(cx, text, laidout_text, |cx, rect, _| {
-                        db.draw_abs(cx, rect);
-                        areas_tracker.track_rect(cx, rect);
-                    })
-                } else if self.underline.value() > 0 {
-                    db.line_color = font_color;
-                    db.block_type = FlowBlockType::Underline;
-                    dt.draw_laidout_resumable_with(cx, text, laidout_text, |cx, rect, _| {
-                        db.draw_abs(cx, rect);
-                        areas_tracker.track_rect(cx, rect);
-                    })
-                } else {
-                    dt.draw_laidout_resumable_with(cx, text, laidout_text, |cx, rect, _| {
-                        areas_tracker.track_rect(cx, rect);
-                    })
-                }
+                dt.draw_laidout_resumable_with_background(cx, text, laidout_text, |cx, rect, _| {
+                    start_row(cx, rect);
+                    decoration.draw(cx, db, rect);
+                    areas_tracker.track_rect(cx, rect);
+                })
             };
+            let laidout_text = rows_as_drawn(laidout_text, &row_tops, self.draw_text.font_scale);
             if let Some((run_start, row_end)) = held_run_bounds.filter(|_| self.overrun_start_x.is_none()) {
                 let last_row = laidout_text.rows.last().unwrap();
                 let end_in_lpxs = last_row.origin_in_lpxs.x + last_row.width_without_hanging_in_lpxs();
@@ -3294,6 +3977,40 @@ impl TextFlow {
             if self.tracks_text() {
                 self.selection_tracker
                     .push_text(laidout_text.clone(), layout_origin, self.draw_text.font_scale, text);
+                if let Some((area, drawn)) = anchor {
+                    let segment = self.selection_tracker.segments.len() - 1;
+                    self.cell_anchors.push(CellAnchor { segment, area, drawn });
+                }
+            }
+            if align {
+                let segment = self.tracks_text().then(|| self.selection_tracker.segments.len() - 1);
+                for (i, &(start, rect)) in row_starts.iter().enumerate() {
+                    if i > 0 || self.pending_row.y != layout_origin.y {
+                        let wrapped = i == 0 || !laidout_text.rows[i - 1].newline;
+                        self.pending_row.finish(cx, &mut self.selection_tracker, wrapped);
+                    }
+                    if rect.size.x <= 0.0 {
+                        continue;
+                    }
+                    let row = &laidout_text.rows[i];
+                    let space_start = row.text.trim_end_matches(is_hangable_white_space).len();
+                    let gap = row.glyphs.iter().rev()
+                        .take_while(|glyph| glyph.cluster >= space_start && glyph.cluster < row.text.len())
+                        .map(|glyph| glyph.advance_in_lpxs())
+                        .sum::<f32>();
+                    let end = row_starts.get(i + 1).map_or_else(|| cx.align_list_len(), |next| next.0);
+                    self.pending_row.align = self.align;
+                    self.pending_row.right = Self::get_row_end(cx);
+                    self.pending_row.y = cx.turtle().pos().y;
+                    self.pending_row.spans.push(RowSpan {
+                        entries: start..end,
+                        segment,
+                        row: i,
+                        end_x: rect.pos.x + rect.size.x,
+                        gap: (gap * self.draw_text.font_scale) as f64,
+                        trailing: ((gap - row.hanging_width_in_lpxs).max(0.0) * self.draw_text.font_scale) as f64,
+                    });
+                }
             }
             self.line_break_before = laidout_text.line_break_before_next_run;
             self.is_start_reserved = laidout_text.is_trailing_glue_reserved;
@@ -3325,8 +4042,11 @@ impl TextFlow {
             // whether it is joining this same visual line or one that inline
             // content opened in between.
             self.last_row_y = cx.turtle().pos().y;
+            self.track_last_line_end(cx);
+            drawn = Some(drawn_range);
         }
         self.first_thing_on_a_line = false;
+        drawn
     }
 
     /// Lays out a run of `text` where the turtle is, since what follows it at `pending` may need room on its last row.
@@ -3528,8 +4248,9 @@ impl Widget for TextFlowLink {
             let area = self.drawn_areas[i];
             match event.hits(cx, area) {
                 Hit::FingerDown(fe) if fe.is_primary_hit() => {
-                    if self.grab_key_focus {
-                        cx.set_key_focus(self.area());
+                    // A touch waits until it's a tap, so a drag that scrolls from here keeps the keyboard up.
+                    if self.grab_key_focus && !fe.device.is_touch() {
+                        cx.set_key_focus_from_user(self.area());
                     }
                     self.animator_play(cx, ids!(hover.down));
                     if self.click_on_down {
@@ -3550,6 +4271,9 @@ impl Widget for TextFlowLink {
                     self.animator_play(cx, ids!(hover.off));
                 }
                 Hit::FingerUp(fe) if fe.is_primary_hit() => {
+                    if self.grab_key_focus && fe.device.is_touch() && fe.is_over && fe.was_tap() {
+                        cx.set_key_focus_from_user(self.area());
+                    }
                     if fe.is_over {
                         if !self.click_on_down {
                             cx.widget_action_with_data(
@@ -3680,11 +4404,160 @@ mod tests {
         makepad_platform::script::res::CxScriptResourceData,
     };
 
+    fn draw_flow(cx: &mut Cx, width: f64, draw_runs: impl FnOnce(&mut TextFlow, &mut Cx2d)) -> TextFlow {
+        let mut flow = cx.with_vm(|vm| TextFlow::script_new_with_default(vm));
+        flow.host_selection = true;
+        let pass = DrawPass::new(cx);
+        let mut list = DrawList2d::new(cx);
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(cx, &event);
+        let mut frame = Cx2d::new(&mut draw);
+        frame.begin_pass(&pass, None);
+        list.begin_always(&mut frame);
+        frame.begin_root_turtle(dvec2(width, 600.0), Layout::flow_down());
+        flow.begin(&mut frame, Walk { width: Size::Fixed(width), height: Size::fit(), ..Walk::default() });
+        draw_runs(&mut flow, &mut frame);
+        flow.end(&mut frame);
+        frame.end_pass_sized_turtle();
+        list.end(&mut frame);
+        frame.end_pass(&pass);
+        flow
+    }
+
+    #[test]
+    fn paragraph_alignment_moves_runs_and_carets_together() {
+        crate::on_test_cx(|| {
+            let mut cx = crate::checkout_test_cx();
+            let flow = draw_flow(&mut cx, 180.0, |flow, frame| {
+                assert_eq!(flow.align, TextFlowAlign::Left);
+                flow.align = TextFlowAlign::Center;
+                flow.draw_text(frame, "one ");
+                flow.bold.push();
+                flow.draw_text(frame, "two");
+                flow.bold.pop();
+                flow.new_line_collapsed(frame);
+                flow.align = TextFlowAlign::Right;
+                let hold = flow.begin_inline_content(frame);
+                let rect = frame.walk_turtle(Walk::fixed(40.0, 20.0));
+                flow.track_object(frame, rect);
+                flow.end_inline_content(frame, hold);
+                flow.new_line_collapsed(frame);
+                flow.draw_text(frame, "three four five six seven eight nine ten eleven twelve");
+            });
+            let start = flow.caret_rect(0, false).unwrap().pos.x;
+            let end = flow.caret_rect(7, false).unwrap().pos.x;
+            assert!(start > 0.0 && (start + end - 180.0).abs() < 0.05);
+            assert!((flow.caret_rect(8, false).unwrap().pos.x - 140.0).abs() < 0.05);
+            let SelectionSegment::Text { laidout_text, origin, font_scale, .. } =
+                flow.selection_tracker.segments.last().unwrap() else { panic!("missing text") };
+            assert!(laidout_text.rows.len() > 1);
+            for row in &laidout_text.rows {
+                let right = origin.x + ((row.origin_in_lpxs.x + row.width_without_hanging_in_lpxs()) * font_scale) as f64;
+                assert!((right - 180.0).abs() < 0.05, "right edge {right}");
+            }
+        });
+    }
+
+    #[test]
+    fn justified_wraps_stretch_only_internal_gaps() {
+        crate::on_test_cx(|| {
+            let mut cx = crate::checkout_test_cx();
+            let probe = draw_flow(&mut cx, 500.0, |flow, frame| flow.draw_text(frame, "word word"));
+            let x = |flow: &TextFlow, i| flow.caret_rect(i, false).unwrap().pos.x;
+            let space = x(&probe, 5) - x(&probe, 4);
+            let width = x(&probe, 9) + 0.5 * space;
+            let flow = draw_flow(&mut cx, width, |flow, frame| {
+                flow.align = TextFlowAlign::Justify;
+                flow.draw_text(frame, "word word word word");
+            });
+            assert_eq!(flow.tracked_text(), "word word word word");
+            assert!((x(&flow, 9) - width).abs() < 0.05);
+            assert!((x(&flow, 19) - x(&probe, 9)).abs() < 0.05);
+            assert!(flow.caret_rect(19, false).unwrap().pos.y > flow.caret_rect(9, false).unwrap().pos.y);
+            let point = flow.caret_rect(17, false).unwrap().center();
+            assert_eq!(flow.selection_tracker.point_to_index(&cx, point, DVec2::default()), Some(17));
+        });
+    }
+
+    #[test]
+    fn serif_runs_emit_a_padded_highlight_and_both_decorations() {
+        crate::on_test_cx(|| {
+            let mut cx = crate::checkout_test_cx();
+            let color = vec4(0.5, 0.25, 0.0, 1.0);
+            let flow = draw_flow(&mut cx, 240.0, |flow, frame| {
+                flow.align = TextFlowAlign::Center;
+                flow.serif.push();
+                flow.bold.push();
+                flow.italic.push();
+                flow.underline.push();
+                flow.strikethrough.push();
+                flow.highlight_colors.push(Some(color));
+                flow.draw_text(frame, "sample");
+                assert_eq!(flow.draw_text.text_style.font_family_id(), flow.text_style_serif_bold_italic.font_family_id());
+                assert_ne!(flow.draw_text.text_style.font_family_id(), flow.text_style_normal.font_family_id());
+                flow.highlight_colors.push(None);
+                flow.strikethrough.pop();
+                flow.underline.pop();
+                flow.draw_text(frame, " plain");
+            });
+            let area = flow.draw_block.draw_vars.area;
+            let inst = area.valid_instance(&cx).unwrap();
+            let item = &cx.draw_lists[inst.draw_list_id].draw_items[inst.draw_item_id];
+            let shader = flow.draw_block.draw_vars.draw_shader_id.unwrap();
+            let layout = &cx.draw_shaders[shader.index].mapping.instances;
+            let quads: Vec<_> = item.instances.as_ref().unwrap().chunks_exact(layout.total_slots).collect();
+            assert_eq!(quads.len(), 3);
+            let kind = layout.find(id!(block_type)).unwrap().offset;
+            assert_eq!(quads[0][kind].to_bits(), FlowBlockType::Code as u32);
+            assert_eq!(quads[1][kind].to_bits(), FlowBlockType::Underline as u32);
+            assert_eq!(quads[2][kind].to_bits(), FlowBlockType::Strikethrough as u32);
+            let bg = layout.find(id!(code_color)).unwrap().offset;
+            assert_eq!(&quads[0][bg..bg + 4], &[color.x, color.y, color.z, color.w]);
+            let pos = layout.find(id!(rect_pos)).unwrap().offset;
+            let size = layout.find(id!(rect_size)).unwrap().offset;
+            let start = flow.caret_rect(0, false).unwrap().pos.x;
+            assert!((quads[0][pos] as f64 + 2.0 - start).abs() < 0.05);
+            assert!((quads[0][size] - quads[1][size] - 4.0).abs() < 0.05);
+            assert!((quads[0][size + 1] - quads[1][size + 1] - 2.0).abs() < 0.05);
+        });
+    }
+
     script_mod! {
         use mod.prelude.widgets_internal.*
         use mod.widgets.*
 
         mod.widgets.HighlightSpan = #(HighlightSpan::register_widget(vm)) {}
+        mod.widgets.GroundProbe = #(GroundProbe::register_widget(vm)) {}
+    }
+
+    /// Notes the block TextFlow has open where it is drawn: in a header row's cell, before
+    /// anything else in it, that is the row's ground.
+    #[derive(Script, ScriptHook, Widget)]
+    pub struct GroundProbe {
+        #[uid]
+        uid: WidgetUid,
+        #[source]
+        source: ScriptObjectRef,
+        #[redraw]
+        #[area]
+        area: Area,
+        #[walk]
+        walk: Walk,
+        #[layout]
+        layout: Layout,
+        #[rust]
+        ground: Area,
+    }
+
+    impl Widget for GroundProbe {
+        fn handle_event(&mut self, _cx: &mut Cx, _event: &Event, _scope: &mut Scope) {}
+
+        fn draw_walk(&mut self, _cx: &mut Cx2d, scope: &mut Scope, _walk: Walk) -> DrawStep {
+            if let Some(tf) = scope.data.get_mut::<TextFlow>() {
+                self.ground = tf.draw_block.draw_vars.area;
+            }
+            DrawStep::done()
+        }
     }
 
     /// Draws its text through TextFlow in a code box, like a span with a background color.
@@ -3802,6 +4675,7 @@ mod tests {
                         wide := View{width: 400 height: 10}
                         mark := mod.widgets.HighlightSpan{}
                         spoiler := mod.widgets.HighlightSpan{reason: " [Spoiler]  "}
+                        probe := mod.widgets.GroundProbe{}
                     }
                 });
                 Html::script_from_value(vm, value)
@@ -4138,7 +5012,7 @@ mod tests {
         fresh_drawer.draw("x", width);
         let row_starts = drawer.get_row_starts(CJK_IN_BRACKETS, width);
         // (Windows lays CJK out with its system fonts while the download is on its way)
-        if cfg!(target_os = "linux") {
+        if cfg!(all(target_os = "linux", not(target_env = "ohos"))) {
             assert_ne!(row_starts, row_starts_without_font);
         }
         assert_eq!(row_starts, fresh_drawer.get_row_starts(CJK_IN_BRACKETS, width));
@@ -4310,6 +5184,35 @@ mod tests {
             drawer.set_details_open(false);
             drawer.draw(&body, 300.0);
             assert_eq!(drawer.html.text_flow.is_content_truncated(), is_cut, "{body:?} when closed again");
+        }
+    }
+
+    /// A header row's ground spans that row and keeps its size, wherever a header row is
+    /// decided: in a thead, or by cells all th. A table nested in a later row, or a code box
+    /// in the row itself, begins and ends blocks of its own, and none of them resizes it.
+    #[test]
+    fn a_header_rows_ground_spans_that_row_alone() {
+        let mut drawer = HtmlDrawer::new();
+        for body in [
+            "<table><tr><th><probe></probe>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>",
+            "<table><thead><tr><th><probe></probe>H</th></tr></thead><tr><td>x<table><tr><th>n</th></tr></table></td></tr></table>",
+            "<table><thead><tr><th><probe></probe>H<pre>code</pre></th></tr></thead><tr><td>1</td></tr></table>",
+        ] {
+            drawer.draw(body, 300.0);
+            let ground = drawer
+                .html
+                .text_flow
+                .items
+                .as_ref()
+                .unwrap()
+                .values()
+                .find_map(|(widget, _)| widget.borrow::<GroundProbe>().map(|probe| probe.ground))
+                .expect("the probe was drawn");
+            let ground = ground.rect(&drawer.cx);
+            // Rows are noted as they end, so the header row, which ends first, comes first.
+            let row = drawer.html.text_flow.table_rows[0].clone();
+            assert!(ground.size.x > 0.0, "{body:?}: no ground under the header row");
+            assert_eq!((ground.pos.y, ground.pos.y + ground.size.y), (row.start, row.end), "{body:?}");
         }
     }
 

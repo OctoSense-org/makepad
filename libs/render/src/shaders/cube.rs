@@ -12,11 +12,13 @@ script_mod! {
     // The sun and fog COLOUR are uniforms, not instances. They are identical
     // for every instance in a batch, so as instance fields they cost 12
     // floats (48 bytes) per cube of pure duplication — the single largest
-    // waste in the stream on a bandwidth-bound tiler. `fog_density` stays
-    // per-instance because shadows switch it off individually.
+    // waste in the stream on a bandwidth-bound tiler. Direct draws keep
+    // their per-instance density, including zero on blob shadows. Static
+    // slabs use a negative marker to follow the current view's fog.
     mod.draw.DrawSceneCube = mod.std.set_type_default() do #(DrawSceneCube::script_shader(vm)){
         ..mod.draw.DrawCube,
         ..mod.draw.SceneColorAdjust,
+        ..mod.draw.SceneWeathering,
         // The platform default is OFF (draw_shader.rs:41) and DrawCube does not
         // override it, so every slab, crate, ground plane and rigid body was
         // rasterising its BACK faces too — invisible, and double the fill. A
@@ -24,7 +26,7 @@ script_mod! {
         // so this is the single cheapest win available on the geometry that
         // covers most of the screen. Safe because shape_geometry_data winds
         // every primitive outward and `shape_windings_face_outward` asserts it.
-        backface_culling: true
+        cull_mode: @Back
         v_fog: varying(float)
         v_direct: varying(vec3f)
         v_up: varying(float)
@@ -52,14 +54,11 @@ script_mod! {
         lm_rect: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         lm_world: uniform(vec4(0.0, 0.0, 1.0, 1.0))
         lm_top_decode: uniform(vec4(0.0, 8.0, 0.0, 0.0))
-        // Realtime cascaded shadow maps (shadow_csm.rs): 3 sun-depth tiles
-        // side by side in one Rf32 strip. csm_p = (tier on, one tile's
-        // inverse resolution, cascade-0 texel_world, cascade-1 texel_world);
-        // csm_r*N are cascade N's world->map
-        // rows; csm_bias.xyz = z01 depth bias, .w = cascade-2 texel_world.
-        // When the tier
-        // is on, `csm_vis` REPLACES every baked sun-visibility path — one
-        // receive path for statics, dynamics and characters alike.
+        // x = 1: the atlas holds the settled sky + bounce encoding
+        // (gpu_lightmap.rs), which this lane does not read: no baked sun or
+        // lamps then, its ambient comes from the settled GI field.
+        lm_settled: uniform(vec4(0.0, 4.0, 1.0, 1.0))
+        // Sun cascade depth and receiver uniforms (shaders/csm.rs).
         csm_map: texture_depth(float),
 
         ..mod.draw.SunCascades,
@@ -99,6 +98,16 @@ script_mod! {
         ..mod.draw.ClusteredLighting,
         ..mod.draw.FastGiSampling,
         ..mod.draw.SceneOutputDither,
+        // Screen-space AO (CORTAO), as the model lanes take it (skinned.rs): the Renderer binds
+        // `set_ssao`'s occlusion pack here, read through SceneScreenAo (brdf.rs): `ssao_ctl.x`
+        // is its strength on the ambient light, `.y` the sun's contact shadow (never the lamps),
+        // 0 skips the sample. Declared after every inherited texture so the fixed slots before it
+        // keep their places.
+        ssao_map: texture_2d(float)
+        ssao_ctl: uniform(vec4(0.0, 0.0, 0.0, 0.0)),
+        ..mod.draw.SceneScreenAo,
+        ..mod.draw.SceneBrdf,
+        v_spos: varying(vec4f)
 
         dl_term: fn(wp: vec3, n: vec3, lp: vec4, lc: vec4) -> vec3 {
             if lp.w <= 0.0 {
@@ -169,6 +178,11 @@ script_mod! {
             return sun_vis + (1.0 - sun_vis) * fill
         }
 
+        cube_density: fn() -> float {
+            if self.fog_density < 0.0 { return self.fog_eye.w }
+            return self.fog_density
+        }
+
         vertex: fn() {
             let pos = self.get_size() * self.geom.geom_pos + self.get_pos()
             // TRUE world position first (the stage/view transform must not
@@ -213,8 +227,9 @@ script_mod! {
                 self.geom.geom_normal.z,
                 0.0
             )).xyz)
-            self.v_fog = 1.0 - exp(0.0 - length(view_pos.xyz) * self.fog_density)
+            self.v_fog = 1.0 - exp(0.0 - length(view_pos.xyz) * self.cube_density())
             self.vertex_pos = self.draw_pass.camera_projection * view_pos
+            self.v_spos = self.vertex_pos
         }
 
         // One lighting model for every game shader (sun.rs): hemisphere
@@ -235,10 +250,10 @@ script_mod! {
             // up-ness): the field stores what lands on top surfaces at that
             // xz — walls would smear it vertically. Dynamics sample it too,
             // deliberately: a crate rolling through a house's shadow should
-            // darken, and this is the only shadow-receiving dynamics get.
+            // darken.
             let lm = self.light_map.sample(self.v_lm_uv)
             let has_lm = step(0.000001, self.lm_rect.z)
-                * clamp(self.v_up * 4.0, 0.0, 1.0) * self.v_lm_in
+                * clamp(self.v_up * 4.0, 0.0, 1.0) * self.v_lm_in * (1.0 - step(0.5, self.lm_settled.x))
             // Shadow-top comparison: the A channel says what reaches the
             // GROUND at this xz, the R8 plane says how high its blocker
             // sits. A fragment above the blocker rejects the ground's
@@ -247,13 +262,11 @@ script_mod! {
             let top_h = self.lm_top_decode.x
                 + self.top_map.sample(self.v_lm_uv).x * self.lm_top_decode.y
             let occ = 1.0 - smoothstep(top_h - 0.15, top_h + 0.15, self.v_dl_pos.y)
-            // Realtime: the cascades replace the whole baked ground path.
             let ndl_c = max(dot(normalize(self.v_dl_nrm), normalize(self.light_dir)), 0.0)
-            let sun_vis = mix(
-                mix(1.0, smoothstep(0.2, 0.8, lm.w), has_lm * occ),
-                self.csm_vis(self.v_dl_pos, self.v_dl_nrm, ndl_c),
-                self.csm_p.x
-            )
+            let field = mix(1.0, smoothstep(0.2, 0.8, lm.w), has_lm * occ)
+            let sp = self.v_spos.xy / max(self.v_spos.w, 0.000001)
+            let ao_pack = self.screen_ao_pack(vec2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5))
+            let sun_vis = self.csm_ground_vis(field, self.csm_vis(self.v_dl_pos, self.v_dl_nrm, ndl_c)) * self.screen_ao_contact(ao_pack)
             // 0.9 = lightmap::LM_LAMP_CEIL — the atlas RGB decode.
             let lamps = lm.xyz * (0.9 * has_lm) * (1.0 - self.cluster_on)
             let dl = self.dl_sum(self.v_dl_pos, self.v_dl_nrm)
@@ -263,9 +276,14 @@ script_mod! {
             let local = lamps + dl + self.cluster_sum(self.v_dl_pos, self.v_dl_nrm)
             let ambient=mix(self.sun_ground,self.sun_sky,clamp(self.v_dl_nrm.y*0.5+0.5,0.0,1.0))
             let gi=self.gi_ambient(self.v_dl_pos,self.v_dl_nrm,ambient)-ambient
-            let c = self.lit_color.xyz + self.v_albedo*gi + self.v_direct * self.sun_filled(sun_vis, local)
-                + self.v_albedo * local
-            let fogged = self.scene_fogged(c, self.v_fog, self.v_dl_pos, self.fog_density)
+            // lit_color holds albedo x the hemisphere ambient (get_color) and gi the rest of the
+            // ambient light: the screen AO takes its (multi-bounce) share of both, nothing else.
+            let sao = self.screen_ao_diffuse(ao_pack, 1.0, self.v_albedo)
+            // Every term carries the albedo: the weather's share scales them all.
+            let c = (self.lit_color.xyz + self.v_albedo*gi - self.v_albedo*(ambient+gi)*(vec3(1.0, 1.0, 1.0)-sao)
+                + self.v_direct * self.sun_filled(sun_vis, local)
+                + self.v_albedo * local) * self.weather_shade_factor(self.v_dl_pos, normalize(self.v_dl_nrm))
+            let fogged = self.scene_fogged(c, self.v_fog, self.v_dl_pos, self.cube_density())
             return self.csm_debug_view(self.gi_display(vec4(fogged, self.lit_color.w),self.v_dl_pos,self.v_dl_nrm),self.v_dl_pos,self.v_dl_nrm)
         }
     }
@@ -280,6 +298,8 @@ script_mod! {
         // guaranteed to face the viewer, and culling a blended surface changes
         // the composite rather than merely hiding a hidden face. Overriding the
         // `true` now inherited from DrawSceneCube.
-        backface_culling: false
+        cull_mode: @None
+        // Blob shadows, water and particles wear no weather.
+        weather_shade_factor: fn(wp: vec3, gn: vec3) -> vec3 { return vec3(1.0, 1.0, 1.0) }
     }
 }

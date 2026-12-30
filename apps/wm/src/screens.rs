@@ -364,19 +364,20 @@ impl ScreenSet {
         Some(self.screens[self.main].rect)
     }
 
+    /// The clients fullscreen (SUPER+F) on the live screens, each screen's
+    /// focused workspace: for the AI hub's local use (`local_use`), which
+    /// counts a game's or a foreign window's. A maximised window (a span) is not.
+    pub fn fullscreen_clients(&self) -> impl Iterator<Item = ClientId> + '_ {
+        self.screens[..self.live_count()].iter().filter_map(|s| {
+            let w = &s.layout.workspaces[s.layout.focus_ws()];
+            w.fullscreen.filter(|_| w.fullscreen_mode == FullscreenMode::Fullscreen)
+        })
+    }
+
     /// The single live screen's focused workspace holds a true
     /// `Fullscreen` (a `Maximized` window is not one). With two or more
     /// live screens false: a fullscreen there is a span, see
     /// `main_fullscreen`.
-    /// A live screen shows a fullscreen space (SUPER+F): local use for the AI hub
-    /// (`local_use`). A maximised window (a span) is not.
-    pub fn any_fullscreen(&self) -> bool {
-        self.screens[..self.live_count()].iter().any(|s| {
-            let w = &s.layout.workspaces[s.layout.focus_ws()];
-            w.fullscreen.is_some() && w.fullscreen_mode == FullscreenMode::Fullscreen
-        })
-    }
-
     pub fn one_screen_fullscreen(&self) -> bool {
         if self.live_count() >= 2 {
             return false;
@@ -927,7 +928,7 @@ impl ScreenSet {
                 Self::set_rect(&mut s, *rect, self.bar_top, rb, gaps_out);
                 self.screens.push(s);
             } else {
-                let mut layout = WmLayout::zoned();
+                let mut layout = WmLayout::new();
                 layout.set_outer(*rect);
                 self.screens.push(ScreenLayout { name: name.clone(), rect: *rect, layout });
                 added.push(self.screens.len() - 1);
@@ -1990,7 +1991,6 @@ mod tests {
             DesktopStyle::Macos,
             DesktopStyle::Windows,
             DesktopStyle::Windows2000,
-            DesktopStyle::NextStep,
         ] {
             for anchor in anchors {
                 for filter_empty in [true, false] {

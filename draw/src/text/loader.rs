@@ -13,10 +13,15 @@ use {
     std::{cell::RefCell, rc::Rc},
 };
 
+#[cfg(any(target_arch = "wasm32", test))]
+use super::web_fallback::WebFallbackTable;
+
 pub type FontData = HostBuf;
 
 #[derive(Clone, Debug)]
 pub struct Loader {
+    #[cfg(any(target_arch = "wasm32", test))]
+    web_fallback: Rc<RefCell<WebFallbackTable>>,
     shaper: Rc<RefCell<Shaper>>,
     rasterizer: Rc<RefCell<rasterizer::Rasterizer>>,
     pub(crate) font_family_definitions: FxHashMap<FontFamilyId, FontFamilyDefinition>,
@@ -33,18 +38,40 @@ pub struct Loader {
 
 impl Loader {
     pub fn new(settings: Settings) -> Self {
-        let loader = Self {
-            shaper: Rc::new(RefCell::new(Shaper::new(settings.shaper))),
-            rasterizer: Rc::new(RefCell::new(Rasterizer::new(settings.rasterizer))),
+        #[cfg(any(target_arch = "wasm32", test))]
+        { Self::new_with_web_fallback(settings, Rc::new(RefCell::new(WebFallbackTable::new_platform()))) }
+        #[cfg(not(any(target_arch = "wasm32", test)))]
+        { Self::from_parts(Shaper::new(settings.shaper), Rasterizer::new(settings.rasterizer)) }
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn new_with_web_fallback(settings: Settings, web_fallback: Rc<RefCell<WebFallbackTable>>) -> Self {
+        let shaper = Shaper::new_with_web_fallback(settings.shaper, web_fallback.clone());
+        #[cfg(target_arch = "wasm32")]
+        let rasterizer = Rasterizer::new_with_web_fallback(settings.rasterizer, web_fallback.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        let rasterizer = Rasterizer::new(settings.rasterizer);
+        Self::from_parts(shaper, rasterizer, web_fallback)
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn web_fallback(&self) -> &Rc<RefCell<WebFallbackTable>> { &self.web_fallback }
+
+    fn from_parts(shaper: Shaper, rasterizer: Rasterizer,
+        #[cfg(any(target_arch = "wasm32", test))] web_fallback: Rc<RefCell<WebFallbackTable>>,
+    ) -> Self {
+        Self {
+            shaper: Rc::new(RefCell::new(shaper)),
+            rasterizer: Rc::new(RefCell::new(rasterizer)),
+            #[cfg(any(target_arch = "wasm32", test))]
+            web_fallback,
             font_family_definitions: FxHashMap::default(),
             loading_font_family_count: 0,
             font_definitions: FxHashMap::default(),
             font_family_cache: FxHashMap::default(),
             font_cache: FxHashMap::default(),
             system_fallbacks: Vec::new(),
-        };
-        //builtins::define(&mut loader);
-        loader
+        }
     }
 
     pub fn rasterizer(&self) -> &Rc<RefCell<Rasterizer>> {
@@ -86,13 +113,19 @@ impl Loader {
                 return false;
             }
         }
-        if let Some(cached) = self.font_family_cache.get(&id) {
-            let cached_ids: Vec<FontId> = cached.fonts().iter().map(|f| f.id()).collect();
-            if cached_ids == definition.font_ids
-                && definition.expected_member_count == definition.font_ids.len()
-                && cached.diagnostics() == &definition.diagnostics
-            {
-                return false;
+        // A family transitioning out of loading (e.g. its only named face proved missing) must
+        // record expected_member_count and evict its cached empty family so fallbacks attach.
+        let was_loading = self.font_family_definitions.get(&id).is_some_and(FontFamilyDefinition::is_loading);
+        if !was_loading {
+            if let Some(cached) = self.font_family_cache.get(&id) {
+                let cached_ids: Vec<FontId> = cached.fonts().iter().map(|f| f.id()).collect();
+                if cached_ids == definition.font_ids
+                    && definition.expected_member_count == definition.font_ids.len()
+                    && cached.bundled_fonts().len() == definition.after_system_fallbacks.min(definition.font_ids.len())
+                    && cached.diagnostics() == &definition.diagnostics
+                {
+                    return false;
+                }
             }
         }
         self.font_family_cache.remove(&id);
@@ -121,11 +154,33 @@ impl Loader {
         self.font_definitions.insert(id, definition);
     }
 
+    pub fn undefine_font(&mut self, id: FontId) -> bool {
+        let definition = self.font_definitions.remove(&id);
+        let cached = self.font_cache.remove(&id);
+        if definition.is_none() && cached.is_none() {
+            return false;
+        }
+        self.font_family_definitions.retain(|family, def| {
+            if def.font_ids.contains(&id) {
+                self.loading_font_family_count -= usize::from(def.is_loading());
+                self.font_family_cache.remove(family);
+                return false;
+            }
+            true
+        });
+        self.system_fallbacks.retain(|(font, _)| *font != id);
+        self.font_family_cache.retain(|_, family| !family.fonts().iter().any(|font| font.id() == id));
+        self.shaper.borrow_mut().evict_font(id);
+        true
+    }
+
     /// Appends an OS face (already defined with [`Self::define_font`]) to
     /// every family's chain: the loaded families are dropped and load again
-    /// with it at their end. A family whose first face is heavy (`bold`)
-    /// tries the heavy OS faces before the regular ones, and the other way
-    /// round.
+    /// with it after their own faces, ahead of the lazy bundled faces a
+    /// `System` font set keeps last ([`FontFamilyDefinition::after_system_fallbacks`]).
+    /// A family whose first face is heavy (`bold`) tries the heavy OS faces
+    /// before the regular ones, and the other way round; one with no face yet
+    /// that waits for none takes them as its first.
     pub fn add_system_fallback(&mut self, id: FontId, bold: bool) {
         if self.system_fallbacks.iter().any(|(known, _)| *known == id) {
             return;
@@ -156,13 +211,17 @@ impl Loader {
             .get(&id)
             .cloned()
             .unwrap_or_else(|| panic!("font family {:?} is not defined", id));
+        // Until its first face arrives a family draws nothing, not the OS faces' stand-ins.
+        let waits_for_a_face = definition.font_ids.is_empty() && definition.is_loading();
         let mut fonts: Vec<Rc<Font>> = definition
             .font_ids
             .into_iter()
             .map(|font_id| self.get_or_load_font(font_id).clone())
             .collect();
-        if !self.system_fallbacks.is_empty() && !fonts.is_empty() {
-            let bold = font_is_bold(&fonts[0]);
+        let bundled = definition.after_system_fallbacks.min(fonts.len());
+        // Its own first face, not a bundled one it holds alone.
+        let bold = fonts[..fonts.len() - bundled].first().is_some_and(|font| font_is_bold(font));
+        if !self.system_fallbacks.is_empty() && !waits_for_a_face {
             let system: Vec<FontId> = self
                 .system_fallbacks
                 .iter()
@@ -171,12 +230,11 @@ impl Loader {
                 .map(|(font_id, _)| *font_id)
                 .filter(|font_id| !fonts.iter().any(|font| font.id() == *font_id))
                 .collect();
-            for font_id in system {
-                let font = self.get_or_load_font(font_id).clone();
-                fonts.push(font);
-            }
+            let at = fonts.len() - bundled;
+            let system: Vec<Rc<Font>> = system.into_iter().map(|font_id| self.get_or_load_font(font_id).clone()).collect();
+            fonts.splice(at..at, system);
         }
-        FontFamily::new(id, self.shaper.clone(), fonts.into(), definition.diagnostics)
+        FontFamily::new(id, self.shaper.clone(), fonts.into(), definition.diagnostics, bundled, bold)
     }
 
     pub fn get_or_load_font(&mut self, id: FontId) -> &Rc<Font> {
@@ -192,8 +250,21 @@ impl Loader {
             .font_definitions
             .remove(&id)
             .expect("font is not defined");
-        let mut face = FontFace::from_data_and_index(definition.data, definition.index)
+        let face = FontFace::from_data_and_index(definition.data.clone(), definition.index)
             .expect("failed to load font from definition");
+        self.font_with_face(id, face, definition)
+    }
+
+    /// Loads font `id`, defined and not loaded yet, from `face`: its definition's data and
+    /// index, parsed elsewhere (by the worker that found an OS fallback face), not parsed again.
+    pub fn load_parsed_font(&mut self, id: FontId, face: FontFace) {
+        if let Some(definition) = self.font_definitions.remove(&id) {
+            let font = self.font_with_face(id, face, definition);
+            self.font_cache.insert(id, Rc::new(font));
+        }
+    }
+
+    fn font_with_face(&self, id: FontId, mut face: FontFace, definition: FontDefinition) -> Font {
         let mut variations = definition.variations;
         if let Some(weight) = definition.weight {
             const FONT_WEIGHT_AXIS_TAG: u32 = u32::from_be_bytes(*b"wght");
@@ -243,6 +314,9 @@ pub struct FontFamilyDefinition {
     pub font_ids: Vec<FontId>,
     pub expected_member_count: usize,
     pub diagnostics: FontDiagnostics,
+    /// How many of the last `font_ids` follow the OS fallback faces: the lazy bundled CJK
+    /// and emoji faces under a `System` font set. The OS faces end the family otherwise (0).
+    pub after_system_fallbacks: usize,
 }
 
 impl FontFamilyDefinition {
@@ -277,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn get_or_load_font_reuses_cached_instance() {
+    fn font_instances_are_shared_and_released_after_shaping() {
         let mut loader = Loader::new(layouter::Settings::default().loader);
         let font_id: FontId = 0xCAFE_BABE_u64.into();
         let font_data = HostBuf::from_file_mmap_or_read(bundled_font_path())
@@ -298,6 +372,16 @@ mod tests {
         let first = loader.get_or_load_font(font_id).clone();
         let second = loader.get_or_load_font(font_id).clone();
         assert!(std::rc::Rc::ptr_eq(&first, &second));
+        let weak = std::rc::Rc::downgrade(&first);
+        let family_id = 1u64.into();
+        loader.define_font_family(family_id, FontFamilyDefinition {
+            font_ids: vec![font_id], expected_member_count: 1, diagnostics: Default::default(), after_system_fallbacks: 0,
+        });
+        let shaped = loader.get_or_load_font_family_rc(family_id).get_or_shape("a".into());
+        assert_eq!(shaped.glyphs[0].font.id(), font_id);
+        drop((first, second, shaped));
+        assert!(loader.undefine_font(font_id));
+        assert!(weak.upgrade().is_none(), "shape cache retained the undefined font");
     }
 
     #[test]
@@ -329,6 +413,7 @@ mod tests {
                     set: "Latin".to_string(),
                     tried: vec!["ibm_plex_text".to_string()],
                 },
+                after_system_fallbacks: 0,
             },
         );
 
@@ -394,6 +479,7 @@ mod tests {
                 font_ids: vec![primary_id, fallback_id],
                 expected_member_count: 2,
                 diagnostics: Default::default(),
+                after_system_fallbacks: 0,
             },
         );
 
@@ -504,5 +590,29 @@ mod tests {
             outline_signature(bold.as_ref(), glyph_id),
             "different weight masters should produce different outlines"
         );
+    }
+
+    /// An empty loading family whose only pending face resolves missing transitions cleanly to
+    /// non-loading (`expected_member_count: 0`), evicting its cached empty family so OS fallbacks attach.
+    #[test]
+    fn loading_empty_family_resolved_missing_evicts_and_clears_loading() {
+        let mut loader = Loader::new(layouter::Settings::default().loader);
+        let fallback_id: FontId = 0xD00D_0010_u64.into();
+        loader.define_font(fallback_id, FontDefinition {
+            data: HostBuf::from_file_mmap_or_read(bundled_font_path()).unwrap(),
+            index: 0, variations: Vec::new(), weight: None, ascender_fudge_in_ems: 0.0, descender_fudge_in_ems: 0.0,
+        });
+        loader.add_system_fallback(fallback_id, false);
+        let family_id: super::FontFamilyId = 0xD00D_0011_u64.into();
+        loader.define_font_family(family_id, FontFamilyDefinition {
+            font_ids: Vec::new(), expected_member_count: 1, diagnostics: Default::default(), after_system_fallbacks: 0,
+        });
+        assert!(loader.is_font_family_loading(family_id));
+        assert!(loader.get_or_load_font_family(family_id).fonts().is_empty());
+        assert!(loader.set_font_family_definition(family_id, FontFamilyDefinition {
+            font_ids: Vec::new(), expected_member_count: 0, diagnostics: Default::default(), after_system_fallbacks: 0,
+        }));
+        assert!(!loader.is_font_family_loading(family_id));
+        assert_eq!(loader.get_or_load_font_family(family_id).fonts().iter().map(|f| f.id()).collect::<Vec<_>>(), [fallback_id]);
     }
 }

@@ -242,22 +242,11 @@ mod moss_gen {
         }
 
         pub fn unload(&mut self) -> Result<(), AssetAiError> {
-            let has_device = self
-                .loaded
-                .as_ref()
-                .is_some_and(|(_, device)| device.is_some());
-            if has_device {
-                makepad_ai_common::backend::release_gpu_runtime_namespaces(&[
-                    "mosste::",
-                    "mossdit::",
-                    "mossdac::",
-                ])
-                .map_err(|error| AssetAiError::Backend(format!("moss unload: {error}")))?;
+            let had_device = self.loaded.take().is_some_and(|(_, device)| device.is_some());
+            if had_device {
+                makepad_ai_common::backend::gpu_runtime_trim()
+                    .map_err(|error| AssetAiError::Backend(format!("moss unload: {error}")))?;
             }
-            // `MossPipeline` retains the complete CPU f32 checkpoint and the
-            // optional prepared f16 copy. Keep it on teardown failure so
-            // residency remains truthful and unload can be retried.
-            self.loaded = None;
             Ok(())
         }
 
@@ -300,13 +289,13 @@ mod moss_gen {
             // "denoise k/N" (per step) and "dac-decode k/5" (per DAC
             // block); labels forward as-is, fractions remap onto the job.
             let mut gen_hook = |label: &str, fraction: f64| -> Result<(), DiffusionError> {
-                if cancel.is_cancelled() {
+                if cancel.yield_if_preempted().is_err() {
                     return Err(DiffusionError::Cancelled);
                 }
                 progress(label, super::gen_fraction(fraction));
                 Ok(())
             };
-            let cancel_flag = || cancel.check().is_err();
+            let cancel_flag = || cancel.yield_if_preempted().is_err();
             let audio = pipe
                 .generate_auto(
                     device.as_ref(),

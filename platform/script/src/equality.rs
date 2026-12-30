@@ -8,9 +8,8 @@
 //! values are equal exactly when their bits are equal. String pairs therefore
 //! cost one work unit instead of a metered byte compare.
 
-use crate::makepad_live_id::LiveId;
 use crate::{array::ScriptArrayStorage, heap::ScriptHeap, value::ScriptValue};
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 use std::collections::HashSet;
 
 /// Independent ceiling on native comparison work and its temporary storage.
@@ -18,11 +17,64 @@ use std::collections::HashSet;
 /// so the worklist and the visited set can never hold more entries than this.
 pub const MAX_EQUALITY_WORK: usize = 65_536;
 
-#[relax_api(marked)]
+/// A number compared exactly: all 64 bits of an integer, or a float.
+#[derive(Clone, Copy)]
+enum Exact {
+    Int(i128),
+    Float(f64),
+}
+
+impl Exact {
+    fn eq(self, other: Self) -> bool {
+        match (self, other) {
+            (Exact::Int(a), Exact::Int(b)) => a == b,
+            (Exact::Float(a), Exact::Float(b)) => a == b,
+            // `u64::MAX` is not 2^64: only a whole float in range equals an integer.
+            (Exact::Int(i), Exact::Float(f)) | (Exact::Float(f), Exact::Int(i)) => {
+                f.fract() == 0.0 && f.abs() < 1.0e38 && f as i128 == i
+            }
+        }
+    }
+}
+
+impl ScriptHeap {
+    /// `Some` when either side is an 8, 16 or 64-bit integer or a bf16
+    /// scalar pod (`0xffu8`, `u64::MAX`) and the other a number or such a
+    /// pod: whether they hold the same value, exactly. `None` otherwise.
+    fn scalar_pod_eq(&self, a: ScriptValue, b: ScriptValue) -> Option<bool> {
+        use crate::pod::ScriptPodTy;
+        let exact = |v: ScriptValue| -> Option<(Exact, bool)> {
+            if let Some(pod) = v.as_pod() {
+                let data = self.pods.get_checked(pod)?;
+                let wide = matches!(
+                    self.pod_types[data.ty.index as usize].ty,
+                    ScriptPodTy::I8 | ScriptPodTy::U8 | ScriptPodTy::I16 | ScriptPodTy::U16
+                        | ScriptPodTy::BF16 | ScriptPodTy::I64 | ScriptPodTy::U64
+                );
+                if let Some(u) = self.pod_scalar_u64(v) {
+                    return Some((Exact::Int(u as i128), true));
+                }
+                if let Some(i) = self.pod_scalar_i64(v) {
+                    return Some((Exact::Int(i as i128), true));
+                }
+                return Some((Exact::Float(self.pod_scalar_number(v)?), wide));
+            }
+            if let Some(u) = v.as_u40() {
+                return Some((Exact::Int(u as i128), false));
+            }
+            v.as_number().map(|f| (Exact::Float(f), false))
+        };
+        let (x, x_pod) = exact(a)?;
+        let (y, y_pod) = exact(b)?;
+        (x_pod || y_pod).then(|| x.eq(y))
+    }
+}
+
+#[relax_api(marked, run)]
 impl ScriptHeap {
     /// Trusted host comparison without VM fuel. Still iterative and cycle-safe. An op: the walk
     /// reads the heap's containers, which rustc lays out.
-    #[relax_api]
+    #[relax_api(run)]
     pub fn deep_eq(&self, a: ScriptValue, b: ScriptValue) -> bool {
         self.deep_eq_bounded(a, b, usize::MAX, || true)
             .unwrap_or(false)
@@ -62,6 +114,12 @@ impl ScriptHeap {
             if a.is_string_like() || b.is_string_like() {
                 return Some(false);
             }
+            if let Some(equal) = self.scalar_pod_eq(a, b) {
+                if !equal {
+                    return Some(false);
+                }
+                continue;
+            }
             if let Some(a) = a.as_number() {
                 if b.as_number() != Some(a) {
                     return Some(false);
@@ -97,9 +155,8 @@ impl ScriptHeap {
                                 s.and_then(|s| self.check_intern_string(s))
                                     .and_then(|key| ob.map_get(&key))
                             })
-                        } else if key.is_string_like() && !ob.tag.is_string_keys() {
-                            self.string_with(key, |_, s| ob.map_get(&LiveId::from_str(s).into()))
-                                .flatten()
+                        } else if !ob.tag.is_string_keys() {
+                            self.string_key_id(key, false).and_then(|id| ob.map_get(&id))
                         } else {
                             None
                         }

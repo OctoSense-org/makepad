@@ -16,13 +16,33 @@
 //!   node ([`Board`], `prewarm.state` in its state dir) for `devhub prewarm` and the panel.
 //!
 //! Only dev-on nodes that hold no lease and are under their load limits start one: the master
-//! asks for it in the apply order (`prewarm=on`), the node checks its own switch and leases again.
+//! asks for it in the apply order (`prewarm=on`), the node checks its own switch and leases again
+//! ([`refusal`]). A bench box never pre-warms: its `makepad check` ran outside any lease at 2.3
+//! cores and kept a timed lease waiting for a quiet box (11-14).
 
 use crate::proto::{self, Record};
 use makepad_remote::json_str;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
+
+/// Why a node does not pre-warm after an apply that asks for it (None: it does): dev off, a
+/// bench box (timed work there needs the box quiet, and a pre-warm runs outside any lease), a
+/// lease on it, or a failed prebuild. A person's input there is none of these: only the dev
+/// switch takes a box out of the pool.
+pub fn refusal(dev: bool, bench: bool, leased: bool, built_ok: bool) -> Option<&'static str> {
+    if !dev {
+        Some("dev off")
+    } else if bench {
+        Some("a bench box: timed work needs it quiet")
+    } else if leased {
+        Some("a lease holds the node")
+    } else if !built_ok {
+        Some("the prebuild failed")
+    } else {
+        None
+    }
+}
 
 /// The smoke apps: (registry id, package, dir from the tree's root, extra run args).
 pub const SMOKE: &[(&str, &str, &str, &[&str])] = &[
@@ -96,6 +116,19 @@ mod board_tests {
     use super::*;
     use crate::proto::Sev;
 
+    /// A bench box never pre-warms, whatever else holds: its pre-warm's `makepad check` ran
+    /// outside any lease and kept a timed lease waiting for a quiet box (11-14). An idle dev box
+    /// that built pre-warms; each other reason keeps it from it.
+    #[test]
+    fn a_bench_box_never_prewarms() {
+        assert_eq!(refusal(true, true, false, true), Some("a bench box: timed work needs it quiet"), "an idle bench box that built");
+        assert_eq!(refusal(true, false, false, true), None, "an idle pool box that built pre-warms");
+        assert_eq!(refusal(false, true, false, true), Some("dev off"), "dev off says so first");
+        for (leased, built, why) in [(true, true, "a lease holds the node"), (false, false, "the prebuild failed")] {
+            assert_eq!(refusal(true, false, leased, built), Some(why));
+        }
+    }
+
     #[test]
     fn the_board_keeps_the_last_record_per_node_across_restarts() {
         let home = std::env::temp_dir().join(format!("devhub-board-{}", std::process::id()));
@@ -115,6 +148,16 @@ mod board_tests {
         assert!(r[1].1.contains("cancelled") && r[1].1.contains("L7"));
         let _ = std::fs::remove_dir_all(&home);
     }
+}
+
+/// The leader (pid and process group) of this node's running pre-warm step, 0 while none runs:
+/// what runs under it is named the hub's pre-warm (`top`, a timed run's look at its box), not just
+/// `makepad run` of no lease (11-10).
+static STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The leader of the running pre-warm step ([`STEP`]).
+pub fn step_leader() -> Option<u32> {
+    Some(STEP.load(std::sync::atomic::Ordering::Acquire)).filter(|p| *p != 0)
 }
 
 #[cfg(feature = "checkout")]
@@ -173,7 +216,7 @@ mod node {
             args.push(pkg);
             args.extend(extra.iter().copied());
             args.extend(["--", "--remote"]);
-            env.extend([("MAKEPAD_HIDE_WINDOWS", "1"), ("SANDBOX_MUTE", "1")].iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            env.extend([("MAKEPAD_HIDE_WINDOWS", "1"), ("MAKEPAD_MUTE", "1")].iter().map(|(k, v)| (k.to_string(), v.to_string())));
             steps.push(Step { app: id.to_string(), what: "present", program: cargo.clone(), dir, argv: jit(root, &args), env, report: Some(report) });
         }
         steps
@@ -188,10 +231,12 @@ mod node {
     /// The node's pre-warm slot: at most one runs.
     pub struct Prewarm {
         run: Mutex<Option<Run>>,
+        // A second cancel waits for the first to finish joining the worker.
+        joining: Mutex<()>,
     }
 
     /// This node's ([`start`], [`cancel`], [`running`]).
-    static NODE: Prewarm = Prewarm { run: Mutex::new(None) };
+    static NODE: Prewarm = Prewarm { run: Mutex::new(None), joining: Mutex::new(()) };
 
     /// Whether a pre-warm runs on this node now.
     pub fn running() -> bool {
@@ -210,6 +255,7 @@ mod node {
         }
 
         pub fn cancel(&self, why: &str) -> bool {
+            let _joining = self.joining.lock().unwrap();
             let Some(r) = self.run.lock().unwrap().take() else { return false };
             let was = !r.thread.is_finished();
             *r.why.lock().unwrap() = why.to_string();
@@ -276,6 +322,15 @@ mod node {
         }
         let (mut child, hold) = crate::os::lease_spawn(&mut cmd, None).map_err(|e| format!("{} {}: {e}", step.app, step.what))?;
         let pid = child.id();
+        // named the pre-warm's while it runs, whichever way the step ends
+        struct Named;
+        impl Drop for Named {
+            fn drop(&mut self) {
+                super::STEP.store(0, Ordering::Release);
+            }
+        }
+        super::STEP.store(pid, Ordering::Release);
+        let _named = Named;
         let t0 = Instant::now();
         let stop = |child: &mut std::process::Child| {
             // what it started ends by this stop, not by a crash: said before the TERM, while
@@ -382,7 +437,7 @@ mod node {
     /// foreground (no hub), its records on stdout; `cancel_after`: cancelled then, the way a lease
     /// preempts it. 0 when it finished (or was cancelled as asked) with no failed step.
     pub fn foreground(root: PathBuf, cancel_after: Option<u64>) -> i32 {
-        let pw = Prewarm { run: Mutex::new(None) };
+        let pw = Prewarm { run: Mutex::new(None), joining: Mutex::new(()) };
         let failed = Arc::new(AtomicBool::new(false));
         let f2 = failed.clone();
         let t0 = Instant::now();
@@ -449,7 +504,7 @@ mod node {
             assert_eq!(steps[0].dir, root.join("apps/commercial"));
             let calc = steps.last().unwrap();
             assert_eq!(calc.argv[head.len()..], ["run", "--report-to", &report, "makepad-app-calculator", "--no-default-features", "--features", "standalone", "--", "--remote"]);
-            assert!(calc.env.contains(&("MAKEPAD_HIDE_WINDOWS".into(), "1".into())) && calc.env.contains(&("SANDBOX_MUTE".into(), "1".into())));
+            assert!(calc.env.contains(&("MAKEPAD_HIDE_WINDOWS".into(), "1".into())) && calc.env.contains(&("MAKEPAD_MUTE".into(), "1".into())));
         }
 
         /// A present step's JIT, stopped once it presented, ended by that stop: the node's crash
@@ -497,12 +552,26 @@ mod node {
                 lv.fetch_sub(1, Ordering::SeqCst);
                 r
             });
-            let pw = Prewarm { run: Mutex::new(None) };
+            let pw = Prewarm { run: Mutex::new(None), joining: Mutex::new(()) };
             pw.start_with(PathBuf::from("/t"), "abc/def".into(), Arc::new(move |r: crate::proto::Record| ev.lock().unwrap().push(r.line)), "n1".into(), run);
             // stage check+present, scope check, then the scope present blocks
             wait_for(|| started.load(Ordering::SeqCst) == 4);
             assert!(pw.running());
-            assert!(pw.cancel("lease L7"));
+            let together = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let cancel = || {
+                    together.wait();
+                    let stopped = pw.cancel("lease L7");
+                    if !stopped {
+                        assert!(events.lock().unwrap().last().is_some_and(|e| e.contains("cancelled")),
+                            "the cancel that found no run waited for the worker's last record");
+                    }
+                    stopped
+                };
+                let first = scope.spawn(cancel);
+                let second = scope.spawn(cancel);
+                assert_ne!(first.join().unwrap(), second.join().unwrap(), "exactly one cancel stopped the running pre-warm");
+            });
             // joined: nothing runs, nothing more starts
             assert_eq!(live.load(Ordering::SeqCst), 0);
             assert!(!pw.running());
@@ -534,7 +603,9 @@ mod node {
             let t0 = Instant::now();
             let r = run_step(&step("sleep", &["30"], Some(dir.join("never.report"))), &log, &flag);
             assert_eq!(r, Err("cancelled".to_string()));
-            assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+            // (it ended before its 30 s sleep did: the cancel, not the step's end; a 3 s bound was
+            // the box's speed, not the property)
+            assert!(t0.elapsed() < Duration::from_secs(20), "{:?}", t0.elapsed());
             canceller.join().unwrap();
             // a present whose report says present: Ok (cp writes the report and exits)
             let src = dir.join("src");

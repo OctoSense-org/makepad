@@ -7,8 +7,8 @@
 //! fs, net, host or cx) under counted limits, its kernels are Splash compute (total, bounded,
 //! every access clamped to its buffer). On top of that the node:
 //! - caps what a client asks for at its own ceilings (instructions, heap, kernel work, buffer
-//!   bytes, inputs) and holds at most [`MAX_SESSIONS_PER_CLIENT`] sessions per credential and
-//!   [`MAX_SESSIONS`] in all;
+//!   bytes, inputs), and runs at most [`MAX_SESSIONS`] sessions: an open past them waits for one
+//!   to end (its client hears it waits, `wire::QUEUED`), it is never refused;
 //! - runs a session at the class its client opened it with (`Class`: interactive, visible,
 //!   background; the unified workpool's one OS priority table): its kernels on that class's
 //!   pool, its driver and sender threads at that class too. A person steering a zoom gets the
@@ -19,12 +19,15 @@
 //!   waits for it, and the share comes down only [`SHARE_LINGER`] after the last session that
 //!   raised it (a study's solves one after another keep it up);
 //! - sends at most `wire::IN_FLIGHT` unacked versions of an output; a newer one replaces the
-//!   one waiting (a slow link skips versions, it never queues them);
+//!   one waiting (a slow link skips versions, it never queues them), and the values said while
+//!   one waits go with it, so an app sees what a program said in the order it said it, as an
+//!   in-process session gives it (a grown part's `settled` never comes before its last shape);
 //! - keeps a stream's inputs in the slots its opens name (`wire`'s `keep`), so a later open names
 //!   the ones it sent before by their hash, and the results its sessions remember there, so a
 //!   later session made from the same recalls them ([`Kept`]), at most [`KEPT_BYTES`] a stream;
 //! - ends a session when its stream closes, and only its owner may steer or cancel it.
 
+use makepad_network::http_server::WebSocketOut;
 use crate::kernel_wire::{KernelInfoJson, KERNEL_API_VERSION};
 use makepad_compute_program::codec::Codec;
 use makepad_compute_program::wire;
@@ -34,10 +37,13 @@ use makepad_script_compute_sched::sched::{Executor, ThreadExecutor};
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-/// Sessions one credential may hold.
-pub const MAX_SESSIONS_PER_CLIENT: usize = 4;
-/// Sessions on the node.
-pub const MAX_SESSIONS: usize = 16;
+/// Sessions the node runs at once; an open past them waits for one to end. No client has a
+/// count of its own: an idle session costs two parked threads, and the class pools share the
+/// cores. (A count per credential put every app of a machine under one cap of 4, and a node's 16
+/// were refusals too: three apps on one hub, each with a grown part's two sessions, had the fifth
+/// refused and that part "could not grow", L1249194, 11-17.) As many as several apps with many
+/// grown parts hold.
+pub const MAX_SESSIONS: usize = 64;
 /// Words all of one open's inputs may hold (1 GiB).
 const MAX_INPUT_WORDS: usize = 1 << 28;
 /// Bytes of inputs and results a stream's slots keep; past them the slots kept in longest ago go
@@ -46,18 +52,36 @@ const KEPT_BYTES: u64 = 1 << 30;
 /// How long the node's share stays up once no session open asks for it.
 const SHARE_LINGER: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The most a program on this node may use, whatever the client asks.
+/// The most a program on this node may use, whatever the client asks. Its buffers: the
+/// machine's memory ([`machine_bytes`]), never a fixed size a large job meets on a machine that
+/// holds it (a fixed 4 GiB refused a finer solve on every node, whatever its memory).
 fn node_ceiling() -> Limits {
     Limits {
         fuel: 1 << 40,
         heap_bytes: 256 << 20,
         stack_values: 1 << 16,
         call_frames: 256,
-        work: 1 << 50,
-        buffer_bytes: 4 << 30,
+        // a program's kernel work is its client's to bound (it asks a budget, and cancels what it
+        // no longer wants): a node's own count of it was a timer, which a long solve outlived
+        work: u64::MAX,
+        buffer_bytes: machine_bytes(),
         read_words: 1 << 22,
         kernels: 256,
     }
+}
+
+/// This machine's physical memory in bytes, read once: past it a program's buffer is refused (a
+/// value the program answers) rather than the node paging or its kernel ending the hub. Unread,
+/// no ceiling: the machine's own limits stand.
+fn machine_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| match crate::ram::query_ram() {
+        Some(ram) => ram.total_mb << 20,
+        None => {
+            eprintln!("{}: programs: this machine's memory could not be read; programs' buffers are not capped by it", crate::SERVICE_NAME);
+            u64::MAX
+        }
+    })
 }
 
 fn capped(ask: Limits) -> Limits {
@@ -79,7 +103,7 @@ fn capped(ask: Limits) -> Limits {
 #[derive(Clone)]
 pub struct Push {
     pub socket: u64,
-    pub tx: std::sync::mpsc::Sender<Vec<u8>>,
+    pub tx: std::sync::mpsc::Sender<WebSocketOut>,
     kept: Arc<Mutex<Kept>>,
 }
 
@@ -230,6 +254,8 @@ struct Inner {
     share: Mutex<Option<Share>>,
     /// Tells the thread that sets the share ([`Inner::share_thread`]) what the sessions want.
     share_cv: Condvar,
+    /// A session ended or a stream closed: the opens waiting for room look again.
+    room_cv: Condvar,
     share_started: OnceLock<()>,
     /// The GPU device sessions get besides the CPU, once the host installed one.
     gpu: Mutex<Option<GpuLink>>,
@@ -365,11 +391,13 @@ struct Served {
     flow: Mutex<Flow>,
 }
 
-/// Per output (name, state): versions sent and not acked, and the newest one waiting.
+/// Per output (name, state): versions sent and not acked, and the newest one waiting; and the
+/// values said since an output began to wait (the newest per name).
 #[derive(Default)]
 struct Flow {
     in_flight: Vec<((String, bool), Vec<u64>)>,
     waiting: Vec<Output>,
+    said: Vec<(String, Value)>,
 }
 
 impl Flow {
@@ -383,8 +411,10 @@ impl Flow {
         }
     }
 
-    /// The outputs that may go now; the rest wait (the newest per name).
-    fn admit(&mut self, outputs: Vec<Output>, all: bool) -> Vec<Output> {
+    /// What of `u` may go now: the outputs within their flight, the rest waiting (the newest per
+    /// name), and its values once no output waits, which a value said after one waits for.
+    fn admit(&mut self, u: Updates, all: bool) -> Updates {
+        let Updates { outputs, values, progress, end } = u;
         for o in outputs {
             match self.waiting.iter_mut().find(|w| w.name == o.name && w.state == o.state) {
                 Some(w) => *w = o,
@@ -402,7 +432,14 @@ impl Flow {
                 self.waiting.push(o);
             }
         }
-        send
+        for (name, value) in values {
+            match self.said.iter_mut().find(|(n, _)| *n == name) {
+                Some(slot) => slot.1 = value,
+                None => self.said.push((name, value)),
+            }
+        }
+        let values = if all || self.waiting.is_empty() { std::mem::take(&mut self.said) } else { Vec::new() };
+        Updates { outputs: send, values, progress, end }
     }
 
     fn ack(&mut self, key: &(String, bool), version: u64) {
@@ -425,6 +462,7 @@ pub fn service() -> &'static ProgramService {
                 backend: if cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) { Backend::Native } else { Backend::Interp },
                 share: Mutex::new(Share::find()),
                 share_cv: Condvar::new(),
+                room_cv: Condvar::new(),
                 share_started: OnceLock::new(),
                 gpu: Mutex::new(None),
             }),
@@ -456,7 +494,7 @@ impl ProgramService {
     }
 
     /// A stream opened by `owner`; its frames go out through `tx`.
-    pub fn stream_open(&self, socket: u64, owner: &str, tx: std::sync::mpsc::Sender<Vec<u8>>) {
+    pub fn stream_open(&self, socket: u64, owner: &str, tx: std::sync::mpsc::Sender<WebSocketOut>) {
         self.inner.streams.lock().unwrap().insert(socket, (owner.to_string(), Push { socket, tx, kept: Arc::default() }));
     }
 
@@ -465,14 +503,14 @@ impl ProgramService {
         self.inner.streams.lock().unwrap().contains_key(&socket)
     }
 
-    /// A frame from a stream.
-    pub fn stream_frame(&self, socket: u64, data: &[u8]) {
+    /// A frame from a stream (an open's goes on to its session's thread as it came, uncopied).
+    pub fn stream_frame(&self, socket: u64, data: Vec<u8>) {
         let Some((owner, push)) = self.inner.streams.lock().unwrap().get(&socket).cloned() else { return };
         self.frame(&owner, &push, data);
     }
 
     /// A program frame from `owner`'s stream (kinds `wire::OPEN` ..= `wire::CANCEL`).
-    fn frame(&self, owner: &str, push: &Push, data: &[u8]) {
+    fn frame(&self, owner: &str, push: &Push, data: Vec<u8>) {
         if data.len() < 9 {
             return;
         }
@@ -480,18 +518,24 @@ impl ProgramService {
         let payload = &data[9..];
         match data[0] {
             wire::OPEN => {
-                let (inner, owner, sender, payload) = (self.inner.clone(), owner.to_string(), push.clone(), payload.to_vec());
+                let (inner, owner, sender) = (self.inner.clone(), owner.to_string(), push.clone());
                 // Inputs decode and the program starts off the routing thread; this thread then
                 // sends its updates, each after the OPENED that names the session (the app
                 // drops an update for a session it was not told of).
-                let started = std::thread::Builder::new().name("program-session".into()).spawn(move || match open(&inner, &owner, &sender, &payload) {
-                    Ok((id, device, served)) => {
-                        send(&sender, wire::OPENED, word, wire::encode_opened(Ok((id, device))));
-                        pump(&served, &sender, id, inner.workers + 1);
-                        inner.sessions.lock().unwrap().remove(&id);
-                        inner.reshare();
+                let started = std::thread::Builder::new().name("program-session".into()).spawn(move || {
+                    let decoded = wire::decode_open(&data[9..], MAX_INPUT_WORDS, inner.workers + 1).map_err(|e| (400, e));
+                    // the open's bytes are its inputs now: they go before the session waits or runs
+                    drop(data);
+                    match decoded.and_then(|decoded| open(&inner, &owner, &sender, word, decoded)) {
+                        Ok((id, device, served)) => {
+                            send(&sender, wire::OPENED, word, wire::encode_opened(Ok((id, device))));
+                            pump(&served, &sender, id, inner.workers + 1);
+                            inner.sessions.lock().unwrap().remove(&id);
+                            inner.room_cv.notify_all();
+                            inner.reshare();
+                        }
+                        Err(e) => send(&sender, wire::OPENED, word, wire::encode_opened(Err(e))),
                     }
-                    Err(e) => send(&sender, wire::OPENED, word, wire::encode_opened(Err(e))),
                 });
                 if started.is_err() {
                     send(push, wire::OPENED, word, wire::encode_opened(Err((503, "the node cannot start a session now".into()))));
@@ -527,12 +571,30 @@ impl ProgramService {
         self.inner.sessions.lock().unwrap().get(&id).filter(|s| s.owner == owner).cloned()
     }
 
+    /// Every stream ends now, its sessions with it (a timed run holds the machine quiet: its
+    /// clients see their streams close and go to other nodes, or their own cores). Returns how
+    /// many streams there were.
+    pub fn end_all(&self) -> usize {
+        let streams: Vec<(u64, Push)> = self.inner.streams.lock().unwrap().drain().map(|(socket, (_, push))| (socket, push)).collect();
+        let ended: Vec<Arc<Served>> = self.inner.sessions.lock().unwrap().values().filter(|s| streams.iter().any(|(socket, _)| *socket == s.socket)).cloned().collect();
+        // (after the sessions' lock: an open waiting for room has its stream gone at its next look)
+        self.inner.room_cv.notify_all();
+        for s in ended {
+            s.session.cancel();
+        }
+        for (_, push) in &streams {
+            let _ = push.tx.send(WebSocketOut::Close);
+        }
+        streams.len()
+    }
+
     /// A stream closed: its sessions end.
     pub fn stream_closed(&self, socket: u64) {
         if self.inner.streams.lock().unwrap().remove(&socket).is_none() {
             return;
         }
         let ended: Vec<Arc<Served>> = self.inner.sessions.lock().unwrap().values().filter(|s| s.socket == socket).cloned().collect();
+        self.inner.room_cv.notify_all();
         for s in ended {
             s.session.cancel();
         }
@@ -540,18 +602,26 @@ impl ProgramService {
 }
 
 fn send(push: &Push, kind: u8, word: u64, payload: Vec<u8>) {
-    let mut frame = Vec::with_capacity(9 + payload.len());
-    frame.push(kind);
-    frame.extend_from_slice(&word.to_le_bytes());
-    frame.extend_from_slice(&payload);
-    let _ = push.tx.send(frame);
+    send_with(push, kind, word, payload.len(), |frame| frame.extend_from_slice(&payload));
 }
 
-/// An `OPEN`: the session's id, what it runs on, and the session (open now, its updates not yet
-/// sent).
-fn open(inner: &Arc<Inner>, owner: &str, push: &Push, payload: &[u8]) -> Result<(u64, Value, Arc<Served>), (u16, String)> {
+/// A frame to the stream: its kind, the word it is about, then what `body` writes after them
+/// (room for `room` bytes of it to start with): a big message goes straight into the frame, not
+/// into a payload copied behind the head.
+fn send_with(push: &Push, kind: u8, word: u64, room: usize, body: impl FnOnce(&mut Vec<u8>)) {
+    let mut frame = Vec::with_capacity(9 + room);
+    frame.push(kind);
+    frame.extend_from_slice(&word.to_le_bytes());
+    body(&mut frame);
+    let _ = push.tx.send(WebSocketOut::Binary(frame));
+}
+
+/// An `OPEN` (request `word`, decoded): the session's id, what it runs on, and the session (open
+/// now, its updates not yet sent). Past [`MAX_SESSIONS`] it waits for one to end, and says so to
+/// its client first; Err only for an open the node cannot take at all, or one whose stream closed
+/// meanwhile.
+fn open(inner: &Arc<Inner>, owner: &str, push: &Push, word: u64, (open, arrived): (wire::Open, Vec<wire::Arrived>)) -> Result<(u64, Value, Arc<Served>), (u16, String)> {
     let threads = inner.workers + 1;
-    let (open, arrived) = wire::decode_open(payload, MAX_INPUT_WORDS, threads).map_err(|e| (400, e))?;
     let inputs = {
         let mut kept = push.kept.lock().unwrap();
         let inputs = kept.inputs(&arrived)?;
@@ -563,12 +633,19 @@ fn open(inner: &Arc<Inner>, owner: &str, push: &Push, payload: &[u8]) -> Result<
     let class = open.class;
     class.apply();
     let id = {
-        let sessions = inner.sessions.lock().unwrap();
+        let mut sessions = inner.sessions.lock().unwrap();
         if sessions.len() >= MAX_SESSIONS {
-            return Err((503, format!("the node runs {MAX_SESSIONS} sessions")));
-        }
-        if sessions.values().filter(|s| s.owner == owner).count() >= MAX_SESSIONS_PER_CLIENT {
-            return Err((429, format!("{MAX_SESSIONS_PER_CLIENT} sessions per client")));
+            let why = format!("the node runs {MAX_SESSIONS} sessions; this one opens as one of them ends");
+            send(push, wire::QUEUED, word, wire::encode_queued(&why));
+            eprintln!("{}: programs: an open from {owner} waits: {why}", crate::SERVICE_NAME);
+            let waited = std::time::Instant::now();
+            while sessions.len() >= MAX_SESSIONS {
+                if !inner.streams.lock().unwrap().contains_key(&push.socket) {
+                    return Err((499, "the stream closed while the open waited for room".into()));
+                }
+                sessions = inner.room_cv.wait(sessions).unwrap();
+            }
+            eprintln!("{}: programs: an open from {owner} waited {:.1} s for room", crate::SERVICE_NAME, waited.elapsed().as_secs_f64());
         }
         let mut next = inner.next_id.lock().unwrap();
         *next += 1;
@@ -590,6 +667,8 @@ fn open(inner: &Arc<Inner>, owner: &str, push: &Push, payload: &[u8]) -> Result<
     let served = Arc::new(Served { owner: owner.to_string(), socket: push.socket, class, session: Session::open(&open.program, config), codec: open.codec, flow: Mutex::new(Flow::default()) });
     inner.sessions.lock().unwrap().insert(id, served.clone());
     inner.reshare();
+    let gpu = inner.gpu.lock().unwrap().as_ref().map(|g| g.info().clone());
+    let bytes = |b: Option<u64>| b.map_or(Value::Nil, |b| Value::Number(b as f64));
     let device = Value::object(&[
         ("kind", Value::String("cpu".into())),
         ("backend", Value::String(if inner.backend == Backend::Native { "native" } else { "interp" }.into())),
@@ -597,7 +676,10 @@ fn open(inner: &Arc<Inner>, owner: &str, push: &Push, payload: &[u8]) -> Result<
         ("class", Value::String(format!("{class:?}").to_lowercase())),
         // the node's CPU weight against the builds next to it (absent: no scope it can weigh)
         ("weight", inner.share.lock().unwrap().as_ref().map_or(Value::Nil, |s| Value::Number(s.wanted as f64))),
-        ("gpu", Value::Bool(inner.gpu.lock().unwrap().is_some())),
+        ("gpu", Value::Bool(gpu.is_some())),
+        // what a program's GPU buffers may hold in all and in one (the device's own limits)
+        ("gpu_buffer_bytes", bytes(gpu.as_ref().map(|g| g.budget_bytes))),
+        ("gpu_max_buffer_bytes", bytes(gpu.as_ref().map(|g| g.max_buffer_bytes))),
     ]);
     Ok((id, device, served))
 }
@@ -607,10 +689,9 @@ fn pump(served: &Served, push: &Push, id: u64, threads: usize) {
     loop {
         let u = served.session.wait();
         let ending = u.end.is_some();
-        let outputs = served.flow.lock().unwrap().admit(u.outputs, ending);
-        let update = Updates { outputs, ..u };
+        let update = served.flow.lock().unwrap().admit(u, ending);
         if !update.is_empty() {
-            send(push, wire::UPDATE, id, wire::encode_update(&update, served.codec, threads));
+            send_with(push, wire::UPDATE, id, 0, |frame| wire::encode_update_into(frame, &update, served.codec, threads));
         }
         if ending {
             return;
@@ -628,6 +709,18 @@ mod tests {
 
     fn words(n: usize) -> Arc<[u32]> {
         vec![7; n].into()
+    }
+
+    /// A machine held quiet ends every stream: each is closed and none is left.
+    #[test]
+    fn a_quiet_ends_every_stream() {
+        let service = service();
+        let (tx, rx) = std::sync::mpsc::channel();
+        service.stream_open(9_000_001, "client-a", tx);
+        assert!(service.is_stream(9_000_001));
+        assert!(service.end_all() >= 1);
+        assert!(!service.is_stream(9_000_001));
+        assert_eq!(rx.try_recv().ok(), Some(WebSocketOut::Close), "its websocket is closed");
     }
 
     /// A slot keeps its last open's inputs: a later open names them by hash, what the slot held

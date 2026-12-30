@@ -711,7 +711,12 @@ pub fn script_mod(vm: &mut ScriptVm) {
                 // A colour carried off its square leaves the square most of
                 // the way to an empty field, so the hand can see where it
                 // came from and that it is no longer there.
-                sdf.fill_keep(vec4(self.swatch.xyz, 1.0).mix(fab.color_input, self.lifted * 0.75))
+                let cx = floor(self.pos.x * self.rect_size.x / 4.0)
+                let cy = floor(self.pos.y * self.rect_size.y / 4.0)
+                let ch = modf(cx + cy, 2.0)
+                let back = vec3(0.22, 0.22, 0.22).mix(vec3(0.34, 0.34, 0.34), ch)
+                let rgb = back.mix(self.swatch.xyz, self.swatch.w)
+                sdf.fill_keep(vec4(rgb, 1.0).mix(fab.color_input, self.lifted * 0.75))
                 // The square a colour left is not the one in the hand, so it
                 // gives up its hover ring while it is empty.
                 let lit = max(max(self.hover, self.open) * (1.0 - self.lifted), self.target)
@@ -840,8 +845,8 @@ pub fn script_mod(vm: &mut ScriptVm) {
                     border_radius: 0.0
                     // The field has no ground of its own: the well around it
                     // is this FabSearch View's `draw_bg`, drawn in the fab
-                    // palette. Written out because `windows-2000` and
-                    // `nextstep` REPLACE `mod.widgets.TextInput.draw_bg.pixel`
+                    // palette. Written out because `windows-2000` replaces
+                    // `mod.widgets.TextInput.draw_bg.pixel`
                     // outright with a hard-coded opaque white Win95 field,
                     // which ignores every colour declared above and would
                     // paint a white slab over the well -- leaving the
@@ -1994,6 +1999,12 @@ impl FabValueInput {
         self.draw_bg.redraw(cx);
     }
 
+    /// Like [`Self::begin_edit`], for the user's click or key.
+    fn begin_edit_from_user(&mut self, cx: &mut Cx) {
+        self.begin_edit(cx);
+        cx.set_key_focus_from_user(self.text_input.area());
+    }
+
     fn end_edit(&mut self, cx: &mut Cx) {
         self.editing = false;
         self.cancel_scope = None;
@@ -2381,7 +2392,7 @@ impl Widget for FabValueInput {
                 // was.
                 self.track_press_value = self.value;
                 self.cancel_scope = Some(self.begin_cancel_scope(cx));
-                cx.set_key_focus(self.draw_bg.area());
+                cx.set_key_focus_from_user(self.draw_bg.area());
                 self.animator_play(cx, ids!(hover.down));
                 if self.track_zone(cx, fe.abs.x) == SliderZone::Track {
                     self.tracking = true;
@@ -2421,7 +2432,7 @@ impl Widget for FabValueInput {
                         SliderZone::Label => {
                             cx.widget_action(uid, FabValueInputAction::Reset);
                         }
-                        SliderZone::Readout => self.begin_edit(cx),
+                        SliderZone::Readout => self.begin_edit_from_user(cx),
                         SliderZone::Track => {}
                     }
                 }
@@ -2441,7 +2452,7 @@ impl Widget for FabValueInput {
                 KeyCode::ArrowRight | KeyCode::ArrowUp => {
                     self.step_once(cx, uid, 1.0, ke.modifiers.shift)
                 }
-                KeyCode::ReturnKey => self.begin_edit(cx),
+                KeyCode::ReturnKey => self.begin_edit_from_user(cx),
                 _ => {}
             },
             Hit::FingerDown(fe) if fe.device.is_primary_hit() && !self.editing => {
@@ -2540,7 +2551,7 @@ impl Widget for FabValueInput {
                     match zone {
                         FieldZone::Decrement => self.step_once(cx, uid, -1.0, fe.modifiers.shift),
                         FieldZone::Increment => self.step_once(cx, uid, 1.0, fe.modifiers.shift),
-                        FieldZone::Middle => self.begin_edit(cx),
+                        FieldZone::Middle => self.begin_edit_from_user(cx),
                     }
                 }
                 if fe.is_over && fe.device.has_hovers() {
@@ -3256,7 +3267,7 @@ impl Widget for FabSlider {
                 self.draw_bg.redraw(cx);
             }
             Hit::FingerDown(fe) if fe.device.is_primary_hit() => {
-                cx.set_key_focus(self.draw_bg.area());
+                cx.set_key_focus_from_user(self.draw_bg.area());
                 self.press_value = self.value;
                 // `hits` took the mouse on the way in and holds it until the
                 // release, which is what a scroller around this control asks
@@ -4145,7 +4156,7 @@ impl Widget for FabKnob {
                 self.draw_bg.redraw(cx);
             }
             Hit::FingerDown(fe) if fe.device.is_primary_hit() => {
-                cx.set_key_focus(self.draw_bg.area());
+                cx.set_key_focus_from_user(self.draw_bg.area());
                 // A press is the end of whatever the wheel was doing.
                 self.end_wheel_run(cx, uid);
                 self.cancel_scope = Some(self.begin_cancel_scope(cx));
@@ -4643,7 +4654,7 @@ impl Widget for FabColorWheel {
                 cx.set_cursor(MouseCursor::Crosshair);
             }
             Hit::FingerDown(fe) if fe.device.is_primary_hit() => {
-                cx.set_key_focus(self.draw_wheel.area());
+                cx.set_key_focus_from_user(self.draw_wheel.area());
                 let rect = self.draw_wheel.area().rect(cx);
                 let size = rect.size.x.min(rect.size.y);
                 let zone = wheel_zone(fe.abs - rect.pos, size, self.hsv());
@@ -5677,7 +5688,7 @@ impl Widget for FabPaletteCarousel {
                 }
             }
             Hit::FingerDown(fe) if fe.device.is_primary_hit() => {
-                cx.set_key_focus(self.area);
+                cx.set_key_focus_from_user(self.area);
                 // A hand on a moving row stops it where it stands: the
                 // row's place comes back to what was drawn, so from the
                 // touch on the picture and the place are one number and the
@@ -9424,9 +9435,9 @@ mod fab_diagonal_label_draw {
         first
             .borrow_mut::<FabDiagonalLabel>()
             .unwrap()
-            .set_text(&mut cx, "NeXTSTEP");
+            .set_text(&mut cx, "Omarchy");
         assert!(cx.new_draw_event.will_redraw(), "a new name asked for no frame");
-        assert_eq!(first.borrow::<FabDiagonalLabel>().unwrap().text(), "NeXTSTEP");
+        assert_eq!(first.borrow::<FabDiagonalLabel>().unwrap().text(), "Omarchy");
 
         // ...and the next frame draws it, shorter than what it replaced.
         target.draw(&mut cx, &root);

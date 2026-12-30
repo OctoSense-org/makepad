@@ -6,7 +6,51 @@
 //! a patch that does not sound like the brief.
 
 use makepad_score_live::RenderOpts;
-use makepad_audio_dsp::loudness;
+pub use makepad_audio_dsp::loudness;
+use makepad_ai_hub::providers::provider::ToolAudio;
+pub use makepad_ai_hub::providers::provider::MAX_TOOL_AUDIO_BYTES;
+
+/// A listening excerpt of the master, labelled in seconds from the score's start.
+/// Keep stereo when it fits. On longer renders take the most energetic continuous
+/// twenty seconds so a quiet intro does not consume the whole attachment.
+pub fn listen_clip(mix: &makepad_score_live::Rendered, offset: f64, wav_budget: usize) -> Option<ToolAudio> {
+    use makepad_ai_hub::resample::{resample_channel, resampled_len};
+    use makepad_score_player::sung::render::wav_bytes;
+    let rate = mix.rate as usize;
+    let total = mix.left.len().min(mix.right.len());
+    let frames = total.min(20 * rate);
+    if frames == 0 { return None; }
+    let budget = wav_budget.min(MAX_TOOL_AUDIO_BYTES) as u64;
+    let (hz, channels) = [(24_000, 2), (16_000, 2), (24_000, 1), (16_000, 1)].into_iter().find(|&(hz, ch)| {
+        resampled_len(frames, rate as u32, hz).is_some_and(|n| n > 0 && 44 + n * ch * 2 <= budget)
+    })?;
+    let mut start = 0;
+    if frames < total {
+        let energy = |i: usize| (mix.left[i].powi(2) + mix.right[i].powi(2)) as f64;
+        let mut sum: f64 = (0..frames).map(energy).sum();
+        let mut best = sum;
+        for i in frames..total {
+            sum += energy(i) - energy(i - frames);
+            if sum > best {
+                best = sum;
+                start = i + 1 - frames;
+            }
+        }
+    }
+    let channel = |x: &[f32]| resample_channel(&x[start..start + frames], rate as u32, hz);
+    let mut left = channel(&mix.left);
+    let right = channel(&mix.right);
+    let (layout, wav) = if channels == 2 {
+        ("stereo", wav_bytes(hz, &[&left, &right]))
+    } else {
+        for (l, r) in left.iter_mut().zip(right) { *l = (*l + r) * 0.5; }
+        ("mono", wav_bytes(hz, &[&left]))
+    };
+    let from = offset + start as f64 / rate as f64;
+    let to = from + left.len() as f64 / hz as f64;
+    let label = format!("Rendered mix {from:.3}–{to:.3} s, {hz} Hz {layout}, PCM16");
+    Some(ToolAudio { label, wav: wav.into() })
+}
 
 /// Band edges in Hz: sub/bass, low-mid (mud), mid, presence (harsh), air.
 pub const BANDS: [(&str, f32, f32); 5] = [("low", 20.0, 200.0), ("lowmid", 200.0, 500.0), ("mid", 500.0, 2000.0), ("presence", 2000.0, 5000.0), ("air", 5000.0, 16000.0)];
@@ -147,15 +191,21 @@ pub fn mix_problems(mix: &Measure, stems: &[(String, Measure)]) -> Vec<String> {
 
 /// Render `source` for `seconds` from beat `start`, every loop alone and
 /// the mix: (loop, measure) per loop that sounds, and the mix's measure.
-pub fn stems(source: &str, start: f64, seconds: f64) -> Result<(Vec<(String, Measure)>, Measure), String> {
-    let doc = makepad_score_live::model::load(source).map_err(|d| d.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n"))?.doc;
+pub fn stems(source: &str, start: f64, seconds: f64, control: &makepad_score_live::PrepareControl) -> Result<(Vec<(String, Measure)>, Measure), String> {
+    makepad_score_live::drive(stems_async(source, start, seconds, control))
+}
+
+pub async fn stems_async(source: &str, start: f64, seconds: f64, control: &makepad_score_live::PrepareControl) -> Result<(Vec<(String, Measure)>, Measure), String> {
+    let doc = makepad_score_live::model::read_document(source, control).await.map_err(|e| e.to_string())?.doc;
     let opts = RenderOpts { seconds: Some(seconds), start: Some(start), ..RenderOpts::default() };
-    let mix = makepad_music_iter::render::render_mix(source, &opts)?;
-    let mix_measure = measure(&mix.left, &mix.right, mix.rate);
+    let mix_measure = {
+        let mix = render_mix(source, &opts, control).await?;
+        measure(&mix.left, &mix.right, mix.rate)
+    };
     let mut out = Vec::new();
     for l in &doc.loops {
         let solo = makepad_music_iter::render::only(source, &doc, std::slice::from_ref(&l.name))?;
-        let r = makepad_music_iter::render::render_mix(&solo, &opts)?;
+        let r = render_mix(&solo, &opts, control).await?;
         if r.left.iter().any(|v| v.abs() > 1e-4) {
             out.push((l.name.clone(), measure(&r.left, &r.right, r.rate)));
         }
@@ -163,9 +213,37 @@ pub fn stems(source: &str, start: f64, seconds: f64) -> Result<(Vec<(String, Mea
     Ok((out, mix_measure))
 }
 
+async fn render_mix(source: &str, opts: &RenderOpts, control: &makepad_score_live::PrepareControl) -> Result<makepad_score_live::Rendered, String> {
+    let describe = |e: makepad_score_live::LoadError| e.describe(|diags| diags.iter().map(|d| format!("{d:?}")).collect::<Vec<_>>().join("; "));
+    let loaded = makepad_score_live::load(source, control).await.map_err(describe)?;
+    makepad_score_live::render::render_loaded(loaded, opts, &makepad_score_live::NoSamples, control, &mut |_, _| {}).map_err(describe)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listening_clip_keeps_the_loud_window_and_fits_the_transport() {
+        let rate = 48_000;
+        let mut left = vec![0.0; 22 * rate];
+        left[2 * rate..].fill(0.25);
+        let mix = makepad_score_live::Rendered {
+            left, right: vec![0.0; 22 * rate], rate: rate as f32, bpm: 120.0, beats_per_bar: 4.0,
+            latency: 0, plan_notes: vec![], played: vec![], sections: vec![], tempo: vec![],
+            errors: vec![], probes: Default::default(),
+        };
+        for (budget, hz, channels) in [(700_000, 16_000, 1), (2_000_000, 24_000, 2)] {
+            let clip = listen_clip(&mix, 3.0, budget).unwrap();
+            makepad_ai_hub::providers::provider::validate_tool_audio(&clip).unwrap();
+            assert!(clip.label.contains("5.000–25.000 s") && clip.label.contains(&format!("{hz} Hz")));
+            assert_eq!(clip.wav[22] as usize, channels);
+            assert_eq!(clip.wav.len(), 44 + 20 * hz * channels * 2);
+            assert!(clip.wav.len() <= budget);
+            assert!(i16::from_le_bytes([clip.wav[444], clip.wav[445]]) > 3000);
+            if channels == 2 { assert_eq!(&clip.wav[446..448], &[0, 0]); }
+        }
+    }
 
     #[test]
     fn a_sine_and_a_noise_burst_read_as_what_they_are() {

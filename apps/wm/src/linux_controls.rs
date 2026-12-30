@@ -32,7 +32,7 @@ use makepad_widgets::makepad_platform::linux_input::{
 };
 use makepad_widgets::makepad_platform::linux_display::display_profiles::ProfileSettings;
 use makepad_widgets::makepad_platform::linux_display::{DisplayPacing, LinuxDisplayCommand, LinuxDisplaySnapshot, VirtualPanels};
-use shell::display_layout::{virtual_env_pinned, virtual_restore, DisplayLayout, SavedVirtual, VirtualSize};
+use shell::display_layout::{no_output_desktop, shown_mode, viewer_desktop, viewer_desktop_gives_way, virtual_env_pinned, virtual_restore, DisplayLayout, SavedVirtual, VirtualSize};
 use shell::display_menu::{DisplayConfig, DisplayTrials, TrialOut};
 use shell::panels::{PanelKind, ShellPanel};
 use shell::system_linux::{
@@ -145,6 +145,16 @@ pub struct LinuxControls {
     /// The saved virtual desktop has been restored (or deliberately
     /// skipped) once.
     virtual_restore_done: bool,
+    /// The Desk Link viewer's own desktop is up, unsaved: no output showed
+    /// one when its window reported (`display_layout::viewer_desktop`), or
+    /// none at all (`display_layout::no_output_desktop`).
+    viewer_desktop: bool,
+    /// The mode of the output that last showed the main screen this session
+    /// (`display_layout::shown_mode`).
+    last_shown: Option<(u32, u32, u32)>,
+    /// Why the renderer refused the desktop `no_output_desktop` asked for,
+    /// as last said.
+    no_output_refused: Option<String>,
     /// Newest unsent pointer speed per device (0 mouse, 1 touchpad).
     pointer_save: [Option<u32>; 2],
     /// The person set that device's speed this session; a start-up read
@@ -174,8 +184,9 @@ pub struct LinuxControls {
     /// edit) is waiting on, until its outcome (success or failure) lands.
     layout_save_seq: Option<Seq>,
     /// The configuration being tried and the note under the Display menu's
-    /// Apply row.
-    trials: DisplayTrials,
+    /// Apply row; System Settings reads its countdown and applies from what
+    /// it shows.
+    pub(crate) trials: DisplayTrials,
 }
 
 /// `slot`'s layout to send now: nothing until the start-up read has been
@@ -250,6 +261,7 @@ impl LinuxControls {
     fn virtual_set_by_person(&mut self) {
         self.virtual_user_set = true;
         self.virtual_restore_done = true;
+        self.viewer_desktop = false;
     }
 
     /// The worker's start-up read: the working copy unless this session
@@ -338,16 +350,76 @@ impl App {
             return;
         }
         self.linux_controls.viewer = Some(report);
-        let Some(saved) = self.linux_controls.virtual_saved().filter(|saved| saved.follow) else { return };
-        if let Err(message) = self.send_virtual(cx, &saved) {
-            self.linux_controls.notice = format!("Desktop: {message}");
-            log!("wm: virtual display for the viewer's window refused: {message}");
+        let saved_virtual = self.linux_controls.virtual_saved();
+        let Some(saved) = viewer_desktop(saved_virtual, self.linux_controls.viewer_desktop, &cx.linux_display_snapshot()) else { return };
+        let own = saved_virtual.is_none() && !self.linux_controls.viewer_desktop;
+        if own && self.linux_controls.panel_scale.is_none() {
+            self.linux_controls.panel_scale = self.main_window_dpi(cx).map(|dpi| (dpi * 100.0).round() as u32);
+        }
+        match self.send_virtual(cx, &saved) {
+            Ok(()) if own => {
+                self.linux_controls.viewer_desktop = true;
+                log!("wm: no output shows the desktop: the Desk Link viewer's window is the desktop until a monitor shows one (not saved)");
+            }
+            Ok(()) => {}
+            Err(message) => {
+                self.linux_controls.notice = format!("Desktop: {message}");
+                log!("wm: virtual display for the viewer's window refused: {message}");
+            }
         }
         if scale > 0 {
             let scale = self.linux_controls.virtual_scale(&saved);
             self.apply_dpi_scale(cx, scale);
         }
         self.redraw_all(cx);
+    }
+
+    /// No output shows the desktop and none is saved or up, with no Desk Link
+    /// viewer either: the WM starts its own (`display_layout::no_output_desktop`),
+    /// once its saved layout is read and unless the person chose the desktop
+    /// this session. Logged as it starts; it gives way as the viewer's does.
+    fn no_output_desktop(&mut self, cx: &mut Cx) {
+        let snap = cx.linux_display_snapshot();
+        if let Some(mode) = shown_mode(&snap) {
+            self.linux_controls.last_shown = Some(mode);
+        }
+        let state = &self.linux_controls;
+        if state.viewer_desktop || !state.layout_loaded || state.virtual_user_set {
+            return;
+        }
+        let Some(saved) = no_output_desktop(state.virtual_saved(), &snap, state.last_shown) else { return };
+        let viewer = state.viewer.map(|(w, h, mhz, _)| (w, h, mhz));
+        if self.linux_controls.panel_scale.is_none() {
+            self.linux_controls.panel_scale = self.main_window_dpi(cx).map(|dpi| (dpi * 100.0).round() as u32);
+        }
+        match self.send_virtual(cx, &saved) {
+            Ok(()) => {
+                self.linux_controls.viewer_desktop = true;
+                self.linux_controls.no_output_refused = None;
+                log!("wm: no output shows the desktop: a virtual display of {} is the desktop until a monitor shows one (not saved)", saved.target(viewer).mode_string());
+            }
+            // (asked again at the next poll; said once per refusal)
+            Err(message) if self.linux_controls.no_output_refused.as_deref() != Some(message.as_str()) => {
+                log!("wm: no output shows the desktop, and a virtual display for it was refused: {message}");
+                self.linux_controls.no_output_refused = Some(message);
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// A monitor shows a picture again: the viewer's own desktop gives way
+    /// to the panels' modes and the scale before it.
+    fn viewer_desktop_give_way(&mut self, cx: &mut Cx) {
+        self.linux_controls.viewer_desktop = false;
+        match cx.linux_set_virtual_display(None) {
+            Ok(()) => {
+                log!("wm: a monitor shows the desktop again: the Desk Link viewer's desktop gives way to the panels");
+                if let Some(scale) = self.linux_controls.panel_scale {
+                    self.apply_dpi_scale(cx, scale);
+                }
+            }
+            Err(message) => log!("wm: the Desk Link viewer's desktop could not give way: {message}"),
+        }
     }
 
     /// "Restart desktop now", confirmed. The panel re-checked the saved
@@ -399,13 +471,20 @@ impl App {
     }
 
     /// Events the controls watch besides the tick and the signal: the
-    /// re-anchor frame and the main window's geometry changes.
+    /// re-anchor frame, a new display inventory and the main window's
+    /// geometry changes.
     pub(crate) fn linux_controls_event(&mut self, cx: &mut Cx, event: &Event) {
         if self.linux_controls.reanchor_frame.is_event(event).is_some() {
             self.reanchor_shell_panel(cx);
         }
         if let Event::LinuxDisplayResult(ev) = event {
             self.display_result(cx, &ev.command, &ev.result);
+        }
+        if let Event::LinuxDisplays = event {
+            // The open Display menu and Settings show it now, not at the next tick: modes read
+            // late (EDID) or a mode that took.
+            self.poll_linux_controls(cx);
+            self.hardware_tick(cx);
         }
         if let Event::WindowGeomChange(ev) = event {
             if Some(ev.window_id) != self.main_window_id(cx) {
@@ -480,7 +559,7 @@ impl App {
             }
             ControlAction::DesktopPanel => {
                 self.linux_controls.notice.clear();
-                if self.linux_controls.virtual_saved().is_some() {
+                if self.linux_controls.virtual_saved().is_some() || self.linux_controls.viewer_desktop {
                     match cx.linux_set_virtual_display(None) {
                         Ok(()) => {
                             self.linux_controls.virtual_set_by_person();
@@ -661,7 +740,11 @@ impl App {
     }
 
     pub(crate) fn poll_linux_controls(&mut self, cx: &mut Cx) {
-        if self.gallery { return; }
+        if self.gallery || self.test_desk { return; }
+        if self.linux_controls.viewer_desktop && self.linux_controls.virtual_saved().is_none() && viewer_desktop_gives_way(&cx.linux_display_snapshot()) {
+            self.viewer_desktop_give_way(cx);
+        }
+        self.no_output_desktop(cx);
         let state = &mut self.linux_controls;
         if !state.attempted {
             state.attempted = true;
@@ -817,9 +900,9 @@ impl App {
             }
         }
         let panel = self.ui.widget(cx, ids!(shell_panel));
-        let (adjusting, monitor_open) = panel
+        let (adjusting, displays_open) = panel
             .borrow::<ShellPanel>()
-            .map(|p| (p.dpi_adjusting(), p.open == Some(PanelKind::Monitor)))
+            .map(|p| (p.dpi_adjusting(), p.open.is_some_and(PanelKind::shows_displays)))
             .unwrap_or((false, false));
         if let Some(value) = initial_scale {
             // Not under a drag: a saved value landing mid-drag would move the
@@ -841,11 +924,11 @@ impl App {
             }
         }
         // The renderer's inventory, whenever something here needs it: the
-        // open Display panel, the saved virtual desktop to restore, a
+        // open Display menu or Settings, the saved virtual desktop to restore, a
         // configuration being tried. Immutable cached snapshots, no lock, no
         // Vulkan, no filesystem. GPU identity is only for the open Display readout.
         let trying = self.linux_controls.trials.trial.is_some() || self.linux_controls.trials.restoring.is_some();
-        let displays = (monitor_open || restore_pending || trying).then(|| cx.linux_display_snapshot());
+        let displays = (displays_open || restore_pending || trying).then(|| cx.linux_display_snapshot());
         if let (true, Some(displays)) = (restore_pending, displays.as_ref()) {
             changed |= self.restore_virtual(cx, displays);
         }
@@ -896,6 +979,14 @@ impl App {
             }
             if panel.render_on_saved != render_on {
                 panel.render_on_saved = render_on;
+                changed = true;
+            }
+            #[cfg(not(makepad_os))]
+            let keeps = crate::adopt::leaves_apps(crate::adopt::keeping(), crate::hub_app::host_lane().is_empty(), true, false);
+            #[cfg(makepad_os)]
+            let keeps = false;
+            if panel.restart_keeps_apps != keeps {
+                panel.restart_keeps_apps = keeps;
                 changed = true;
             }
             if panel.restart_waiting != state.restart_requested {

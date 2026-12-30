@@ -1,7 +1,7 @@
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 use std::fmt;
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Copy, Clone, PartialEq, Eq, Default)]
 pub struct OpcodeArgs(pub(crate) u32);
 
@@ -75,13 +75,26 @@ impl OpcodeArgs {
         self.0 & Self::TYPE_MASK == Self::TYPE_NIL
     }
 
+    /// RETURN's argument at the end of a fn body whose last statement is a `for` statement:
+    /// nil like every valueless return, and the distance back to that loop's FOR opcode.
+    #[inline]
+    pub fn nil_after_for(distance: u32) -> Self {
+        Self(Self::TYPE_NIL | (distance & 0x0fff_ffff))
+    }
+
+    /// The distance [`Self::nil_after_for`] holds, 0 for any other argument.
+    #[inline]
+    pub fn after_for(&self) -> u32 {
+        if self.is_nil() { self.0 & 0x0fff_ffff } else { 0 }
+    }
+
     #[inline]
     pub fn is_u32(&self) -> bool {
         self.0 & Self::TYPE_MASK == Self::TYPE_NUMBER
     }
 }
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Opcode(pub u8);
 impl Opcode {
@@ -277,6 +290,9 @@ impl Opcode {
     pub const FIELD_SLOT_READ: Self = Self(143); // stack [parent, name] -> [parent, name, proto]
     /// `:=` through a path: replace the parent's named vec child in place, else append.
     pub const ASSIGN_FIELD_VEC: Self = Self(144); // stack [parent, name, value] -> [nil]
+    /// A literal no inline value holds exactly (`0xffu8`, `u64::MAX`):
+    /// arg = index into the body's `ScriptParser::const_scalars`.
+    pub const PUSH_CONST: Self = Self(145); // stack [] -> [value]
 }
 
 impl fmt::Debug for OpcodeArgs {
@@ -475,6 +491,7 @@ impl Opcode {
             Self::VAR_SLOT => Some("var_slot"),
             Self::FIELD_SLOT_READ => Some("<field_slot_rd>"),
             Self::ASSIGN_FIELD_VEC => Some(".:="),
+            Self::PUSH_CONST => Some("push_const"),
             _ => None,
         }
     }

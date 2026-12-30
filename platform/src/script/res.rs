@@ -134,6 +134,10 @@ pub struct CxScriptResources {
     /// caches a negative answer ("this resource cannot be read") keys it on
     /// this, so a resource that appears later is asked for again.
     pub generation: std::cell::Cell<u64>,
+    /// The crates whose directory was found missing ([`report_missing_crate_dir`]): each is
+    /// said once.
+    #[cfg(not(target_arch = "wasm32"))]
+    missing_crate_dirs: Vec<String>,
 }
 
 impl CxScriptResources {
@@ -378,7 +382,7 @@ impl CxScriptResources {
 //       3. error
 //   - Desktop packaged (package_root is Some):
 //       1. dependency table
-//       2. packaged path: package_root/dep_path on filesystem
+//       2. package map directory for the crate, or package_root/dep_path if unmapped
 //       3. error
 //   - iOS/tvOS (always packaged, package_root = "makepad"):
 //       1. dependency table
@@ -393,29 +397,22 @@ impl CxScriptResources {
 //       3. error
 // ---------------------------------------------------------------------------
 
-/// Try to load a resource from the packaged location in an Apple app bundle (always on iOS and
-/// tvOS, on macOS for a bundled app).
-#[cfg(any(target_os = "ios", target_os = "tvos", all(target_os = "macos", apple_bundle)))]
-fn load_packaged_resource(cx: &Cx, dep_path: &str) -> Option<Rc<Vec<u8>>> {
-    let path = cx.package_root.as_deref().map_or_else(|| dep_path.to_string(), |root| format!("{root}/{dep_path}"));
-    makepad_hal::bundle_resource(&path).map(Rc::new)
-}
-
-/// Try to load a resource from the packaged location on desktop.
-/// Returns None when not in packaged mode (package_root is None).
-///
-/// A relative `package_root` (the desktop packagers use `.` beside the executable) is searched
-/// both from the working directory and from the executable's own directory, because a launcher
-/// is free to start the process anywhere — see `crate::os::cx_native::exe_relative_path`.
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    not(any(target_os = "android", target_os = "ios", target_os = "tvos")),
-    not(all(target_os = "macos", apple_bundle))
-))]
-fn load_packaged_resource(cx: &Cx, dep_path: &str) -> Option<Rc<Vec<u8>>> {
-    let root = cx.package_root.as_deref()?;
-    let full_path = format!("{}/{}", root, dep_path);
-    crate::os::cx_native::read_file_cwd_or_exe_relative(&cx.package_paths, &full_path).map(Rc::new)
+/// An unpackaged native build reads a crate's resources from the directory that crate was built
+/// in (its `CARGO_MANIFEST_DIR`, fixed at compile time). A binary whose tree was moved or renamed
+/// after the build finds none of them, and its fonts, icons and images are blank without a word:
+/// that is said here, once per crate, naming the directory. `abs_path` is the crate directory
+/// joined with the file part of `dependency_path` (`crate/file`).
+#[cfg(not(target_arch = "wasm32"))]
+fn report_missing_crate_dir(reported: &mut Vec<String>, abs_path: &str, dependency_path: Option<&str>) {
+    let Some((crate_name, file)) = dependency_path.and_then(|path| path.split_once('/')) else { return };
+    let Some(dir) = abs_path.strip_suffix(file).and_then(|dir| dir.strip_suffix('/')) else { return };
+    if reported.iter().any(|name| name == crate_name) || std::path::Path::new(dir).is_dir() {
+        return;
+    }
+    reported.push(crate_name.to_string());
+    crate::error!(
+        "resources of {crate_name} are read from {dir}, which does not exist: this binary was built in a tree that has moved since; rebuild it where it runs"
+    );
 }
 
 /// Load a file directly from the filesystem (desktop/mobile only, not wasm).
@@ -465,13 +462,6 @@ fn web_resource_base_path(pathname: &str) -> String {
         pathname
     };
     base_path.trim_start_matches('/').to_string()
-}
-
-/// The handle this heap already holds for a crate resource, if any.
-fn registered_crate_resource(vm: &mut ScriptVm, crate_part: &str, file_path: &str) -> Option<ScriptValue> {
-    let (abs_path, _, _) = resolve_crate_resource_paths(vm, crate_part, file_path)?;
-    let heap_key = vm.heap_key();
-    vm.host.cx_mut().script_data.resources.get_handle_by_abs_path(heap_key, &abs_path).map(Into::into)
 }
 
 fn register_crate_resource_parts(
@@ -542,6 +532,40 @@ pub fn register_crate_resource_path(vm: &mut ScriptVm, logical_path: &str) -> Sc
 pub fn crate_resource_abs_path(vm: &mut ScriptVm, logical_path: &str) -> Option<String> {
     let (crate_part, file_path) = logical_path.split_once('/')?;
     resolve_crate_resource_paths(vm, crate_part, file_path).map(|(abs_path, _, _)| abs_path)
+}
+
+/// The web's load of a resource once its web URL is known: the dependency table first (the
+/// package's files, or the ones the page provided in hand with `ToWasmProvideDependency`), else
+/// a fetch of the URL. In an offline peer sandbox (`ToWasmPeerResourceMode`, `connect-src 'none'`)
+/// a miss fails at once (a lazy font the bundle left out, `NotoColorEmoji.ttf`), so no fetch is
+/// ever started. Returns the URL to fetch, if any; the resource is then `Loading`.
+#[cfg(any(target_arch = "wasm32", test))]
+fn web_resource_load_step(
+    cx: &Cx,
+    res: &mut CxScriptResource,
+    offline_resources_only: bool,
+    is_packaged: bool,
+) -> Option<String> {
+    if let Some(dep_path) = res.dependency_path.as_deref() {
+        if let Ok(data) = cx.get_dependency(dep_path) {
+            res.data = CxScriptResourceData::Loaded(data);
+            return None;
+        }
+    }
+    if offline_resources_only {
+        res.data = CxScriptResourceData::Error("resource not in peer bundle".into());
+        return None;
+    }
+    if let Some(url) = res.web_url.clone() {
+        res.data = CxScriptResourceData::Loading;
+        Some(url)
+    } else {
+        res.data = CxScriptResourceData::Error(format!(
+            "Failed to load resource: {} (dep: {:?}, packaged: {})",
+            res.abs_path, res.dependency_path, is_packaged,
+        ));
+        None
+    }
 }
 
 fn font_policy_declares_path(font_set: crate::FontSet, dependency_path: Option<&str>) -> bool {
@@ -619,7 +643,7 @@ impl Cx {
         let is_packaged = self.package_root.is_some();
 
         #[cfg(target_arch = "wasm32")]
-        let mut pending_http = None::<(LiveId, String)>;
+        let pending_http: Option<(LiveId, String)>;
 
         {
             let mut resources = self.script_data.resources.resources.borrow_mut();
@@ -652,6 +676,13 @@ impl Cx {
                 res.web_url = None;
             }
 
+            #[cfg(target_arch = "wasm32")]
+            {
+                pending_http = web_resource_load_step(self, res, self.os.offline_resources_only, is_packaged)
+                    .map(|url| (LiveId::unique(), url));
+            }
+
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(dep_path) = res.dependency_path.as_deref() {
                 if let Ok(data) = self.get_dependency(dep_path) {
                     res.data = CxScriptResourceData::Loaded(data);
@@ -659,41 +690,26 @@ impl Cx {
                 }
             }
 
-            #[cfg(target_arch = "wasm32")]
-            {
-                if let Some(url) = res.web_url.clone() {
-                    let request_id = LiveId::unique();
-                    res.data = CxScriptResourceData::Loading;
-                    pending_http = Some((request_id, url));
-                } else {
-                    res.data = CxScriptResourceData::Error(format!(
-                        "Failed to load resource: {} (dep: {:?}, packaged: {})",
-                        res.abs_path, res.dependency_path, is_packaged,
-                    ));
-                }
-            }
-
             #[cfg(not(target_arch = "wasm32"))]
             {
-                if is_packaged {
-                    #[cfg(not(target_os = "android"))]
-                    if let Some(dep_path) = res.dependency_path.as_deref() {
-                        if let Some(data) = load_packaged_resource(self, dep_path) {
-                            res.data = CxScriptResourceData::Loaded(data);
-                            return;
-                        }
+                // A crate resource already carries its resolved file path. Android reads APK
+                // assets through get_dependency above. Raw file resources require an unpackaged app.
+                if !is_packaged || (!cfg!(any(target_os = "android", target_env = "ohos")) && res.dependency_path.is_some()) {
+                    if let Some(result) = load_file_direct(&res.abs_path) {
+                        res.data = match result {
+                            Ok(data) => CxScriptResourceData::Loaded(data),
+                            Err(e) => CxScriptResourceData::Error(e),
+                        };
+                        return;
                     }
-                } else if let Some(result) = load_file_direct(&res.abs_path) {
-                    res.data = match result {
-                        Ok(data) => CxScriptResourceData::Loaded(data),
-                        Err(e) => CxScriptResourceData::Error(e),
-                    };
-                    return;
                 }
             }
 
             #[cfg(not(target_arch = "wasm32"))]
             {
+                if !is_packaged {
+                    report_missing_crate_dir(&mut self.script_data.resources.missing_crate_dirs, &res.abs_path, res.dependency_path.as_deref());
+                }
                 res.data = CxScriptResourceData::Error(format!(
                     "Failed to load resource: {} (dep: {:?}, packaged: {})",
                     res.abs_path, res.dependency_path, is_packaged,
@@ -713,6 +729,26 @@ impl Cx {
                 crate::error!("http_request failed for {}: {}", request_id.0, err);
             }
         }
+    }
+
+    /// A file the page provided in hand (`ToWasmProvideDependency`): it joins the dependency
+    /// table, and every resource already registered under its path holds its bytes (and redraws).
+    /// True if one did.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn provide_peer_dependency(&mut self, path: &str, data: Rc<Vec<u8>>) -> bool {
+        self.provide_dependency(path, data.clone());
+        let mut updated = false;
+        for res in self.script_data.resources.resources.borrow_mut().iter_mut() {
+            if res.dependency_path.as_deref() == Some(path) {
+                res.data = CxScriptResourceData::Loaded(data.clone());
+                updated = true;
+            }
+        }
+        if updated {
+            self.script_data.resources.bump_generation();
+            self.redraw_all();
+        }
+        updated
     }
 
     pub fn load_script_resource(&mut self, heap_key: usize, handle: ScriptHandle) {
@@ -902,6 +938,59 @@ mod tests {
         assert!(resources.resources.borrow().is_empty());
     }
 
+    /// A peer-shipped app's page provides its fonts and icons in hand before `ToWasmInit`
+    /// (`ToWasmProvideDependency`) and turns on offline mode (`ToWasmPeerResourceMode`): the
+    /// bundled files load from the dependency table, and a lazy font the bundle left out
+    /// fails at once. No resource starts a fetch (`http_start` takes only what the load step
+    /// returns), so nothing trips the frame's `connect-src 'none'`.
+    #[test]
+    fn provide_dependency_before_init_resolves_resources_with_zero_http_fetch() {
+        use super::*;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let font = "makepad_widgets/resources/IBMPlexSans-Text.ttf";
+        let icon = "makepad_widgets/resources/icons/search.svg";
+        let emoji = "makepad_widgets/resources/NotoColorEmoji.ttf";
+        // Before init nothing is registered yet: the files only join the dependency table.
+        assert!(!cx.provide_peer_dependency(font, Rc::new(b"ttf".to_vec())));
+        assert!(!cx.provide_peer_dependency(icon, Rc::new(b"<svg/>".to_vec())));
+        // The app's `crate_resource`s register as they do on the web: a dependency path and a URL.
+        for (heap, dep) in [(1, font), (2, icon), (3, emoji)] {
+            cx.script_data.resources.insert_resource(heap, CxScriptResource {
+                abs_path: format!("/src/{dep}"), dependency_path: Some(dep.into()), web_url: Some(format!("/{dep}")),
+                data: CxScriptResourceData::NotLoaded, handles: vec![(heap, ScriptHandle::ZERO)],
+            });
+        }
+        let mut fetches = Vec::new();
+        for res in cx.script_data.resources.resources.borrow_mut().iter_mut() {
+            fetches.extend(web_resource_load_step(&cx, res, true, false));
+        }
+        assert!(fetches.is_empty(), "offline peer mode fetched {fetches:?}");
+        assert!(cx.script_data.resources.http_resources.is_empty());
+        let data_of = |cx: &Cx, dep: &str| {
+            let resources = cx.script_data.resources.resources.borrow();
+            resources.iter().find(|r| r.dependency_path.as_deref() == Some(dep)).unwrap().data.clone()
+        };
+        assert!(matches!(data_of(&cx, font), CxScriptResourceData::Loaded(d) if d.as_slice() == b"ttf"));
+        assert!(matches!(data_of(&cx, icon), CxScriptResourceData::Loaded(d) if d.as_slice() == b"<svg/>"));
+        assert!(matches!(data_of(&cx, emoji), CxScriptResourceData::Error(e) if e == "resource not in peer bundle"));
+        assert_eq!(cx.get_dependency(font).unwrap().as_slice(), b"ttf");
+        assert!(cx.get_dependency(emoji).is_err());
+
+        // Without offline mode the same miss fetches its URL: the mode is what keeps it home.
+        let mut online = CxScriptResource {
+            abs_path: "/src/emoji".into(), dependency_path: Some(emoji.into()), web_url: Some(format!("/{emoji}")),
+            data: CxScriptResourceData::NotLoaded, handles: vec![(4, ScriptHandle::ZERO)],
+        };
+        assert_eq!(web_resource_load_step(&cx, &mut online, false, false), Some(format!("/{emoji}")));
+        assert!(matches!(online.data, CxScriptResourceData::Loading));
+
+        // A file provided after registration reaches the resource that failed, and redraws.
+        let generation = cx.script_data.resources.generation.get();
+        assert!(cx.provide_peer_dependency(emoji, Rc::new(b"emoji".to_vec())));
+        assert_ne!(cx.script_data.resources.generation.get(), generation);
+        assert!(matches!(data_of(&cx, emoji), CxScriptResourceData::Loaded(d) if d.as_slice() == b"emoji"));
+    }
+
     #[test]
     fn eager_resource_loading_defers_the_selected_font_policy() {
         assert!(font_policy_declares_path(
@@ -934,6 +1023,49 @@ mod tests {
             web_resource_base_path("/examples/splash/index.html"),
             "examples/splash"
         );
+    }
+
+    /// `crate_resource` of a crate the VM does not know is an error that names the crate and the
+    /// path asked for, not a nil: an app's GPU guard test's face was nil without a word, its font
+    /// family empty, and the test failed on an index far from the cause.
+    #[test]
+    fn a_resource_of_a_crate_the_vm_does_not_know_is_an_error() {
+        use super::*;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(|vm| {
+            crate::script::script_mod(vm);
+            // collected, not logged, so the test reads them
+            vm.capture_errors();
+            let unknown = vm.eval(script! { use mod.res.* crate_resource("no_such_crate:Cargo.toml") });
+            assert!(unknown.as_handle().is_none(), "{unknown:?}");
+            let errors = vm.take_errors();
+            assert!(
+                errors.len() == 1 && errors[0].contains("no_such_crate:Cargo.toml") && errors[0].contains("knows no crate no_such_crate"),
+                "{errors:?}"
+            );
+            // Once the crate is named, the same call is its resource.
+            vm.register_crate_manifest("no_such_crate", env!("CARGO_MANIFEST_DIR"));
+            let known = vm.eval(script! { use mod.res.* crate_resource("no_such_crate:Cargo.toml") });
+            assert!(known.as_handle().is_some(), "{known:?}");
+            assert!(vm.take_errors().is_empty());
+            vm.stop_capturing_errors();
+        });
+    }
+
+    /// A crate whose build directory is gone is said once, whatever else of it fails to load;
+    /// a crate whose directory exists (a file of it is missing) is not.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_crate_built_in_a_moved_tree_is_said_once() {
+        use super::report_missing_crate_dir;
+        let mut reported = Vec::new();
+        let gone = "/nonexistent-moved-tree/widgets";
+        report_missing_crate_dir(&mut reported, &format!("{gone}/resources/font.ttf"), Some("makepad_widgets/resources/font.ttf"));
+        report_missing_crate_dir(&mut reported, &format!("{gone}/resources/icon.svg"), Some("makepad_widgets/resources/icon.svg"));
+        assert_eq!(reported, ["makepad_widgets"]);
+        let here = env!("CARGO_MANIFEST_DIR");
+        report_missing_crate_dir(&mut reported, &format!("{here}/resources/missing.ttf"), Some("makepad_platform/resources/missing.ttf"));
+        assert_eq!(reported, ["makepad_widgets"]);
     }
 }
 
@@ -1163,28 +1295,22 @@ fn resolve_crate_resource_paths(
     file_path: &str,
 ) -> Option<(String, Option<String>, Option<String>)> {
     let file_path = strip_crate_resource_leading_slashes(file_path);
-    let (abs_path, crate_name) = if crate_part == "self" {
-        let (cargo_manifest_path, module_path) = vm.body_module(vm.trap_ip().body)?;
-        let mut abs_path = cargo_manifest_path;
-        abs_path.push('/');
-        abs_path.push_str(file_path);
-        let crate_name = module_path
-            .split("::")
-            .next()
-            .unwrap_or("")
-            .replace('-', "_");
-        (abs_path, crate_name)
+    let (manifest, crate_name) = if crate_part == "self" {
+        let (manifest, module) = vm.body_module(vm.trap_ip().body)?;
+        (manifest, module.split("::").next()?.replace('-', "_"))
     } else {
-        let crate_name = crate_part.replace('-', "_");
-        let manifest_path = vm.crate_manifest(&crate_name)?;
-        let mut abs_path = manifest_path;
-        abs_path.push('/');
-        abs_path.push_str(file_path);
-        (abs_path, crate_name)
+        let name = crate_part.replace('-', "_");
+        (vm.crate_manifest(&name)?, name)
     };
-
     let dependency_path = normalize_dependency_file_path(file_path)
-        .map(|file_path| format!("{}/{}", crate_name, file_path));
+        .map(|file| format!("{crate_name}/{file}"));
+    let cx = vm.cx();
+    let abs_path = if let Some(root) = &cx.package_root {
+        crate::os::cx_native::packaged_resource_path(&cx.package_paths, root, dependency_path.as_deref()?)?
+            .to_str()?.to_owned()
+    } else {
+        format!("{manifest}/{file_path}")
+    };
     Some((abs_path, dependency_path, None))
 }
 
@@ -1198,11 +1324,35 @@ fn script_value_to_u8_bytes(vm: &mut ScriptVm, value: ScriptValue) -> Option<Vec
 }
 
 pub fn script_mod(vm: &mut ScriptVm) {
-    let res = vm.new_module(id!(res));
+    let res = new_loader(vm);
+    vm.set_value_def(vm.modules(), id!(res), res);
+}
+
+fn local_resources_allowed(vm: &mut ScriptVm) -> bool {
+    use makepad_script_std::HostGrants;
+    let std = &vm.cx().script_data.std;
+    if std.has_grant(HostGrants::LOCAL_RESOURCES) {
+        return true;
+    }
+    if !std.scoped_grants().contains(HostGrants::LOCAL_RESOURCES) {
+        return false;
+    }
+    vm.body_module(vm.trap_ip().body).is_some_and(|(manifest, _)| !manifest.is_empty())
+}
+
+/// Construct the host's loader in this heap without publishing it as a module.
+pub fn new_loader(vm: &mut ScriptVm) -> ScriptObject {
+    let res = vm.heap_mut().new_with_proto(id!(res).into());
     let res_type = vm.new_handle_type(id_lut!(res));
 
     // Get the path of the resource
     vm.set_handle_getter(res_type, |vm, pself, prop| {
+        // Where a resource lives and what it holds are local file access. A guest that may not
+        // load local resources still draws a handle it was given, but cannot read its location,
+        // its bytes, or a load error naming its path.
+        if (prop == id!(path) || prop == id!(data) || prop == id!(error)) && !local_resources_allowed(vm) {
+            return script_err_io!(vm.trap(), "reading a resource's path, data or error needs local resource access");
+        }
         if let Some(handle) = pself.as_handle() {
             let heap_key = vm.heap_key();
             let cx = vm.host.cx_mut();
@@ -1257,7 +1407,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
         id_lut!(load_all_resources),
         script_args_def!(value = NIL),
         move |vm, args| {
-            if vm.host.cx_mut().script_data.std.host_io_only() {
+            if !local_resources_allowed(vm) {
                 return script_err_io!(vm.trap(), "external resources require a host request");
             }
             let value = script_value!(vm, args.value);
@@ -1274,7 +1424,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
         id_lut!(file_resource),
         script_args_def!(path = NIL),
         move |vm, args| {
-            if vm.host.cx_mut().script_data.std.host_io_only() {
+            if !local_resources_allowed(vm) {
                 return script_err_io!(vm.trap(), "external resources require a host request");
             }
             let path = script_value!(vm, args.path);
@@ -1337,12 +1487,11 @@ pub fn script_mod(vm: &mut ScriptVm) {
         id_lut!(crate_resource),
         script_args_def!(path = NIL),
         move |vm, args| {
-            let host_io_only = vm.host.cx_mut().script_data.std.host_io_only();
+            if !local_resources_allowed(vm) {
+                return script_err_io!(vm.trap(), "external resources require a host request");
+            }
             let path = script_value!(vm, args.path);
             if !path.is_string_like() {
-                if host_io_only {
-                    return script_err_io!(vm.trap(), "external resources require a host request");
-                }
                 return script_err_type_mismatch!(vm.trap(), "invalid res arg type");
             }
 
@@ -1350,18 +1499,17 @@ pub fn script_mod(vm: &mut ScriptVm) {
 
             if let Some(path_string) = path_string {
                 if let Some((crate_part, file_path)) = parse_crate_path(&path_string) {
-                    // A restricted heap only gets back what its trusted boot already
-                    // loaded, e.g., when a restyle registers its widgets again.
-                    if host_io_only {
-                        return registered_crate_resource(vm, crate_part, file_path).unwrap_or_else(|| {
-                            script_err_io!(vm.trap(), "external resources require a host request")
-                        });
+                    // A crate this VM was never told about has no directory here: its resource
+                    // would be nil without a word, and an empty font family or a blank icon
+                    // shows up far from the path that was asked for.
+                    if crate_part != "self" && vm.crate_manifest(&crate_part.replace('-', "_")).is_none() {
+                        return script_err_not_found!(
+                            vm.trap(),
+                            "crate_resource(\"{path_string}\"): this VM knows no crate {crate_part} (a crate is named to a VM by a script_mod of its own, or by register_crate_manifest)"
+                        );
                     }
                     return register_crate_resource_parts(vm, res_type, crate_part, file_path);
                 }
-            }
-            if host_io_only {
-                return script_err_io!(vm.trap(), "external resources require a host request");
             }
 
             script_err_type_mismatch!(vm.trap(), "invalid res arg type")
@@ -1375,15 +1523,16 @@ pub fn script_mod(vm: &mut ScriptVm) {
         id_lut!(http_resource),
         script_args_def!(url = NIL),
         move |vm, args| {
-            if vm.host.cx_mut().script_data.std.host_io_only() {
-                return script_err_io!(vm.trap(), "external resources require a host request");
-            }
             let url = script_value!(vm, args.url);
             if !url.is_string_like() {
                 return script_err_type_mismatch!(vm.trap(), "invalid res arg type");
             }
 
             if let Some(url_string) = vm.string_with(url, |_vm, s| s.to_string()) {
+                let runtime = match makepad_script_std::net::http_runtime(vm, &url_string) {
+                    Ok(runtime) => runtime,
+                    Err(error) => return error,
+                };
                 let heap_key = vm.heap_key();
                 let cx = vm.host.cx_mut();
                 if let Some(existing) = cx
@@ -1410,6 +1559,11 @@ pub fn script_mod(vm: &mut ScriptVm) {
                     return handle.into();
                 }
 
+                let request_id = LiveId::unique();
+                if let Err(err) = runtime.http_start(request_id, HttpRequest::new(url_string.clone(), Default::default())) {
+                    return script_err_io!(vm.trap(), "http request failed: {err}");
+                }
+
                 // Create the resource in Loading state
                 cx.script_data.resources.insert_resource(
                     heap_key,
@@ -1422,13 +1576,10 @@ pub fn script_mod(vm: &mut ScriptVm) {
                     },
                 );
 
-                // Fire the HTTP request
-                let request_id = LiveId::unique();
                 cx.script_data
                     .resources
                     .http_resources
                     .push(CxScriptHttpResource { request_id, abs_path: url_string.clone() });
-                cx.http_request(request_id, HttpRequest::new(url_string, Default::default()));
 
                 return handle.into();
             }
@@ -1444,6 +1595,9 @@ pub fn script_mod(vm: &mut ScriptVm) {
         id_lut!(binary_resource),
         script_args_def!(data = NIL),
         move |vm, args| {
+            if !local_resources_allowed(vm) {
+                return script_err_io!(vm.trap(), "external resources require a host request");
+            }
             let data = script_value!(vm, args.data);
             let Some(bytes) = script_value_to_u8_bytes(vm, data) else {
                 return script_err_type_mismatch!(
@@ -1477,4 +1631,5 @@ pub fn script_mod(vm: &mut ScriptVm) {
             handle.into()
         },
     );
+    res
 }

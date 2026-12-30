@@ -217,6 +217,36 @@ fn probe_duration_refuses_a_stream_with_no_granule() {
     assert!(probe_duration(&data).is_err());
 }
 
+#[test]
+fn final_granule_trims_only_the_tail_even_on_one_audio_page() {
+    let file = include_bytes!("../../testdata/button-press.ogg");
+    let last = ogg::last_page(file, None).unwrap();
+    let segments = &file[last.seg_table..last.body];
+    let body = &file[last.body..last.end];
+    let headers = &file[..last.start];
+
+    // The mono packets reconstruct 13,632 frames before the final granule
+    // removes 285. Decode the same packets with the full length as a reference.
+    let mut full = headers.to_vec();
+    full.extend(page(last.serial, last.sequence, 13_632, last.flags, segments, body));
+    let pcm = decode_all(&full).unwrap().pcm_interleaved_f32;
+    assert_eq!(pcm.len(), 13_632);
+    let single = decode_all(file).unwrap();
+    assert_eq!(single.frames(), 13_347);
+    assert_eq!(single.pcm_interleaved_f32, pcm[..13_347]);
+
+    // Split after the first short/long pair (576 frames). A first granule
+    // of 448 now signals 128 frames of priming, leaving 157 to trim at EOF.
+    let (first, rest) = segments.split_at(2);
+    let split: usize = first.iter().map(|&len| len as usize).sum();
+    let mut paged = headers.to_vec();
+    paged.extend(page(last.serial, last.sequence, 448, 0, first, &body[..split]));
+    paged.extend(page(last.serial, last.sequence + 1, last.granule, last.flags, rest, &body[split..]));
+    let multi = decode_all(&paged).unwrap();
+    assert_eq!(multi.frames(), 13_347);
+    assert_eq!(multi.pcm_interleaved_f32, pcm[128..128 + 13_347]);
+}
+
 /// A setup header whose single floor is type 0: one codebook of two length-1
 /// codewords, one null time transform, then floor type 0.
 #[test]
@@ -251,4 +281,22 @@ fn garbage_is_refused_without_panicking() {
     assert!(probe_duration(&[]).is_err());
     assert!(read_tags(&[]).is_err());
     assert!(VorbisDecoder::new(&[]).is_err());
+}
+
+#[test]
+fn decouple_is_the_decoder_s_own_step() {
+    let grid = [-3.5f32, -2.0, -1.0, -0.25, 0.0, 0.25, 1.0, 2.0, 3.5];
+    for mag in grid {
+        for ang in grid {
+            let (m, a) = match (mag > 0.0, ang > 0.0) {
+                (true, true) => (mag, mag - ang),
+                (true, false) => (mag + ang, mag),
+                (false, true) => (mag, mag + ang),
+                (false, false) => (mag - ang, mag),
+            };
+            let (got_m, got_a) = decouple(mag, ang);
+            assert_eq!((got_m.to_bits(), got_a.to_bits()), (m.to_bits(), a.to_bits()),
+                "magnitude {mag}, angle {ang}");
+        }
+    }
 }

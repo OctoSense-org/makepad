@@ -73,7 +73,7 @@ script_mod! {
         }
         draw_sprite +: {
             alpha_blend: true
-            backface_culling: false
+            cull_mode: @None
             pixel: fn() {
                 let color = self.tex.sample_nearest(self.v_uv)
                 if color.w < 0.08 {
@@ -1072,6 +1072,7 @@ impl MeshView {
                 dynamic: true,
                 depth_order: 0.0,
                 custom_material: None,
+                layer_materials: Vec::new(),
                 part_poses: Vec::new(),
                 lamps: Default::default(),
             });
@@ -1554,6 +1555,7 @@ impl MeshView {
                         dynamic: true,
                         depth_order: 0.0,
                         custom_material: None,
+                        layer_materials: Vec::new(),
                         part_poses: Vec::new(),
                         lamps: Default::default(),
                     });
@@ -1577,6 +1579,7 @@ impl MeshView {
                         dynamic: true,
                         depth_order: 0.0,
                         custom_material: None,
+                        layer_materials: Vec::new(),
                         part_poses: Vec::new(),
                         lamps: Default::default(),
                     });
@@ -1838,7 +1841,7 @@ impl Widget for MeshView {
                 // Click claims key focus for play mode (and takes it away
                 // from the prompt TextInput so WASD doesn't type).
                 self.focused = true;
-                cx.set_key_focus(self.area);
+                cx.set_key_focus_from_user(self.area);
                 cx.set_cursor(MouseCursor::Grabbing);
             }
             Hit::FingerScroll(se) if self.walk_cam.is_none() => {

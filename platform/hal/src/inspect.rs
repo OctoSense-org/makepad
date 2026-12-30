@@ -1,7 +1,7 @@
 //! Native GPU inspection. Reports come from the HAL ledger, without a Cx mailbox or callback.
 
 use crate::ledger::{Group, Report, ReportItem};
-use makepad_remote::{json_str, Out, Req};
+use makepad_remote_core::{json_str, Out, Req};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -41,6 +41,16 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "hal shell",
         "",
         "the shell backend, WM connection and windows, without asking the shell thread",
+    ),
+    (
+        "hal stats",
+        "",
+        "each session's frame counters so far: frames, passes, draws, instance rows, binds, set writes, upload / uniform bytes, commands, buffer updates / parts, arenas taken, copy commands / regions, upload barriers, submissions, driver uploads, build / walk / exec / upload ns, GPU frames and ns",
+    ),
+    (
+        "hal lose",
+        "",
+        "the GPU device is taken for lost, as a driver reset would: every session hears DeviceLost, then DeviceReset on a new device (refused by a backend that cannot replace one)",
     ),
     (
         "gpu diff",
@@ -109,6 +119,11 @@ fn gpu(out: &mut Out) {
         backend_id::VULKAN => "vulkan",
         backend_id::D3D11 => "d3d11",
         backend_id::GL => "gl",
+        backend_id::NVCHANNEL => "nvchannel",
+        backend_id::MALI => "mali",
+        backend_id::AMD => "amd",
+        backend_id::INTEL => "intel",
+        backend_id::AGX => "agx",
         backend_id::HEADLESS => "headless",
         backend_id::NONE => "none",
         _ => "unknown",
@@ -119,14 +134,27 @@ fn gpu(out: &mut Out) {
     ));
 }
 
+/// `hal lose`: what a driver reset does to every session (tests of the recovery path).
+fn lose(out: &mut Out) {
+    let Some(info) = crate::Hal::global().backend_info() else {
+        return out.err("GPU backend is not initialized");
+    };
+    if info.flags & crate::info_flags::DEVICE_RESET == 0 {
+        return out.err("this backend cannot replace a lost device");
+    }
+    crate::Hal::global().simulate_device_loss();
+    out.line("{\"lost\":true}");
+}
+
 /// True when this is a GPU or HAL command. The endpoint thread reads the native ledger directly.
+#[relax_api::relax_api(loader = "the loader serves the GPU and HAL inspect commands in its host: JIT code answers its UI commands only")]
 pub fn dispatch(req: &Req, out: &mut Out) -> bool {
     if crate::framecap::dispatch(req, out) {
         return true;
     }
     if matches!(req.cmd.as_str(), "gpu" | "hal") && req.pos.first().map(String::as_str) != Some("prof") {
         let words = std::iter::once(req.cmd.as_str()).chain(req.pos.first().map(String::as_str)).collect::<Vec<_>>().join(" ");
-        if let Some(params) = makepad_remote::params::inspect(&words) {
+        if let Some(params) = makepad_remote_core::params::inspect(&words) {
             if let Err(e) = req.validate_params(params) { out.err(&e); return true; }
         }
     }
@@ -135,7 +163,9 @@ pub fn dispatch(req: &Req, out: &mut Out) -> bool {
             Some("pump") => pump(out),
             Some("pace") => pace(out),
             Some("shell") => out.line(&crate::backend::shell::line()),
-            _ => out.err("hal pump|pace|shell"),
+            Some("stats") => stats(out),
+            Some("lose") => lose(out),
+            _ => out.err("hal pump|pace|shell|stats|lose"),
         }
         return true;
     }
@@ -308,7 +338,7 @@ fn diff(req: &Req, out: &mut Out) {
 static PUMP_LAST: Mutex<Option<(std::time::Instant, Vec<(u32, crate::PumpCounts)>)>> = Mutex::new(None);
 
 fn pace(out: &mut Out) {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     {
         let lines = crate::backend::linux::wm::pace_lines();
         if !lines.is_empty() {
@@ -317,6 +347,24 @@ fn pace(out: &mut Out) {
         }
     }
     out.line("{\"pace\":\"no WM-hosted window in this process\"}");
+}
+
+fn stats(out: &mut Out) {
+    let counts = crate::Hal::global().with_world(|w| {
+        w.session_ids().into_iter().filter_map(|id| w.session(id).map(|s| (id, s.stats))).collect::<Vec<_>>()
+    });
+    for (id, s) in counts {
+        out.line(&format!(
+            "{{\"session\":{},\"frames\":{},\"passes\":{},\"draws\":{},\"instance_rows\":{},\"skipped_draws\":{},\
+             \"binds\":{},\"set_writes\":{},\"upload_bytes\":{},\"uniform_bytes\":{},\"commands\":{},\"buffer_updates\":{},\"buffer_parts\":{},\
+             \"arenas_taken\":{},\"copy_cmds\":{},\"copy_regions\":{},\"upload_barriers\":{},\"submissions\":{},\"driver_uploads\":{},\
+             \"build_ns\":{},\"walk_ns\":{},\"exec_ns\":{},\"upload_ns\":{},\"buffer_creates\":{},\"staged_bytes\":{},\"arena_creates\":{},\"gpu_frames\":{},\"gpu_ns_total\":{}}}",
+            id, s.frames, s.passes, s.draws, s.instance_rows, s.skipped_draws,
+            s.binds, s.set_writes, s.upload_bytes, s.uniform_bytes, s.commands, s.buffer_updates, s.buffer_parts,
+            s.arenas_taken, s.copy_cmds, s.copy_regions, s.upload_barriers, s.submissions, s.driver_uploads,
+            s.build_ns, s.walk_ns, s.exec_ns, s.upload_ns, s.buffer_creates, s.staged_bytes, s.arena_creates, s.gpu_frames, s.gpu_ns_total,
+        ));
+    }
 }
 
 fn pump(out: &mut Out) {
@@ -361,7 +409,7 @@ mod parameter_tests {
 
     fn run(line: &str) -> String {
         let mut bytes = Vec::new();
-        assert!(dispatch(&Req::parse(line), &mut Out::new(&mut bytes, usize::MAX)));
+        assert!(dispatch(&Req::parse(line), &mut Out::new(&mut bytes)));
         String::from_utf8(bytes).unwrap()
     }
 
@@ -377,7 +425,7 @@ mod parameter_tests {
     #[test]
     fn hal_rejects_unknown_parameters() {
         assert!(run("hal pace timeout=1").contains("unknown parameter"));
-        let ok = run("hal pace full=1");
+        let ok = run("hal pace");
         assert!(!ok.contains("\"err\""), "{ok}");
     }
 
@@ -385,7 +433,7 @@ mod parameter_tests {
     fn cap_rejects_unknown_parameters() {
         let error = run("cap grab timeout_ms=1");
         assert!(error.contains("unknown parameter") && error.contains("timeout,"), "{error}");
-        let ok = run("cap list full=1");
+        let ok = run("cap list");
         assert!(!ok.contains("\"err\""), "{ok}");
         assert!(run("cap tex X0 mip=1").contains("unknown parameter"));
     }

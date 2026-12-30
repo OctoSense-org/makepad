@@ -21,8 +21,6 @@ use std::fs;
 use std::path::Path;
 use std::cell::RefCell;
 use std::rc::Rc;
-#[cfg(test)]
-use std::sync::Arc;
 use crate::makepad_draw::text::fonts::{Fonts, FontsMemoryBytes};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3563,7 +3561,8 @@ impl Default for MapUniformSlots {
 }
 
 impl MapUniformSlots {
-    pub(crate) fn resolve(cx: &Cx, draw_vars: &DrawVars) -> Self {
+    pub(crate) fn resolve(cx: &mut Cx, draw_vars: &mut DrawVars) -> Self {
+        draw_vars.ensure_compiled(cx);
         let Some(draw_shader_id) = draw_vars.draw_shader_id else {
             return Self::default();
         };
@@ -3747,7 +3746,7 @@ impl DrawMapVector {
         env: &MapDrawEnv,
         draw_depth: f32,
     ) -> Area {
-        if records.is_empty() || self.draw_super.draw_vars.draw_shader_id.is_none() {
+        if records.is_empty() || !self.draw_super.draw_vars.can_instance() {
             return Area::Empty;
         }
         self.draw_super.draw_depth = draw_depth;
@@ -3916,7 +3915,7 @@ impl DrawMapIcon {
         env: &MapDrawEnv,
         draw_depth: f32,
     ) -> Area {
-        if self.draw_vars.draw_shader_id.is_none() || group.data.is_empty() {
+        if !self.draw_vars.can_instance() || group.data.is_empty() {
             return Area::Empty;
         }
         let Some(mesh) = icon_mesh_by_slot(group.mesh_slot) else {
@@ -3986,7 +3985,7 @@ impl DrawMapProp {
         env: &MapDrawEnv,
         draw_depth: f32,
     ) -> Area {
-        if records.is_empty() || self.draw_vars.draw_shader_id.is_none() {
+        if records.is_empty() || !self.draw_vars.can_instance() {
             return Area::Empty;
         }
         self.draw_depth = draw_depth;
@@ -4051,7 +4050,7 @@ impl DrawMapWall {
         env: &MapDrawEnv,
         draw_depth: f32,
     ) -> Area {
-        if records.is_empty() || self.draw_vars.draw_shader_id.is_none() {
+        if records.is_empty() || !self.draw_vars.can_instance() {
             return Area::Empty;
         }
         self.draw_depth = draw_depth;
@@ -4108,7 +4107,7 @@ impl DrawMapShadow {
         env: &MapDrawEnv,
         draw_depth: f32,
     ) -> Area {
-        if records.is_empty() || self.draw_vars.draw_shader_id.is_none() {
+        if records.is_empty() || !self.draw_vars.can_instance() {
             return Area::Empty;
         }
         self.draw_depth = draw_depth;
@@ -4153,7 +4152,7 @@ impl DrawMapShadowDisc {
         uniforms: &MapDrawUniforms,
         env: &MapDrawEnv,
     ) -> Area {
-        if records.is_empty() || self.draw_vars.draw_shader_id.is_none() {
+        if records.is_empty() || !self.draw_vars.can_instance() {
             return Area::Empty;
         }
         stamp_map_uniforms(&mut self.draw_vars, slots, uniforms, env);
@@ -5731,22 +5730,10 @@ impl Widget for MapView {
             space_warp2: warp2_uniform,
             shiny,
         };
-        let slots = TileDrawCtx::resolve_slots(
-            cx.cx,
-            &self.draw_map,
-            &self.draw_fill,
-            &self.draw_road,
-            &self.draw_face,
-            &self.draw_roof,
-            &self.draw_icon,
-            &self.draw_prop,
-            &self.draw_wall,
-            &self.draw_shadow,
-            &self.draw_shadow_disc,
-        );
+        let mut slots = [None; TILE_DRAWER_COUNT];
 
         if shadow_mask_live {
-            self.draw_shadow_mask_pass(cx, &frame, &draw_tiles, slots);
+            self.draw_shadow_mask_pass(cx, &frame, &draw_tiles, &mut slots);
         } else {
             self.clear_shadow_mask_pass(cx, rect);
         }
@@ -5766,7 +5753,7 @@ impl Widget for MapView {
             if phase != TilePhase::Fill && !self.show_roads {
                 continue;
             }
-            let mut ctx = tile_draw_ctx!(self, &frame, slots);
+            let mut ctx = tile_draw_ctx!(self, &frame, &mut slots);
             for key in &draw_tiles {
                 let Some(entry) = self.tiles.get_mut(key) else {
                     continue;
@@ -5799,7 +5786,7 @@ impl Widget for MapView {
             if phase == TilePhase::IconHigh && !frame.high_band {
                 continue;
             }
-            let mut ctx = tile_draw_ctx!(self, &frame, slots);
+            let mut ctx = tile_draw_ctx!(self, &frame, &mut slots);
             for key in &draw_tiles {
                 let Some(entry) = self.tiles.get_mut(key) else {
                     continue;
@@ -6239,9 +6226,9 @@ fn lifted_road_chunk_mask(stream: &TypedStream) -> u64 {
     mask
 }
 
-/// The typed upload needs the shader's physical layout, which exists once the
-/// shader has drawn; a tile that lands earlier waits in the pending queue.
-fn geometry_layout(cx: &Cx, draw_vars: &DrawVars) -> Option<DrawShaderInputs> {
+/// The typed upload needs the shader's physical layout before the first tile draws.
+fn geometry_layout(cx: &mut Cx, draw_vars: &mut DrawVars) -> Option<DrawShaderInputs> {
+    draw_vars.ensure_compiled(cx);
     let shader_id = draw_vars.draw_shader_id?;
     Some(cx.draw_shaders[shader_id.index].mapping.geometries.clone())
 }
@@ -6525,7 +6512,7 @@ impl MapView {
         cx: &mut Cx2d,
         frame: &TileFrame,
         draw_tiles: &[TileKey],
-        slots: [MapUniformSlots; TILE_DRAWER_COUNT],
+        slots: &mut [Option<MapUniformSlots>; TILE_DRAWER_COUNT],
     ) {
         let pass = self.shadow_mask_pass.as_ref().unwrap();
         pass.set_size(cx, frame.rect.size);
@@ -6880,10 +6867,10 @@ impl MapView {
             buffer_bytes
         };
         let (Some(fill_layout), Some(face_layout), Some(road_layout), Some(roof_layout)) = (
-            geometry_layout(cx, &self.draw_fill.draw_vars),
-            geometry_layout(cx, &self.draw_face.draw_vars),
-            geometry_layout(cx, &self.draw_road.draw_vars),
-            geometry_layout(cx, &self.draw_roof.draw_vars),
+            geometry_layout(cx, &mut self.draw_fill.draw_vars),
+            geometry_layout(cx, &mut self.draw_face.draw_vars),
+            geometry_layout(cx, &mut self.draw_road.draw_vars),
+            geometry_layout(cx, &mut self.draw_roof.draw_vars),
         ) else {
             self.pending_ready_tiles.insert(0, (tile_key, buffers));
             cx.redraw_all();
@@ -9063,6 +9050,7 @@ impl MapView {
         {
             // Pure parsing/tessellation has an explicit serial fallback when
             // wasm was built without atomics.
+            let _ = cx;
             guarded_job();
             Ok(())
         }
@@ -10186,7 +10174,7 @@ impl MapView {
             clip: self.view_rect,
             theme: self.effective_theme(),
             dark_theme,
-            shader: self.draw_label.draw_super.draw_vars.draw_shader_id.is_some(),
+            shader: self.draw_label.draw_super.draw_vars.can_instance(),
         };
         let slot = set_index * 2 + usize::from(pin_phase);
         let list = self.label_lists.lists[slot].get_or_insert_with(|| {
@@ -12631,11 +12619,15 @@ mod tests {
     #[test]
     fn map_typed_shader_layouts_match_upload_strides() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
-        let map = test_map(&mut cx);
-        let fill = geometry_layout(&cx, &map.draw_fill.draw_vars).expect("fill shader initialised");
-        let face = geometry_layout(&cx, &map.draw_face.draw_vars).expect("face shader initialised");
-        let road = geometry_layout(&cx, &map.draw_road.draw_vars).expect("road shader initialised");
-        let roof = geometry_layout(&cx, &map.draw_roof.draw_vars).expect("roof shader initialised");
+        let mut map = test_map(&mut cx);
+        let fill = geometry_layout(&mut cx, &mut map.draw_fill.draw_vars).expect("fill shader initialised");
+        let face = geometry_layout(&mut cx, &mut map.draw_face.draw_vars).expect("face shader initialised");
+        let road = geometry_layout(&mut cx, &mut map.draw_road.draw_vars).expect("road shader initialised");
+        let roof = geometry_layout(&mut cx, &mut map.draw_roof.draw_vars).expect("roof shader initialised");
+        for vars in [&mut map.draw_prop.draw_vars, &mut map.draw_wall.draw_vars, &mut map.draw_shadow.draw_vars] {
+            let slots = MapUniformSlots::resolve(&mut cx, vars);
+            assert_eq!(slots.map_scale.slots, 2);
+        }
         let prop_shader = map.draw_prop.draw_vars.draw_shader_id.expect("prop shader initialised");
         let prop_instances = &cx.draw_shaders[prop_shader.index].mapping.instances;
         let wall_shader = map.draw_wall.draw_vars.draw_shader_id.expect("wall shader initialised");
@@ -13640,6 +13632,15 @@ mod tests {
         assert!(map.archive_pending_tiles[&key].reuse_base_as_detail);
     }
 
+    /// Tile builds the pool has taken: requested, yet no longer staged.
+    fn taken_tile_builds(map: &MapView) -> HashSet<TileKey> {
+        map.local_requested_tiles
+            .keys()
+            .filter(|key| !map.tile_queue.contains(key))
+            .copied()
+            .collect()
+    }
+
     #[test]
     fn same_zoom_pan_prunes_queued_build_and_loading_placeholder() {
         let path = temp_mbtiles_with_zoom("map-view-same-zoom-prune", "3", "3", 3);
@@ -13655,23 +13656,11 @@ mod tests {
             },
         );
         map.local_source_zoom_range = Some((3, 3));
-        // Park every pool worker so tile builds stay staged in the map's
-        // queue, where a pan can still prune them.
+        // The test parks no pool worker: the app pool is the process's, and a
+        // test that waits for its parked jobs to start can wait forever on
+        // workers another test holds. The pool takes what its window allows,
+        // and may finish it before the pan; what it took is counted by name.
         let pool = cx.task_pool();
-        let thread_count = pool.worker_count();
-        let reached = Arc::new(std::sync::Barrier::new(thread_count + 1));
-        let release = Arc::new(std::sync::Barrier::new(thread_count + 1));
-        for _ in 0..thread_count {
-            let reached = reached.clone();
-            let release = release.clone();
-            pool.submit(Class::Visible, move || {
-                reached.wait();
-                release.wait();
-            })
-            .unwrap()
-            .detach();
-        }
-        reached.wait();
         let rect = Rect {
             pos: dvec2(0.0, 0.0),
             size: dvec2(64.0, 64.0),
@@ -13687,7 +13676,9 @@ mod tests {
         // Builds the queue still holds, however wide the pool's window: tiles
         // far from both views.
         let staged = [TileKey { z: 3, x: 0, y: 0 }, TileKey { z: 3, x: 1, y: 0 }];
-        map.tile_queue.set_in_flight_limit(map.tile_queue.in_flight());
+        // A window of none: the far tiles stay staged whatever the pool
+        // finishes meanwhile.
+        map.tile_queue.set_in_flight_limit(0);
         for key in staged {
             map.tile_queue.push(&pool, key, true, QueueOrder::Lifo, || {}).unwrap();
             map.local_requested_tiles.insert(key, 0.0);
@@ -13710,33 +13701,44 @@ mod tests {
                 },
             );
         }
-        assert_eq!(map.tile_queue.staged_len(), staged.len());
+        for key in staged {
+            assert!(map.tile_queue.contains(&key), "{key:?} was pushed with no window free, yet is not staged");
+        }
+
+        // What the pool took before the pan: requested, no longer staged. A
+        // taken build cannot be pulled back, and its key leaves the request
+        // set only when its result is handled, which this test never does,
+        // so it stays requested even once the build has finished.
+        let taken = taken_tile_builds(&map);
 
         map.set_center(&mut cx, 0.0, 0.0);
         map.ensure_visible_tiles(&mut cx, rect);
-        let stale = requested_before
-            .into_iter()
-            .filter(|key| !map.visible_tiles.contains(key))
-            .collect::<Vec<_>>();
-        assert!(!stale.is_empty());
-        // The queue hands one window over whatever the pool is doing, and that
-        // much is out of reach; everything staged is pruned.
-        for key in staged {
-            assert!(!map.local_requested_tiles.contains_key(&key));
-            assert!(!map.tiles.contains_key(&key));
-        }
+        let visible = map.visible_tiles.iter().copied().collect::<HashSet<_>>();
+        assert!(requested_before.iter().any(|key| !visible.contains(key)), "the pan left no tile of the first view off-screen");
+        // Every tile either view, the test or the map asked for. What the pool
+        // took is out of reach; what the queue still holds is the new view's,
+        // whatever the pool's width.
+        let keys = requested_before
+            .iter()
+            .chain(&staged)
+            .chain(&visible)
+            .chain(map.local_requested_tiles.keys())
+            .chain(map.tiles.keys())
+            .copied()
+            .collect::<HashSet<_>>();
         let handed_over = map.tile_queue.in_flight();
         let window = map.bake_window(&cx, &pool);
         assert!(handed_over <= window, "a window of {window}, yet {handed_over} tile jobs were handed over");
-        let leaked = stale
-            .iter()
-            .filter(|key| map.local_requested_tiles.contains_key(key))
-            .count();
-        assert!(leaked <= handed_over, "{leaked} stale builds survived the pan");
-        for key in &stale {
-            if !map.local_requested_tiles.contains_key(key) {
-                assert!(!map.tiles.contains_key(key));
-            }
+        for key in keys.iter().filter(|key| !visible.contains(key)) {
+            assert!(!map.tile_queue.contains(key), "{key:?} is off-screen after the pan, yet still staged");
+            let requested = map.local_requested_tiles.contains_key(key);
+            assert!(!requested || taken.contains(key), "{key:?} is off-screen after the pan and still requested, yet the pool had not taken it");
+            let placeholder = map.tiles.get(key).is_some_and(|entry| matches!(entry.state, TileLoadState::LoadingLocal));
+            assert!(!placeholder || requested, "{key:?} is off-screen after the pan, its build pruned, yet its loading placeholder stays");
+        }
+        // the two far tiles were never handed over: gone entirely
+        for key in staged {
+            assert!(!map.local_requested_tiles.contains_key(&key) && !map.tiles.contains_key(&key), "{key:?} was staged off-screen and survived the pan");
         }
         assert!(map
             .local_requested_tiles
@@ -13744,9 +13746,12 @@ mod tests {
             .any(|key| map.visible_tiles.contains(key)));
 
         map.visible_tiles.clear();
+        let taken = taken_tile_builds(&map);
         map.request_visible_tiles_from_local_source(&mut cx);
-        assert!(map.local_requested_tiles.len() <= handed_over);
-        release.wait();
+        assert_eq!(map.tile_queue.staged_len(), 0, "nothing is visible, yet tile builds stay staged");
+        for key in map.local_requested_tiles.keys() {
+            assert!(taken.contains(key), "{key:?} is requested with nothing visible, yet the pool had not taken it");
+        }
         std::fs::remove_file(path).unwrap();
     }
 

@@ -15,15 +15,18 @@
 //! <pid> trace topics=frame_sources`), no restart: the report then goes to the app's log
 //! (`makepad inspect <pid> log`), where a process without a terminal can be read.
 //!
+//! While either switch is on, `settled` shows the UI thread's requests since the last beat
+//! and its newest 256 beats with requests. Quiet beats are counted between entries. Reading
+//! the history leaves it intact. Per-beat entries are formatted only for the reader.
+//!
 //! An idle app prints nothing (a second with no requests has no line). Off, each hook is one
 //! cached `bool` load and one atomic load.
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     panic::Location,
     sync::OnceLock,
-    time::Instant,
 };
 
 /// `MAKEPAD_FRAME_TRACE=1` at start: the report goes to stderr.
@@ -66,14 +69,40 @@ impl Kind {
 }
 
 type Loc = &'static Location<'static>;
+type Row = (Kind, Option<Loc>, u32);
+
+/// One traced beat with requests, in order of first ask.
+struct Beat {
+    n: u64,
+    quiet_before: u32,
+    rows: Vec<Row>,
+}
+
+const BEATS: usize = 256;
 
 struct Trace {
-    window_start: Instant,
+    window_start: f64,
     beats: u32,
     lists: u32,
     items: u64,
     counts: HashMap<(Kind, Option<Loc>), u32>,
     timers: HashMap<u64, Loc>,
+    pending: Vec<Row>,
+    quiet: u32,
+    beat_n: u64,
+    ring: VecDeque<Beat>,
+    dropped: u64,
+}
+
+impl Trace {
+    fn request(&mut self, kind: Kind, loc: Option<Loc>) {
+        *self.counts.entry((kind, loc)).or_default() += 1;
+        if let Some(row) = self.pending.iter_mut().find(|row| row.0 == kind && row.1 == loc) {
+            row.2 += 1;
+        } else {
+            self.pending.push((kind, loc, 1));
+        }
+    }
 }
 
 thread_local! {
@@ -84,12 +113,17 @@ fn with(f: impl FnOnce(&mut Trace)) {
     TRACE.with(|t| {
         let mut t = t.borrow_mut();
         let t = t.get_or_insert_with(|| Trace {
-            window_start: Instant::now(),
+            window_start: crate::monotonic_seconds(),
             beats: 0,
             lists: 0,
             items: 0,
             counts: HashMap::new(),
             timers: HashMap::new(),
+            pending: Vec::new(),
+            quiet: 0,
+            beat_n: 0,
+            ring: VecDeque::new(),
+            dropped: 0,
         });
         f(t);
         flush_if_due(t);
@@ -99,7 +133,7 @@ fn with(f: impl FnOnce(&mut Trace)) {
 /// A frame request from `loc`.
 pub fn note(kind: Kind, loc: Loc) {
     if !on() { return; }
-    with(|t| *t.counts.entry((kind, Some(loc))).or_default() += 1);
+    with(|t| t.request(kind, Some(loc)));
 }
 
 /// A timer was started at `loc`; its fires are counted against that line.
@@ -107,7 +141,7 @@ pub fn timer_started(timer_id: u64, loc: Loc) {
     if !on() { return; }
     with(|t| {
         t.timers.insert(timer_id, loc);
-        *t.counts.entry((Kind::TimerStart, Some(loc))).or_default() += 1;
+        t.request(Kind::TimerStart, Some(loc));
     });
 }
 
@@ -115,19 +149,74 @@ pub fn timer_fired(timer_id: u64) {
     if !on() { return; }
     with(|t| {
         let loc = t.timers.get(&timer_id).copied();
-        *t.counts.entry((Kind::TimerFire, loc)).or_default() += 1;
+        t.request(Kind::TimerFire, loc);
     });
 }
 
 pub fn signal() {
     if !on() { return; }
-    with(|t| *t.counts.entry((Kind::Signal, None)).or_default() += 1);
+    with(|t| t.request(Kind::Signal, None));
 }
 
 /// A frame beat ran (the paint clock ticked).
 pub fn beat() {
     if !on() { return; }
-    with(|t| t.beats += 1);
+    with(|t| {
+        t.beats += 1;
+        t.beat_n += 1;
+        if t.pending.is_empty() {
+            t.quiet = t.quiet.saturating_add(1);
+        } else {
+            if t.ring.len() == BEATS {
+                t.ring.pop_front();
+                t.dropped += 1;
+            }
+            t.ring.push_back(Beat {
+                n: t.beat_n,
+                quiet_before: std::mem::take(&mut t.quiet),
+                rows: std::mem::take(&mut t.pending),
+            });
+        }
+    });
+}
+
+fn row_text(&(kind, loc, n): &Row) -> String {
+    match loc {
+        Some(loc) => format!("{} {}:{} x{n}", kind.name(), loc.file(), loc.line()),
+        None => format!("{} - x{n}", kind.name()),
+    }
+}
+
+/// The frame requests reported by `settled` while tracing.
+#[derive(Default)]
+pub struct Asked {
+    /// Requests since the last traced beat, in order of first ask.
+    pub sources: Vec<String>,
+    /// The newest beats with requests, oldest first.
+    pub beats: Vec<String>,
+    /// Beats with requests evicted from the history.
+    pub dropped: u64,
+}
+
+/// Peek at this thread's trace without advancing the beat or flushing the per-second report.
+pub fn asked() -> Option<Asked> {
+    if !on() { return None; }
+    Some(TRACE.with_borrow(|trace| {
+        let Some(t) = trace else { return Asked::default(); };
+        let beats = t.ring.iter().map(|beat| {
+            let mut line = format!("{} quiet_before={}:", beat.n, beat.quiet_before);
+            for (i, row) in beat.rows.iter().enumerate() {
+                line.push_str(if i == 0 { " " } else { "; " });
+                line.push_str(&row_text(row));
+            }
+            line
+        }).collect();
+        Asked {
+            sources: t.pending.iter().map(row_text).collect(),
+            beats,
+            dropped: t.dropped,
+        }
+    }))
 }
 
 /// A draw list was re-recorded with `items` draw items.
@@ -140,9 +229,10 @@ pub fn recorded(items: usize) {
 }
 
 fn flush_if_due(t: &mut Trace) {
-    let el = t.window_start.elapsed().as_secs_f64();
+    let now = crate::monotonic_seconds();
+    let el = (now - t.window_start).max(0.0);
     if el < 1.0 { return; }
-    t.window_start = Instant::now();
+    t.window_start = now;
     let beats = std::mem::take(&mut t.beats);
     let lists = std::mem::take(&mut t.lists);
     let items = std::mem::take(&mut t.items);

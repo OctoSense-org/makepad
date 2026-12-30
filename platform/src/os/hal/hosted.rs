@@ -17,7 +17,7 @@ use crate::studio::{
     StudioToApp,
 };
 use std::collections::HashMap;
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(not(all(target_os = "linux", not(target_env = "ohos"))), makepad_os))]
 use crate::studio::SharedPresentableImage;
 
 #[derive(Default)]
@@ -35,9 +35,9 @@ pub(crate) struct HostedClient {
     /// Geometry the host sent for windows this app had not made yet.
     early_geom: EarlyGeom,
     /// The app's first window: its main window, the one the host's tile shows. Every later
-    /// window is a window of its own on the host (`ime::HostedWindow`).
+    /// window is a window of its own on the host (`window_controls::HostedWindow`).
     pub(super) first: Option<WindowId>,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     inbox: Option<crate::os::hosted_gpu::GpuInbox>,
 }
 
@@ -93,11 +93,11 @@ struct HostedImage {
     import: ImportState,
     in_flight: Option<u64>,
     /// the newest timeline value of this image published to the host
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     published: u64,
     /// The newest frame sent to a device that was then lost (or replaced): published after the
     /// image is imported again if that frame did complete (its timeline went past `published`).
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     unpublished: Option<(u64, PresentableDraw)>,
     warned: bool,
 }
@@ -107,7 +107,7 @@ pub(crate) enum HostedDone {
     /// publish this frame (`DrawCompleteAndFlip`)
     Publish(PresentableDraw),
     /// the GPU dropped the frame (its batch never ran): no new frame exists, paint again
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     Dropped,
     /// not a hosted frame this client is waiting for
     Unknown,
@@ -115,10 +115,10 @@ pub(crate) enum HostedDone {
 
 struct SharedHandle {
     value: u64,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     session: u32,
 }
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 impl Drop for SharedHandle {
     fn drop(&mut self) { makepad_hal::dmabuf::hal_dmabuf_unregister(self.session, self.value); }
 }
@@ -128,9 +128,9 @@ struct PendingPresent {
     draw: PresentableDraw,
     // A replaced swapchain stays alive until the GPU finishes its already-submitted frames.
     _texture: Texture,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     hal: Id,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     session: u32,
 }
 
@@ -161,19 +161,31 @@ impl HostedClient {
             let index = (swapchain.next + offset) % swapchain.images.len();
             let image = &swapchain.images[index];
             let ready = image.import == ImportState::Ready && image.in_flight.is_none();
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
             let ready = ready && makepad_hal::dmabuf::hal_dmabuf_write_available(image.handle.session, image.hal) == 1;
             ready.then_some((index, image.hal))
         })
     }
 
-    /// Every imported image of `window`'s swapchain is in flight or still with its host
-    /// (`can_present` false), so no frame built now could be shown. Images still being imported
-    /// do not count: until one is ready the app draws as before.
-    pub(crate) fn window_blocked(&self, window: WindowId) -> bool {
-        self.windows.get(&hal_window_id(window))
-            .is_some_and(|s| !s.images.is_empty() && s.images.iter().all(|i| i.import == ImportState::Ready))
-            && !self.can_present(window)
+    /// Every window's swapchain is blocked: each imported image is in flight or still with its
+    /// host, so no frame built now could be shown in any window. One window waiting is not
+    /// enough: its passes wait with it (`Cx::fb_pass`) while the others go on drawing.
+    pub(crate) fn all_blocked(&self) -> bool {
+        !self.windows.is_empty() && self.windows.values().all(Self::swapchain_blocked)
+    }
+
+    /// Every imported image of `swapchain` is in flight or still with its host (no
+    /// `free_image`). Images still being imported do not count: until one is ready the app draws
+    /// as before.
+    fn swapchain_blocked(swapchain: &HostedSwapchain) -> bool {
+        !swapchain.images.is_empty()
+            && swapchain.images.iter().all(|i| i.import == ImportState::Ready)
+            && Self::free_image(swapchain).is_none()
+    }
+
+    /// A frame was handed in and its present is not heard of yet.
+    pub(crate) fn frame_on_its_way(&self) -> bool {
+        !self.pending.is_empty()
     }
 
     pub(crate) fn submitted(&mut self, window: WindowId, index: usize, frame: u64, size: [u32; 2]) {
@@ -184,9 +196,9 @@ impl HostedClient {
             window,
             draw: PresentableDraw { window_id: window.id(), target_id: image.image, width: size[0], height: size[1], sequence: 0 },
             _texture: image.texture.clone(),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
             hal: image.hal,
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
             session: image.handle.session,
         });
         swapchain.next = (index + 1) % swapchain.images.len();
@@ -204,7 +216,7 @@ impl HostedClient {
                 }
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         let pending = {
             let mut pending = pending;
             let mut sequence = 0;
@@ -234,7 +246,7 @@ impl HostedClient {
                 image.in_flight = None;
                 // imported again after DeviceReset (`imported`), without a warning
                 image.import = ImportState::Retry;
-                #[cfg(target_os = "linux")]
+                #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
                 for (frame, p) in &pending {
                     if p.draw.target_id == image.image && image.unpublished.as_ref().is_none_or(|(f, _)| f < frame) {
                         image.unpublished = Some((*frame, p.draw));
@@ -242,7 +254,7 @@ impl HostedClient {
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(any(not(all(target_os = "linux", not(target_env = "ohos"))), makepad_os))]
         drop(pending);
     }
 
@@ -255,9 +267,9 @@ impl HostedClient {
     /// finished but this client never published (the host holds the image until it hears of
     /// it) is returned to publish now.
     pub(crate) fn imported(&mut self, texture: Id, ok: bool) -> Option<PresentableDraw> {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         let mut publish = None;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(any(not(all(target_os = "linux", not(target_env = "ohos"))), makepad_os))]
         let publish = None;
         for swapchain in self.windows.values_mut() {
             for image in &mut swapchain.images {
@@ -267,7 +279,7 @@ impl HostedClient {
                 if !ok && !again && !std::mem::replace(&mut image.warned, true) {
                     crate::warning!("hal: shared image {:?} could not be imported; retrying on host ticks", image.image);
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
                 if ok {
                     if let Some((_, mut draw)) = image.unpublished.take() {
                         let mut sequence = 0;
@@ -286,7 +298,7 @@ impl HostedClient {
 
 // Only decoding/transport is target-specific; swapchain installation, rendering,
 // damage, retries and completion use the same client path on every backend.
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(not(all(target_os = "linux", not(target_env = "ohos"))), makepad_os))]
 fn image_handle(image: &SharedPresentableImage) -> Result<SharedHandle, &'static str> {
     #[cfg(target_os = "macos")]
     { Ok(SharedHandle { value: image.iosurface_id as u64 }) }
@@ -310,14 +322,14 @@ impl Cx {
         });
         // The size the app asked for: the host opens the window at it (within its desk).
         if let Some(size) = self.windows[window].create_inner_size.filter(|s| s.x > 0.0 && s.y > 0.0) {
-            Self::send_hosted_window(crate::ime::HostedWindow { x: size.x, y: size.y, ..crate::ime::HostedWindow::new(window.id(), crate::ime::hosted_window_op::SIZE) });
+            Self::send_hosted_window(makepad_hal::window_controls::HostedWindow { x: size.x, y: size.y, ..makepad_hal::window_controls::HostedWindow::new(window.id(), makepad_hal::window_controls::hosted_window_op::SIZE) });
         }
         // A later window is a window of its own on the host: it is named by its own title.
         if self.hal_hosted_extra_window(window) {
-            Self::send_hosted_window(crate::ime::HostedWindow::title(window.id(), &self.windows[window].create_title));
+            Self::send_hosted_window(makepad_hal::window_controls::HostedWindow::title(window.id(), &self.windows[window].create_title));
         }
         if self.windows[window].window_geom.is_topmost {
-            Self::send_hosted_window(crate::ime::HostedWindow::topmost(window.id(), true));
+            Self::send_hosted_window(makepad_hal::window_controls::HostedWindow::topmost(window.id(), true));
         }
         let early = self.hal.hosted.as_mut().and_then(|hosted| hosted.early_geom.take(window.id()));
         if let Some(geom) = early {
@@ -366,14 +378,14 @@ impl Cx {
     }
 
     fn hal_hosted_swapchain(&mut self, swapchain: SharedSwapchain) {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         {
             if let Err(error) = self.hal.hosted.as_mut().unwrap().inbox.as_mut().unwrap()
                 .enqueue(crate::os::hosted_gpu::SwapchainRequest { swapchain }) {
                 crate::error!("hal hosted descriptors: {error}");
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(any(not(all(target_os = "linux", not(target_env = "ohos"))), makepad_os))]
         match swapchain.presentable_images.iter().map(image_handle).collect() {
             Ok(handles) => self.hal_hosted_install(swapchain, handles),
             Err(reason) => self.hal.frames.gap(reason),
@@ -388,9 +400,9 @@ impl Cx {
                 && old.images.len() == swapchain.presentable_images.len()
                 && old.images.iter().zip(swapchain.presentable_images.iter().zip(&handles))
                     .all(|(old, (image, handle))| old.image == image.id && {
-                        #[cfg(target_os = "linux")]
+                        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
                         { let _ = handle; true } // PresentableImageId identifies the allocation; tickets are per delivery.
-                        #[cfg(not(target_os = "linux"))]
+                        #[cfg(any(not(all(target_os = "linux", not(target_env = "ohos"))), makepad_os))]
                         { old.handle.value == handle.value }
                     })
         }) {
@@ -404,7 +416,7 @@ impl Cx {
             self.textures[id].alloc_shared();
             let hal = self.hal.frames.external_texture(id.0, id.generation());
             self.hal.frames.w.texture_import(hal, handle.value, texture_handle::NATIVE);
-            HostedImage { image: image.id, handle, texture, hal, import: ImportState::Pending, in_flight: None, #[cfg(target_os = "linux")] published: 0, #[cfg(target_os = "linux")] unpublished: None, warned: false }
+            HostedImage { image: image.id, handle, texture, hal, import: ImportState::Pending, in_flight: None, #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))] published: 0, #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))] unpublished: None, warned: false }
         }).collect();
         let hosted = self.hal.hosted.as_mut().unwrap();
         let replaced = hosted.windows.insert(hal_window_id(window), HostedSwapchain {
@@ -430,7 +442,7 @@ impl Cx {
     /// when the host is idle. The shared network drain parks this socket's messages for us.
     /// None ends the session; the bool says a batch was consumed (drain again before sleeping).
     pub(super) fn hal_hosted_poll(&mut self) -> Option<bool> {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         self.hal_hosted_descriptors();
         let mut batch = Vec::new();
         let closed = self.stdin_drain_host_batches(&mut batch);
@@ -450,7 +462,7 @@ impl Cx {
 
     fn hal_hosted_message(&mut self, msg: StudioToApp) -> bool {
         match msg {
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
             StudioToApp::NativeApp(event) => {
                 if let Some(inbox) = self.hal.hosted.as_mut().and_then(|h| h.inbox.as_mut()) {
                     if let Err(error) = inbox.native(event) { crate::error!("hal native descriptors: {error}"); }
@@ -486,7 +498,11 @@ impl Cx {
                 if !self.hosted_frames_held() {
                     self.hal_hosted_retry_imports();
                 }
-                if !self.hal_beat() || !self.hal_handle_platform_ops() {
+                // a Tick while this app's frames fill the GPU draws nothing: its demand stands,
+                // and a Tick after one of them completed draws (`hal_frames_room`)
+                let room = self.hal_frames_room();
+                if !room { makepad_hal::profile::count("tick held: frames on the GPU"); }
+                if (room && !self.hal_beat()) || !self.hal_handle_platform_ops() {
                     self.call_event_handler(&Event::Shutdown);
                     return true;
                 }
@@ -500,7 +516,7 @@ impl Cx {
             other => {
                 let pointer = match &other {
                     StudioToApp::MouseDown(e) => Some((dvec2(e.x, e.y), false)),
-                    StudioToApp::MouseMove(e) => Some((dvec2(e.x, e.y), true)),
+                    StudioToApp::MouseMove(e) | StudioToApp::MouseMoveRelative { motion: e, .. } => Some((dvec2(e.x, e.y), true)),
                     StudioToApp::MouseUp(e) | StudioToApp::MouseCancel(e) => Some((dvec2(e.x, e.y), true)),
                     StudioToApp::Scroll(e) => Some((dvec2(e.x, e.y), false)),
                     StudioToApp::Pinch(e) => Some((dvec2(e.x, e.y), false)),
@@ -521,6 +537,7 @@ impl Cx {
                     if matches!(&other, StudioToApp::MouseDown(_)) { self.hal.focused = Some(window); }
                 }
                 if let StudioToApp::TweakRay(e) = other {
+                    let _origin = self.hosted_input_scope();
                     self.call_event_handler(&Event::TweakRay(TweakRayEvent {
                         abs: self.stdin_pointer_abs(dvec2(e.x, e.y), pos, window), window_id: window,
                         modifiers: e.modifiers.into_key_modifiers(), time: e.time,
@@ -550,7 +567,7 @@ impl Cx {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 impl Cx {
     pub(super) fn hal_hosted_start_transport(&mut self) -> Result<(), String> {
         // Connect without waiting for Swapchain: the parent sends that metadata only after
@@ -611,6 +628,59 @@ impl Cx {
 #[cfg(test)]
 mod tests {
     use super::{EarlyGeom, HostGeom};
+
+    #[test]
+    fn hosted_input_reaches_its_window_and_ends_with_its_wire_batch() {
+        use super::*;
+        use crate::makepad_micro_serde::SerBin;
+        use crate::studio::{KeyEvent, RemoteMouseDown, StudioToAppVec};
+        use crate::window::WindowHandle;
+        use std::{cell::RefCell, rc::Rc};
+
+        let keys = Rc::new(RefCell::new(Vec::new()));
+        let presses = Rc::new(RefCell::new(Vec::new()));
+        let frames = Rc::new(RefCell::new(Vec::new()));
+        let mut cx = Cx::new(Box::new({
+            let (keys, presses, frames) = (keys.clone(), presses.clone(), frames.clone());
+            move |cx, event| match event {
+                Event::KeyDown(_) => keys.borrow_mut().push(cx.injected_by()),
+                Event::MouseDown(e) => presses.borrow_mut().push((e.window_id, e.abs, cx.injected_by())),
+                Event::NextFrame(_) => frames.borrow_mut().push(cx.injected_by()),
+                _ => {}
+            }
+        }));
+        let first = WindowHandle::new(&mut cx);
+        let second = WindowHandle::new(&mut cx);
+        for (window, left) in [(&first, 0.0), (&second, 100.0)] {
+            let w = &mut cx.windows[window.window_id()];
+            w.is_created = true;
+            w.window_geom.position = dvec2(left, 0.0);
+            w.window_geom.inner_size = dvec2(80.0, 60.0);
+        }
+        cx.hal.focused = Some(first.window_id());
+        cx.hal.hosted = Some(Default::default());
+        cx.platform_ops.clear();
+        let open = || StudioToApp::InputOrigin { by: Some("watcher".into()) };
+        let key = || StudioToApp::KeyDown(KeyEvent::default());
+        let batches = [
+            vec![open(), key()],
+            vec![key(), open(), StudioToApp::MouseDown(RemoteMouseDown {
+                x: 125.0, y: 4.0, button_raw_bits: 1, ..Default::default()
+            }), StudioToApp::InputOrigin { by: None }, StudioToApp::Tick],
+        ];
+        cx.new_next_frame();
+        for msgs in batches {
+            let (batch, errors) = StudioToAppVec::decode_bin(&StudioToAppVec(msgs).serialize_bin()).unwrap();
+            assert!(errors.is_empty());
+            for msg in batch.0 {
+                assert!(!cx.hal_hosted_message(msg));
+            }
+        }
+        assert_eq!(*keys.borrow(), [Some("watcher".to_string()), None],
+            "a missing close must expire at the wire batch boundary");
+        assert_eq!(*presses.borrow(), [(second.window_id(), dvec2(25.0, 4.0), Some("watcher".into()))]);
+        assert_eq!(*frames.borrow(), [None], "the following Tick belongs to the event loop");
+    }
 
     #[test]
     fn a_size_sent_before_the_window_exists_is_applied_once_it_does() {

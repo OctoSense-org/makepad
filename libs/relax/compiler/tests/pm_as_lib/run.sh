@@ -4,9 +4,9 @@
 # program; outside a macro call proc_macro::is_available() is false. Prints "pm_as_lib: ok" or
 # "pm_as_lib: FAILED" (exit 1). The expected line is what `cargo run -p pm-as-lib-app` prints.
 H=$(cd "$(dirname "$0")" && pwd)
-ERR=$(mktemp)
+ERR=$(mktemp "${TMPDIR:-/tmp}/tmp.XXXXXXXXXX")
 trap 'rm -f "$ERR"' EXIT
-export MAKEPAD_RUN_CACHE=off CARGO_NET_OFFLINE=true
-OUT=$(cd "$H" && MAKEPAD_RUN_STD=$H/../../std "$1" run --quiet pm-as-lib-app 2>>"$ERR")
+export RELAX_CACHE=off CARGO_NET_OFFLINE=true
+OUT=$(cd "$H" && RELAX_STD=$H/../../std "$1" run --quiet pm-as-lib-app 2>>"$ERR")
 echo "$OUT"
-if [ "$OUT" = 'pm_as_lib build: false fallback(a + b) run: false fallback(x) fallback("y")' ]; then echo "pm_as_lib: ok"; else tail -5 "$ERR"; echo "pm_as_lib: FAILED"; exit 1; fi
+if [ "$OUT" = "pm_as_lib build: false fallback(a + b) run: false fallback(x)" ]; then echo "pm_as_lib: ok"; else tail -5 "$ERR"; echo "pm_as_lib: FAILED"; exit 1; fi

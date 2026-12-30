@@ -9,7 +9,7 @@
 
 use makepad_widgets_data::dock::DockItem;
 use makepad_widgets_core::makepad_micro_serde::*;
-use makepad_widgets_core::makepad_platform::home::makepad_home;
+use makepad_widgets_core::makepad_platform::home::app_state_home;
 use makepad_widgets_core::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -56,7 +56,7 @@ impl Args {
     pub fn state_dir(&self) -> PathBuf {
         self.state_dir
             .clone()
-            .unwrap_or_else(|| makepad_home().join(self.app))
+            .unwrap_or_else(|| app_state_home().join(self.app))
     }
 }
 
@@ -94,7 +94,7 @@ fn parse_size(s: &str) -> Option<(u32, u32)> {
 
 /// The GPU API to render with on desktop Linux, where one binary carries both
 /// and picks when it starts. An app honouring a saved choice passes it to the
-/// platform as `MAKEPAD_GPU` and restarts itself to apply a change.
+/// platform as `MAKEPAD_HAL_BACKEND` and restarts itself to apply a change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RendererChoice {
     Vulkan,
@@ -126,7 +126,7 @@ impl RendererChoice {
         }
     }
 
-    /// The `MAKEPAD_GPU` value that honours this choice when an app restarts
+    /// The `MAKEPAD_HAL_BACKEND` value that honours this choice when an app restarts
     /// itself. A Vulkan preference is `auto`: the platform then picks Vulkan
     /// when a hardware device answers and falls back to OpenGL otherwise,
     /// where `vulkan` would insist and refuse to start without one (an X11

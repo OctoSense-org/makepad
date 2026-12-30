@@ -5,8 +5,13 @@ edition = "2021"
 description = "3D forward renderer: GLB/skin, stage, lighting (Asset UI, VJ, Arcade)"
 license = "MIT OR Apache-2.0"
 
+[package.metadata.makepad.platform-gaps]
+windows = {}
+
 [dependencies]
 makepad-draw = { path = "../../draw", version = "2.0.0" }
+# The load-ready encode memo: concurrent asks of one image share one encode.
+makepad-core-util = { path = "../core_util" }
 makepad-stack = { path = "../stack", version = "1.0.0" }
 # The MrBox stage's clip box (the shared XR navigation's).
 makepad-xr-nav = { path = "../xr_nav" }
@@ -19,12 +24,13 @@ makepad-render-graph = { path = "../render_graph" }
 makepad-soft-body = { path = "../soft_body" }
 # Generated skin material-atlas preparation uses the shared GLB reader.
 makepad-gltf = { path = "../gltf" }
-makepad-raytrace = { path = "../raytrace" }
 # Inflate for the baked AO textures' zlib streams (tools/ao_bake writes
 # them); in-repo, so the no-external-crates rule holds.
 makepad-fast-inflate = { path = "../fast_inflate" }
 # Basis Universal (UASTC in KTX2) textures and their transcoders; in-repo.
 makepad-texcomp = { path = "../texcomp" }
+# LZ4 blocks for the baked lighting files (bake_blob); in-repo, pure Rust.
+makepad-lz4 = { path = "../lz4" }
 
 # Example-only: the ao_render probe software-rasterises props so the baked AO
 # can be judged by eye without a Cx or the app. Dev-only, so the shipped crate

@@ -1635,7 +1635,7 @@ impl GradientEditor {
                         changed = true;
                     }
                     ValueInputAction::Ended(_) => ended = true,
-                    ValueInputAction::None => {}
+                    ValueInputAction::Formula { .. } | ValueInputAction::None => {}
                 }
             } else if wa.widget_uid == amount_uid {
                 match wa.cast::<ValueInputAction>() {
@@ -1649,7 +1649,7 @@ impl GradientEditor {
                         changed = true;
                     }
                     ValueInputAction::Ended(_) => ended = true,
-                    ValueInputAction::None => {}
+                    ValueInputAction::Formula { .. } | ValueInputAction::None => {}
                 }
             }
         }
@@ -1781,7 +1781,7 @@ impl GradientEditor {
                 }
             }
             Hit::FingerDown(fe) if fe.device.is_primary_hit() => {
-                cx.set_key_focus(self.draw_bg.area());
+                cx.set_key_focus_from_user(self.draw_bg.area());
                 let geo = self.geometry(fe.rect);
                 let p = fe.abs;
                 if let Some(mark) = geo.mark_at(&self.gradient, p, self.selected) {

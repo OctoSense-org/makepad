@@ -3,18 +3,22 @@ use std::collections::BTreeMap;
 use crate::{TensorType, UnaryOp, GGML_ROPE_TYPE_IMROPE};
 
 use crate::error::{LlamaError, Result};
-use crate::model::LlamaModel;
+use crate::model::{LlamaModel, Qwen35MoeConfig};
 use crate::plan::{
     ModelExecutionPlan, ModelLayerInventory, ModelLayerRole, ModelTailProbePlan,
     ModelTensorInventory,
 };
-use crate::qwen35moe::{Qwen35MoeLayerKind, Qwen35MoeTensors};
+use crate::qwen35_runtime::{
+    INVENTORY_NEXTN_SHARED_HEAD, INVENTORY_OUTPUT, MTP_DRAFT_HEAD_TENSOR, MTP_HIDDEN_CARRY_TENSOR,
+};
+use crate::qwen35moe::{Qwen35MoeLayerKind, Qwen35MoeLayerTensors, Qwen35MoeTensors};
 use crate::runtime::{
     AttentionBlockSpec, AttentionDecodeSpec, AttentionKvCacheSpec, AttentionQueryLayout,
     AttentionRopeSpec, DeltaNetRecurrentBlockSpec, DeltaNetRecurrentDecodeSpec,
     DeltaNetRecurrentStateSpec, DenseGatedFfnSpec, ExpertGatingFunc, HybridCacheShape,
-    HybridCacheSpec, HybridCacheTemplate, HybridCacheTypes, HybridDecodeSpec, HybridLayerFfnSpec,
-    HybridLayerSpec, LogitsProbeSpec, MoeFfnSpec, MoeSharedExpertSpec, ProbeInputKind, RmsNormSpec,
+    HybridCacheSpec, HybridCacheTemplate, HybridCacheTypes, HybridDecodeSpec,
+    HybridHiddenCarrySpec, HybridLayerFfnSpec, HybridLayerSpec, HybridMtpPrologueSpec,
+    LogitsProbeSpec, MoeFfnSpec, MoeSharedExpertSpec, ProbeInputKind, RmsNormSpec,
 };
 use crate::weights::GgufWeightLayout;
 
@@ -51,7 +55,7 @@ impl Qwen35MoeDims {
             vocab_size: u32::try_from(vocab_size).map_err(|_| {
                 LlamaError::format(format!("vocab size {} does not fit in u32", vocab_size))
             })?,
-            block_count: cfg.block_count,
+            block_count: cfg.main_block_count()?,
             embedding_length: cfg.embedding_length,
             attention_head_count: cfg.attention_head_count,
             attention_head_count_kv: cfg.attention_head_count_kv,
@@ -100,6 +104,21 @@ impl Qwen35MoeDims {
     }
 }
 
+fn find_layer(tensors: &Qwen35MoeTensors, layer_index: u32) -> Result<&Qwen35MoeLayerTensors> {
+    if let Some(layer) = tensors
+        .layers
+        .get(layer_index as usize)
+        .filter(|layer| layer.index == layer_index)
+    {
+        return Ok(layer);
+    }
+    tensors
+        .layers
+        .iter()
+        .find(|layer| layer.index == layer_index)
+        .ok_or_else(|| LlamaError::format(format!("missing qwen35moe layer {}", layer_index)))
+}
+
 pub fn qwen35moe_token_logits_probe_spec(model: &LlamaModel) -> Result<LogitsProbeSpec> {
     let tensors = model.qwen35moe_tensors()?;
     let cfg = model.require_qwen35moe()?;
@@ -119,7 +138,17 @@ pub fn qwen35moe_embedding_logits_probe_spec(model: &LlamaModel) -> Result<Logit
     let tensors = model.qwen35moe_tensors()?;
     let dims = Qwen35MoeDims::from_model(model, &tensors)?;
     let cfg = model.require_qwen35moe()?;
-    Ok(LogitsProbeSpec {
+    Ok(qwen35moe_embedding_logits_probe_spec_with_tensors(
+        cfg, &dims, &tensors,
+    ))
+}
+
+fn qwen35moe_embedding_logits_probe_spec_with_tensors(
+    cfg: &Qwen35MoeConfig,
+    dims: &Qwen35MoeDims,
+    tensors: &Qwen35MoeTensors,
+) -> LogitsProbeSpec {
+    LogitsProbeSpec {
         input: ProbeInputKind::Embeddings {
             hidden_size: dims.embedding_length,
             input_type: TensorType::F32,
@@ -128,7 +157,7 @@ pub fn qwen35moe_embedding_logits_probe_spec(model: &LlamaModel) -> Result<Logit
         output_name: tensors.globals.output.name.clone(),
         rms_epsilon: cfg.attention_layer_norm_rms_epsilon,
         final_logit_softcap: None,
-    })
+    }
 }
 
 pub fn qwen35moe_attention_block_spec(
@@ -138,15 +167,20 @@ pub fn qwen35moe_attention_block_spec(
     let tensors = model.qwen35moe_tensors()?;
     let dims = Qwen35MoeDims::from_model(model, &tensors)?;
     let cfg = model.require_qwen35moe()?;
-    let layer = tensors
-        .layers
-        .iter()
-        .find(|layer| layer.index == layer_index)
-        .ok_or_else(|| LlamaError::format(format!("missing qwen35moe layer {}", layer_index)))?;
+    let layer = find_layer(&tensors, layer_index)?;
+    qwen35moe_attention_block_spec_for_layer(cfg, &dims, &tensors, layer)
+}
+
+fn qwen35moe_attention_block_spec_for_layer(
+    cfg: &Qwen35MoeConfig,
+    dims: &Qwen35MoeDims,
+    tensors: &Qwen35MoeTensors,
+    layer: &Qwen35MoeLayerTensors,
+) -> Result<AttentionBlockSpec> {
     let attention = layer.attention.as_ref().ok_or_else(|| {
         LlamaError::format(format!(
             "qwen35moe layer {} is {} and does not expose full-attention tensors",
-            layer_index,
+            layer.index,
             layer.kind.name()
         ))
     })?;
@@ -212,13 +246,15 @@ pub fn qwen35moe_first_attention_block_spec(
 ) -> Result<(u32, AttentionBlockSpec)> {
     let tensors = model.qwen35moe_tensors()?;
     let layer = tensors
-        .layers
+        .main_layers()
         .iter()
         .find(|layer| layer.kind == Qwen35MoeLayerKind::Attention)
         .ok_or_else(|| LlamaError::format("qwen35moe model has no attention layers"))?;
+    let dims = Qwen35MoeDims::from_model(model, &tensors)?;
+    let cfg = model.require_qwen35moe()?;
     Ok((
         layer.index,
-        qwen35moe_attention_block_spec(model, layer.index)?,
+        qwen35moe_attention_block_spec_for_layer(cfg, &dims, &tensors, layer)?,
     ))
 }
 
@@ -230,15 +266,42 @@ pub fn qwen35moe_attention_decode_spec(
     k_type: TensorType,
     v_type: TensorType,
 ) -> Result<AttentionDecodeSpec> {
+    let tensors = model.qwen35moe_tensors()?;
+    let dims = Qwen35MoeDims::from_model(model, &tensors)?;
+    let cfg = model.require_qwen35moe()?;
+    let layer = find_layer(&tensors, layer_index)?;
+    qwen35moe_attention_decode_spec_for_layer(
+        cfg,
+        &dims,
+        &tensors,
+        layer,
+        max_context,
+        max_sequences,
+        k_type,
+        v_type,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn qwen35moe_attention_decode_spec_for_layer(
+    cfg: &Qwen35MoeConfig,
+    dims: &Qwen35MoeDims,
+    tensors: &Qwen35MoeTensors,
+    layer: &Qwen35MoeLayerTensors,
+    max_context: u32,
+    max_sequences: u32,
+    k_type: TensorType,
+    v_type: TensorType,
+) -> Result<AttentionDecodeSpec> {
     Ok(AttentionDecodeSpec {
-        block: qwen35moe_attention_block_spec(model, layer_index)?,
+        block: qwen35moe_attention_block_spec_for_layer(cfg, dims, tensors, layer)?,
         cache: AttentionKvCacheSpec {
             max_context,
             max_sequences,
             k_type,
             v_type,
         },
-        cache_layer_index: layer_index,
+        cache_layer_index: layer.index,
         write_kv: true,
     })
 }
@@ -250,15 +313,20 @@ pub fn qwen35moe_recurrent_block_spec(
     let tensors = model.qwen35moe_tensors()?;
     let dims = Qwen35MoeDims::from_model(model, &tensors)?;
     let cfg = model.require_qwen35moe()?;
-    let layer = tensors
-        .layers
-        .iter()
-        .find(|layer| layer.index == layer_index)
-        .ok_or_else(|| LlamaError::format(format!("missing qwen35moe layer {}", layer_index)))?;
+    let layer = find_layer(&tensors, layer_index)?;
+    qwen35moe_recurrent_block_spec_for_layer(cfg, &dims, &tensors, layer)
+}
+
+fn qwen35moe_recurrent_block_spec_for_layer(
+    cfg: &Qwen35MoeConfig,
+    dims: &Qwen35MoeDims,
+    tensors: &Qwen35MoeTensors,
+    layer: &Qwen35MoeLayerTensors,
+) -> Result<DeltaNetRecurrentBlockSpec> {
     let recurrent = layer.recurrent.as_ref().ok_or_else(|| {
         LlamaError::format(format!(
             "qwen35moe layer {} is {} and does not expose recurrent tensors",
-            layer_index,
+            layer.index,
             layer.kind.name()
         ))
     })?;
@@ -310,13 +378,15 @@ pub fn qwen35moe_first_recurrent_block_spec(
 ) -> Result<(u32, DeltaNetRecurrentBlockSpec)> {
     let tensors = model.qwen35moe_tensors()?;
     let layer = tensors
-        .layers
+        .main_layers()
         .iter()
         .find(|layer| layer.kind == Qwen35MoeLayerKind::Recurrent)
         .ok_or_else(|| LlamaError::format("qwen35moe model has no recurrent layers"))?;
+    let dims = Qwen35MoeDims::from_model(model, &tensors)?;
+    let cfg = model.require_qwen35moe()?;
     Ok((
         layer.index,
-        qwen35moe_recurrent_block_spec(model, layer.index)?,
+        qwen35moe_recurrent_block_spec_for_layer(cfg, &dims, &tensors, layer)?,
     ))
 }
 
@@ -327,8 +397,32 @@ pub fn qwen35moe_delta_net_recurrent_decode_spec(
     r_type: TensorType,
     s_type: TensorType,
 ) -> Result<DeltaNetRecurrentDecodeSpec> {
+    let tensors = model.qwen35moe_tensors()?;
+    let dims = Qwen35MoeDims::from_model(model, &tensors)?;
+    let cfg = model.require_qwen35moe()?;
+    let layer = find_layer(&tensors, layer_index)?;
+    qwen35moe_delta_net_recurrent_decode_spec_for_layer(
+        cfg,
+        &dims,
+        &tensors,
+        layer,
+        max_sequences,
+        r_type,
+        s_type,
+    )
+}
+
+fn qwen35moe_delta_net_recurrent_decode_spec_for_layer(
+    cfg: &Qwen35MoeConfig,
+    dims: &Qwen35MoeDims,
+    tensors: &Qwen35MoeTensors,
+    layer: &Qwen35MoeLayerTensors,
+    max_sequences: u32,
+    r_type: TensorType,
+    s_type: TensorType,
+) -> Result<DeltaNetRecurrentDecodeSpec> {
     Ok(DeltaNetRecurrentDecodeSpec {
-        block: qwen35moe_recurrent_block_spec(model, layer_index)?,
+        block: qwen35moe_recurrent_block_spec_for_layer(cfg, dims, tensors, layer)?,
         cache: DeltaNetRecurrentStateSpec {
             max_sequences,
             r_type,
@@ -341,13 +435,17 @@ pub fn qwen35moe_moe_ffn_spec(model: &LlamaModel, layer_index: u32) -> Result<Mo
     let tensors = model.qwen35moe_tensors()?;
     let dims = Qwen35MoeDims::from_model(model, &tensors)?;
     let cfg = model.require_qwen35moe()?;
-    let layer = tensors
-        .layers
-        .iter()
-        .find(|layer| layer.index == layer_index)
-        .ok_or_else(|| LlamaError::format(format!("missing qwen35moe layer {}", layer_index)))?;
+    let layer = find_layer(&tensors, layer_index)?;
 
-    Ok(MoeFfnSpec {
+    Ok(qwen35moe_moe_ffn_spec_for_layer(cfg, &dims, layer))
+}
+
+fn qwen35moe_moe_ffn_spec_for_layer(
+    cfg: &Qwen35MoeConfig,
+    dims: &Qwen35MoeDims,
+    layer: &Qwen35MoeLayerTensors,
+) -> MoeFfnSpec {
+    MoeFfnSpec {
         input: ProbeInputKind::Embeddings {
             hidden_size: dims.embedding_length,
             input_type: TensorType::F32,
@@ -418,16 +516,21 @@ pub fn qwen35moe_moe_ffn_spec(model: &LlamaModel, layer_index: u32) -> Result<Mo
             output_gate_name: Some(layer.moe.ffn_gate_inp_shexp.name.clone()),
             output_gate_activation: UnaryOp::Sigmoid,
         }),
-    })
+    }
 }
 
 pub fn qwen35moe_first_moe_ffn_spec(model: &LlamaModel) -> Result<(u32, MoeFfnSpec)> {
     let tensors = model.qwen35moe_tensors()?;
     let layer = tensors
-        .layers
+        .main_layers()
         .first()
         .ok_or_else(|| LlamaError::format("qwen35moe model has no layers"))?;
-    Ok((layer.index, qwen35moe_moe_ffn_spec(model, layer.index)?))
+    let dims = Qwen35MoeDims::from_model(model, &tensors)?;
+    let cfg = model.require_qwen35moe()?;
+    Ok((
+        layer.index,
+        qwen35moe_moe_ffn_spec_for_layer(cfg, &dims, layer),
+    ))
 }
 
 pub fn qwen35moe_attention_block_layout(
@@ -435,11 +538,7 @@ pub fn qwen35moe_attention_block_layout(
     layer_index: u32,
 ) -> Result<GgufWeightLayout> {
     let tensors = model.qwen35moe_tensors()?;
-    let layer = tensors
-        .layers
-        .iter()
-        .find(|layer| layer.index == layer_index)
-        .ok_or_else(|| LlamaError::format(format!("missing qwen35moe layer {}", layer_index)))?;
+    let layer = find_layer(&tensors, layer_index)?;
     let attention = layer.attention.as_ref().ok_or_else(|| {
         LlamaError::format(format!(
             "qwen35moe layer {} is {} and does not expose full-attention tensors",
@@ -470,11 +569,7 @@ pub fn qwen35moe_recurrent_block_layout(
     layer_index: u32,
 ) -> Result<GgufWeightLayout> {
     let tensors = model.qwen35moe_tensors()?;
-    let layer = tensors
-        .layers
-        .iter()
-        .find(|layer| layer.index == layer_index)
-        .ok_or_else(|| LlamaError::format(format!("missing qwen35moe layer {}", layer_index)))?;
+    let layer = find_layer(&tensors, layer_index)?;
     let recurrent = layer.recurrent.as_ref().ok_or_else(|| {
         LlamaError::format(format!(
             "qwen35moe layer {} is {} and does not expose recurrent tensors",
@@ -506,11 +601,7 @@ pub fn qwen35moe_recurrent_block_layout(
 
 pub fn qwen35moe_moe_ffn_layout(model: &LlamaModel, layer_index: u32) -> Result<GgufWeightLayout> {
     let tensors = model.qwen35moe_tensors()?;
-    let layer = tensors
-        .layers
-        .iter()
-        .find(|layer| layer.index == layer_index)
-        .ok_or_else(|| LlamaError::format(format!("missing qwen35moe layer {}", layer_index)))?;
+    let layer = find_layer(&tensors, layer_index)?;
 
     let mut weights = vec![
         layer.post_attention_norm.clone(),
@@ -579,6 +670,13 @@ pub fn qwen35moe_hybrid_cache_template(model: &LlamaModel) -> Result<HybridCache
     let tensors = model.qwen35moe_tensors()?;
     let dims = Qwen35MoeDims::from_model(model, &tensors)?;
 
+    qwen35moe_hybrid_cache_template_with_tensors(&dims, &tensors)
+}
+
+fn qwen35moe_hybrid_cache_template_with_tensors(
+    dims: &Qwen35MoeDims,
+    tensors: &Qwen35MoeTensors,
+) -> Result<HybridCacheTemplate> {
     let attention_layers = tensors
         .layers
         .iter()
@@ -612,17 +710,44 @@ pub fn qwen35moe_hybrid_decode_spec(
     recurrent_s_type: TensorType,
 ) -> Result<HybridDecodeSpec> {
     let tensors = model.qwen35moe_tensors()?;
-    let cfg = model.require_qwen35moe()?;
+    qwen35moe_hybrid_decode_spec_with_tensors(
+        model,
+        &tensors,
+        max_context,
+        max_sequences,
+        attention_k_type,
+        attention_v_type,
+        recurrent_r_type,
+        recurrent_s_type,
+    )
+}
 
-    let mut layers = Vec::with_capacity(tensors.layers.len());
-    for layer in &tensors.layers {
-        let ffn = HybridLayerFfnSpec::Moe(qwen35moe_moe_ffn_spec(model, layer.index)?);
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn qwen35moe_hybrid_decode_spec_with_tensors(
+    model: &LlamaModel,
+    tensors: &Qwen35MoeTensors,
+    max_context: u32,
+    max_sequences: u32,
+    attention_k_type: TensorType,
+    attention_v_type: TensorType,
+    recurrent_r_type: TensorType,
+    recurrent_s_type: TensorType,
+) -> Result<HybridDecodeSpec> {
+    let cfg = model.require_qwen35moe()?;
+    let dims = Qwen35MoeDims::from_model(model, tensors)?;
+
+    let main_layers = tensors.main_layers();
+    let mut layers = Vec::with_capacity(main_layers.len());
+    for layer in main_layers {
+        let ffn = HybridLayerFfnSpec::Moe(qwen35moe_moe_ffn_spec_for_layer(cfg, &dims, layer));
         match layer.kind {
             Qwen35MoeLayerKind::Attention => layers.push(HybridLayerSpec::Attention {
                 layer_index: layer.index,
-                decode: qwen35moe_attention_decode_spec(
-                    model,
-                    layer.index,
+                decode: qwen35moe_attention_decode_spec_for_layer(
+                    cfg,
+                    &dims,
+                    tensors,
+                    layer,
                     max_context,
                     max_sequences,
                     attention_k_type,
@@ -636,9 +761,11 @@ pub fn qwen35moe_hybrid_decode_spec(
             }),
             Qwen35MoeLayerKind::Recurrent => layers.push(HybridLayerSpec::Recurrent {
                 layer_index: layer.index,
-                decode: qwen35moe_delta_net_recurrent_decode_spec(
-                    model,
-                    layer.index,
+                decode: qwen35moe_delta_net_recurrent_decode_spec_for_layer(
+                    cfg,
+                    &dims,
+                    tensors,
+                    layer,
                     max_sequences,
                     recurrent_r_type,
                     recurrent_s_type,
@@ -659,16 +786,139 @@ pub fn qwen35moe_hybrid_decode_spec(
         final_logit_softcap: None,
         per_layer_input: None,
         layers,
-        hidden_carry: None,
+        hidden_carry: tensors.mtp.as_ref().map(|_| HybridHiddenCarrySpec {
+            tensor_name: MTP_HIDDEN_CARRY_TENSOR.to_string(),
+            hidden_size: cfg.embedding_length,
+        }),
         mtp_prologue: None,
         recurrent_checkpoints: false,
     })
 }
 
+/// The `blk.N` multi-token-prediction draft head for MoE models as a one-layer
+/// full-attention + MoE FFN decode spec. Returns `Ok(None)` without building
+/// the tensor inventory when MTP is absent or not enabled.
+pub fn qwen35moe_mtp_decode_spec(
+    model: &LlamaModel,
+    max_context: u32,
+    max_sequences: u32,
+    attention_k_type: TensorType,
+    attention_v_type: TensorType,
+    restricted_head: bool,
+) -> Result<Option<HybridDecodeSpec>> {
+    if !model.load_mtp() || !model.has_mtp_block() {
+        return Ok(None);
+    }
+    let tensors = model.qwen35moe_tensors()?;
+    qwen35moe_mtp_decode_spec_with_tensors(
+        model,
+        &tensors,
+        max_context,
+        max_sequences,
+        attention_k_type,
+        attention_v_type,
+        restricted_head,
+    )
+}
+
+pub(crate) fn qwen35moe_mtp_decode_spec_with_tensors(
+    model: &LlamaModel,
+    tensors: &Qwen35MoeTensors,
+    max_context: u32,
+    max_sequences: u32,
+    attention_k_type: TensorType,
+    attention_v_type: TensorType,
+    restricted_head: bool,
+) -> Result<Option<HybridDecodeSpec>> {
+    let cfg = model.require_qwen35moe()?;
+    let Some(mtp) = tensors.mtp.as_ref() else {
+        return Ok(None);
+    };
+    let dims = Qwen35MoeDims::from_model(model, tensors)?;
+    let layer = find_layer(tensors, mtp.layer_index)?;
+    let epsilon = cfg.attention_layer_norm_rms_epsilon;
+    let layer = HybridLayerSpec::Attention {
+        layer_index: mtp.layer_index,
+        decode: qwen35moe_attention_decode_spec_for_layer(
+            cfg,
+            &dims,
+            tensors,
+            layer,
+            max_context,
+            max_sequences,
+            attention_k_type,
+            attention_v_type,
+        )?,
+        post_attention_norm: None,
+        ffn: HybridLayerFfnSpec::Moe(qwen35moe_moe_ffn_spec_for_layer(cfg, &dims, layer)),
+        post_ffn_norm: None,
+        per_layer_input: None,
+        output_scale_name: None,
+    };
+
+    Ok(Some(HybridDecodeSpec {
+        input: ProbeInputKind::TokenIds {
+            token_embedding_name: mtp
+                .embed_tokens
+                .as_ref()
+                .unwrap_or(&tensors.globals.token_embd)
+                .name
+                .clone(),
+            token_embedding_scale: None,
+        },
+        output_norm_name: mtp
+            .shared_head_norm
+            .as_ref()
+            .unwrap_or(&tensors.globals.output_norm)
+            .name
+            .clone(),
+        output_name: if restricted_head {
+            MTP_DRAFT_HEAD_TENSOR.to_string()
+        } else {
+            mtp.shared_head
+                .as_ref()
+                .unwrap_or(&tensors.globals.output)
+                .name
+                .clone()
+        },
+        rms_epsilon: epsilon,
+        final_logit_softcap: None,
+        per_layer_input: None,
+        layers: vec![layer],
+        hidden_carry: Some(HybridHiddenCarrySpec {
+            tensor_name: MTP_HIDDEN_CARRY_TENSOR.to_string(),
+            hidden_size: cfg.embedding_length,
+        }),
+        mtp_prologue: Some(HybridMtpPrologueSpec {
+            enorm: RmsNormSpec {
+                weight_name: mtp.enorm.name.clone(),
+                epsilon,
+            },
+            hnorm: RmsNormSpec {
+                weight_name: mtp.hnorm.name.clone(),
+                epsilon,
+            },
+            eh_proj_name: mtp.eh_proj.name.clone(),
+            eh_proj_scale_name: mtp.eh_proj_scale.as_ref().map(|t| t.name.clone()),
+            hidden_carry_name: MTP_HIDDEN_CARRY_TENSOR.to_string(),
+            hidden_size: cfg.embedding_length,
+        }),
+        recurrent_checkpoints: false,
+    }))
+}
+
 pub fn qwen35moe_execution_plan(model: &LlamaModel) -> Result<ModelExecutionPlan> {
     let tensors = model.qwen35moe_tensors()?;
-    let dims = Qwen35MoeDims::from_model(model, &tensors)?;
-    let inventory = qwen35moe_inventory(&tensors);
+    qwen35moe_execution_plan_with_tensors(model, &tensors)
+}
+
+pub(crate) fn qwen35moe_execution_plan_with_tensors(
+    model: &LlamaModel,
+    tensors: &Qwen35MoeTensors,
+) -> Result<ModelExecutionPlan> {
+    let dims = Qwen35MoeDims::from_model(model, tensors)?;
+    let cfg = model.require_qwen35moe()?;
+    let inventory = qwen35moe_inventory(tensors);
 
     Ok(ModelExecutionPlan {
         architecture: model.architecture.clone(),
@@ -676,11 +926,13 @@ pub fn qwen35moe_execution_plan(model: &LlamaModel) -> Result<ModelExecutionPlan
         vocab_size: Some(dims.vocab_size),
         full_weights: inventory.weight_layout()?,
         tail_probe: ModelTailProbePlan {
-            spec: qwen35moe_embedding_logits_probe_spec(model)?,
-            weights: GgufWeightLayout::from_tensors(qwen35moe_tail_probe_tensors(&tensors))?,
+            spec: qwen35moe_embedding_logits_probe_spec_with_tensors(cfg, &dims, tensors),
+            weights: GgufWeightLayout::from_tensors(qwen35moe_tail_probe_tensors(tensors))?,
             extra_activation_bytes: 8 << 20,
         },
-        hybrid_cache: Some(qwen35moe_hybrid_cache_template(model)?),
+        hybrid_cache: Some(qwen35moe_hybrid_cache_template_with_tensors(
+            &dims, tensors,
+        )?),
         inventory,
     })
 }
@@ -689,7 +941,17 @@ fn qwen35moe_inventory(tensors: &Qwen35MoeTensors) -> ModelTensorInventory {
     let mut globals = BTreeMap::new();
     insert_tensor(&mut globals, "token_embd", &tensors.globals.token_embd);
     insert_tensor(&mut globals, "output_norm", &tensors.globals.output_norm);
-    insert_tensor(&mut globals, "output", &tensors.globals.output);
+    insert_tensor(&mut globals, INVENTORY_OUTPUT, &tensors.globals.output);
+
+    if let Some(mtp) = tensors.mtp.as_ref() {
+        insert_tensor(&mut globals, "nextn_enorm", &mtp.enorm);
+        insert_tensor(&mut globals, "nextn_hnorm", &mtp.hnorm);
+        insert_tensor(&mut globals, "nextn_eh_proj", &mtp.eh_proj);
+        insert_optional_tensor(&mut globals, "nextn_eh_proj.scale", &mtp.eh_proj_scale);
+        insert_optional_tensor(&mut globals, "nextn_shared_head_norm", &mtp.shared_head_norm);
+        insert_optional_tensor(&mut globals, INVENTORY_NEXTN_SHARED_HEAD, &mtp.shared_head);
+        insert_optional_tensor(&mut globals, "nextn_embed_tokens", &mtp.embed_tokens);
+    }
 
     let layers = tensors
         .layers

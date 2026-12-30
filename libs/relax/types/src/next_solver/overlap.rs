@@ -12,7 +12,7 @@ pub struct OverlapResult { pub overflowing_predicates: Vec<Predicate> }
 fn fresh_impl_header(infcx: &InferCtxt<'_>, prog: &Program, def: DefId, is_trait: bool) -> ImplHeader {
     let tcx=infcx.tcx;
     let args=infcx.fresh_args_for_item(prog,def);
-    let self_ty=tcx.instantiate_ty(prog,def,&args,tcx.impl_self[&def]);
+    let self_ty=tcx.instantiate_ty(prog,def,&args,tcx.impl_self(prog, def).expect("collected impl"));
     let trait_ref=is_trait.then(|| tcx.impl_trait_ref(prog,def,&args));
     let mut predicates=Vec::new();
     for p in tcx.clauses_of(prog,def) { predicates.push(tcx.instantiate_predicate(prog,def,&args,&p)); }
@@ -23,7 +23,7 @@ fn equate_impl_headers(infcx: &InferCtxt<'_>, prog: &Program, a: &ImplHeader, b:
         (Some(a),Some(b)) => {
             if a.def_id!=b.def_id { return None; }
             let mut relation=SolverRelating::new(infcx,prog,V::Inv,ParamEnvId::EMPTY);
-            relate_args(&mut relation,&a.args,&b.args).ok()?;
+            relate_args(&mut relation,infcx.tcx.tys.list(a.args),infcx.tcx.tys.list(b.args)).ok()?;
             Some(relation.goals)
         }
         (None,None) => infcx.at(prog,ParamEnvId::EMPTY).eq(a.self_ty,b.self_ty).ok(),
@@ -40,7 +40,7 @@ fn impl_intersection_has_impossible_obligation(infcx: &InferCtxt<'_>, prog: &Pro
     for e in &errors { if matches!(e,fulfill::NextSolverError::TrueError(_)) { return None; } }
     let pending=ocx.engine.pending_obligations();
     let mut ocx=fulfill::ObligationCtxt::new(infcx,prog);
-    for obligation in pending { ocx.engine.register_predicate_obligation(infcx,obligation); }
+    for obligation in pending { ocx.engine.register_predicate_obligation(infcx,prog,obligation); }
     let mut overflowing=Vec::new();
     for error in errors.into_iter().chain(ocx.engine.evaluate_obligations_error_on_ambiguity(infcx,prog)) {
         match error {
@@ -61,11 +61,13 @@ pub fn overlapping_impls(tcx: &Tcx, prog: &Program, a: DefId, b: DefId, krate: u
     if is_trait {
         let ar=tcx.impl_trait_ref(prog,a,&tcx.generic_indices_of(prog,a).identity_args(&tcx.tys));
         let br=tcx.impl_trait_ref(prog,b,&tcx.generic_indices_of(prog,b).identity_args(&tcx.tys));
-        if !reject.args_may_unify(&ar.args,&br.args) { return None; }
-    } else if !reject.types_may_unify(tcx.impl_self[&a],tcx.impl_self[&b]) { return None; }
+        if !reject.args_may_unify(tcx.tys.list(ar.args),tcx.tys.list(br.args)) { return None; }
+    } else if !reject.types_may_unify(tcx.impl_self(prog, a).expect("collected impl"),tcx.impl_self(prog, b).expect("collected impl")) { return None; }
+    let _scratch = tcx.tys.enter_scratch_if_none();
     let mut infcx=InferCtxt::for_item(tcx,prog,TypingMode::Coherence,b);
     infcx.coherence_crate=Some(krate);
     infcx.skip_leak_check=skip_leak_check;
+    infcx.rerun_overflow_at_twice_the_limit=false;
     let a=fresh_impl_header(&infcx,prog,a,is_trait);
     let b=fresh_impl_header(&infcx,prog,b,is_trait);
     let mut goals=equate_impl_headers(&infcx,prog,&a,&b)?;
@@ -110,6 +112,17 @@ mod tests {
         }
     }
     #[test]
+    fn an_incoherent_traits_impls_skip_their_item_checks() {
+        // rustc check_item_type checks an impl's items against its trait only for a coherent trait:
+        // the conflicting impl is E0119 alone (no E0046 for its missing `f`), while a coherent
+        // trait's impl still reports its missing `g`
+        let (p,t,errors)=check("trait Tr { fn f(&self); } impl<T> Tr for T { fn f(&self) {} } impl Tr for u8 {} trait Ok2 { fn g(&self); } impl Ok2 for u8 {}","incoherent_items");
+        assert!(errors.iter().any(|e|e.contains("E0119")),"{errors:?}");
+        let items:Vec<String>=p.impls.iter().flat_map(|im|t.check_def_signature(&p,im.def)).collect();
+        assert!(!items.iter().any(|e|e.contains("`f`")),"the conflicting impl's items were checked: {items:?}");
+        assert!(items.iter().any(|e|e.contains("E0046")&&e.contains("`g`")),"the coherent trait's impl: {items:?}");
+    }
+    #[test]
     fn round34_inherent_overlap_and_duplicate_items() {
         for (source,reject,label) in [
             ("struct S<T>(T); impl<T> S<T> { fn f() {} } impl S<u32> { fn f() {} }",true,"inherent"),
@@ -138,9 +151,9 @@ mod tests {
         let (p,mut t,errors)=check("trait Tr {} impl<T> Tr for T {} impl Tr for u32 {}","query");
         assert_eq!(errors.len(),1,"{errors:?}");
         let count=t.dcx.err_count();t.coherence_check(&p);assert_eq!(t.dcx.err_count(),count);
-        let concrete=p.impls[1].def;t.impl_trait.remove(&concrete);t.impl_self.remove(&concrete);
+        let concrete=p.impls[1].def;t.impls.remove_set(&[concrete].into_iter().collect());
         t.publish_collected();
-        let td=t.impl_trait[&p.impls[0].def];
+        let td=t.impl_trait(&p,p.impls[0].def).expect("collected impl");
         assert!(crate::type_queries::Providers {tcx:&t,prog:&p}.specialization_graph((0,td)).unwrap());
     }
 }

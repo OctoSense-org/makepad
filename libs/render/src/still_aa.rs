@@ -80,7 +80,7 @@ pub const STILL_AA_SAMPLES: u32 = 16;
 /// sharp one (edges stop stair-stepping without looking blurred).
 const JITTER_REACH: f32 = 0.6;
 
-fn halton(mut i: u32, base: u32) -> f32 {
+pub(crate) fn halton(mut i: u32, base: u32) -> f32 {
     let mut f = 1.0f32;
     let mut r = 0.0f32;
     while i > 0 {
@@ -117,6 +117,10 @@ pub fn jittered_projection(projection: Mat4f, offset_px: (f32, f32), size_px: (f
     Mat4f::mul(&t, &projection)
 }
 
+/// The running average is an RGBA16F target the blend pass renders into: without
+/// half-float blendable targets a still view keeps its plain frame.
+pub fn still_aa_available(float16_blend_targets: bool) -> bool { float16_blend_targets }
+
 /// The running average of a still view's jittered frames (see the module).
 #[derive(Default)]
 pub struct StillAa {
@@ -134,6 +138,12 @@ impl StillAa {
     /// until the next sample lands.
     pub fn reset(&mut self) {
         self.count = 0;
+    }
+
+    /// Whether this device can average ([`still_aa_available`]); a host checks it
+    /// before asking for jittered recordings and otherwise draws unjittered.
+    pub fn supported(cx: &Cx) -> bool {
+        still_aa_available(cx.gpu_info().float16_blend_targets)
     }
 
     /// Samples in the average.
@@ -164,20 +174,28 @@ impl StillAa {
     /// sample then would paint nothing and leave black in the average): no
     /// sample this draw, the host asks again on its next frame.
     pub fn attach(&mut self, cx: &mut Cx2d) -> Option<DrawPassId> {
-        if !self.ensure(cx.cx) || !self.blend_ready(cx.cx) {
+        if !self.ensure(cx.cx) {
             return None;
         }
         let (pass, _) = self.pass.as_ref()?;
+        let write = &self.targets.as_ref()?[self.cur ^ 1];
+        pass.set_color_texture(cx, write, DrawPassClearColor::ClearWith(vec4(0.0, 0.0, 0.0, 0.0)));
+        if !self.blend_ready(cx.cx, pass.draw_pass_id()) {
+            return None;
+        }
         cx.make_child_pass(pass);
         Some(pass.draw_pass_id())
     }
 
-    fn blend_ready(&self, cx: &Cx) -> bool {
+    fn blend_ready(&self, cx: &Cx, pass: DrawPassId) -> bool {
         let shader = self.draw.as_ref().and_then(|draw| draw.draw_super.draw_vars.draw_shader_id);
-        shader.is_some_and(|shader| cx.draw_shader_ready(shader, true))
+        shader.is_some_and(|shader| cx.draw_shader_ready_in(shader, pass))
     }
 
     fn ensure(&mut self, cx: &mut Cx) -> bool {
+        if !Self::supported(cx) {
+            return false;
+        }
         if self.pass.is_none() {
             self.pass = Some((DrawPass::new_with_name(cx, "still aa"), DrawList::new(cx)));
         }
@@ -188,7 +206,9 @@ impl StillAa {
         if self.draw.is_none() {
             self.draw = cx.try_with_vm(|vm| Box::new(DrawStillAaBlend::script_new_with_default(vm)));
         }
-        self.draw.is_some()
+        let Some(draw) = &mut self.draw else { return false };
+        draw.draw_super.draw_vars.ensure_compiled(cx);
+        true
     }
 
     /// Add `src` (the host's frame for [`StillAa::next_offset`], `size` its
@@ -225,5 +245,16 @@ impl StillAa {
         self.cur ^= 1;
         self.count += 1;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn still_aa_needs_half_float_blend_targets() {
+        assert!(!still_aa_available(false));
+        assert!(still_aa_available(true));
     }
 }

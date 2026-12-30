@@ -2,7 +2,7 @@
 //! enter the window shell or hold a mirror/cache lock across a Windows call. Notifications
 //! are captured before mirror replacement and raised on the shell thread after HAL submit.
 use super::lock;
-use crate::a11y::{inject_action, request_consumer, set_os_selfcheck, wait_done, with_tree};
+use crate::a11y::{inject_os_action, request_consumer, set_os_selfcheck, wait_done, with_tree};
 use makepad_a11y::{
     consumer,
     mirror::{text, Tree},
@@ -306,7 +306,7 @@ impl Provider {
         if !actions.contains(action) {
             return Err(UNSUPPORTED);
         }
-        let req = inject_action(
+        let req = inject_os_action(
             self.key,
             ActionRequest {
                 req: 0,
@@ -1828,6 +1828,7 @@ fn selfcheck(key: u64, act: bool) -> String {
                         node: id,
                         req: None,
                     });
+                    crate::a11y::announce_self_check(key, id, Actions::PRESS);
                     let invoked = pattern.Invoke();
                     let deadline = std::time::Instant::now() + Duration::from_secs(5);
                     let mut watch = lock(action_watch());

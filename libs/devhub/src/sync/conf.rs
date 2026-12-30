@@ -96,6 +96,11 @@ impl SyncConf {
         Self::parse(&std::fs::read_to_string(path()).unwrap_or_default())
     }
 
+    /// An apply that asks for its build builds something here (`build` is not `off`).
+    pub fn builds(&self) -> bool {
+        self.build != Build::Off
+    }
+
     /// The apply's prebuild builds the AI Hub the WM runs (`build = wm` with `hub`): after it, the
     /// checkout's binary is the deployment's.
     pub fn builds_hub(&self) -> bool {
@@ -109,16 +114,11 @@ impl SyncConf {
         (self.build != Build::Off).then(|| self.prebuild.iter().find(|p| jit.contains(p)).cloned()).flatten()
     }
 
-    /// The nested commercial checkout.
-    pub fn commercial(&self) -> PathBuf {
-        self.checkout.join("apps").join("commercial")
-    }
-
     /// Where a repo's files live in the checkout.
     pub fn repo_dir(&self, repo: &str) -> Option<PathBuf> {
         match repo {
             "makepad" => Some(self.checkout.clone()),
-            "commercial" => Some(self.commercial()),
+            name if crate::nested::valid(name) => Some(self.checkout.join(crate::nested::dir(name))),
             _ => None,
         }
     }

@@ -4,7 +4,7 @@
 //! ticks is how long the window system waited for this process. A gap over 50 ms is printed when
 //! it ends, the summary when the main loop does: `makepad-hal: main-lag ticks=.. max_ms=..
 //! p99_ms=.. stalls=..`.
-#![cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+#![cfg_attr(not(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))), allow(dead_code))]
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
@@ -23,11 +23,11 @@ struct Meter {
 }
 
 thread_local! {
-    static METER: RefCell<Option<Meter>> = const { RefCell::new(None) };
+    static METER: RefCell<Option<Meter>> = RefCell::new(None);
 }
 
 pub fn wanted() -> bool {
-    std::env::var_os("MAKEPAD_HAL_MAIN_LAG").is_some()
+    relax_api::env::var_os("MAKEPAD_HAL_MAIN_LAG").is_some()
 }
 
 /// Starts the meter on the calling (main) thread.

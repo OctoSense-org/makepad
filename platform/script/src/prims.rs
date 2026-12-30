@@ -266,7 +266,7 @@ script_primitive!(
         Default::default()
     },
     fn script_type_check(heap: &ScriptHeap, value: ScriptValue) -> bool {
-        value.is_number() || value.is_bool() || heap.has_apply_transform(value)
+        value.is_number() || value.is_bool() || heap.is_scalar_pod(value) || heap.has_apply_transform(value)
     },
     fn script_apply(
         &mut self,
@@ -275,7 +275,7 @@ script_primitive!(
         scope: &mut Scope,
         value: ScriptValue,
     ) {
-        if let Some(v) = value.as_number() {
+        if let Some(v) = value.as_number().or_else(|| vm.heap().pod_scalar_number(value)) {
             *self = v as _;
             return;
         }
@@ -298,7 +298,7 @@ script_primitive!(
         Default::default()
     },
     fn script_type_check(heap: &ScriptHeap, value: ScriptValue) -> bool {
-        value.is_number() || value.is_bool() || heap.has_apply_transform(value)
+        value.is_number() || value.is_bool() || heap.is_scalar_pod(value) || heap.has_apply_transform(value)
     },
     fn script_apply(
         &mut self,
@@ -307,7 +307,7 @@ script_primitive!(
         scope: &mut Scope,
         value: ScriptValue,
     ) {
-        if let Some(v) = value.as_number() {
+        if let Some(v) = value.as_number().or_else(|| vm.heap().pod_scalar_number(value)) {
             *self = v;
             return;
         }
@@ -330,7 +330,7 @@ script_primitive!(
         Default::default()
     },
     fn script_type_check(heap: &ScriptHeap, value: ScriptValue) -> bool {
-        value.is_number() || value.is_bool() || heap.has_apply_transform(value)
+        value.is_number() || value.is_bool() || heap.is_scalar_pod(value) || heap.has_apply_transform(value)
     },
     fn script_apply(
         &mut self,
@@ -339,7 +339,12 @@ script_primitive!(
         scope: &mut Scope,
         value: ScriptValue,
     ) {
-        if let Some(v) = value.as_number() {
+        // All 64 bits of a `0xffff_ffff_ffff_ffffu64` literal, never through f64.
+        if let Some(v) = vm.heap().pod_scalar_u64(value) {
+            *self = v as _;
+            return;
+        }
+        if let Some(v) = value.as_number().or_else(|| vm.heap().pod_scalar_number(value)) {
             *self = v as u64;
             return;
         }
@@ -362,7 +367,7 @@ script_primitive!(
         Default::default()
     },
     fn script_type_check(heap: &ScriptHeap, value: ScriptValue) -> bool {
-        value.is_number() || value.is_bool() || heap.has_apply_transform(value)
+        value.is_number() || value.is_bool() || heap.is_scalar_pod(value) || heap.has_apply_transform(value)
     },
     fn script_apply(
         &mut self,
@@ -371,7 +376,12 @@ script_primitive!(
         scope: &mut Scope,
         value: ScriptValue,
     ) {
-        if let Some(v) = value.as_number() {
+        // All 64 bits of a `0xffff_ffff_ffff_ffffu64` literal, never through f64.
+        if let Some(v) = vm.heap().pod_scalar_u64(value) {
+            *self = v as _;
+            return;
+        }
+        if let Some(v) = value.as_number().or_else(|| vm.heap().pod_scalar_number(value)) {
             *self = v as usize;
             return;
         }
@@ -472,7 +482,7 @@ script_primitive!(
         Default::default()
     },
     fn script_type_check(heap: &ScriptHeap, value: ScriptValue) -> bool {
-        value.is_number() || value.is_bool() || heap.has_apply_transform(value)
+        value.is_number() || value.is_bool() || heap.is_scalar_pod(value) || heap.has_apply_transform(value)
     },
     fn script_apply(
         &mut self,
@@ -481,7 +491,7 @@ script_primitive!(
         scope: &mut Scope,
         value: ScriptValue,
     ) {
-        if let Some(v) = value.as_number() {
+        if let Some(v) = value.as_number().or_else(|| vm.heap().pod_scalar_number(value)) {
             *self = v as u32;
             return;
         }
@@ -504,7 +514,7 @@ script_primitive!(
         Default::default()
     },
     fn script_type_check(heap: &ScriptHeap, value: ScriptValue) -> bool {
-        value.is_number() || value.is_bool() || heap.has_apply_transform(value)
+        value.is_number() || value.is_bool() || heap.is_scalar_pod(value) || heap.has_apply_transform(value)
     },
     fn script_apply(
         &mut self,
@@ -513,7 +523,7 @@ script_primitive!(
         scope: &mut Scope,
         value: ScriptValue,
     ) {
-        if let Some(v) = value.as_number() {
+        if let Some(v) = value.as_number().or_else(|| vm.heap().pod_scalar_number(value)) {
             *self = v as u16;
             return;
         }
@@ -791,15 +801,18 @@ where
     }
     fn script_to_value(&self, vm: &mut ScriptVm) -> ScriptValue {
         let obj = vm.heap_mut().new_object();
+        if vm.heap().allocation_error_pending() { return obj.into(); }
         for (key, value) in self.iter() {
             let key = key.script_to_value(vm);
+            if vm.heap().allocation_error_pending() { break; }
             let value = value.script_to_value(vm);
+            if vm.heap().allocation_error_pending() { break; }
             if !vm.heap_mut().charge_object_map_entry(
                 obj,
                 key,
                 "converting a Rust map to a script object",
             ) {
-                continue;
+                break;
             }
             vm.heap_mut().map_insert_own(obj, key, value);
         }

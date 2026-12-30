@@ -48,7 +48,6 @@ static SITES: Mutex<Vec<std::sync::Arc<Site>>> = Mutex::new(Vec::new());
 static GROUPS: Mutex<Vec<(u32, u32, Vec<u32>, String)>> = Mutex::new(Vec::new());
 static NEXT_GROUP: AtomicU64 = AtomicU64::new(1);
 
-
 /// Are any counters installed (count groups or injected probes)? Cheap: a frame log asks it
 /// at each frame's start.
 pub fn any_counters() -> bool {
@@ -103,11 +102,6 @@ fn probes_since(since: u64, now: &[(String, u64, u64)], t: u64, out: &mut Out) {
     out.line(&format!("{{\"interval_s\":{:.2}}}", secs));
 }
 
-/// Is slot `id` instrumented now? (jit.rs: O3 / O2 installs keep its probes)
-pub fn active(id: u32) -> bool {
-    super::patches::active(id)
-}
-
 fn site(i: u64) -> Option<std::sync::Arc<Site>> {
     SITES.lock().unwrap_or_else(|e| e.into_inner()).get(i as usize).cloned()
 }
@@ -154,6 +148,7 @@ fn rt_inspect_exit(i: u64) {
 
 struct Parked {
     id: u64,
+    lease: Option<crate::domain::DomainId>,
     site: u64,
     os_id: u64,
     go: AtomicBool,
@@ -164,22 +159,47 @@ struct Parked {
 
 /// The parked breakpoint hit of thread `os_id`, if any: its id.
 pub fn parked_break_of(os_id: u64) -> Option<u64> {
-    PARKED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.os_id == os_id).map(|p| p.id)
+    let lease = crate::domain::current_lease();
+    PARKED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.lease == lease && p.os_id == os_id).map(|p| p.id)
 }
 
 /// Parked breakpoint hit `id` (the newest with None): (id, thread os id, register block).
 pub fn parked_break(id: Option<u64>) -> Option<(u64, u64, Vec<u64>)> {
+    let lease = crate::domain::current_lease();
     let list = PARKED.lock().unwrap_or_else(|e| e.into_inner());
-    let p = match id {
-        Some(k) => list.iter().find(|p| p.id == k)?,
-        None => list.iter().max_by_key(|p| p.id)?,
-    };
+    let p = list.iter().filter(|p| p.lease == lease && id.is_none_or(|k| p.id == k)).max_by_key(|p| p.id)?;
     Some((p.id, p.os_id, p.regs.clone()))
 }
 
 static PARKED: Mutex<Vec<std::sync::Arc<Parked>>> = Mutex::new(Vec::new());
 static GO: relax_session::sync::Condvar = relax_session::sync::Condvar::new();
 static PARK_IDS: AtomicU64 = AtomicU64::new(0);
+
+fn continue_hits(hits: &[std::sync::Arc<Parked>], lease: Option<crate::domain::DomainId>, which: &str) -> usize {
+    let id = which.trim_start_matches('K').parse::<u64>().ok();
+    let mut n = 0;
+    for p in hits {
+        if p.lease == lease && (which == "all" || Some(p.id) == id) {
+            p.go.store(true, SeqCst);
+            n += 1;
+        }
+    }
+    n
+}
+
+#[test]
+fn continue_only_resumes_hits_in_the_selected_lease() {
+    let hits = [None, Some(1), Some(2)].map(|lease| std::sync::Arc::new(Parked {
+        id: u64::from(lease.unwrap_or(0)), lease, site: 0, os_id: 0, go: AtomicBool::new(false), regs: Vec::new(),
+    }));
+    assert_eq!(continue_hits(&hits, Some(1), "K2"), 0);
+    assert_eq!(continue_hits(&hits, Some(1), "all"), 1);
+    assert_eq!(hits.each_ref().map(|p| p.go.load(SeqCst)), [false, true, false]);
+    assert_eq!(continue_hits(&hits, None, "all"), 1);
+    assert_eq!(hits.each_ref().map(|p| p.go.load(SeqCst)), [true, true, false]);
+    assert_eq!(continue_hits(&hits, Some(2), "K2"), 1);
+    assert!(hits[2].go.load(SeqCst));
+}
 
 /// How the words a breakpoint receives map to the hooked fn's parameters: per parameter its name,
 /// its type as source spells it, and how many integer words it takes (0: passed in a float register,
@@ -203,12 +223,12 @@ enum Shape {
     Other,
 }
 
-/// A slot's fn key, through a SPEC-V twin (`FnKey::Plain`, named `[unverified]`) to the slot it
+/// A slot's fn key, through a SPEC-V or constant-evaluation twin to the slot it
 /// twins: the twin is the same fn body, so its item, scope and signature are the base's. (Probes
 /// and line hooks of unverified code -- most of a relaxed app -- refused "not a fn instance".)
-pub(super) fn base_key(u: &crate::jit::Unit, id: u32) -> &crate::jit::FnKey {
-    match &u.fns[id as usize].key {
-        crate::jit::FnKey::Plain(b) => &u.fns[*b as usize].key,
+pub fn base_key(u: &crate::jit::Unit, id: u32) -> &crate::jit::FnKey {
+    match u.fns[id as usize].key() {
+        crate::jit::FnKey::Plain(b) | crate::jit::FnKey::Ctfe(b) => u.fns[*b as usize].key(),
         k => k,
     }
 }
@@ -223,7 +243,7 @@ fn arg_plan(u: &crate::jit::Unit, id: u32, f: &relax_backend::rir::Func) -> ArgP
         let def = u.prog.def(*d);
         let file = &u.prog.files[def.file as usize];
         if let crate::ast::ItemKind::Fn(fsig, _, _) = &file.ast.item(def.item).kind {
-            if sig.self_kind != 0 {
+            if sig.self_kind() != 0 {
                 names.push("self".into());
             }
             for p in file.ast.list(file.ast.fn_sig(*fsig).params) {
@@ -236,7 +256,7 @@ fn arg_plan(u: &crate::jit::Unit, id: u32, f: &relax_backend::rir::Func) -> ArgP
     }
     let mut params = Vec::new();
     let mut words = 0usize;
-    for (k, t) in sig.params.iter().enumerate() {
+    for (k, t) in sig.params(&u.tcx.tys).iter().enumerate() {
         let t = u.tcx.tys.erase_regions(u.tcx.tys.subst(*t, gargs));
         let text = crate::typeck::ty_to_string(false, &u.prog, &u.tcx, t);
         let (n, shape) = match u.tcx.tys.kind(t) {
@@ -338,11 +358,11 @@ fn park_with(i: u64, site_tag: &str, label: &str, extra: &str, regs: Vec<u64>) {
     let _k = crate::zone_alloc::kept();
     let id = PARK_IDS.fetch_add(1, SeqCst) + 1;
     let has_regs = !regs.is_empty();
-    let p = std::sync::Arc::new(Parked { id, site: i, os_id: super::threads::self_os_id(), go: AtomicBool::new(false), regs });
+    let lease = crate::domain::current_lease();
+    let p = std::sync::Arc::new(Parked { id, lease, site: i, os_id: super::threads::self_os_id(), go: AtomicBool::new(false), regs });
     let me = crate::os::thread::current();
     let thread = if me == crate::jit::MAIN_TID.load(Relaxed) { "main".to_string() } else { crate::os::thread::name(me) };
-    let mut list = PARKED.lock().unwrap_or_else(|e| e.into_inner());
-    list.push(p.clone());
+    PARKED.lock().unwrap_or_else(|e| e.into_inner()).push(p.clone());
     super::events::emit(
         "break",
         &format!("K{}", id),
@@ -361,10 +381,16 @@ fn park_with(i: u64, site_tag: &str, label: &str, extra: &str, regs: Vec<u64>) {
         ),
     );
     let t0 = std::time::Instant::now();
-    while !p.go.load(SeqCst) && t0.elapsed().as_secs() < 600 && !crate::run_threads::run_ending() {
-        list = GO.wait_timeout(list, std::time::Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
+    loop {
+        // Check the registry outside PARKED. A single lease may stop while the host runs on.
+        let stopping = crate::run_threads::run_ending() || crate::domain::current_is_ending() || lease.is_some_and(crate::domain::cancelled);
+        let mut list = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+        if p.go.load(SeqCst) || stopping || t0.elapsed().as_secs() >= 600 {
+            list.retain(|x| x.id != id);
+            break;
+        }
+        drop(GO.wait_timeout(list, std::time::Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()));
     }
-    list.retain(|x| x.id != id);
 }
 
 // ------------------------------------------------------------------ finding slots
@@ -372,8 +398,9 @@ fn park_with(i: u64, site_tag: &str, label: &str, extra: &str, regs: Vec<u64>) {
 /// A slot a probe can target: it has code, or (`find_all`) it only runs as inlined copies in
 /// other slots' code (its instrumented build is its first own code; the inliners are rebuilt to
 /// call it).
-fn targetable(f: &crate::jit::FnEntry, inlined_too: bool) -> bool {
-    f.compiled || inlined_too && (!f.history().inlined_into.is_empty() || f.rir.is_some())
+fn targetable(u: &crate::jit::Unit, id: u32, inlined_too: bool) -> bool {
+    let f = &u.fns[id as usize];
+    f.is_compiled() || inlined_too && (u.has_copies(id) || f.meta().rir.is_some())
 }
 
 /// Slots matching a fn query (exact display name, else a suffix of it, else a substring) that
@@ -382,19 +409,19 @@ fn targetable(f: &crate::jit::FnEntry, inlined_too: bool) -> bool {
 /// Does slot `id`'s fn span `line` of its file? A fn instance by its item, a closure by its
 /// own expression, a twin (SPEC-V `[unverified]`, sandbox) by its base's fn: a twin is often the
 /// only slot with code (unverified callers run it), so it is the one a line probe must reach.
-pub(super) fn fn_spans_line(u: &crate::jit::Unit, id: u32, line: u32) -> bool {
+pub fn fn_spans_line(u: &crate::jit::Unit, id: u32, line: u32) -> bool {
     let mut id = id;
     for _ in 0..8 {
         if id as usize >= u.fns.len() {
             return false;
         }
         let f = &u.fns[id as usize];
-        match &f.key {
-            crate::jit::FnKey::Plain(b) | crate::jit::FnKey::Sandbox(b) if *b != u32::MAX => id = *b,
+        match f.key() {
+            crate::jit::FnKey::Plain(b) | crate::jit::FnKey::Sandbox(b) | crate::jit::FnKey::Ctfe(b) if *b != u32::MAX => id = *b,
             crate::jit::FnKey::Closure(file, e, _) => {
                 let Some(pf) = u.prog.files.get(*file as usize) else { return false };
                 let x = pf.ast.expr(crate::ast::ExprId(*e));
-                let (lo, hi) = (pf.line_col(x.lo).0 as u32, pf.line_col(x.hi).0 as u32);
+                let (lo, hi) = (pf.line_col(x.lo).0 as u32, pf.line_col(pf.ast.expr_hi(crate::ast::ExprId(*e))).0 as u32);
                 return lo <= line && line <= hi;
             }
             crate::jit::FnKey::Inst(..) => return matches!(super::codever::fn_lines(u, id), Some((_, lo, hi)) if lo <= line && line <= hi),
@@ -404,15 +431,78 @@ pub(super) fn fn_spans_line(u: &crate::jit::Unit, id: u32, line: u32) -> bool {
     false
 }
 
-pub(super) fn find_all(u: &crate::jit::Unit, query: &str, max: usize) -> Vec<(u32, Option<u32>, String)> {
+pub fn find_all(u: &crate::jit::Unit, query: &str, max: usize) -> Vec<(u32, Option<u32>, String)> {
     find_in(u, query, max, true)
+}
+
+/// A probe or a tier pin needs a real slot. Bind only the matching
+/// identities, including each table's copies of the same instance.
+pub fn find_targets(u: &mut crate::jit::Unit, query: &str, max: usize) -> Vec<(u32, Option<u32>, String)> {
+    use crate::program::DefKind;
+    u.fold_linked_copies();
+    if let Some(slot) = query.strip_prefix('S').and_then(|s| s.parse::<u32>().ok()) {
+        if let Some(d) = super::codever::slot_def(u, slot) {
+            for c in u.ident_callees_for(&[d], &[]) {
+                if !u.ident_copies_of(c).is_empty() && u.same_callee(c, crate::jit::Callee::from_slot(slot)) {
+                    let _ = u.materialize_callee(c);
+                }
+            }
+            u.fold_linked_copies();
+        }
+        return find_all(u, query, max);
+    }
+    let line = query.rsplit_once(':').and_then(|(f, l)| Some((f, l.parse::<u32>().ok()?)));
+    let mut defs = Vec::new();
+    if let Some((path, at)) = line {
+        for (f, name) in u.prog.file_paths.iter().enumerate() {
+            if !name.ends_with(path) { continue; }
+            for &id in u.prog.defs_in_file(f as u32) {
+                let d = crate::program::DefId(id);
+                if matches!(u.prog.def(d).kind, DefKind::Fn | DefKind::AssocFn)
+                    && super::codever::def_lines(u, d).is_some_and(|(_, lo, hi)| lo <= at && at <= hi) {
+                    defs.push(d);
+                }
+            }
+        }
+    } else {
+        let mut best = Match::None;
+        for d in u.ident_copy_defs() {
+            if !matches!(u.prog.def(d).kind, DefKind::Fn | DefKind::AssocFn) { continue; }
+            let hit = name_match(&crate::lower::display_path(&u.prog, d), query);
+            if hit == Match::None || hit < best { continue; }
+            if hit > best {
+                defs.clear();
+                best = hit;
+            }
+            defs.push(d);
+        }
+    }
+    if !defs.is_empty() {
+        let wanted = u.ident_callees_for(&defs, &[]);
+        let defs: crate::fxhash::HashSet<_> = defs.into_iter().collect();
+        let mut instances = crate::fxhash::HashMap::default();
+        for c in wanted {
+            if u.ident_copies_of(c).is_empty() { continue; }
+            let Some(bytes) = u.callee_bytes(c) else { continue };
+            if instances.len() >= max && !instances.contains_key(bytes) { continue; }
+            let Some((d, closure)) = u.callee_item(c) else { continue };
+            if line.is_none() && closure { continue; }
+            // The atom index can also mention an unrelated type argument.
+            if defs.contains(&d) { instances.entry(bytes).or_insert_with(Vec::new).push(c); }
+        }
+        let mut selected: Vec<_> = instances.into_values().flatten().collect();
+        selected.sort_unstable();
+        for c in selected { let _ = u.materialize_callee(c); }
+        u.fold_linked_copies();
+    }
+    find_all(u, query, max)
 }
 
 fn find_in(u: &crate::jit::Unit, query: &str, max: usize, inlined_too: bool) -> Vec<(u32, Option<u32>, String)> {
     // `S35`: the fn of slot 35 (the handle answers print next to JIT frames)
     if let Some(id) = query.strip_prefix('S').and_then(|n| n.parse::<u32>().ok()) {
-        if (id as usize) < u.fns.len() && targetable(&u.fns[id as usize], inlined_too) {
-            return vec![(id, None, u.fns[id as usize].name.to_string())];
+        if (id as usize) < u.fns.len() && targetable(u, id, inlined_too) {
+            return vec![(id, None, u.fns[id as usize].name().to_string())];
         }
         return Vec::new();
     }
@@ -421,13 +511,13 @@ fn find_in(u: &crate::jit::Unit, query: &str, max: usize, inlined_too: bool) -> 
         let mut out = Vec::new();
         for id in 0..u.fns.len() {
             let f = &u.fns[id];
-            if !targetable(f, inlined_too) || !files.contains(&f.file) {
+            if !targetable(u, id as u32, inlined_too) || !files.contains(&f.file) {
                 continue;
             }
             // the fn whose item spans the line (its RIR, built for the instrumented build when it
             // is gone -- code from the disk cache has none -- places the hook)
             if fn_spans_line(u, id as u32, line) {
-                out.push((id as u32, Some(line), f.name.to_string()));
+                out.push((id as u32, Some(line), f.name().to_string()));
             }
             if out.len() >= max {
                 break;
@@ -439,14 +529,16 @@ fn find_in(u: &crate::jit::Unit, query: &str, max: usize, inlined_too: bool) -> 
     let mut tail = Vec::new();
     let mut loose = Vec::new();
     for id in 0..u.fns.len() {
-        let f = &u.fns[id];
-        if !targetable(f, inlined_too) || f.name.is_empty() {
+        let id = id as u32;
+        // (a restored slot's name stays in the pool until it is bound)
+        if !targetable(u, id, inlined_too) || !u.fns[id as usize].is_name_pending(Relaxed) && u.fns[id as usize].name().is_empty() {
             continue;
         }
-        match name_match(&f.name, query) {
-            Match::Exact => exact.push((id as u32, None, f.name.to_string())),
-            Match::Tail if tail.len() < max => tail.push((id as u32, None, f.name.to_string())),
-            Match::Loose if loose.len() < max => loose.push((id as u32, None, f.name.to_string())),
+        let name = u.display_name(id);
+        match name_match(&name, query) {
+            Match::Exact => exact.push((id, None, name.into_owned())),
+            Match::Tail if tail.len() < max => tail.push((id, None, name.into_owned())),
+            Match::Loose if loose.len() < max => loose.push((id, None, name.into_owned())),
             _ => {}
         }
         if exact.len() >= max {
@@ -466,12 +558,12 @@ fn find_in(u: &crate::jit::Unit, query: &str, max: usize, inlined_too: bool) -> 
 /// distance <= 2), then by the segment before it (the type), so `ActorSystem::follower_travel`
 /// finds `ActorKit::follower_travel`; a `file:line` query lists the files of that name. Run on
 /// the owner.
-pub(super) fn closest(u: &crate::jit::Unit, query: &str) -> String {
+pub fn closest(u: &crate::jit::Unit, query: &str) -> String {
     let q = query.trim();
     if let Some((file, _)) = q.rsplit_once(':').filter(|(f, l)| !f.ends_with(':') && l.parse::<u32>().is_ok()) {
         let base = file.rsplit('/').next().unwrap_or(file);
         let mut files: Vec<String> = u.prog.file_paths.iter().filter(|p| p.ends_with(base)).map(|p| p.to_string()).collect();
-        files.sort();
+        files.sort_unstable();
         files.dedup();
         if files.iter().any(|p| p.ends_with(file)) {
             return "; the file is loaded but no fn with code spans that line (a fn not called yet has none)".into();
@@ -484,21 +576,21 @@ pub(super) fn closest(u: &crate::jit::Unit, query: &str) -> String {
     let Some(q_last) = qs.last().cloned() else { return String::new() };
     let q_ty = if qs.len() >= 2 { qs[qs.len() - 2].clone() } else { String::new() };
     let mut best: Vec<(usize, usize, String, bool)> = Vec::new();
-    for f in u.fns.iter() {
-        if f.name.is_empty() {
+    for (id, f) in u.fns.iter().enumerate() {
+        if f.name().is_empty() {
             continue;
         }
-        let ns = segs(&f.name);
+        let ns = segs(&f.name());
         let Some(n_last) = ns.last() else { continue };
         let d = if *n_last == q_last { 0 } else { edit_distance(n_last, &q_last) };
         if d > 2 || (d > 0 && q_last.len() < 4) {
             continue;
         }
         let ty = if ns.len() >= 2 { edit_distance(&ns[ns.len() - 2], &q_ty).min(9) } else { 9 };
-        if best.iter().any(|b| b.2 == *f.name) {
+        if best.iter().any(|b| b.2 == *f.name()) {
             continue;
         }
-        best.push((d, ty, f.name.to_string(), targetable(f, true)));
+        best.push((d, ty, f.name().to_string(), targetable(u, id as u32, true)));
     }
     // fns never called have no slot: the program's fn definitions by name (display path only for
     // the few whose name is close)
@@ -524,7 +616,7 @@ pub(super) fn closest(u: &crate::jit::Unit, query: &str) -> String {
             break;
         }
     }
-    best.sort_by(|a, b| (a.0, a.1, !a.3).cmp(&(b.0, b.1, !b.3)).then(a.2.len().cmp(&b.2.len())));
+    best.sort_unstable_by(|a, b| (a.0, a.1, !a.3).cmp(&(b.0, b.1, !b.3)).then(a.2.len().cmp(&b.2.len())).then_with(|| a.2.cmp(&b.2)));
     let n = best.len();
     let shown: Vec<String> = best.iter().take(6).map(|(_, _, name, live)| if *live { name.clone() } else { format!("{} (not called yet: no code)", name) }).collect();
     if shown.is_empty() {
@@ -548,8 +640,8 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-#[derive(PartialEq, Debug)]
-pub(super) enum Match {
+#[derive(PartialEq, PartialOrd, Debug)]
+pub enum Match {
     None,
     /// a substring of the name
     Loose,
@@ -598,7 +690,7 @@ fn collapse_qself(n: &str) -> String {
 /// How a fn query names slot `name`: the whole path (`ttf_parser::Face::parse`), its last
 /// segments (`Face::parse`; `crate::Face::parse` is the same), `<Face as Trait>::method` or
 /// `Face::method` for a trait impl's method, else any substring.
-pub(super) fn name_match(name: &str, query: &str) -> Match {
+pub fn name_match(name: &str, query: &str) -> Match {
     let q = query.trim();
     let q = q.strip_prefix("crate::").or_else(|| q.strip_prefix("::")).unwrap_or(q);
     let crate_rel = query.trim().starts_with("crate::");
@@ -629,7 +721,7 @@ pub(super) fn name_match(name: &str, query: &str) -> Match {
 
 /// Whether RIR position `p` is on `line` of `file` (any loaded version of the file's path: an
 /// inlined callee of another file has its own line numbers).
-pub(super) fn on_line(u: &crate::jit::Unit, p: u64, (file, line): (u32, u32)) -> bool {
+pub fn on_line(u: &crate::jit::Unit, p: u64, (file, line): (u32, u32)) -> bool {
     matches!(super::codever::pos_line(u, p), Some((f, l)) if l == line && super::codever::same_file(u, f, file))
 }
 
@@ -719,23 +811,23 @@ pub fn set_pending(p: Pending) {
 /// alloc) becomes restartable in the background, so the next panic through it offers restart /
 /// return.
 pub fn auto_restartable(frames: &[u64]) {
-    let up = crate::jit::current_unit();
-    if up.is_null() {
-        return;
-    }
-    let u = unsafe { &*up };
+    let Some(unit) = super::patches::UnitRef::running() else { return };
+    let Some(used) = unit.enter() else { return };
+    let u = unsafe { &*used.unit() };
     let slot = frames.iter().filter_map(|&pc| u.find_fn(pc)).find(|&id| {
-        let n = &u.fns[id as usize].name;
+        let n = u.fns[id as usize].name();
         !(n.starts_with("core::") || n.starts_with("std::") || n.starts_with("alloc::") || n.is_empty())
     });
     let Some(slot) = slot else { return };
+    drop(used);
     if SITES.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|s| s.kind == Kind::Restart && s.slot == slot && s.on.load(Relaxed)) {
         return;
     }
     { let _k = crate::zone_alloc::kept();
     let _ = crate::run_threads::spawn("run-inspect-restartable", move || {
         super::heap::exclude_this_thread();
-        let _ = add_to(Kind::Restart, Target::Slot(slot), false, false);
+        // (the program may end, and its unit go, before the owner takes this)
+        let _ = add_to(&unit, Kind::Restart, Target::Slot(slot), false, false);
     });
     }
 }
@@ -928,14 +1020,14 @@ fn edit_restart(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, site: u6
 }
 
 /// `count`'s edit: entry (and with `time`, exit) calls.
-pub(super) fn edit_count(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, site: u64, time: bool) -> bool {
+pub fn edit_count(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, site: u64, time: bool) -> bool {
     let mut hit = false;
     edit(f, u, site, ("inspect_enter", rt_inspect_enter as *const () as u64), time.then_some(rt_inspect_exit as *const () as u64), None, false, &mut hit);
     hit
 }
 
 /// `break`'s edit: the parking call with the fn's argument words at the entry or a line.
-pub(super) fn edit_break(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, slot: u32, site: u64, line: Option<(u32, u32)>) -> bool {
+pub fn edit_break(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, slot: u32, site: u64, line: Option<(u32, u32)>) -> bool {
     if let Some(s) = self::site(site) {
         // kept state (the site outlives the compiler arena); this edit runs inside a compile
         let _ = s.args.set(crate::zone_alloc::kept_with(|| arg_plan(u, slot, f)));
@@ -951,7 +1043,7 @@ pub(super) fn edit_break(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit,
 }
 
 /// `restartable`'s edit.
-pub(super) fn edit_restart_site(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, site: u64) -> bool {
+pub fn edit_restart_site(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, site: u64) -> bool {
     let n = edit_restart(f, u, site);
     if let Some(s) = self::site(site) {
         let _ = s.returns.set(n);
@@ -978,33 +1070,92 @@ fn register_group(group: u32, slots: Vec<u32>, query: &str) {
 
 /// Installs probes of `kind` for `query` (on the owner, within `ms`): (group, sites).
 fn add(kind: Kind, query: &str, time: bool, low: bool) -> Result<(u32, Vec<(u64, String, u32, String)>, Vec<String>), String> {
-    add_to(kind, Target::Query(query.to_string()), time, low)
+    let unit = super::patches::UnitRef::running().ok_or("no running unit")?;
+    add_to(&unit, kind, Target::Query(query.to_string()), time, low)
 }
+
+const UNIT_ENDED: &str = "the program's unit ended";
 
 enum Target {
     Query(String),
     Slot(u32),
 }
 
-fn add_to(kind: Kind, target: Target, time: bool, low: bool) -> Result<(u32, Vec<(u64, String, u32, String)>, Vec<String>), String> {
-    let up = crate::jit::current_unit();
-    if up.is_null() {
-        return Err("no running unit".into());
+/// Names the slots an inspect build for `query` touches: its targets, their twins and the slots
+/// that hold inlined copies of them. A body restored from the pool runs without an identity, which
+/// a rebuild needs, and CodeDB selection runs only off the owner: before the request that patches.
+pub fn name_targets(query: &str, max: usize) -> Result<(), String> {
+    let unit = super::patches::UnitRef::running().ok_or("no running unit")?;
+    name_targets_in(&unit, query, max)
+}
+
+fn name_targets_in(unit: &super::patches::UnitRef, query: &str, max: usize) -> Result<(), String> {
+    use crate::jit::Unit;
+    use crate::owner::Class;
+    if crate::owner::is_owner() {
+        return Ok(());
     }
+    let used = unit.enter().ok_or(UNIT_ENDED)?;
+    let up = used.unit();
+    // SAFETY: `used` keeps the unit; its slots are read and named only in owner turns.
+    let u = unsafe { &*up };
+    let gate = u.hydrate.clone();
+    let Some(bridge) = gate.pool_bridge() else { return Ok(()) };
+    gate.wait_ready_for_compile(false, || u.pool_call_stopped())?;
+    let name = |slots: &[u32]| unsafe { Unit::materialize_pool_slots(up, Class::Program, slots, &|| Ok::<_, String>(())) };
+    let mut asked = std::collections::HashSet::new();
+    // (a named slot shows its lines and its twin, so more slots can turn up)
+    loop {
+        let (mut targets, mut inliners) = crate::owner::call_within(Class::Program, 10_000, || {
+            let u = unsafe { &mut *up };
+            let mut found: Vec<(u32, Option<u32>)> = find_targets(u, query, max).into_iter().map(|f| (f.0, f.1)).collect();
+            for k in 0..found.len() {
+                if let Some(s) = u.plain_twin_of(found[k].0).filter(|&s| !found.iter().any(|f| f.0 == s)) {
+                    found.push((s, found[k].1));
+                }
+            }
+            let inliners = super::codever::inliners(u, &found);
+            let unnamed = |id: &u32| (*id as usize) < bridge.slot_count() && u.published_slot_key(*id).is_none();
+            (found.into_iter().map(|f| f.0).filter(unnamed).collect::<Vec<u32>>(), inliners.into_iter().filter(unnamed).collect::<Vec<u32>>())
+        }).ok_or_else(|| format!("the owner did not take the request in 10 s ({})", crate::owner::serving_note()))?;
+        targets.retain(|&id| asked.insert(id));
+        inliners.retain(|&id| asked.insert(id));
+        if targets.is_empty() && inliners.is_empty() {
+            return Ok(());
+        }
+        if !targets.is_empty() {
+            name(&targets)?;
+        }
+        for id in inliners {
+            // (one that stays unnamed says so in its own answer row)
+            let _ = name(&[id]);
+        }
+    }
+}
+
+/// `add` in `unit`, which may have ended by the time the owner serves it.
+fn add_to(unit: &super::patches::UnitRef, kind: Kind, target: Target, time: bool, low: bool) -> Result<(u32, Vec<(u64, String, u32, String)>, Vec<String>), String> {
     let query = match &target {
         Target::Query(q) => q.clone(),
         Target::Slot(id) => format!("slot#{}", id),
     };
+    let max = if kind == Kind::Break { 4 } else { 32 };
+    match &target {
+        Target::Query(q) => name_targets_in(unit, q, max)?,
+        Target::Slot(id) => name_targets_in(unit, &format!("S{}", id), max)?,
+    }
     let group = NEXT_GROUP.fetch_add(1, SeqCst) as u32;
     let r = crate::owner::call_within(crate::owner::Class::Program, 10_000, move || -> Result<(u32, Vec<(u64, String, u32, String)>, Vec<String>), String> {
         // the sites, groups and patch edits are kept state (the instrumented code calls into them
         // for the rest of the run); patches::rebuild compiles in the compiler phase
         let _kept = crate::zone_alloc::kept();
+        let used = unit.enter().ok_or(UNIT_ENDED)?;
+        let up = used.unit();
         super::patches::with_low_tier(low, || {
         let u = unsafe { &mut *up };
         let found = match target {
-            Target::Query(ref q) => find_all(u, q, if kind == Kind::Break { 4 } else { 32 }),
-            Target::Slot(id) => vec![(id, None, u.fns[id as usize].name.to_string())],
+            Target::Query(ref q) => find_targets(u, q, max),
+            Target::Slot(id) => vec![(id, None, u.fns[id as usize].name().to_string())],
         };
         if found.is_empty() {
             return Err(format!("no compiled fn or line matches `{}` (a fn not called yet has no code to patch){}", query, closest(u, &query)));
@@ -1014,16 +1165,17 @@ fn add_to(kind: Kind, target: Target, time: bool, low: bool) -> Result<(u32, Vec
         let mut found = found;
         for k in 0..found.len() {
             let (id, line, _) = found[k].clone();
-            let sib = match u.fns[id as usize].key {
+            let sib = match *u.fns[id as usize].key() {
                 crate::jit::FnKey::Plain(b) => Some(b),
                 crate::jit::FnKey::Inst(..) | crate::jit::FnKey::Closure(..) => u.plain_twin_of(id),
                 _ => None,
             };
-            if let Some(s) = sib.filter(|&s| u.fns[s as usize].compiled && !found.iter().any(|f| f.0 == s)) {
-                found.push((s, line, u.fns[s as usize].name.to_string()));
+            if let Some(s) = sib.filter(|&s| u.fns[s as usize].is_compiled() && !found.iter().any(|f| f.0 == s)) {
+                found.push((s, line, u.fns[s as usize].name().to_string()));
             }
         }
         let mut out = Vec::new();
+        let mut failed = None;
         let owner = super::patches::Owner::Group(group);
         for (id, line, name) in found.iter().cloned() {
             let si = register_site(kind, id, match line { Some(l) => format!("{} (line {})", name, l), None => name.clone() }, group);
@@ -1040,8 +1192,21 @@ fn add_to(kind: Kind, target: Target, time: bool, low: bool) -> Result<(u32, Vec
             match r {
                 Ok(true) => out.push((si, name, id, row)),
                 Ok(false) => out.push((si, format!("{} (line not found in its code)", name), id, row)),
-                Err(e) => out.push((si, format!("{}: not instrumented: {}", name, e), id, row)),
+                Err(e) => {
+                    let why = format!("{}: not instrumented: {}", name, e);
+                    failed.get_or_insert_with(|| why.clone());
+                    out.push((si, why, id, row));
+                }
             }
+        }
+        // nothing was built: the request failed, and its sites count nothing
+        if let Some(why) = failed.filter(|_| super::patches::owner_slots(unsafe { &*up }, owner).is_empty()) {
+            for (si, ..) in &out {
+                if let Some(s) = site(*si) {
+                    s.on.store(false, Relaxed);
+                }
+            }
+            return Err(why);
         }
         // a restart landing is about the slot's own frames: inlined copies need not change
         let inliners = if kind == Kind::Restart {
@@ -1061,7 +1226,7 @@ fn add_to(kind: Kind, target: Target, time: bool, low: bool) -> Result<(u32, Vec
 /// per slot says which code is back.
 fn remove_rows(group: Option<u32>) -> Result<(usize, Vec<String>), String> {
     let _k = crate::zone_alloc::kept();
-    let up = crate::jit::current_unit();
+    let unit = super::patches::UnitRef::running();
     let groups: Vec<(u32, u32, Vec<u32>, String)> = {
         let mut g = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
         let (take, keep): (Vec<_>, Vec<_>) = g.drain(..).partition(|x| group.map_or(true, |k| k == x.0));
@@ -1080,7 +1245,7 @@ fn remove_rows(group: Option<u32>) -> Result<(usize, Vec<String>), String> {
     {
         let list = PARKED.lock().unwrap_or_else(|e| e.into_inner());
         let sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
-        for p in list.iter() {
+        for p in list.iter().filter(|p| p.lease.is_none()) {
             if sites.get(p.site as usize).map_or(false, |s| groups.iter().any(|g| g.0 == s.group)) {
                 p.go.store(true, SeqCst);
             }
@@ -1092,9 +1257,13 @@ fn remove_rows(group: Option<u32>) -> Result<(usize, Vec<String>), String> {
     let r = crate::owner::call_within(crate::owner::Class::Program, 10_000, move || {
         let _kept = crate::zone_alloc::kept();
         let mut rows = Vec::new();
+        // (a unit that ended took its instruments with it)
+        let Some(used) = unit.as_ref().and_then(|u| u.enter()) else { return rows };
+        let up = used.unit();
         for g in ids {
             let owner = super::patches::Owner::Group(g);
-            let slots = super::patches::owner_slots(owner);
+            // SAFETY: `used` keeps the unit.
+            let slots = super::patches::owner_slots(unsafe { &*up }, owner);
             unsafe { super::patches::remove_owner(up, owner) };
             let u = unsafe { &*up };
             for (slot, role, _) in slots {
@@ -1108,32 +1277,39 @@ fn remove_rows(group: Option<u32>) -> Result<(usize, Vec<String>), String> {
 
 /// `ab per=call`: a timed count group on slot `id` (its code rebuilt with entry/exit probes at
 /// the tier of the code it replaces): (group, site ids).
-pub(crate) fn count_slot(id: u32) -> Result<(u32, Vec<u64>), String> {
-    add_to(Kind::Count, Target::Slot(id), true, false).map(|(g, rows, _)| (g, rows.iter().map(|r| r.0).collect()))
+pub fn count_slot(id: u32) -> Result<(u32, Vec<u64>), String> {
+    let unit = super::patches::UnitRef::running().ok_or("no running unit")?;
+    add_to(&unit, Kind::Count, Target::Slot(id), true, false).map(|(g, rows, _)| (g, rows.iter().map(|r| r.0).collect()))
 }
 
 /// (hits, inclusive ns) of count sites `sites` together.
-pub(crate) fn site_totals(sites: &[u64]) -> (u64, u64) {
+pub fn site_totals(sites: &[u64]) -> (u64, u64) {
     sites.iter().filter_map(|&si| site(si)).fold((0, 0), |a, s| (a.0 + s.hits.load(Relaxed), a.1 + s.ns.load(Relaxed)))
 }
 
 /// Removes count group `group` (the code it replaced comes back).
-pub(crate) fn remove_group(group: u32) -> Result<usize, String> {
+pub fn remove_group(group: u32) -> Result<usize, String> {
     remove_rows(Some(group)).map(|r| r.0)
 }
 
 #[cfg(test)]
-pub(crate) fn count_for_test(query: &str) -> Result<(u32, Vec<(u64, String, u32, String)>, Vec<String>), String> {
+pub fn count_for_test(query: &str) -> Result<(u32, Vec<(u64, String, u32, String)>, Vec<String>), String> {
     add(Kind::Count, query, false, false)
 }
 
+/// `auto_restartable`'s request for `slot` of `unit`, as the owner serves it.
 #[cfg(test)]
-pub(crate) fn site_hits_for_test(si: u64) -> u64 {
+pub(crate) fn restart_for_test(unit: &super::patches::UnitRef, slot: u32) -> Result<(), String> {
+    add_to(unit, Kind::Restart, Target::Slot(slot), false, false).map(|_| ())
+}
+
+#[cfg(test)]
+pub fn site_hits_for_test(si: u64) -> u64 {
     site(si).map_or(0, |s| s.hits.load(Relaxed))
 }
 
 #[cfg(test)]
-pub(crate) fn remove_for_test(group: u32) -> Result<usize, String> {
+pub fn remove_for_test(group: u32) -> Result<usize, String> {
     remove_rows(Some(group)).map(|r| r.0)
 }
 
@@ -1146,12 +1322,12 @@ pub fn pause_program() -> usize {
     if PAUSED.swap(true, SeqCst) {
         return 0;
     }
-    let n = pause_imp::pause(&program_thread);
+    let n = pause_imp::pause(&pause_holds);
     super::mem::mark("pause");
     n
 }
 
-/// A layout-changing patch's pause (reload.rs step 6, invalid.rs `hold_old_frames`): the program
+/// A layout-changing patch's pause (reload.rs step 6, invalid.rs `report_old_frames`): the program
 /// threads are held while the patch installs and their stacks are read. True: this call paused
 /// them (`resume_program` ends it); false: they were paused already (by `pause` or a stale
 /// access), and stay so.
@@ -1159,26 +1335,52 @@ pub fn pause_for_patch() -> bool {
     if PAUSED.swap(true, SeqCst) {
         return false;
     }
-    pause_imp::pause(&program_thread);
+    PATCH_PAUSE.store(true, SeqCst);
+    pause_imp::pause(&pause_holds);
     true
 }
 
-/// Thread `t` (a program thread) stays held for good, past any `resume`: it has a frame in code
-/// that never runs again (stale.rs `park_held`). A thread the pause did not hold (blocked in a
-/// system call) is held now. False: it could not be held (it ended, or this platform cannot).
-pub fn hold_for_good(t: &super::threads::Thread) -> bool {
-    pause_imp::keep(t)
+/// The pause is a patch's (`pause_for_patch`): its install resumes the program in a moment.
+static PATCH_PAUSE: AtomicBool = AtomicBool::new(false);
+
+/// A pause for a report or an inspection holds no program thread inside the compiler's front end
+/// (a front read: a lazy compile's type check, a check ahead): held there, its read kept every
+/// front writer out while the program stayed paused -- an `inspect eval` at a parked stale access
+/// failed after 30 s, "the compiler's front end stayed busy (read by makepad at typeck_ahead)".
+/// Such a thread runs on and is held once it has left the front end (the pause's sweep). A
+/// patch's pause holds every thread, as it reads their stacks before its install. Async-signal-
+/// safe (the Linux hold handler asks): two atomic loads. Where a pause holds threads: the Apple
+/// and Windows x64 pause, the Linux and Android aarch64 hold handler (inspect/threads.rs);
+/// elsewhere a pause holds no thread.
+#[cfg(any(target_vendor = "apple", all(windows, target_arch = "x86_64"), target_os = "linux", all(target_os = "android", target_arch = "aarch64")))]
+pub fn pause_lets_front_readers_go() -> bool {
+    PAUSED.load(Relaxed) && !PATCH_PAUSE.load(Relaxed)
+}
+
+/// Whether the program is paused for a report or an inspection (not a patch's moment).
+pub fn paused() -> bool {
+    PAUSED.load(SeqCst) && !PATCH_PAUSE.load(SeqCst)
+}
+
+/// A quit was asked for (inspect::events::quit_releases): a program paused for a report or an
+/// inspection goes on, so its quit runs to the end. A patch's pause ends with its install.
+pub fn quit_resumes() {
+    if paused() {
+        eprintln!("relax: a quit: the paused program goes on so that it can quit");
+        resume_program();
+    }
 }
 
 /// A run's end began: the program's threads go on so they can be ended, and a parked hit stops
 /// waiting.
-pub(crate) fn run_ends() {
+pub fn run_ends() {
     GO.notify_all();
     resume_program();
 }
 
 /// Ends a pause (as `resume`).
 pub fn resume_program() -> usize {
+    PATCH_PAUSE.store(false, SeqCst);
     PAUSED.store(false, SeqCst);
     let n = pause_imp::resume();
     super::mem::mark("resume");
@@ -1189,28 +1391,171 @@ pub fn resume_program() -> usize {
 /// program thread while the program is paused (a thread not yet held by the pause sweep, at most
 /// 5 ms, may still move: the script stack read is then best effort).
 pub fn stopped(t: &super::threads::Thread) -> bool {
-    PARKED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p.os_id == t.os_id)
+    parked_break_of(t.os_id).is_some()
         || super::events::panic_parked(t.os_id)
         || (PAUSED.load(Relaxed) && program_thread(t))
 }
 
 /// Program threads (main and the threads the program started; not Relax's own, not inspect's).
-pub(crate) fn program_thread(t: &super::threads::Thread) -> bool {
+pub fn program_thread(t: &super::threads::Thread) -> bool {
     let main = crate::jit::MAIN_TID.load(Relaxed);
     if (t.handle != 0 && t.handle == main) || t.os_id == std::process::id() as u64 {
         return true;
     }
-    !(t.name.starts_with("run-") || t.name.starts_with("gandalf") || (t.handle != 0 && t.handle == crate::owner::owner_tid()))
+    !(runtime_name(&t.name) || (t.handle != 0 && t.handle == crate::owner::owner_tid()))
 }
 
-#[cfg(target_vendor = "apple")]
+/// A name the runtime gives its own threads: its compilers, checks, monitor, writers and the owner
+/// (`run-owner`), and gandalf's.
+fn runtime_name(name: &str) -> bool {
+    name.starts_with("run-") || name.starts_with("gandalf")
+}
+
+/// A thread `runtime_cpu_ns` has seen: its id, whether it is the runtime's (by its name, read on
+/// its first two looks: a thread takes its name just after it starts), and its CPU at the last look.
+#[derive(Clone, Copy)]
+struct Seen {
+    id: u64,
+    runtime: bool,
+    looks: u8,
+    cpu: u64,
+}
+
+/// The threads `runtime_cpu_ns` saw at its last look, by id; this look's, kept for its storage;
+/// what the runtime threads that ended since had run.
+static SEEN: relax_session::sync::Mutex<(Vec<Seen>, Vec<Seen>, u64)> = relax_session::sync::Mutex::new((Vec::new(), Vec::new(), 0));
+
+/// The CPU the runtime's own threads have run (not `program_thread`s: its compiles, checks,
+/// monitor and owner), in nanoseconds: none of it is the program's work, and a test's idle rule
+/// leaves it out of the app's (makepad_remote::runtime_cpu_ns, through `relax_runtime_cpu_ns`). A
+/// thread that ended keeps what it had run at the last look: the count only grows.
+///
+/// The app's UI thread reads it for every look a test's wait takes (`uicounts`, twice per poll), so
+/// it is cheap: the threads from one listing (`threads::each_thread`), a name only while a thread is
+/// new, and each runtime thread's own CPU clock (ns): about 70 us of the UI thread with 69 threads on
+/// a loaded gate box, 5 of them the clocks. Read from the full thread list (three files a
+/// thread on Linux, one of them waiting for the thread to leave its CPU) the wait's polls cost the
+/// UI thread 4-8 ms each on a loaded gate box, 8% of a core at 20 Hz: an idle app read as busy for
+/// two minutes.
+pub fn runtime_cpu_ns() -> u64 {
+    static HOOKED: std::sync::Once = std::sync::Once::new();
+    HOOKED.call_once(|| crate::run_threads::on_thread_end(note_thread_end));
+    crate::zone_alloc::kept_with(|| {
+        let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let (last, now, ended) = &mut *g;
+        now.clear();
+        super::threads::each_thread(|id, name, cpu| {
+            let was = last.binary_search_by_key(&id, |s| s.id).ok().map(|i| last[i]);
+            let (runtime, looks) = match was {
+                Some(s) if s.looks >= 2 => (s.runtime, s.looks),
+                _ => (runtime_name(&name()), was.map_or(1, |s| s.looks + 1)),
+            };
+            let cpu = if runtime { cpu().unwrap_or(was.map_or(0, |s| s.cpu)) } else { 0 };
+            now.push(Seen { id, runtime, looks, cpu });
+        });
+        now.sort_unstable_by_key(|s| s.id);
+        let gone = |id: u64| now.binary_search_by_key(&id, |n| n.id).is_err();
+        let mut ends = ENDS.lock().unwrap_or_else(|e| e.into_inner());
+        // a runtime thread that ended (or that took a program thread's name) keeps what it had
+        // run: to its end where it said so (`note_thread_end`), else at the last look
+        for s in last.iter().filter(|s| s.runtime) {
+            let said = gone(s.id) && ends.iter().any(|e| e.0 == s.id);
+            if !said && now.binary_search_by_key(&s.id, |n| n.id).map_or(true, |i| !now[i].runtime) {
+                *ended += s.cpu;
+            }
+        }
+        // what it said, once it is gone (a look that sees it still leaving counts it as running),
+        // whether a look saw it or not: a thread that started and ended between two looks
+        ends.retain(|&(id, cpu)| {
+            if !gone(id) {
+                return true;
+            }
+            *ended += last.binary_search_by_key(&id, |s| s.id).map_or(cpu, |i| cpu.max(last[i].cpu));
+            false
+        });
+        drop(ends);
+        std::mem::swap(last, now);
+        *ended + last.iter().map(|s| s.cpu).sum::<u64>()
+    })
+}
+
+/// The runtime threads that ended and said what they ran to their end (`note_thread_end`): id,
+/// CPU (ns). A look (`runtime_cpu_ns`) takes each once the thread is gone.
+static ENDS: relax_session::sync::Mutex<Vec<(u64, u64)>> = relax_session::sync::Mutex::new(Vec::new());
+
+/// A runtime thread of the run ends (run_threads' end hook, which the first look sets): what it
+/// ran to its end, for the next look, which sees it only while it runs. (Without it, what a
+/// thread ran after the last look, a short check's whole run, counted as the program's: a test's
+/// idle rule saw the test process busy beside the app for minutes, 11-10.)
+fn note_thread_end() {
+    if !std::thread::current().name().is_some_and(runtime_name) {
+        return;
+    }
+    let cpu = relax_session::clock::cpu_ns();
+    let id = super::threads::self_os_id();
+    crate::zone_alloc::kept_with(|| ENDS.lock().unwrap_or_else(|e| e.into_inner()).push((id, cpu)));
+}
+
+/// [`runtime_cpu_ns`] for the program (a loader symbol, jit.rs `loader_symbol`): makepad-remote
+/// finds it at its first read, whichever copy of the program's crates reads it.
+pub(crate) extern "C" fn relax_runtime_cpu_ns() -> u64 {
+    runtime_cpu_ns()
+}
+
+/// What the runtime's own threads that run now (those [`runtime_cpu_ns`] counts) have spent
+/// runnable, waiting for a core, in ns (`threads::waited_ns`: Linux's run_delay; 0 where the OS
+/// keeps none per thread). None of it is CPU the program wanted: a test's idle rule takes it out of
+/// what the app's threads wanted (makepad_remote::runtime_waited_ns, through
+/// `relax_runtime_waited_ns`), so a busy JIT on a loaded box never holds an idle verdict back. Of
+/// the threads that run now only, as the app's own sum (makepad_hal's `threads_waited_ns`): a thread
+/// that ended takes its wait out of both. A file a runtime thread: read at a test's looks only.
+pub fn runtime_waited_ns() -> u64 {
+    // this look's threads, each named the runtime's or the program's
+    runtime_cpu_ns();
+    crate::zone_alloc::kept_with(|| {
+        let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        seen.0.iter().filter(|s| s.runtime).map(|s| super::threads::waited_ns(s.id)).sum::<u64>()
+    })
+}
+
+/// [`runtime_waited_ns`] for the program (a loader symbol, jit.rs `loader_symbol`).
+pub(crate) extern "C" fn relax_runtime_waited_ns() -> u64 {
+    runtime_waited_ns()
+}
+
+/// The host's UI thread of a hosted run (run.rs `host_thread`: the process's main thread, on the
+/// HAL's main loop, the app's main on a thread of its own).
+fn host_ui_thread(t: &super::threads::Thread) -> bool {
+    let host = crate::run::host_thread();
+    host != 0 && t.os_id == host
+}
+
+/// The threads a pause holds: the program threads, but never the host's UI thread. That one runs
+/// the host's own main loop, not the program's code, and held it is a window that stops drawing and
+/// taking input: macOS suspended it (AppKit's main thread) for a stale access's report, and the
+/// app's window froze with its decision nowhere on screen (11-08); Linux held it only when a sweep
+/// found it running or in a futex. A stack read (`frame_in`, `report_old_frames`) still reads it.
+fn pause_holds(t: &super::threads::Thread) -> bool {
+    program_thread(t) && !host_ui_thread(t)
+}
+
+/// Whether the pause holds thread `os_id` now: `makepad inspect threads`.
+pub fn held_now(os_id: u64) -> bool {
+    pause_imp::holds(os_id)
+}
+
+/// The pause by suspension (macOS: Mach; Windows x64: SuspendThread), in a window in which the
+/// allocator's locks are this thread's (`lock_allocator`).
+#[cfg(any(target_vendor = "apple", all(windows, target_arch = "x86_64")))]
 mod pause_imp {
     static HELD: relax_session::sync::Mutex<Vec<crate::inspect::threads::Thread>> = relax_session::sync::Mutex::new(Vec::new());
 
     /// What this module holds of a run, as a fresh process has it (`run_end`).
     pub(crate) unsafe fn reset_statics() {
         relax_session::reset_static(&HELD, relax_session::sync::Mutex::new(Vec::new()));
+        relax_session::reset_static(&DECLINED, relax_session::sync::Mutex::new(Vec::new()));
     }
+    #[cfg(target_vendor = "apple")]
     extern "C" {
         static mach_task_self_: u32;
         fn malloc_get_all_zones(task: u32, reader: *const u8, out: *mut *const usize, count: *mut u32) -> i32;
@@ -1219,7 +1564,8 @@ mod pause_imp {
     /// Every malloc zone's lock taken (zone->introspect->force_lock, as fork() does) while the
     /// threads are suspended: no thread stops holding an allocator lock, so inspect's commands
     /// (which allocate) keep working while the program is paused. Nothing may allocate between
-    /// `lock_zones` and `unlock_zones` (this thread would wait for itself).
+    /// `lock_allocator` and `unlock_allocator` (this thread would wait for itself).
+    #[cfg(target_vendor = "apple")]
     unsafe fn zones() -> &'static [usize] {
         let mut addrs: *const usize = std::ptr::null();
         let mut n = 0u32;
@@ -1230,6 +1576,7 @@ mod pause_imp {
     }
     /// malloc_zone_t: introspect is its 13th word; malloc_introspection_t: force_lock, force_unlock
     /// are its 6th and 7th
+    #[cfg(target_vendor = "apple")]
     unsafe fn zone_fn(zone: usize, k: usize) -> Option<unsafe extern "C" fn(usize)> {
         let intro = *((zone as *const usize).add(12));
         if intro == 0 {
@@ -1245,33 +1592,164 @@ mod pause_imp {
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
         held.reserve(list.len());
         let picked: Vec<bool> = list.iter().map(|t| !(crate::inspect::is_inspect_thread(t, &skip) || !want(t))).collect();
-        let _ = crate::inspect::threads::self_os_id();
         let mut rest: Vec<crate::inspect::threads::Thread> = Vec::with_capacity(list.len());
-        unsafe {
-            let zs = zones();
-            for &z in zs {
-                if let Some(f) = zone_fn(z, 5) {
-                    f(z);
-                }
-            }
-            // no allocation or free from here to the unlock: `held` has room, the threads move
-            // out of `list` by drain (its buffer is freed after the unlock)
-            for (k, t) in list.drain(..).enumerate() {
-                if picked[k] && crate::inspect::threads::suspend(&t) {
-                    held.push(t);
+        build_windows();
+        unsafe { hold_picked(&mut list, &picked, &mut held, &mut rest) };
+        drop((list, picked, rest));
+        // a thread inside the compiler's front end goes on (super::pause_lets_front_readers_go)
+        if super::pause_lets_front_readers_go() {
+            let readers = front_readers();
+            let mut out = Vec::new();
+            let mut k = 0;
+            while k < held.len() {
+                if held[k].handle != 0 && readers.contains(&held[k].handle) {
+                    let t = held.remove(k);
+                    crate::inspect::threads::resume(&t);
+                    out.push(t);
                 } else {
-                    // dropping a thread frees its name: after the unlock
-                    rest.push(t);
+                    k += 1;
                 }
             }
-            for &z in zs.iter().rev() {
-                if let Some(f) = zone_fn(z, 6) {
-                    f(z);
-                }
+            if !out.is_empty() {
+                let n = held.len();
+                // (HELD's lock first released: a sweep takes DECLINED's, then HELD's)
+                drop(held);
+                DECLINED.lock().unwrap_or_else(|e| e.into_inner()).extend(out);
+                let _k = crate::zone_alloc::kept();
+                let _ = crate::run_threads::spawn("run-inspect-pause", || {
+                    crate::inspect::heap::exclude_this_thread();
+                    while crate::run_threads::sleep(std::time::Duration::from_millis(5)) && sweep_declined() {}
+                });
+                return n;
             }
         }
-        drop((list, picked, rest));
         held.len()
+    }
+    /// The threads the pause let go inside the compiler's front end (pause), until it holds them.
+    static DECLINED: relax_session::sync::Mutex<Vec<crate::inspect::threads::Thread>> = relax_session::sync::Mutex::new(Vec::new());
+    /// The pthread handles of the threads with a front read now (jit::front_holders: listed from
+    /// before a thread takes its read until after it gave it back).
+    fn front_readers() -> Vec<u64> {
+        crate::jit::front_holders::threads()
+    }
+    /// The pause's windows (the zones locked, the threads suspended): the picked threads of `list`
+    /// (all moved out) suspended into `held`, the others into `rest`. No allocation or free in
+    /// there: `held` and `rest` have room, the threads move out of `list` by drain (its buffer is
+    /// freed after the unlock, as a thread's name is when it drops).
+    unsafe fn hold_picked(list: &mut Vec<crate::inspect::threads::Thread>, picked: &[bool], held: &mut Vec<crate::inspect::threads::Thread>, rest: &mut Vec<crate::inspect::threads::Thread>) {
+        lock_allocator();
+        for (k, t) in list.drain(..).enumerate() {
+            if picked[k] && crate::inspect::threads::suspend(&t) {
+                held.push(t);
+            } else {
+                rest.push(t);
+            }
+        }
+        unlock_allocator();
+    }
+    /// `declined`'s threads suspended, whether each was into `stopped` (it has room).
+    unsafe fn hold_declined(declined: &[crate::inspect::threads::Thread], stopped: &mut Vec<bool>) {
+        lock_allocator();
+        for t in declined {
+            stopped.push(crate::inspect::threads::suspend(t));
+        }
+        unlock_allocator();
+    }
+    /// Under a JIT (this runtime run by another Relax, as its own tests are under `--live`) the
+    /// windows' code is built before an allocator lock is taken: a lazy compile in there asks that
+    /// JIT's compiler, whose allocations wait for the locks this thread holds (on Windows, those of
+    /// its other threads), and the process hangs (macOS hangs of the reload tests under the JIT,
+    /// 11-17). The JIT builds them with all
+    /// they reach through `__relax_precompile`, as Relax std's fork_exec asks before its fork
+    /// (which locks the zones too). Each pause asks: an edit of this code sends it back to its lazy
+    /// stubs, and an ask with nothing left to build is one walk. Native: no such symbol.
+    fn build_windows() {
+        let at = precompile_symbol();
+        if at != 0 {
+            let precompile = unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*const usize, usize, bool) -> u64>(at) };
+            let roots = [hold_picked as *const () as usize, hold_declined as *const () as usize];
+            unsafe { precompile(roots.as_ptr(), roots.len(), false) };
+        }
+    }
+    /// The JIT's `__relax_precompile` (its loader's symbol, found through dlsym); 0 natively.
+    #[cfg(target_vendor = "apple")]
+    fn precompile_symbol() -> usize {
+        extern "C" {
+            fn dlsym(handle: *mut u8, name: *const u8) -> *mut u8;
+        }
+        const RTLD_DEFAULT: *mut u8 = -2isize as *mut u8;
+        unsafe { dlsym(RTLD_DEFAULT, b"__relax_precompile\0".as_ptr()) as usize }
+    }
+    /// The JIT's `__relax_precompile` (its loader answers GetProcAddress for it, whatever the
+    /// module); 0 natively.
+    #[cfg(windows)]
+    fn precompile_symbol() -> usize {
+        use relax_session::win32::{GetModuleHandleExW, GetProcAddress};
+        // (GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: the executable's handle, nothing taken)
+        let mut exe = 0;
+        unsafe {
+            GetModuleHandleExW(2, std::ptr::null(), &mut exe);
+            GetProcAddress(exe, b"__relax_precompile\0".as_ptr()) as usize
+        }
+    }
+    #[cfg(target_vendor = "apple")]
+    unsafe fn lock_allocator() {
+        for &z in zones() {
+            if let Some(f) = zone_fn(z, 5) {
+                f(z);
+            }
+        }
+    }
+    #[cfg(target_vendor = "apple")]
+    unsafe fn unlock_allocator() {
+        for &z in zones().iter().rev() {
+            if let Some(f) = zone_fn(z, 6) {
+                f(z);
+            }
+        }
+    }
+    /// The process heap's lock taken (HeapLock) while the threads are suspended: the heap the
+    /// system allocator, the C runtime and the system's own calls allocate from, so no thread
+    /// stops holding it and inspect's commands keep working while the program is paused. (Only
+    /// that heap: a private heap made without serialization has no lock to take, HeapLock on it
+    /// is undefined, and inspect allocates from none.) A thread waiting for the lock stops there:
+    /// `threads::suspend` returns once its thread has stopped, so none takes it after the unlock.
+    #[cfg(windows)]
+    unsafe fn lock_allocator() {
+        relax_session::win32::HeapLock(relax_session::win32::GetProcessHeap());
+    }
+    #[cfg(windows)]
+    unsafe fn unlock_allocator() {
+        relax_session::win32::HeapUnlock(relax_session::win32::GetProcessHeap());
+    }
+    /// One sweep of the threads the pause let go: each is stopped, and held when it has left the
+    /// front end (let go again when not). False: none is left to hold, or the pause ended.
+    fn sweep_declined() -> bool {
+        let mut declined = DECLINED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        // (a resume clears the flag, then takes HELD's lock: a sweep it did not wait for holds nothing)
+        if !super::PAUSED.load(std::sync::atomic::Ordering::SeqCst) {
+            declined.clear();
+            return false;
+        }
+        held.reserve(declined.len());
+        let mut stopped = Vec::with_capacity(declined.len());
+        build_windows();
+        unsafe { hold_declined(&declined, &mut stopped) };
+        let readers = front_readers();
+        let mut k = 0;
+        for ok in stopped {
+            if !ok {
+                // it ended
+                declined.remove(k);
+            } else if declined[k].handle != 0 && readers.contains(&declined[k].handle) {
+                crate::inspect::threads::resume(&declined[k]);
+                k += 1;
+            } else {
+                held.push(declined.remove(k));
+            }
+        }
+        !declined.is_empty()
     }
     pub fn resume() -> usize {
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
@@ -1279,29 +1757,12 @@ mod pause_imp {
         for t in held.drain(..) {
             crate::inspect::threads::resume(&t);
         }
+        drop(held);
+        DECLINED.lock().unwrap_or_else(|e| e.into_inner()).clear();
         n
     }
-    /// Out of the pause's set: never resumed (its Mach suspension stays); suspended now when the
-    /// pause did not hold it.
-    pub fn keep(t: &crate::inspect::threads::Thread) -> bool {
-        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(k) = held.iter().position(|h| h.os_id == t.os_id) {
-            // (its port stays with this never-dropped entry)
-            std::mem::forget(held.remove(k));
-            return true;
-        }
-        drop(held);
-        let list = crate::inspect::threads::list();
-        let ok = list.iter().find(|x| x.os_id == t.os_id).is_some_and(|x| crate::inspect::threads::suspend(x));
-        if ok {
-            // (the listed original owns the port: kept, never released)
-            for x in list {
-                if x.os_id == t.os_id {
-                    std::mem::forget(x);
-                }
-            }
-        }
-        ok
+    pub fn holds(os_id: u64) -> bool {
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|t| t.os_id == os_id)
     }
 }
 
@@ -1355,8 +1816,14 @@ mod pause_imp {
     /// mostly sleeps between short bursts (a 5 ms sweep rarely sees it running): SAFE2's
     /// "0 threads held" under `makepad run`, the program ran on.
     fn holdable(t: &crate::inspect::threads::Thread) -> bool {
-        // x86_64: nanosleep 35, futex 202, clock_nanosleep 230
-        t.state == "running" || (t.state == "waiting" && t.syscall.is_some_and(|s| matches!(s.0, 35 | 202 | 230)))
+        // nanosleep, futex, clock_nanosleep (x86_64: 35/202/230; aarch64 asm-generic: 101/98/115)
+        #[cfg(target_arch = "x86_64")]
+        const RETRYABLE_WAITS: [i64; 3] = [35, 202, 230];
+        #[cfg(target_arch = "aarch64")]
+        const RETRYABLE_WAITS: [i64; 3] = [101, 98, 115];
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        const RETRYABLE_WAITS: [i64; 0] = [];
+        t.state == "running" || (t.state == "waiting" && t.syscall.is_some_and(|s| RETRYABLE_WAITS.contains(&s.0)))
     }
     pub fn resume() -> usize {
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
@@ -1366,20 +1833,12 @@ mod pause_imp {
         }
         n
     }
-    /// Out of the pause's set, held for good (signalled now when the pause did not hold it).
-    pub fn keep(t: &crate::inspect::threads::Thread) -> bool {
-        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(k) = held.iter().position(|h| h.0 == t.os_id) {
-            let (_, s) = held.remove(k);
-            crate::inspect::threads::keep_held(s);
-            return true;
-        }
-        drop(held);
-        crate::inspect::threads::hold_for_good(t.os_id).is_ok()
+    pub fn holds(os_id: u64) -> bool {
+        crate::inspect::threads::is_held(os_id)
     }
 }
 
-#[cfg(any(windows, target_os = "android"))]
+#[cfg(any(all(windows, not(target_arch = "x86_64")), target_os = "android"))]
 mod pause_imp {
     pub fn pause(_want: &'static (dyn Fn(&crate::inspect::threads::Thread) -> bool + Sync)) -> usize {
         0
@@ -1387,7 +1846,7 @@ mod pause_imp {
     pub fn resume() -> usize {
         0
     }
-    pub fn keep(_t: &crate::inspect::threads::Thread) -> bool {
+    pub fn holds(_os_id: u64) -> bool {
         false
     }
 
@@ -1401,8 +1860,6 @@ fn site_letter(k: Kind) -> &'static str {
         Kind::Restart => "R",
     }
 }
-
-// ------------------------------------------------------------------ commands
 
 /// `count <fn> [time=1]` | `break <fn>|<file>:<line>` | `probes` | `rm <group|all>` |
 /// `continue [K<n>|all]` | `pause` | `resume`
@@ -1458,11 +1915,13 @@ pub fn cmd(req: &Req, out: &mut Out) {
                 let time = if ns > 0 { format!(",\"total_ms\":{:.3},\"per_call_us\":{:.3}", ns as f64 / 1e6, ns as f64 / 1e3 / hits.max(1) as f64) } else { String::new() };
                 out.line(&format!("{{\"site\":\"{}{}\",\"group\":\"G{}\",\"slot\":{},\"fn\":{},\"hits\":{}{}}}", site_letter(s.kind), i, s.group, s.slot, json_str(&short(&s.label, 160)), hits, time));
             }
+            drop(sites);
+            let lease = crate::domain::current_lease();
             let parked = PARKED.lock().unwrap_or_else(|e| e.into_inner());
-            for p in parked.iter() {
+            for p in parked.iter().filter(|p| p.lease == lease) {
                 out.line(&format!("{{\"parked\":\"K{}\",\"site\":\"B{}\",\"tid\":\"{}\"}}", p.id, p.site, super::tid_label(p.os_id)));
             }
-            drop(sites);
+            drop(parked);
             let mut injected = Vec::new();
             super::probes::counters(&mut injected);
             for (k, h, ns) in injected.iter().filter(|x| !x.0.contains(" count ")) {
@@ -1501,15 +1960,8 @@ pub fn cmd(req: &Req, out: &mut Out) {
         }
         "continue" => {
             let w = req.pos.first().map(String::as_str).unwrap_or("all");
-            let id = w.trim_start_matches('K').parse::<u64>().ok();
-            let list = PARKED.lock().unwrap_or_else(|e| e.into_inner());
-            let mut n = 0;
-            for p in list.iter() {
-                if w == "all" || Some(p.id) == id {
-                    p.go.store(true, SeqCst);
-                    n += 1;
-                }
-            }
+            let lease = crate::domain::current_lease();
+            let n = continue_hits(&PARKED.lock().unwrap_or_else(|e| e.into_inner()), lease, w);
             GO.notify_all();
             out.line(&format!("{{\"continued\":{}}}", n));
         }
@@ -1518,7 +1970,7 @@ pub fn cmd(req: &Req, out: &mut Out) {
                 out.err("already paused");
                 return;
             }
-            let n = pause_imp::pause(&program_thread);
+            let n = pause_imp::pause(&pause_holds);
             super::mem::mark("pause");
             out.line(&format!("{{\"paused_threads\":{},\"at_ms\":{},\"more\":[\"stacks\",\"why-hung\",\"resume\"]}}", n, now_ms()));
         }
@@ -1531,7 +1983,6 @@ pub fn cmd(req: &Req, out: &mut Out) {
         _ => out.err("unknown probe command"),
     }
 }
-
 
 #[cfg(test)]
 mod name_tests {
@@ -1554,6 +2005,147 @@ mod name_tests {
     }
 }
 
+#[cfg(all(test, any(target_vendor = "apple", all(any(target_os = "linux", windows), target_arch = "x86_64"))))]
+mod pause_tests {
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+    /// A pause for a report holds no program thread inside the compiler's front end: the thread
+    /// runs on while it reads, is held once it has left, and a front writer gets in while the
+    /// program stays paused. (Held while it read, the main thread kept the front end for as long
+    /// as a stale access stayed parked: the module fixtures' `inspect eval` failed after 30 s,
+    /// "the compiler's front end stayed busy (read by makepad at typeck_ahead)", 11-12.) The
+    /// reader stands still between the two steps of taking its read and of giving it back
+    /// (jit::FRONT_READ_BETWEEN), where it still counted as no reader while the lock was its own:
+    /// held there, it kept every front writer out (a test run under the JIT, once, 11-24). The
+    /// first pause of its process: a hang ends at the deadline (the next test's).
+    #[test]
+    fn a_pause_holds_no_thread_inside_the_compilers_front_end() {
+        if !crate::test_child::run_alone_within(module_path!(), "a_pause_holds_no_thread_inside_the_compilers_front_end", 120) {
+            return;
+        }
+        use crate::jit::FRONT_RW;
+        // where the reader stands: 1 between taking its read's two steps, 2 holding the read, 3
+        // between giving it back's two steps, 4 out of the front end (its last stand: held there
+        // or on its way, it is seen held, not at 4)
+        static AT: AtomicU32 = AtomicU32::new(0);
+        // how far it may go: past position p once GO is p or more
+        static GO: AtomicU32 = AtomicU32::new(0);
+        fn stand(at: u32) {
+            AT.store(at, SeqCst);
+            while GO.load(SeqCst) < at {
+                std::hint::spin_loop();
+            }
+        }
+        fn between(step: u32) {
+            stand(if step == 1 { 1 } else { 3 });
+        }
+        fn reached(at: u32) {
+            while AT.load(SeqCst) != at {
+                std::thread::yield_now();
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::Builder::new().name("pause-reader".into()).spawn(move || {
+            // a read taken and given back once first: under a JIT its code is built before the
+            // pause (a lazy compile while the pause holds the program's threads can wait for
+            // what one of them holds in the JIT running these tests, which this pause knows
+            // nothing of)
+            drop(crate::jit::front_read("pause test"));
+            crate::jit::FRONT_READ_BETWEEN.with(|h| h.set(Some(between)));
+            tx.send(crate::inspect::threads::self_os_id()).unwrap();
+            let read = crate::jit::front_read("pause test");
+            stand(2);
+            drop(read);
+            stand(4);
+        }).unwrap();
+        let os_id = rx.recv().unwrap();
+        reached(1);
+        // The pause is asked for, and its effect read, from a thread of the runtime's inspector
+        // (as `inspect pause` and a stale access's report are): the pause holds every program
+        // thread, this test's own among them (on Linux, held asleep, it waited out the hold's 10
+        // minutes). A reader held where it should run on cannot go on: the steps end there.
+        let inspector = std::thread::Builder::new().name("run-inspect-t".into()).spawn(move || {
+            let mut seen: Vec<(&'static str, bool)> = Vec::new();
+            super::pause_program();
+            'steps: {
+                let held = super::held_now(os_id);
+                seen.push(("a thread about to take its front read is not held by the pause", !held));
+                seen.push(("a front writer gets in before the reader has taken its lock", FRONT_RW.try_write().is_ok()));
+                if held {
+                    break 'steps;
+                }
+                GO.store(1, SeqCst);
+                reached(2);
+                let held = super::held_now(os_id);
+                seen.push(("a thread holding a front read is not held by the pause", !held));
+                seen.push(("(the reader still read: no writer got in)", FRONT_RW.try_write().is_err()));
+                if held {
+                    break 'steps;
+                }
+                GO.store(2, SeqCst);
+                reached(3);
+                let held = super::held_now(os_id);
+                seen.push(("a thread giving its front read back is not held by the pause before it has left", !held));
+                seen.push(("a front writer gets in once the reader has given its lock back", FRONT_RW.try_write().is_ok()));
+                if held {
+                    break 'steps;
+                }
+                GO.store(3, SeqCst);
+                // Once it has left, the pause's sweep (every 5 ms) holds it, wherever it is then:
+                // at 4, or on its way there (a JIT's lazy compile on that way is a wait the sweep
+                // holds it in), so this waits for the hold, not for 4.
+                let t0 = std::time::Instant::now();
+                while !super::held_now(os_id) && t0.elapsed().as_secs() < 5 {
+                    std::thread::yield_now();
+                }
+                seen.push(("the thread is held once it has left the front end", super::held_now(os_id)));
+                seen.push(("a front writer gets in while the program stays paused", FRONT_RW.try_write().is_ok()));
+            }
+            super::resume_program();
+            GO.store(4, SeqCst);
+            seen
+        }).unwrap();
+        let seen = inspector.join().unwrap();
+        reader.join().unwrap();
+        for (what, ok) in &seen {
+            assert!(ok, "{what}");
+        }
+        assert_eq!(seen.len(), 8, "every step of the reader was seen: {seen:?}");
+    }
+
+    /// A patch's pause is the first a fresh process takes, a program thread running: it holds the
+    /// thread, and lets it go. Under a JIT (these tests' own runs) the code between the pause's
+    /// zone locks was then still to build, and its compile waited for an allocation that waited
+    /// for those locks: the process hung, its parent with it (macOS, 11-17). A hung child is ended
+    /// at the deadline, and the test fails.
+    #[test]
+    fn a_patch_pause_first_in_a_process_holds_its_threads_and_lets_them_go() {
+        if !crate::test_child::run_alone_within(module_path!(), "a_patch_pause_first_in_a_process_holds_its_threads_and_lets_them_go", 120) {
+            return;
+        }
+        static STEP: AtomicU32 = AtomicU32::new(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::Builder::new().name("pause-worker".into()).spawn(move || {
+            tx.send(crate::inspect::threads::self_os_id()).unwrap();
+            while STEP.load(SeqCst) < 1 { std::hint::spin_loop(); }
+        }).unwrap();
+        let os_id = rx.recv().unwrap();
+        // (from a thread of the runtime, as a patch's install runs on its owner)
+        let patch = std::thread::Builder::new().name("run-patch-t".into()).spawn(move || {
+            let paused = super::pause_for_patch();
+            let held = super::held_now(os_id);
+            let resumed = super::resume_program();
+            (paused, held, resumed)
+        }).unwrap();
+        let (paused, held, resumed) = patch.join().unwrap();
+        STEP.store(1, SeqCst);
+        worker.join().unwrap();
+        assert!(paused, "the patch's pause pauses the program");
+        assert!(held, "it holds the running program thread");
+        assert!(resumed >= 1, "and lets it go ({resumed} threads)");
+    }
+}
+
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
 pub(crate) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
@@ -1563,4 +2155,5 @@ pub(crate) unsafe fn reset_statics() {
     reset(&SNAPS, Mutex::new(std::collections::VecDeque::new()));
     reset(&PARKED, Mutex::new(Vec::new()));
     reset(&PAUSED, AtomicBool::new(false));
+    reset(&PATCH_PAUSE, AtomicBool::new(false));
 }

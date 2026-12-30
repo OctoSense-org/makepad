@@ -18,24 +18,76 @@
 
 use makepad_remote::conn::Event;
 use makepad_remote::link::Client;
-use std::collections::VecDeque;
+use makepad_git::{ObjectId, ObjectKind, PackInputObject};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 /// Paths that never leave their machine in a ship, whoever asks: agent configuration (`.claude`),
-/// build output (`target`, `__pycache__`), at any depth, and `local/` at the root of either repo.
-/// Files git ignores are not in a dirty set to begin with, but the commercial repo does not share
+/// build output (`target`, `__pycache__`), at any depth, an atomic write's temp file, and `local/`
+/// at the root of makepad or of a nested repository (`apps/<name>/local`, [`crate::nested`]).
+/// Files git ignores are not in a dirty set to begin with, but a nested repository does not share
 /// the root's `.gitignore`, so this holds for it too.
 pub fn never_ships(path: &str) -> bool {
-    let rel = path.strip_prefix("apps/commercial/").unwrap_or(path);
-    rel == "local" || rel.starts_with("local/") || never_ships_named(path)
+    let rel = path.strip_prefix("apps/").and_then(|r| r.split_once('/')).map_or(path, |(_, rest)| rest);
+    path == "local" || path.starts_with("local/") || rel == "local" || rel.starts_with("local/") || never_ships_named(path)
+}
+
+/// The first path that the command `cmd`, run in `cwd` (relative to the tree `root`), names that is
+/// here but that its box will not have: one under `local/` ([`never_ships`]) that no `also` path
+/// (`DEVHUB_ALSO`) covers. Its words are split as a shell's are, a `-c` text's and `--flag=path`
+/// included, and `\` reads as `/`. Such a run starts on its box and finds nothing there: a timed
+/// lease's PowerShell script in the lane's git-ignored `local/` never reached the Windows box, and
+/// the drained box was spent for nothing (L1864458, 11-26).
+pub fn named_unshipped(root: &Path, cwd: &str, cmd: &[String], also: &[String]) -> Option<String> {
+    let covered = |p: &str| also.iter().map(|a| a.trim_end_matches('/')).any(|a| p == a || p.strip_prefix(a).is_some_and(|r| r.starts_with('/')));
+    let words = cmd.iter().flat_map(|a| a.split(|c: char| c.is_whitespace() || "'\"`;|&()<>=,".contains(c)));
+    // (an absolute path into the tree reads as the same path in it)
+    let top = root.to_string_lossy().replace('\\', "/");
+    words.filter(|w| !w.is_empty() && !w.starts_with('-')).find_map(|w| {
+        let w = w.replace('\\', "/");
+        let (w, absolute) = match w.strip_prefix(top.trim_end_matches('/')).and_then(|r| r.strip_prefix('/')) { Some(r) => (r, true), None => (w.as_str(), false) };
+        let w = w.trim_start_matches("./").trim_end_matches('/');
+        let rel = match (absolute, cwd.trim_end_matches('/')) { (true, _) | (_, "" | ".") => w.to_string(), (_, dir) => format!("{dir}/{w}") };
+        (w.contains('/') && inside(&rel) && never_ships(&rel) && !never_ships_named(&rel) && !covered(&rel) && root.join(&rel).exists()).then_some(rel)
+    })
+}
+
+/// The refusal of a run whose command names `path` ([`named_unshipped`]).
+pub fn unshipped_refusal(path: &str) -> String {
+    format!("the command names {path}, which its box will not have: `local/` ships only when DEVHUB_ALSO names it (DEVHUB_ALSO={path}); nothing was asked")
+}
+
+/// Why a run at `rev` alone (`--rev`) refuses the `tracked` files its `DEVHUB_ALSO` paths hold: it
+/// runs exactly those commits. The worktree's copies of such files went on top of R, so a bench
+/// lease's tree held work's copy of one file beside the lane's copy of another (11-24), which
+/// neither revision was; ignoring them instead would run what the caller did not ask for. Files R
+/// does not track (a bench script in `local/`) change none of R's and ship ([`tracked_at_pin`]).
+pub fn also_with_rev(tracked: &[String], rev: &str) -> String {
+    format!("DEVHUB_ALSO names {}, which --rev {rev} tracks: a --rev run is those commits alone, never the worktree's copies of their files; commit the changes into the revision, or take the files out of DEVHUB_ALSO (files it does not track, local/ among them, ship with it)", tracked.join(" "))
+}
+
+/// Which of `files` the pin's commits hold: a run at the pin alone (`--rev`) refuses them in
+/// `DEVHUB_ALSO` ([`also_with_rev`]), and ships the rest beside its commits.
+pub fn tracked_at_pin(root: &Path, pin: &super::Pin, files: &[String]) -> Result<Vec<String>, String> {
+    let blobs = pin_blobs(root, pin, files)?;
+    Ok(files.iter().filter(|p| blobs.get(*p).is_some_and(|b| b != "new")).cloned().collect())
 }
 
 /// What never ships even when a run names it (`DEVHUB_ALSO`): `local/` does then (a lane's
-/// bench scripts), build output and agent state never.
+/// bench scripts), build output, agent state and atomic writes' temp files never.
 pub fn never_ships_named(path: &str) -> bool {
-    path.split('/').any(|c| matches!(c, ".claude" | "target" | "__pycache__"))
+    path.split('/').any(|c| matches!(c, ".claude" | "target" | "__pycache__")) || path.rsplit('/').next().is_some_and(atomic_temp)
+}
+
+/// The temp file of an atomic write, `<name>.tmp.<pid>.<hex>`, renamed onto `<name>` once written:
+/// the final file ships, never it. A live session shipped `support.rs.tmp.81511.<hex>` after its
+/// rename, and the edit failed on its box (W3766, 11-06).
+fn atomic_temp(name: &str) -> bool {
+    let Some((base, tail)) = name.rsplit_once(".tmp.") else { return false };
+    let Some((pid, hex)) = tail.split_once('.') else { return false };
+    !base.is_empty() && !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The repo's main checkout rather than a linked worktree (a lane's): the work uncommitted there is
@@ -62,9 +114,15 @@ pub struct Entry {
     pub link: Option<String>,
 }
 
-/// Which source a run took on top of its commits: the pin, each shipped path's content hash (a
-/// link's: its target) and the deleted paths. The same files at one pin say the same, whichever
-/// lease ships them and however the list is ordered.
+/// A regular file's contribution to [`source_id`]. Only executable files need
+/// a tag, so ordinary files retain their existing content IDs.
+pub fn source_hash(hash: String, executable: bool) -> String {
+    if executable { format!("x:{hash}") } else { hash }
+}
+
+/// Which source a run took on top of its commits: the pin, each shipped path's [`source_hash`]
+/// (a link's target hash for links) and the deleted paths. The same files at one pin say the
+/// same, whichever lease ships them and however the list is ordered.
 pub fn source_id(pin: &str, files: &[(String, String)], deleted: &[String]) -> String {
     let mut files: Vec<&(String, String)> = files.iter().collect();
     files.sort();
@@ -76,15 +134,28 @@ pub fn source_id(pin: &str, files: &[(String, String)], deleted: &[String]) -> S
     makepad_network::digest::sha256_hash(text.as_bytes())[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+pub fn blob_hash(bytes: &[u8]) -> String {
+    makepad_network::digest::sha256_hash(bytes).iter().map(|x| format!("{x:02x}")).collect()
+}
+
 /// [`source_id`] of the files as they are under `dir` (one it cannot read says so in the id).
 pub fn source_in(dir: &Path, pin: &str, shipped: &[String], deleted: &[String]) -> String {
+    source_from_stage(dir, dir, pin, shipped, deleted)
+}
+
+/// Hash the actual published bytes. On platforms without Unix modes, the
+/// received execute bit is recorded against the staging path by `put`.
+pub(super) fn source_from_stage(dir: &Path, _staged: &Path, pin: &str, shipped: &[String], deleted: &[String]) -> String {
     let hash = |p: &String| {
         let file = dir.join(p);
-        let bytes = match std::fs::read_link(&file) {
-            Ok(target) => Ok(target.to_string_lossy().into_owned().into_bytes()),
-            Err(_) => std::fs::read(&file),
-        };
-        bytes.map_or_else(|_| "unread".to_string(), |b| makepad_network::digest::sha256_hash(&b).iter().map(|x| format!("{x:02x}")).collect())
+        if let Ok(target) = std::fs::read_link(&file) {
+            return blob_hash(target.to_string_lossy().as_bytes());
+        }
+        let Ok((bytes, _, meta)) = read_stable(&file) else { return "unread".to_string() };
+        let exec = is_exec(&meta);
+        #[cfg(not(unix))]
+        let exec = WROTE.lock().unwrap().as_ref().and_then(|w| w.get(_staged)).and_then(|m| m.get(p)).map_or(exec, |r| r.2);
+        source_hash(blob_hash(&bytes), exec)
     };
     source_id(pin, &shipped.iter().map(|p| (p.clone(), hash(p))).collect::<Vec<_>>(), deleted)
 }
@@ -106,10 +177,13 @@ fn mtime_us(m: &std::fs::Metadata) -> u64 {
     m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_micros() as u64)
 }
 
+/// Mirror the permission Git records in a regular blob's tree entry.
+pub(super) fn mode_executable(mode: u32) -> bool { mode & 0o100 != 0 }
+
 #[cfg(unix)]
-fn is_exec(m: &std::fs::Metadata) -> bool {
+pub(super) fn is_exec(m: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    m.permissions().mode() & 0o111 != 0
+    mode_executable(m.permissions().mode())
 }
 
 #[cfg(not(unix))]
@@ -148,7 +222,87 @@ fn manifest_line(e: &Entry) -> String {
 /// A relative path that stays inside its root.
 pub(crate) fn inside(rel: &str) -> bool {
     let p = Path::new(rel);
-    !rel.is_empty() && !p.is_absolute() && !rel.contains(['\\', '\t', '\n', '\r']) && rel.split('/').all(|c| !matches!(c, "" | "." | "..")) && p.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+    !rel.is_empty() && !p.is_absolute() && !rel.contains(['\\', '\0', '\t', '\n', '\r']) && rel.split('/').all(|c| !matches!(c, "" | "." | "..")) && p.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// Per-lease transfer state. Only complete packs go to the sink. File bytes go
+/// directly to its staging area, with the manifest state discarded at publication.
+#[derive(Default)]
+pub(super) struct EmbeddedShip {
+    packs: BTreeMap<String, (u64, Vec<u8>)>,
+    files: BTreeMap<String, (u64, u64, bool)>,
+    closed: bool,
+}
+
+impl EmbeddedShip {
+    pub fn close(&mut self, sink: &dyn super::runner::LeaseSourceSink, id: &str) {
+        self.closed = true;
+        sink.lease_end(id);
+    }
+
+    pub fn receive(&mut self, sink: &dyn super::runner::LeaseSourceSink, id: &str, pin: &super::Pin, word: &str, rest: &str) -> Result<String, String> {
+        if self.closed { return Err(format!("lease {id} ended")); }
+        match word {
+            "git-have" | "git-pack-put" => {
+                let (repo, args) = rest.split_once(' ').ok_or("missing git repository or arguments")?;
+                if repo != "makepad" && !pin.nested.contains_key(repo) { return Err(format!("unrequested repository {repo}")); }
+                if word == "git-have" {
+                    let oids = args.trim().split(',').map(|s| ObjectId::from_hex(s).map(|oid| *oid.as_bytes()).map_err(|e| e.to_string())).collect::<Result<Vec<_>, _>>()?;
+                    let missing = sink.git_have(id, repo, &oids)?;
+                    let names = missing.into_iter().map(|oid| format!("\"{}\"", ObjectId::from_bytes(oid))).collect::<Vec<_>>();
+                    return Ok(format!("{{\"missing\":[{}]}}", names.join(",")));
+                }
+                let mut args = args.split_whitespace();
+                let off = args.next().and_then(|s| s.parse::<u64>().ok()).ok_or("git-pack-put: bad offset")?;
+                let size = args.next().and_then(|s| s.parse::<u64>().ok()).ok_or("git-pack-put: bad size")?;
+                let data = args.next().and_then(unb64).ok_or("git-pack-put: expected base64 chunk")?;
+                if args.next().is_some() || data.is_empty() || off > size || data.len() as u64 > size - off {
+                    return Err("git-pack-put: invalid chunk".into());
+                }
+                if off == 0 { self.packs.insert(repo.into(), (size, Vec::new())); }
+                let (expected, bytes) = self.packs.get_mut(repo).ok_or("git-pack-put: missing start")?;
+                if size != *expected || off != bytes.len() as u64 { return Err("git-pack-put: discontinuous pack".into()); }
+                bytes.extend_from_slice(&data);
+                if bytes.len() as u64 == size {
+                    let (_, pack) = self.packs.remove(repo).unwrap();
+                    sink.git_put_pack(id, repo, &pack)?;
+                }
+            }
+            "ship-have" => {
+                let raw = unb64(rest.trim()).ok_or("ship-have: manifest is not base64")?;
+                let mut need = Vec::new();
+                for (i, line) in std::str::from_utf8(&raw).map_err(|_| "ship-have: invalid manifest")?.lines().enumerate() {
+                    let mut fields = line.split('\t');
+                    let path = fields.next().filter(|p| inside(p)).ok_or("ship-have: bad path")?;
+                    let size = fields.next().and_then(|v| v.parse::<u64>().ok()).ok_or("ship-have: expected regular file")?;
+                    let mtime = fields.next().and_then(|v| v.parse::<u64>().ok()).ok_or("ship-have: bad mtime")?;
+                    let exec = fields.next() == Some("1");
+                    if self.files.get(path) != Some(&(size, mtime, exec)) { need.push(i.to_string()); }
+                }
+                return Ok(format!("{{\"need\":[{}]}}", need.join(",")));
+            }
+            "ship-put" => {
+                let Chunk { rel, off, size, mtime, exec, data } = decode_put(rest)?;
+                self.files.remove(&rel);
+                sink.ship_blob(id, &rel, off, &data, size, exec)?;
+                if off + data.len() as u64 == size { self.files.insert(rel, (size, mtime, exec)); }
+            }
+            _ => return Err(format!("{word} unsupported for embedded sources")),
+        }
+        Ok("{}".into())
+    }
+
+    pub fn commit(&mut self, sink: &dyn super::runner::LeaseSourceSink, id: &str, pin: &super::Pin, shipped: &[String], deleted: &[String], live: bool) -> Result<String, String> {
+        if self.closed { return Err(format!("lease {id} ended")); }
+        if !self.packs.is_empty() { return Err("ship-done: incomplete pack".into()); }
+        let mut paths = BTreeSet::new();
+        if shipped.iter().chain(deleted).any(|p| !inside(p) || !paths.insert(p)) {
+            return Err("ship-done: invalid or conflicting path".into());
+        }
+        let source = sink.ship_commit(id, pin, shipped, deleted, live)?;
+        self.files.clear();
+        Ok(source)
+    }
 }
 
 /// Clear cached staging paths whose file/directory shape changed since the previous save.
@@ -198,8 +352,16 @@ pub fn have(work: &Path, manifest_b64: &str) -> Result<String, String> {
     Ok(format!("{{\"need\":[{}]}}", need.join(",")))
 }
 
-/// `ship-put <off> <size> <mtime µs> <x> <path b64> <data b64>` (after the lease id): one chunk.
-pub fn put(work: &Path, rest: &str) -> Result<String, String> {
+struct Chunk {
+    rel: String,
+    off: u64,
+    size: u64,
+    mtime: u64,
+    exec: bool,
+    data: Vec<u8>,
+}
+
+fn decode_put(rest: &str) -> Result<Chunk, String> {
     let mut w: Vec<&str> = rest.splitn(6, ' ').collect();
     // an empty file's data is empty (the line's trailing space is trimmed off)
     if w.len() == 5 {
@@ -207,11 +369,17 @@ pub fn put(work: &Path, rest: &str) -> Result<String, String> {
     }
     let [off, size, mtime, x, path, data] = w[..] else { return Err("usage: ship-put <id> <off> <size> <mtime_us> <x> <path b64> <data b64>".into()) };
     let (Ok(off), Ok(size), Ok(mtime)) = (off.parse::<u64>(), size.parse::<u64>(), mtime.parse::<u64>()) else { return Err("ship-put: bad numbers".into()) };
-    let rel = unb64(path).map(|b| String::from_utf8_lossy(&b).into_owned()).filter(|r| inside(r)).ok_or("ship-put: bad path")?;
+    let rel = unb64(path).and_then(|b| String::from_utf8(b).ok()).filter(|r| inside(r)).ok_or("ship-put: bad path")?;
     let data = unb64(data.trim()).ok_or("ship-put: data is not base64")?;
-    if off + data.len() as u64 > size {
+    if off > size || data.len() as u64 > size - off {
         return Err(format!("ship-put {rel}: past its size"));
     }
+    Ok(Chunk { rel, off, size, mtime, exec: x == "1", data })
+}
+
+/// `ship-put <off> <size> <mtime µs> <x> <path b64> <data b64>` (after the lease id): one chunk.
+pub fn put(work: &Path, rest: &str) -> Result<String, String> {
+    let Chunk { rel, off, size, mtime, exec, data } = decode_put(rest)?;
     let dst = work.join(&rel);
     let part = PathBuf::from(format!("{}.devhub-part", dst.display()));
     if let Some(d) = dst.parent() {
@@ -231,29 +399,25 @@ pub fn put(work: &Path, rest: &str) -> Result<String, String> {
     f.seek(SeekFrom::Start(off)).and_then(|_| f.write_all(&data)).map_err(|e| format!("{}: {e}", part.display()))?;
     if off + data.len() as u64 == size {
         // the node's own time stays the mtime (never the source's)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(if exec { 0o755 } else { 0o644 }))
+                .map_err(|e| format!("{}: {e}", part.display()))?;
+        }
         drop(f);
-        set_exec(&part, x == "1");
         if std::fs::symlink_metadata(&dst).is_ok_and(|m| m.is_dir()) {
             let _ = std::fs::remove_file(&part);
             return Err(format!("ship-put {rel}: a directory is in the way"));
         }
         std::fs::rename(&part, &dst).map_err(|e| format!("{}: {e}", dst.display()))?;
         if let Ok(m) = std::fs::symlink_metadata(&dst) {
-            WROTE.lock().unwrap().get_or_insert_with(Default::default).entry(work.to_path_buf()).or_default().insert(rel, (size, mtime, x == "1", m.len(), mtime_us(&m)));
+            WROTE.lock().unwrap().get_or_insert_with(Default::default).entry(work.to_path_buf()).or_default().insert(rel, (size, mtime, exec, m.len(), mtime_us(&m)));
         }
         return Ok("{\"done\":1}".into());
     }
     Ok(format!("{{\"off\":{}}}", off + data.len() as u64))
 }
-
-#[cfg(unix)]
-fn set_exec(p: &Path, x: bool) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(if x { 0o755 } else { 0o644 }));
-}
-
-#[cfg(not(unix))]
-fn set_exec(_p: &Path, _x: bool) {}
 
 /// `ship-link <path b64> <target b64>` (after the lease id): a symlink (Unix nodes; Windows
 /// skips it: creating one needs a privilege a node does not have).
@@ -279,11 +443,195 @@ fn make_link(_dst: &Path, _target: &str) -> Result<String, String> {
     Ok("{\"skipped\":\"symlink\"}".into())
 }
 
+// ---- job inputs: archives a run reads (a test corpus), kept per box by their hash
+
+/// `--input NAME=<archive>`: a tar archive (any compression `tar -xf` reads) on the client, whose
+/// unpacked folder the run finds at `$NAME`. It goes to a box by its content's hash, once: the box
+/// keeps it in `<work>/inputs/<hash>` for the next lease that names it, a cache the disk guard
+/// reclaims when no lease uses it. The rustc tests/ui corpus was a folder on one node only, so
+/// every ui job waited for that node while others were free (11-07).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Input {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+impl Input {
+    pub fn parse(spec: &str) -> Result<Input, String> {
+        let (name, path) = spec.split_once('=').ok_or("--input is NAME=<archive>")?;
+        let env_name = !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !env_name { return Err(format!("--input {name}=..: NAME is the run's environment variable (letters, digits and _)")); }
+        let path = PathBuf::from(path);
+        if !path.is_file() { return Err(format!("--input {name}: {} is not a file", path.display())); }
+        Ok(Input { name: name.to_string(), path })
+    }
+}
+
+/// The name an input goes by: its archive's sha256, in hex.
+pub fn input_hash(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut h = makepad_network::digest::Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
+        if n == 0 { break; }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalise().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+pub(crate) use makepad_agent_vm_proto::is_input_hash as is_hash;
+
+/// Where a box keeps input `hash`, unpacked.
+pub fn input_dir(work: &Path, hash: &str) -> PathBuf {
+    work.join("inputs").join(hash)
+}
+
+/// `input-have <id> <hash>`: the input's folder when the box holds it.
+pub fn input_have(work: &Path, hash: &str) -> Result<Option<PathBuf>, String> {
+    if !is_hash(hash) { return Err(format!("input-have: bad hash `{hash}`")); }
+    let dir = input_dir(work, hash);
+    Ok(dir.is_dir().then_some(dir))
+}
+
+/// `input-put <id> <hash> <off> <size> <data b64>`: a chunk of the archive into the lease's `tmp`.
+/// After its last byte the archive is checked against its hash, unpacked beside it and moved
+/// into the box's inputs whole (two leases shipping it at once: the first move wins). The
+/// input's folder once it is in place.
+pub fn input_put(work: &Path, tmp: &Path, rest: &str) -> Result<Option<PathBuf>, String> {
+    receive_input(tmp, rest, |hash, part| place_input(work, tmp, hash, part))
+}
+
+// The MakepadOS worker cannot spawn a host tar process. Publish one
+// immutable archive per hash in this lease, outside its writable subtree.
+pub(super) fn vm_input(tmp: &Path, word: &str, hash: &str, rest: &str) -> Result<Option<PathBuf>, String> {
+    use makepad_agent_vm_proto::{BUILD_ARCHIVES, BUILD_HOMES, BUILD_INPUTS};
+    if !is_hash(hash) { return Err("invalid VM input hash".into()); }
+    let dir = tmp.join(BUILD_ARCHIVES);
+    let input = dir.join(hash);
+    let guest = Path::new(if word == "input-home" { BUILD_HOMES } else { BUILD_INPUTS }).join(hash);
+    match word {
+        "input-have" => Ok(input.is_file().then_some(guest)),
+        "input-home" => input.is_file().then_some(Some(guest)).ok_or_else(|| format!("input-home: missing VM input {hash}")),
+        "input-put" => receive_input(tmp, rest, |received, part| {
+            if hash != received { return Err("changed VM input hash".into()); }
+            std::fs::create_dir_all(&dir).and_then(|_| std::fs::rename(part, &input))
+                .map_err(|e| format!("stage VM input {hash}: {e}"))?;
+            Ok(guest)
+        }),
+        _ => Err("unknown input operation".into()),
+    }
+}
+
+fn receive_input(tmp: &Path, rest: &str,
+    place: impl FnOnce(&str, &Path) -> Result<PathBuf, String>) -> Result<Option<PathBuf>, String> {
+    let mut w: Vec<&str> = rest.splitn(4, ' ').collect();
+    if w.len() == 3 {
+        w.push("");
+    }
+    let [hash, off, size, data] = w[..] else { return Err("usage: input-put <id> <hash> <off> <size> <data b64>".into()) };
+    if !is_hash(hash) { return Err(format!("input-put: bad hash `{hash}`")); }
+    let (Ok(off), Ok(size)) = (off.parse::<u64>(), size.parse::<u64>()) else { return Err("input-put: bad numbers".into()) };
+    let data = unb64(data.trim()).ok_or("input-put: data is not base64")?;
+    let end = off.checked_add(data.len() as u64).filter(|n| *n <= size)
+        .ok_or_else(|| format!("input-put {hash}: past its size"))?;
+    std::fs::create_dir_all(tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let part = tmp.join(format!("input-{hash}.part"));
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(off == 0).open(&part).map_err(|e| format!("{}: {e}", part.display()))?;
+    f.seek(SeekFrom::Start(off)).and_then(|_| f.write_all(&data)).map_err(|e| format!("{}: {e}", part.display()))?;
+    drop(f);
+    if end < size { return Ok(None); }
+    let placed = (|| {
+        let len = std::fs::metadata(&part).map_err(|e| format!("{}: {e}", part.display()))?.len();
+        let got = input_hash(&part)?;
+        if len != size || got != hash {
+            return Err(format!("input {hash}: its {len} bytes hash to {got}: the archive changed while it shipped"));
+        }
+        place(hash, &part)
+    })();
+    let _ = std::fs::remove_file(&part);
+    placed.map(Some)
+}
+
+/// Where a lease's app keeps its per-user state when it was given a home of its own
+/// ([`input_home`]): in its `tmp`, so it goes with the lease.
+pub fn app_home(tmp: &Path) -> PathBuf {
+    tmp.join("app-home")
+}
+
+/// `input-home <id> <hash>`: the lease's own app home ([`app_home`]), made afresh as a copy of
+/// input `hash` the box holds. The app writes there (its settings, autosave, what it imports),
+/// never into the inputs every lease of the box shares.
+pub fn input_home(work: &Path, tmp: &Path, hash: &str) -> Result<PathBuf, String> {
+    let from = input_have(work, hash)?.ok_or_else(|| format!("input-home: the box holds no input {hash}"))?;
+    let home = app_home(tmp);
+    let _ = std::fs::remove_dir_all(&home);
+    copy_tree(&from, &home)?;
+    Ok(home)
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
+    for e in std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))? {
+        let e = e.map_err(|e| format!("{}: {e}", from.display()))?;
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        let kind = e.file_type().map_err(|e| format!("{}: {e}", src.display()))?;
+        if kind.is_dir() {
+            copy_tree(&src, &dst)?;
+        } else if kind.is_symlink() {
+            #[cfg(unix)]
+            std::fs::read_link(&src).and_then(|t| std::os::unix::fs::symlink(t, &dst)).map_err(|e| format!("{}: {e}", src.display()))?;
+        } else {
+            std::fs::copy(&src, &dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn place_input(work: &Path, tmp: &Path, hash: &str, part: &Path) -> Result<PathBuf, String> {
+    let unpack = tmp.join(format!("input-{hash}"));
+    let _ = std::fs::remove_dir_all(&unpack);
+    std::fs::create_dir_all(&unpack).map_err(|e| format!("{}: {e}", unpack.display()))?;
+    if let Err(e) = unpack_archive(part, &unpack) {
+        let _ = std::fs::remove_dir_all(&unpack);
+        return Err(format!("input {hash}: {e}"));
+    }
+    let dir = input_dir(work, hash);
+    if let Some(d) = dir.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    match std::fs::rename(&unpack, &dir) {
+        Ok(()) => Ok(dir),
+        // another lease's ship of it moved first
+        Err(_) if dir.is_dir() => {
+            let _ = std::fs::remove_dir_all(&unpack);
+            Ok(dir)
+        }
+        Err(e) => Err(format!("{}: {e}", dir.display())),
+    }
+}
+
+#[cfg(feature = "embedded-archives")]
+fn unpack_archive(part: &Path, unpack: &Path) -> Result<(), String> {
+    std::fs::File::open(part).and_then(|f| relax_base::tar::unpack_archive(f, unpack))
+        .map_err(|e| format!("unpacking tar archive: {e}"))
+}
+
+#[cfg(not(feature = "embedded-archives"))]
+fn unpack_archive(part: &Path, unpack: &Path) -> Result<(), String> {
+    let out = std::process::Command::new(crate::os::tool("tar")).arg("-xf").arg(part).arg("-C").arg(unpack)
+        .output().map_err(|e| format!("tar: {e}"))?;
+    if out.status.success() { Ok(()) } else {
+        Err(format!("`tar -xf` of it failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
 // ---- the client side
 
 /// Requests on one routed channel to a node service, up to [`WINDOW`] in flight; each answer is
 /// its lines up to the `end` line.
-struct Pipe {
+pub(crate) struct Pipe {
     ch: makepad_remote::conn::Channel,
     pending: VecDeque<String>,
     buf: String,
@@ -293,13 +641,13 @@ struct Pipe {
 }
 
 impl Pipe {
-    fn open(c: &Client, node: &str, service: &str) -> Result<Pipe, String> {
+    pub(crate) fn open(c: &Client, node: &str, service: &str) -> Result<Pipe, String> {
         let ch = c.open("route", &format!("{node} {service} ")).map_err(|e| format!("{node} {service}: {e}"))?;
         Ok(Pipe { ch, pending: VecDeque::new(), buf: String::new(), what: format!("{node} {service}"), node_ms: 0 })
     }
 
     /// Sends `line`; when the window is full, first takes the oldest answer (checked by `check`).
-    fn send(&mut self, line: String, check: &mut dyn FnMut(&str, &[String]) -> Result<(), String>) -> Result<(), String> {
+    pub(crate) fn send(&mut self, line: String, check: &mut dyn FnMut(&str, &[String]) -> Result<(), String>) -> Result<(), String> {
         if self.pending.len() >= WINDOW {
             self.take(check)?;
         }
@@ -339,12 +687,128 @@ impl Pipe {
         }
     }
 
-    fn drain(&mut self, check: &mut dyn FnMut(&str, &[String]) -> Result<(), String>) -> Result<(), String> {
+    pub(crate) fn drain(&mut self, check: &mut dyn FnMut(&str, &[String]) -> Result<(), String>) -> Result<(), String> {
         while !self.pending.is_empty() {
             self.take(check)?;
         }
         Ok(())
     }
+}
+
+/// The in-process Git writer compresses complete objects against each other.
+/// Append external REF_DELTA entries afterwards, preserving every OFS_DELTA
+/// distance. The receiver builds the index after resolving those references.
+#[derive(Default)]
+struct GitPack {
+    objects: Vec<PackInputObject>,
+    deltas: Vec<u8>,
+    refs: u32,
+    bytes: usize,
+}
+
+impl GitPack {
+    #[cfg(feature = "checkout")]
+    fn ref_delta(&mut self, base: ObjectId, delta: &[u8]) {
+        let mut size = delta.len();
+        let mut byte = 0x70 | (size & 15) as u8; // type 7, low four size bits
+        size >>= 4;
+        while size != 0 {
+            self.deltas.push(byte | 0x80);
+            byte = (size & 127) as u8;
+            size >>= 7;
+        }
+        self.deltas.push(byte);
+        self.deltas.extend_from_slice(base.as_bytes());
+        self.deltas.extend(relax_base::inflate::zlib_compress(delta, 6));
+        self.refs += 1;
+    }
+
+    fn flush(&mut self, put: &mut impl FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
+        if self.objects.is_empty() && self.refs == 0 { return Ok(()); }
+        let built = makepad_git::build_pack_and_index(&self.objects, Default::default()).map_err(|e| e.to_string())?;
+        let mut pack = built.pack;
+        if self.refs > 0 {
+            pack[8..12].copy_from_slice(&(built.object_count + self.refs).to_be_bytes());
+            pack.truncate(pack.len() - 20);
+            pack.append(&mut self.deltas);
+            let mut sha = makepad_git::Sha1::new();
+            sha.update(&pack);
+            pack.extend_from_slice(&sha.finalize());
+        }
+        *self = Self::default();
+        put(&pack)
+    }
+}
+
+/// Send the commit and its tree, omitting history, gitlinks (separate pins)
+/// and any subtree the peer already holds. An available first parent supplies
+/// optional delta bases by path. Never read arbitrary peer-provided OIDs.
+pub(super) fn send_git_tree(
+    tip: ObjectId,
+    mut read: impl FnMut(&ObjectId) -> Result<makepad_git::Object, String>,
+    mut missing: impl FnMut(&[ObjectId]) -> Result<Vec<ObjectId>, String>,
+    mut put: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut pack = GitPack::default();
+    let mut todo = vec![tip];
+    let mut seen = BTreeSet::from([tip]);
+    let mut bases = BTreeMap::new();
+    while !todo.is_empty() {
+        for batch in std::mem::take(&mut todo).chunks(HAVE_BATCH) {
+            let wants: BTreeSet<_> = missing(batch)?.into_iter().collect();
+            for oid in batch.iter().filter(|oid| wants.contains(*oid)) {
+                let object = read(oid)?;
+                // Bound the batch by decoded bytes, including external deltas.
+                // A larger object travels in its own pack, still sent in chunks.
+                if pack.bytes + object.data.len() > CHUNK * WINDOW / 2 { pack.flush(&mut put)?; }
+                pack.bytes += object.data.len();
+                let base = bases.remove(oid).and_then(|b| read(&b).ok().filter(|o| o.kind == object.kind).map(|o| (b, o)));
+                match object.kind {
+                    ObjectKind::Commit if *oid == tip => {
+                        let commit = makepad_git::commit::parse_commit(&object.data).map_err(|e| e.to_string())?;
+                        if seen.insert(commit.tree) { todo.push(commit.tree); }
+                        // A shallow source or target may have no parent at all.
+                        if let Some(parent) = commit.first_parent().filter(|_| cfg!(feature = "checkout")) {
+                            if missing(&[parent])?.is_empty() {
+                                if let Some(old) = read(&parent).ok().and_then(|o| makepad_git::commit::parse_commit(&o.data).ok()) {
+                                    bases.insert(commit.tree, old.tree);
+                                }
+                            }
+                        }
+                    }
+                    ObjectKind::Tree => {
+                        let tree = makepad_git::tree::parse_tree(&object.data).map_err(|e| e.to_string())?;
+                        let before: BTreeMap<_, _> = base.as_ref().and_then(|(_, o)| makepad_git::tree::parse_tree(&o.data).ok())
+                            .into_iter().flat_map(|t| t.entries).filter(|e| !e.is_gitlink()).map(|e| (e.name, e.oid)).collect();
+                        for entry in tree.entries.into_iter().filter(|e| !e.is_gitlink() && seen.insert(e.oid)) {
+                            if let Some(b) = before.get(&entry.name) { bases.insert(entry.oid, *b); }
+                            todo.push(entry.oid);
+                        }
+                    }
+                    ObjectKind::Blob => {}
+                    _ => return Err(format!("invalid source object {oid}")),
+                }
+                #[cfg(feature = "checkout")]
+                if let Some((id, base)) = base {
+                    if let Some(delta) = makepad_git::make_delta_bytes(&base.data, &object.data) {
+                        pack.ref_delta(id, &delta);
+                        continue;
+                    }
+                }
+                pack.objects.push(PackInputObject { kind: object.kind, data: object.data, path_hint: None });
+            }
+        }
+    }
+    pack.flush(&mut put)
+}
+
+pub(super) fn put_pack(c: &Client, node: &str, id: &str, repo: &str, pack: &[u8]) -> Result<(), String> {
+    let mut pipe = Pipe::open(c, node, "git-pack-put")?;
+    let mut ok = |_: &str, _: &[String]| Ok(());
+    for (i, chunk) in pack.chunks(CHUNK).enumerate() {
+        pipe.send(format!("git-pack-put {id} {repo} {} {} {}", i * CHUNK, pack.len(), b64(chunk)), &mut ok)?;
+    }
+    pipe.drain(&mut ok)
 }
 
 /// What a ship moved.
@@ -373,8 +837,8 @@ pub fn send(c: &Client, node: &str, id: &str, root: &Path, entries: &[Entry], pl
             links.push((e.path.clone(), t.clone()));
             continue;
         }
-        let (bytes, mtime_us, exec) = read_stable(&root.join(&e.path)).map_err(|err| format!("{}: {err}", e.path))?;
-        put_bytes(&mut put, id, &e.path, &bytes, mtime_us, exec, &mut ok)?;
+        let (bytes, mtime_us, meta) = read_stable(&root.join(&e.path)).map_err(|err| format!("{}: {err}", e.path))?;
+        put_bytes(&mut put, id, &e.path, &bytes, mtime_us, is_exec(&meta), &mut ok)?;
         out.sent += 1;
         out.bytes += bytes.len() as u64;
     }
@@ -425,7 +889,7 @@ fn need(c: &Client, node: &str, id: &str, entries: &[Entry]) -> Result<Vec<usize
 /// to the node's cargo (it compares mtimes) until the file was touched again. So the stat is taken
 /// around the read, again until both agree; a file that keeps changing goes with the mtime from
 /// before its read (older than its text: the next ship sends it again).
-pub(crate) fn read_stable(path: &Path) -> std::io::Result<(Vec<u8>, u64, bool)> {
+pub(crate) fn read_stable(path: &Path) -> std::io::Result<(Vec<u8>, u64, std::fs::Metadata)> {
     let mut tries = 0;
     loop {
         let before = std::fs::metadata(path)?;
@@ -433,11 +897,22 @@ pub(crate) fn read_stable(path: &Path) -> std::io::Result<(Vec<u8>, u64, bool)> 
         let after = std::fs::metadata(path)?;
         let (t0, t1) = (mtime_us(&before), mtime_us(&after));
         if (t0 == t1 && after.len() == bytes.len() as u64) || tries >= 4 {
-            return Ok((bytes, if t0 == t1 { t1 } else { t0 }, is_exec(&after)));
+            return Ok((bytes, if t0 == t1 { t1 } else { t0 }, after));
         }
         tries += 1;
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+/// Freeze a file and its manifest from one read, even if the earlier
+/// directory listing saw another size, mtime or executable bit.
+pub(crate) fn snapshot_file(src: &Path, dst: &Path) -> std::io::Result<(Vec<u8>, u64, bool)> {
+    let (bytes, mtime, meta) = read_stable(src)?;
+    let mut file = std::fs::File::create(dst)?;
+    file.write_all(&bytes)?;
+    file.set_modified(UNIX_EPOCH + std::time::Duration::from_micros(mtime))?;
+    file.set_permissions(meta.permissions())?;
+    Ok((bytes, mtime, is_exec(&meta)))
 }
 
 fn put_bytes(p: &mut Pipe, id: &str, path: &str, bytes: &[u8], mtime_us: u64, exec: bool, ok: &mut dyn FnMut(&str, &[String]) -> Result<(), String>) -> Result<(), String> {
@@ -454,9 +929,123 @@ fn put_bytes(p: &mut Pipe, id: &str, path: &str, bytes: &[u8], mtime_us: u64, ex
     }
 }
 
+/// An input as its run finds it on the box.
+#[derive(Debug, PartialEq)]
+pub struct Placed {
+    pub name: String,
+    pub hash: String,
+    /// its folder on the box
+    pub dir: String,
+    /// the archive bytes this ship sent (0: the box held it)
+    pub sent: u64,
+}
+
+/// Ships each input lease `id`'s box does not hold yet ([`input_put`]): where each one is there.
+pub fn send_inputs(c: &Client, node: &str, id: &str, inputs: &[Input]) -> Result<Vec<Placed>, String> {
+    use std::io::Read;
+    let path_of = |lines: &[String]| lines.first().and_then(|l| makepad_strict_json::parse(l.as_bytes()).ok()).and_then(|v| v.get("path").and_then(|p| p.as_str()).map(str::to_string));
+    let mut out = Vec::new();
+    for i in inputs {
+        let hash = input_hash(&i.path)?;
+        let mut held = None;
+        let mut look = |_: &str, lines: &[String]| { held = path_of(lines); Ok(()) };
+        Pipe::open(c, node, "input-have").and_then(|mut have| {
+            have.send(format!("input-have {id} {hash}"), &mut look)?;
+            have.drain(&mut look)
+        }).map_err(|e| if e.contains("unsupported service") { format!("{e} (its hub is from before job inputs: it takes them once it updates)") } else { e })?;
+        if let Some(dir) = held {
+            out.push(Placed { name: i.name.clone(), hash, dir, sent: 0 });
+            continue;
+        }
+        let mut f = std::fs::File::open(&i.path).map_err(|e| format!("{}: {e}", i.path.display()))?;
+        let size = f.metadata().map_err(|e| format!("{}: {e}", i.path.display()))?.len();
+        let mut put = Pipe::open(c, node, "input-put")?;
+        let mut placed = None;
+        let mut done = |_: &str, lines: &[String]| { if let Some(p) = path_of(lines) { placed = Some(p); } Ok(()) };
+        let mut buf = vec![0u8; CHUNK];
+        let mut off = 0u64;
+        loop {
+            let mut n = 0;
+            while n < CHUNK {
+                match f.read(&mut buf[n..]).map_err(|e| format!("{}: {e}", i.path.display()))? {
+                    0 => break,
+                    k => n += k,
+                }
+            }
+            put.send(format!("input-put {id} {hash} {off} {size} {}", b64(&buf[..n])), &mut done)?;
+            off += n as u64;
+            if n == 0 || off >= size {
+                break;
+            }
+        }
+        put.drain(&mut done)?;
+        let dir = placed.ok_or_else(|| format!("{node}: input {} ({}) is not in place after its last byte", i.name, &hash[..12]))?;
+        out.push(Placed { name: i.name.clone(), hash, dir, sent: off });
+    }
+    Ok(out)
+}
+
+/// Gives lease `id` on `node` an app home of its own seeded with `archive` (a tar archive, any
+/// compression `tar -xf` reads): shipped as an input ([`send_inputs`]: once per box by its hash),
+/// then copied afresh into the lease's [`app_home`]. Its path on the box.
+pub fn send_home(c: &Client, node: &str, id: &str, archive: &Path) -> Result<String, String> {
+    let placed = send_inputs(c, node, id, &[Input { name: "MAKEPAD_TEST_HOME".into(), path: archive.to_path_buf() }])?;
+    let hash = &placed.first().ok_or("send_home: no input placed")?.hash;
+    let mut home = None;
+    let mut got = |_: &str, lines: &[String]| {
+        home = lines.first().and_then(|l| makepad_strict_json::parse(l.as_bytes()).ok()).and_then(|v| v.get("path").and_then(|p| p.as_str()).map(str::to_string));
+        Ok(())
+    };
+    let mut p = Pipe::open(c, node, "input-home").map_err(|e| if e.contains("unsupported service") { format!("{e} (its hub is from before app homes: it takes them once it updates)") } else { e })?;
+    p.send(format!("input-home {id} {hash}"), &mut got)?;
+    p.drain(&mut got)?;
+    home.ok_or_else(|| format!("{node}: no app home from input {}", &hash[..12]))
+}
+
+/// `cmd` with the placed inputs in its environment, as a `lease-run` takes one (`env K=V cmd`).
+pub fn with_inputs(cmd: &[String], placed: &[Placed]) -> Vec<String> {
+    if placed.is_empty() {
+        return cmd.to_vec();
+    }
+    let vars = placed.iter().map(|p| format!("{}={}", p.name, p.dir));
+    let rest = if cmd.first().is_some_and(|c| c == "env") { &cmd[1..] } else { cmd };
+    std::iter::once("env".to_string()).chain(vars).chain(rest.iter().cloned()).collect()
+}
+
 #[cfg(test)]
 mod read_tests {
     use super::*;
+
+    #[test]
+    fn vm_inputs_commit_only_verified_archives_in_the_requesting_lease() {
+        use makepad_agent_vm_proto::{BUILD_ARCHIVES, BUILD_INPUTS, BUILD_HOMES};
+        let root = std::env::temp_dir().join(format!("devhub-vm-input-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let data = b"private fixture";
+        std::fs::write(root.join("fixture"), data).unwrap();
+        let hash = input_hash(&root.join("fixture")).unwrap();
+        let tmp = root.join("first");
+        let send = |off: u64, size: u64, bytes: &[u8]| vm_input(&tmp, "input-put", &hash,
+            &format!("{hash} {off} {size} {}", b64(bytes)));
+        let have = |path| vm_input(path, "input-have", &hash, &hash).unwrap();
+        let home = || vm_input(&tmp, "input-home", &hash, &hash);
+        let len = data.len() as u64;
+        assert!(send(u64::MAX, u64::MAX, b"x").is_err());
+        assert!(send(0, 3, b"bad").is_err());
+        assert!(home().is_err());
+        assert_eq!(have(&tmp), None);
+        assert!(vm_input(&tmp, "input-have", "../bad", "").is_err());
+        assert_eq!(send(0, len, &data[..4]).unwrap(), None);
+        assert_eq!(have(&tmp), None);
+        let guest = Path::new(BUILD_INPUTS).join(&hash);
+        assert_eq!(send(4, len, &data[4..]).unwrap(), Some(guest.clone()));
+        assert_eq!(have(&tmp), Some(guest));
+        assert_eq!(home().unwrap(), Some(Path::new(BUILD_HOMES).join(&hash)));
+        assert_eq!(have(&root.join("second")), None);
+        assert!(send(0, 3, b"bad").is_err());
+        assert_eq!(std::fs::read(tmp.join(BUILD_ARCHIVES).join(hash)).unwrap(), data);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     /// A file saved after the manifest listed it ships with the mtime of the text that goes, not
     /// the manifest's older one (else the node's cargo keeps its old build of it).
@@ -478,11 +1067,145 @@ mod read_tests {
         assert_ne!(mtime, listed[0].mtime_us, "not the listing's");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A file rewritten in place with its size and its mtime second kept ships its new text at
+    /// once: by its nanoseconds, and where git staged it in its index's second or later (there
+    /// its whole stat can be kept), by its content. Status went by the size and the second, so
+    /// such an edit stayed the committed text on the node (11-06).
+    #[cfg(feature = "checkout")]
+    #[test]
+    fn an_in_place_edit_keeping_size_and_mtime_second_ships() {
+        use std::io::Write;
+        use std::time::Duration;
+        let repo = std::env::temp_dir().join(format!("devhub-ship-racy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| crate::orch::git(&repo, &[&["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"][..], args].concat()).unwrap().trim().to_string();
+        let write = |p: &str, text: &str, at: std::time::SystemTime| {
+            let mut f = std::fs::File::create(repo.join(p)).unwrap();
+            f.write_all(text.as_bytes()).unwrap();
+            f.set_modified(at).unwrap();
+        };
+        let now = crate::proto::wall_ms() / 1000;
+        let at = |secs: u64, ms: u64| UNIX_EPOCH + Duration::from_secs(secs) + Duration::from_millis(ms);
+        write("old.rs", "fn a() {}\n", at(now - 100, 100));
+        write("racy.rs", "fn b() {}\n", at(now + 100, 100));
+        git(&["init", "-q", "-b", "work"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "base"]);
+        let pin = crate::lease::Pin::at(&git(&["rev-parse", "HEAD"]));
+        assert_eq!(uncommitted(&repo, &pin).unwrap(), (vec![], vec![]), "racily clean files of their text are clean");
+        write("old.rs", "fn x() {}\n", at(now - 100, 200));
+        write("racy.rs", "fn y() {}\n", at(now + 100, 100));
+        assert_eq!(uncommitted(&repo, &pin).unwrap().0, ["old.rs", "racy.rs"]);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_id_tracks_executable_changes_without_changing_plain_files() {
+        let dir = std::env::temp_dir().join(format!("devhub-ship-mode-{}", std::process::id()));
+        let staged = dir.join("staged");
+        let paths = ["run".to_string()];
+        let hash = blob_hash(b"same");
+        let plain = source_id("pin", &[("run".into(), hash.clone())], &[]);
+        let executable = source_id("pin", &[("run".into(), source_hash(hash, true))], &[]);
+        assert_ne!(plain, executable);
+        for (exec, expected) in [(0, &plain), (1, &executable), (0, &plain)] {
+            put(&staged, &format!("0 4 1 {exec} {} {}", b64(b"run"), b64(b"same"))).unwrap();
+            assert_eq!(&source_in(&staged, "pin", &paths, &[]), expected);
+            std::fs::copy(staged.join("run"), dir.join("run")).unwrap();
+            assert_eq!(&source_from_stage(&dir, &staged, "pin", &paths, &[]), expected);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file = dir.join("run");
+            for (mode, expected) in [(0o755, &executable), (0o655, &plain), (0o700, &executable)] {
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+                let (data, _, exec) = snapshot_file(&file, &staged.join("run")).unwrap();
+                assert_eq!(data, b"same");
+                assert_eq!(exec, expected == &executable);
+                assert_eq!(&source_in(&staged, "pin", &paths, &[]), expected);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "checkout")]
+    #[test]
+    fn a_held_parent_supplies_external_pack_deltas_by_path() {
+        use makepad_git::{oid::hash_object, Object};
+        let mut objects = BTreeMap::new();
+        let mut put = |kind: ObjectKind, data: Vec<u8>| {
+            let id = hash_object(kind.as_str(), &data);
+            objects.insert(id, Object { kind, data });
+            id
+        };
+        let mut text = b"some unchanged source lines\n".repeat(256);
+        let before = put(ObjectKind::Blob, text.clone());
+        text.extend_from_slice(b"one edit\n");
+        let blob = put(ObjectKind::Blob, text);
+        let tree = |oid: ObjectId| [b"100644 source.rs\0".as_slice(), oid.as_bytes()].concat();
+        let old = put(ObjectKind::Tree, tree(before));
+        let root = put(ObjectKind::Tree, tree(blob));
+        let who = "Test <test@example.com> 0 +0000";
+        let parent = put(ObjectKind::Commit, format!("tree {old}\nauthor {who}\ncommitter {who}\n\nbase\n").into_bytes());
+        let tip = put(ObjectKind::Commit, format!("tree {root}\nparent {parent}\nauthor {who}\ncommitter {who}\n\nedit\n").into_bytes());
+        let held = [parent, old, before];
+        let mut sent = BTreeSet::new();
+        send_git_tree(tip, |oid| Ok(objects[oid].clone()),
+            |ids| Ok(ids.iter().copied().filter(|id| !held.contains(id)).collect()), |bytes| {
+                let pack = makepad_git::verify_and_index_thin_pack(bytes, |id| {
+                    assert!(held.contains(id));
+                    Some((objects[id].kind, objects[id].data.clone()))
+                }).unwrap();
+                assert!(pack.is_thin && makepad_git::verify_and_index_thin_pack(bytes, |_| None).is_err());
+                sent.extend(pack.objects.into_iter().map(|(oid, _)| oid));
+                Ok(())
+            }).unwrap();
+        assert_eq!(sent, BTreeSet::from([tip, root, blob]));
+    }
+
+    #[test]
+    fn an_atomic_writes_temp_file_never_ships() {
+        assert!(never_ships("libs/demo/src/support.rs.tmp.81511.2d68cbffff10"));
+        assert!(never_ships_named("src/lib.rs.tmp.7.ab"));
+        assert!(never_ships("local/bench.sh") && never_ships("apps/commercial/local/a") && never_ships("apps/source-library/local"));
+        for keep in ["src/a.tmp.rs", "src/tmp.1.ab", "src/a.rs.tmp.81511", "src/a.rs.tmp.x1.ab", "src/a.rs.tmp.1.xyz", "src/a.rs", "apps/source-library/src/local.rs", "apps/local.rs"] {
+            assert!(!never_ships(keep), "{keep}");
+        }
+    }
+
+    /// A command that names a file in the lane's `local/` is refused before it asks, unless
+    /// `DEVHUB_ALSO` ships it: its box would not have it (L1864458, 11-26). Tracked paths, build
+    /// output and paths that are not here are not refused.
+    #[test]
+    fn a_command_naming_a_local_file_that_does_not_ship_is_refused() {
+        let base = std::env::temp_dir().join(format!("devhub-unshipped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for f in ["local/x.ps1", "local/dir/a.sh", "src/a.rs", "target/host/x", "apps/demo/local/y.sh"] {
+            std::fs::create_dir_all(base.join(f).parent().unwrap()).unwrap();
+            std::fs::write(base.join(f), b"").unwrap();
+        }
+        let argv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let named = |cwd: &str, cmd: &[&str], also: &[&str]| named_unshipped(&base, cwd, &argv(cmd), &argv(also));
+        assert_eq!(named("", &["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "local\\x.ps1"], &[]).as_deref(), Some("local/x.ps1"), "a Windows path's script");
+        assert_eq!(named("", &["sh", "-c", "cd src && bash ./local/dir/a.sh --x"], &[]).as_deref(), Some("local/dir/a.sh"), "a shell's -c text");
+        assert_eq!(named("", &["tool", "--input=local/x.ps1"], &[]).as_deref(), Some("local/x.ps1"), "a flag's value");
+        assert_eq!(named("apps/demo", &["bash", "local/y.sh"], &[]).as_deref(), Some("apps/demo/local/y.sh"), "relative to the run's cwd");
+        let inside_tree = format!("{}/local/x.ps1", base.display());
+        assert_eq!(named("apps/demo", &["bash", &inside_tree], &[]).as_deref(), Some("local/x.ps1"), "an absolute path into the tree");
+        assert_eq!(named("", &["sh", "-c", "bash local/dir/a.sh"], &["local/dir/"]), None, "DEVHUB_ALSO ships its dir");
+        assert_eq!(named("", &["bash", "local/x.ps1"], &["local/x.ps1"]), None, "DEVHUB_ALSO ships the file");
+        assert_eq!(named("", &["cat", "src/a.rs", "target/host/x", "local/missing.sh", "local"], &[]), None, "tracked, build output, not here, a bare dir name");
+        assert!(unshipped_refusal("local/x.ps1").contains("DEVHUB_ALSO=local/x.ps1"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn have_put_link_on_a_work_dir() {
@@ -569,15 +1292,20 @@ mod tests {
     }
 }
 
-/// The repositories of a tree pinned at `pin`: (dir, commit, path prefix in the tree).
-fn pinned_repos(root: &Path, pin: &super::Pin) -> Vec<(PathBuf, String, &'static str)> {
-    std::iter::once((root.to_path_buf(), pin.makepad.clone(), "")).chain(pin.commercial.clone().map(|s| (root.join("apps/commercial"), s, "apps/commercial/"))).collect()
+/// The repositories of a tree pinned at `pin`: (dir, commit, path prefix in the tree). A nested one
+/// the tree lacks is read in the user's checkout ([`crate::nested::checkout`]): a lane's runs pin
+/// each followed one at its landed tip (11-19).
+fn pinned_repos(root: &Path, pin: &super::Pin) -> Vec<(PathBuf, String, String)> {
+    pin.repos().into_iter().map(|(name, sha, prefix)| {
+        let dir = if prefix.is_empty() { root.to_path_buf() } else { crate::nested::checkout(root, name).unwrap_or_else(|| root.join(crate::nested::dir(name))) };
+        (dir, sha.to_string(), prefix)
+    }).collect()
 }
 
 /// Whether `path` (in the tree) belongs to the repository with `prefix` under `pin`: the makepad
-/// side leaves a pinned nested commercial checkout's paths to it.
+/// side leaves each pinned nested repository's paths to it.
 fn in_repo(pin: &super::Pin, prefix: &str, path: &str) -> bool {
-    if prefix.is_empty() { !(pin.commercial.is_some() && path.starts_with("apps/commercial/")) } else { path.starts_with(prefix) }
+    if prefix.is_empty() { pin.repo_of(path).0 == "makepad" } else { path.starts_with(prefix) }
 }
 
 /// The blob of the file at `path` in `tree` (a file or a symlink; None for nothing, a folder or a
@@ -601,7 +1329,7 @@ fn blob_at(repo: &mut makepad_git::Repository, tree: &makepad_git::ObjectId, pat
 fn pin_blobs(root: &Path, pin: &super::Pin, paths: &[String]) -> Result<std::collections::HashMap<String, String>, String> {
     let mut blobs = std::collections::HashMap::new();
     for (dir, sha, prefix) in pinned_repos(root, pin) {
-        let mine: Vec<&String> = paths.iter().filter(|p| in_repo(pin, prefix, p)).collect();
+        let mine: Vec<&String> = paths.iter().filter(|p| in_repo(pin, &prefix, p)).collect();
         if mine.is_empty() { continue; }
         let found = crate::gitread::with(&dir, |p, repo| -> Result<Vec<Option<makepad_git::ObjectId>>, String> {
             let commit = crate::gitread::resolve(p, repo, &sha).ok_or_else(|| format!("{}: no commit {sha}", dir.display()))?;
@@ -613,6 +1341,46 @@ fn pin_blobs(root: &Path, pin: &super::Pin, paths: &[String]) -> Result<std::col
         }
     }
     Ok(blobs)
+}
+
+/// Reads a regular file's entry at the pin; no symlink in the path is followed (11-15).
+fn with_pin_file<T>(root: &Path, pin: &super::Pin, path: &str, read: impl FnOnce(&mut makepad_git::Repository, &makepad_git::TreeEntry) -> Result<T, String>) -> Result<Option<T>, String> {
+    if !inside(path) { return Err(format!("{path}: not a path inside the tree")); }
+    for (dir, rev, prefix) in pinned_repos(root, pin) {
+        if !in_repo(pin, &prefix, path) { continue; }
+        return crate::gitread::with(&dir, |p, repo| {
+            let commit = crate::gitread::resolve(p, repo, &rev).ok_or_else(|| format!("{path}: no commit {rev}"))?;
+            let mut tree = repo.read_commit(&commit).map_err(|e| format!("{path}: {rev}: {e}"))?.tree;
+            let mut parts = path[prefix.len()..].split('/').peekable();
+            let mut part = prefix.trim_end_matches('/').to_string();
+            while let Some(name) = parts.next() {
+                if !part.is_empty() { part.push('/'); }
+                part.push_str(name);
+                let t = repo.read_tree(&tree).map_err(|e| format!("{path}: {rev}: {e}"))?;
+                let Some(e) = t.entries.iter().find(|e| e.name == name) else { return Ok(None) };
+                if e.mode == 0o120000 { return Err(format!("{path}: through the symlink {part} in {rev}, which a ship sends as a link")); }
+                if e.is_gitlink() { return Err(format!("{path}: {part} in {rev} is a gitlink")); }
+                if parts.peek().is_none() {
+                    if !e.is_blob() { return Err(format!("{path}: {part} in {rev} is not a file")); }
+                    return read(repo, e).map(Some);
+                }
+                if !e.is_tree() { return Err(format!("{path}: {part} in {rev} is not a folder")); }
+                tree = e.oid;
+            }
+            Ok(None)
+        }).ok_or_else(|| format!("{}: not a git repository", dir.display()))?;
+    }
+    Ok(None)
+}
+
+/// The pin's file bytes, never the worktree's; a missing entry is None (11-15).
+pub fn pin_file(root: &Path, pin: &super::Pin, path: &str) -> Result<Option<Vec<u8>>, String> {
+    with_pin_file(root, pin, path, |repo, e| repo.read_blob(&e.oid).map_err(|e| format!("{path}: {e}")))
+}
+
+/// The mode from the same tree entry as [`pin_file`], for staging its patched copy.
+pub fn pin_mode(root: &Path, pin: &super::Pin, path: &str) -> Result<Option<u32>, String> {
+    with_pin_file(root, pin, path, |_, e| Ok(e.mode))
 }
 
 /// The base blob of each shipped path at the pin, as `ship-done` sends them: `new` where the pin
@@ -651,7 +1419,8 @@ pub fn uncommitted_seen(monitor: &crate::monitor::Monitor, root: &Path, pin: &su
 /// ships, a path gone is a deletion when the pin has it.
 fn uncommitted_with(root: &Path, pin: &super::Pin, dirty: impl Fn(&Path) -> Result<(String, Vec<String>), String>) -> Result<(Vec<String>, Vec<String>), String> {
     let mut paths = std::collections::BTreeSet::new();
-    for (dir, sha, prefix) in pinned_repos(root, pin) {
+    // (a nested repository the tree lacks, read in the user's checkout, holds nothing of the lane's)
+    for (dir, sha, prefix) in pinned_repos(root, pin).into_iter().filter(|(dir, _, _)| dir.starts_with(root)) {
         let (head, mut rel) = dirty(&dir)?;
         if head != sha {
             let id = |s: &str| makepad_git::ObjectId::from_hex(s).map_err(|e| format!("{s}: {e}"));
@@ -662,7 +1431,7 @@ fn uncommitted_with(root: &Path, pin: &super::Pin, dirty: impl Fn(&Path) -> Resu
                 makepad_git::TreeChange::Added { path, .. } | makepad_git::TreeChange::Modified { path, .. } | makepad_git::TreeChange::Deleted { path, .. } => path,
             }));
         }
-        paths.extend(rel.into_iter().map(|p| format!("{prefix}{p}")).filter(|p| in_repo(pin, prefix, p) && !never_ships(p)));
+        paths.extend(rel.into_iter().map(|p| format!("{prefix}{p}")).filter(|p| in_repo(pin, &prefix, p) && !never_ships(p)));
     }
     let (mut changed, mut gone) = (Vec::new(), Vec::new());
     for p in paths {

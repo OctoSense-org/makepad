@@ -5,11 +5,11 @@ use super::*;
 use std::process::Command;
 
 fn asm_intel(src: &str) -> Result<Output, AsmError> {
-    assemble(Arch::X64, Format::Elf, Kind::Global, &[Piece::Text(src.to_string())], &[], false)
+    assemble(TargetArch::X64, Format::Elf, Kind::Global, &[Piece::Text(src.to_string())], &[], false)
 }
 
 fn asm_att(src: &str) -> Result<Output, AsmError> {
-    assemble(Arch::X64, Format::Elf, Kind::Global, &[Piece::Text(src.to_string())], &[], true)
+    assemble(TargetArch::X64, Format::Elf, Kind::Global, &[Piece::Text(src.to_string())], &[], true)
 }
 
 fn text(o: &Output) -> Vec<u8> {
@@ -711,7 +711,7 @@ fn sym(n: &str) -> SymRef {
 fn run_ops(template: &str, args: &[Arg]) -> Output {
     let names: Vec<(String, u32)> = Vec::new();
     let pieces = parse_template(&[template], &names, args.len() as u32, args.len() as u32, false).unwrap();
-    assemble(Arch::X64, Format::Elf, Kind::Inline, &pieces, args, false).unwrap_or_else(|e| panic!("{}", e))
+    assemble(TargetArch::X64, Format::Elf, Kind::Inline, &pieces, args, false).unwrap_or_else(|e| panic!("{}", e))
 }
 
 #[test]
@@ -722,17 +722,17 @@ fn placeholders_registers() {
     assert_eq!(text(&o), bytes("mov rdx, rbp"));
     // explicit modifiers
     let pieces = vec![Piece::Text("mov ".into()), Piece::Op(0, Some('e')), Piece::Text(", ".into()), Piece::Op(1, Some('l'))];
-    let o = assemble(Arch::X64, Format::Elf, Kind::Inline, &pieces, &[Arg::Reg(PReg::int(8)), Arg::Reg(PReg::int(6))], false);
+    let o = assemble(TargetArch::X64, Format::Elf, Kind::Inline, &pieces, &[Arg::Reg(PReg::int(8)), Arg::Reg(PReg::int(6))], false);
     assert!(o.is_err(), "size mismatch must be an error");
     let pieces = vec![Piece::Text("add ".into()), Piece::Op(0, Some('l')), Piece::Text(", ".into()), Piece::Op(1, Some('l'))];
-    let o = assemble(Arch::X64, Format::Elf, Kind::Inline, &pieces, &[Arg::Reg(PReg::int(6)), Arg::Reg(PReg::int(1))], false).unwrap();
+    let o = assemble(TargetArch::X64, Format::Elf, Kind::Inline, &pieces, &[Arg::Reg(PReg::int(6)), Arg::Reg(PReg::int(1))], false).unwrap();
     assert_eq!(text(&o), bytes("add sil, cl"));
     let pieces = vec![Piece::Text("mov ".into()), Piece::Op(0, Some('h')), Piece::Text(", ".into()), Piece::Op(1, Some('l'))];
-    let o = assemble(Arch::X64, Format::Elf, Kind::Inline, &pieces, &[Arg::Reg(PReg::int(1)), Arg::Reg(PReg::int(3))], false).unwrap();
+    let o = assemble(TargetArch::X64, Format::Elf, Kind::Inline, &pieces, &[Arg::Reg(PReg::int(1)), Arg::Reg(PReg::int(3))], false).unwrap();
     assert_eq!(text(&o), bytes("mov ch, bl"));
     // vector modifiers
     let pieces = vec![Piece::Text("vaddps ".into()), Piece::Op(0, Some('y')), Piece::Text(", ".into()), Piece::Op(1, Some('y')), Piece::Text(", ".into()), Piece::Op(2, Some('y'))];
-    let o = assemble(Arch::X64, Format::Elf, Kind::Inline, &pieces, &[Arg::Reg(PReg::vec(1)), Arg::Reg(PReg::vec(9)), Arg::Reg(PReg::vec(3))], false).unwrap();
+    let o = assemble(TargetArch::X64, Format::Elf, Kind::Inline, &pieces, &[Arg::Reg(PReg::vec(1)), Arg::Reg(PReg::vec(9)), Arg::Reg(PReg::vec(3))], false).unwrap();
     assert_eq!(text(&o), bytes("vaddps ymm1, ymm9, ymm3"));
     // call {f} with a register operand; memory with a register base
     let o = run_ops("call {0}\nmov {1}, [{0} + 8]", &[Arg::Reg(PReg::int(11)), Arg::Reg(PReg::int(0))]);
@@ -831,8 +831,8 @@ fn errors() {
         ("mov ah, sil", "high-byte"),
         ("mov rax, [rsp + rsp]", "rsp cannot be an index"),
         ("mov rax, [rax + rbx*3]", "scale"),
-        ("vaddps xmm16, xmm1, xmm2", "EVEX"),
-        ("vaddps zmm0, zmm1, zmm2", "zmm"),
+        ("addps xmm16, xmm1", "EVEX"),
+        ("vpand zmm0, zmm1, zmm2", "zmm"),
         ("jmp 5", "absolute"),
         ("push ebx", "unsupported operands for `push`"),
     ] {
@@ -870,4 +870,41 @@ fn explicit_text_registers() {
 fn att_syntax_basics() {
     let o = asm_att("movl $5, (%rax)\nmovq %fs:0, %rax").unwrap();
     assert_eq!(text(&o), bytes("mov dword ptr [rax], 5\nmov rax, qword ptr fs:[0]"));
+}
+
+/// `.seh_*` directives (Windows x64 unwind info): the function each describes, the UNWIND_INFO
+/// it gives (the bytes LLVM writes for these prologues), and what they refuse.
+#[test]
+fn seh_directives_describe_functions_and_their_unwind_info() {
+    let coff = |src: &str| assemble(TargetArch::X64, Format::Coff, Kind::Global, &[Piece::Text(src.to_string())], &[], false);
+    let coff_att = |src: &str| assemble(TargetArch::X64, Format::Coff, Kind::Global, &[Piece::Text(src.to_string())], &[], true);
+    // a frame record and a handler (relax_base's stack.rs last frame), one byte into the block
+    let o = coff("nop\n.globl f\nf:\n.seh_proc f\n.seh_handler h, @except\npush rbp\n.seh_pushreg rbp\nsub rsp, 32\n.seh_stackalloc 32\nlea rbp, [rsp + 32]\n.seh_setframe rbp, 32\n.seh_endprologue\ncall rdx\nnop\nadd rsp, 32\npop rbp\nret\n.seh_endproc\n").unwrap();
+    let f = SehProc { section: 0, start: 1, end: 20, prologue: 10, frame: Some((5, 2)), ops: vec![(1, SehOp::PushReg(5)), (5, SehOp::Alloc(32)), (10, SehOp::SetFrame)], handler: Some(("h".to_string(), 1)) };
+    assert_eq!(o.seh, vec![f.clone()], "the function's description");
+    assert_eq!(hex(&f.unwind_info(0x1234)), "09 0a 03 25 0a 03 05 32 01 50 00 00 34 12 00 00", "codes latest first, padded to an even count, then the handler");
+    // no frame register, no handler; a large allocation and saves by offset
+    let o = coff("g:\n.seh_proc g\npush rbx\n.seh_pushreg rbx\nsub rsp, 0x1000\n.seh_stackalloc 0x1000\nmov [rsp + 0x20], rsi\n.seh_savereg rsi, 0x20\nmovaps [rsp + 0x30], xmm6\n.seh_savexmm xmm6, 0x30\n.seh_endprologue\nret\n.seh_endproc\n").unwrap();
+    assert_eq!(o.seh.len(), 1);
+    assert_eq!((o.seh[0].prologue, &o.seh[0].ops[..]), (18, &[(1, SehOp::PushReg(3)), (8, SehOp::Alloc(0x1000)), (13, SehOp::SaveReg(6, 0x20)), (18, SehOp::SaveXmm(6, 0x30))][..]));
+    assert_eq!(hex(&o.seh[0].unwind_info(0)), "01 12 07 00 12 68 03 00 0d 64 04 00 08 01 00 02 01 30 00 00", "UWOP_ALLOC_LARGE in eights, the saves scaled");
+    // AT&T registers, both handler kinds
+    let o = coff_att(".seh_proc g\npushq %rbx\n.seh_pushreg %rbx\n.seh_handler h, @except, @unwind\n.seh_endprologue\nret\n.seh_endproc\n").unwrap();
+    assert_eq!((&o.seh[0].ops[..], o.seh[0].handler.as_ref().map(|h| h.1)), (&[(1, SehOp::PushReg(3))][..], Some(3)));
+    for (src, why) in [
+        ("push rbx\n.seh_pushreg rbx\n", "outside a function"),
+        (".seh_proc f\npush rbx\n.seh_pushreg rbx\n.seh_endprologue\nret\n", "without its .seh_endproc"),
+        (".seh_proc f\nsub rsp, 12\n.seh_stackalloc 12\n.seh_endprologue\n.seh_endproc\n", "multiple of 8"),
+        (".seh_proc f\n.seh_endprologue\npush rbx\n.seh_pushreg rbx\n.seh_endproc\n", "after .seh_endprologue"),
+        (".seh_proc f\npush rbx\n.seh_pushreg rbx\n.seh_endproc\n", "no .seh_endprologue"),
+        (".seh_proc f\n.seh_handler h\n.seh_endprologue\n.seh_endproc\n", "neither @except nor @unwind"),
+        (".seh_proc f\n.seh_pushreg xmm6\n.seh_endprologue\n.seh_endproc\n", "64-bit integer register"),
+    ] {
+        let e = coff(src).err().unwrap_or_else(|| panic!("`{}` assembles", src));
+        assert!(e.msg.contains(why), "`{}`: {}", src, e.msg);
+    }
+    let e = assemble(TargetArch::X64, Format::Coff, Kind::Inline, &[Piece::Text(".seh_pushreg rbx".to_string())], &[], false).err().expect("inline .seh_ assembles");
+    assert!(e.msg.contains("inline assembly"), "{}", e.msg);
+    let e = asm_intel(".seh_proc f\n.seh_endprologue\n.seh_endproc\n").err().expect(".seh_ assembles for ELF");
+    assert!(e.msg.contains("COFF only"), "{}", e.msg);
 }

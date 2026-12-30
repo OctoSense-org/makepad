@@ -98,7 +98,7 @@ impl Computation {
             ConstKind::Placeholder(_) => self.flags |= F::HAS_CT_PLACEHOLDER.0 | F_NONCONC,
             ConstKind::Alias(_, alias) => {
                 self.flags |= F_PROJ | F::HAS_ALIAS.0;
-                for arg in &*alias.args {
+                for arg in tys.list(alias.args) {
                     match *arg {
                         GenericArg::Type(t) => { self.flags |= tys.fl(t); self.ty(tys, t, binders); }
                         GenericArg::Const(ct) => self.ct(tys, ct, binders),
@@ -140,7 +140,7 @@ impl Types {
         use crate::consts::{ConstKind, GenericArg};
         let mut depth = 0;
         match self.const_kind(ct) {
-            ConstKind::Alias(_, alias) => for arg in &*alias.args {
+            ConstKind::Alias(_, alias) => for arg in self.list(alias.args) {
                 depth = depth.max(match *arg {
                     GenericArg::Type(ty) => self.depth(ty) as u16,
                     GenericArg::Const(ct) => self.const_depth(ct),
@@ -231,7 +231,7 @@ impl Types {
             TyKind::Closure(_, _, crate::types::ClosureArgs { parent_args: o, closure_kind_ty, closure_sig_as_fn_ptr_ty: s, tupled_upvars_ty: u }) => for t in [s, u, o, closure_kind_ty] { c.ty(self, *t, 0); },
             TyKind::Const(ct) => c.ct(self, *ct, 0),
             TyKind::Bool | TyKind::Char | TyKind::Str | TyKind::Int(_) | TyKind::Float(_) |
-            TyKind::Foreign(_) | TyKind::Never | TyKind::Param(_) | TyKind::Error => {}
+            TyKind::Shape(_) | TyKind::Foreign(_) | TyKind::Never | TyKind::Param(_) | TyKind::Error => {}
             TyKind::Infer(_) | TyKind::IntVar(_) | TyKind::FloatVar(_) => c.flags |= TypeFlags::HAS_NON_REGION_INFER.0,
         }
         (c.flags, c.outer)

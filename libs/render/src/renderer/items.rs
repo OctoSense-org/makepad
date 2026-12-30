@@ -141,6 +141,10 @@ pub(super) struct ItemState {
     pub(super) glow: Vec<Vec3f>,
     /// The custom materials this frame's items draw through.
     used_custom: Vec<String>,
+    pub(super) recorded_pass: Option<DrawPassId>,
+    /// This frame drew an item through another lane than its own because
+    /// its own lane's pipeline was not ready.
+    pub(super) fallback: bool,
     /// Items this frame the model lanes do not draw (lines, points, cards,
     /// models, unresolved buffers), for a host's diagnostics.
     pub(super) skipped: usize,
@@ -148,6 +152,9 @@ pub(super) struct ItemState {
     images: HashMap<TextureRef, (usize, usize, Arc<Vec<u8>>)>,
     /// Their mipped forms, by use.
     prepared: HashMap<(TextureRef, u8), Arc<PreparedTexture>>,
+    /// ORM maps with a separate occlusion map packed into red, mipped, by
+    /// (metallic-roughness map, occlusion map).
+    packed_orm: HashMap<(Option<TextureRef>, TextureRef), Arc<PreparedTexture>>,
 }
 
 /// What of a material the uploaded model carries (the base colour is the
@@ -162,8 +169,15 @@ fn material_key(m: &MaterialFrame) -> u64 {
             for v in [p.metallic, p.roughness, p.emissive.x, p.emissive.y, p.emissive.z, p.clearcoat, p.flake, p.rim, p.normal_scale, p.occlusion_strength] {
                 f(&mut h, v);
             }
+            let (a, s) = (p.attenuation_color, p.subsurface_color);
+            for v in [p.transmission, p.ior, p.thickness, a.x, a.y, a.z, p.attenuation_distance, p.subsurface, s.x, s.y, s.z, p.clearcoat_roughness] {
+                f(&mut h, v);
+            }
             for map in [p.base_map, p.normal_map, p.metal_rough_map, p.emissive_map, p.occlusion_map] {
                 map.hash(&mut h);
+            }
+            for v in [p.porosity, p.wear] {
+                v.map(f32::to_bits).hash(&mut h);
             }
         }
         MaterialKind::Unlit(u) => {
@@ -176,8 +190,12 @@ fn material_key(m: &MaterialFrame) -> u64 {
         }
     }
     (m.side == Side::Double).hash(&mut h);
+    std::mem::discriminant(&m.blend).hash(&mut h);
     match m.blend {
-        Blend::Mask { cutoff } => f(&mut h, cutoff),
+        Blend::Mask { cutoff } => {
+            f(&mut h, cutoff);
+            f(&mut h, base_color(m).w);
+        }
         // A blended material's alpha is the layer's (the lanes blend by it).
         Blend::Over | Blend::Add | Blend::Multiply | Blend::Screen => f(&mut h, base_color(m).w),
         Blend::Opaque => {}
@@ -235,6 +253,7 @@ impl Renderer {
     pub fn unregister_image(&mut self, r: TextureRef) {
         self.items.images.remove(&r);
         self.items.prepared.retain(|(k, _), _| *k != r);
+        self.items.packed_orm.retain(|(orm, occlusion), _| *orm != Some(r) && *occlusion != r);
     }
 
     pub fn has_image(&self, r: TextureRef) -> bool {
@@ -247,17 +266,46 @@ impl Renderer {
         if let Some(t) = self.items.prepared.get(&key) {
             return Some(t.clone());
         }
-        let (width, height, rgba) = self.items.images.get(&r)?;
-        let (width, height) = (*width, *height);
-        let mut image = ImageBuffer::default();
-        image.width = width;
-        image.height = height;
-        // 0xAARRGGBB words (the lanes sample them as BGRA), top row first
-        // at v = 0, as glTF's uv reads them.
-        image.data = rgba.chunks_exact(4).map(|p| (p[3] as u32) << 24 | (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect();
-        let t = Arc::new(PreparedTexture::prepare(image, semantic));
+        let t = Arc::new(PreparedTexture::prepare(self.item_pixels(r)?, semantic));
         self.items.prepared.insert(key, t.clone());
         Some(t)
+    }
+
+    /// A registered image as 0xAARRGGBB words (the lanes sample them as
+    /// BGRA), top row first at v = 0, as glTF's uv reads them.
+    fn item_pixels(&self, r: TextureRef) -> Option<ImageBuffer> {
+        let (width, height, rgba) = self.items.images.get(&r)?;
+        let mut image = ImageBuffer::default();
+        image.width = *width;
+        image.height = *height;
+        image.data = rgba.chunks_exact(4).map(|p| (p[3] as u32) << 24 | (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect();
+        Some(image)
+    }
+
+    /// A material's ORM map: `orm` (metallic-roughness) carrying `occlusion`
+    /// in red, glTF's packing, which the lanes sample for all three. A
+    /// separate occlusion map is packed in once per pair (texture_pack.rs
+    /// `pack_occlusion_into_orm`; green and blue white without a
+    /// metallic-roughness map); the same map for both is packed already.
+    fn item_orm(&mut self, orm: Option<TextureRef>, occlusion: Option<TextureRef>) -> Option<Arc<PreparedTexture>> {
+        let Some(occlusion) = occlusion.filter(|o| orm != Some(*o) && self.items.images.contains_key(o)) else {
+            return orm.and_then(|r| self.item_image(r, PixelSemantic::Data));
+        };
+        if let Some(t) = self.items.packed_orm.get(&(orm, occlusion)) {
+            return Some(t.clone());
+        }
+        let packed = crate::texture_pack::pack_occlusion_into_orm(orm.and_then(|r| self.item_pixels(r)).as_ref(), &self.item_pixels(occlusion)?);
+        let t = Arc::new(PreparedTexture::prepare(packed, PixelSemantic::Data));
+        self.items.packed_orm.insert((orm, occlusion), t.clone());
+        Some(t)
+    }
+
+    pub(super) fn recorded_shader_ready(&self, cx: &Cx, id: DrawShaderId) -> bool {
+        match self.items.recorded_pass {
+            Some(pass) => cx.draw_shader_ready_in(id, pass),
+            // A fresh renderer can borrow material draws before it records a view.
+            None => cx.draw_shader_ready(id, self.hdr_output),
+        }
     }
 
     /// Whether every custom material the last frame's items used, and the
@@ -270,18 +318,77 @@ impl Renderer {
     /// (`environment_pending`); the host's next draw adopts it. Under an
     /// environment the stock IBL program's pipeline is waited for too
     /// (`stock_ibl_ready`): until it exists shiny stock models draw on the
-    /// analytic PBR lane.
+    /// analytic PBR lane. While a lamp casts shadows, the lamp shadows'
+    /// depth pipelines are waited for too: until they exist its faces hold
+    /// no casters.
     pub fn items_ready(&self, cx: &Cx) -> bool {
         if self.environment_pending() {
             return false;
         }
         // A material that is not installed (it did not build) draws through
         // the stock lane for good: nothing to wait for.
-        let custom = self.items.used_custom.iter().all(|name| self.custom_draws.get(name).and_then(|m| m.draw.draw_vars.draw_shader_id).is_none_or(|id| cx.draw_shader_ready(id, self.hdr_output)));
+        let custom = self.used_item_shaders().all(|id| self.recorded_shader_ready(cx, id));
         // Shiny models draw matte (no emission, no maps) until the PBR
         // pipeline exists; it is made once a frame has any.
-        let pbr = self.pbr_draw.as_ref().is_none_or(|d| d.skinned.draw_vars.draw_shader_id.is_some_and(|id| cx.draw_shader_ready(id, self.hdr_output)));
-        custom && pbr && self.stock_ibl_ready(cx)
+        let pbr = self.pbr_draw.as_ref().is_none_or(|d| d.skinned.draw_vars.draw_shader_id.is_some_and(|id| self.recorded_shader_ready(cx, id)));
+        // Shadowed lamps render their faces without casters until the depth pipelines exist.
+        custom && pbr && self.stock_ibl_ready(cx) && !self.clustered.shadows.draws_waiting(cx)
+    }
+
+    /// Whether this frame drew short of whole (the next frame draws it again): an item or
+    /// model through a stock lane while its material's pipeline is made, a shiny model on the
+    /// diffuse lane while the PBR pipeline is, or the lamps' shadow faces before their depth
+    /// pipelines were made, or VFX while their draws or particle atlas were being made.
+    pub fn drew_fallback(&self) -> bool {
+        self.items.fallback || !self.clustered.shadows.settled()
+    }
+
+    fn used_item_shaders(&self) -> impl Iterator<Item = DrawShaderId> + '_ {
+        self.items.used_custom.iter().filter_map(move |name| self.custom_draws.get(name)?.draw.draw_vars.draw_shader_id)
+    }
+
+    /// Whether the last draw needs recording again. A host composing several passes
+    /// keeps their outstanding pipelines so it can retry once each pass can draw.
+    pub fn record_item_fallback(&self, cx: &Cx, waiting: &mut Vec<(DrawPassId, DrawShaderId)>) -> bool {
+        if self.items_ready(cx) {
+            return self.drew_fallback();
+        }
+        if let Some(pass) = self.items.recorded_pass {
+            let pbr = self.pbr_draw.as_ref().and_then(|d| d.skinned.draw_vars.draw_shader_id);
+            let ibl = self.custom_draws.get(stock_ibl::STOCK_IBL_MATERIAL)
+                .filter(|_| !self.stock_ibl_ready(cx)).and_then(|m| m.draw.draw_vars.draw_shader_id);
+            for id in self.used_item_shaders().chain(pbr).chain(ibl) {
+                if !cx.draw_shader_ready_in(id, pass) && !waiting.contains(&(pass, id)) {
+                    waiting.push((pass, id));
+                }
+            }
+        }
+        true
+    }
+
+    /// What `items_ready` waits for, by name (empty: nothing), for a host's
+    /// log when a wait goes on: the environment, a custom material, the PBR
+    /// lane's shader or the stock IBL program's.
+    pub fn items_waiting_on(&self, cx: &Cx) -> Vec<String> {
+        let mut waits = Vec::new();
+        if self.environment_pending() {
+            waits.push(if self.environment_needs_draw() { "the environment (waits for a draw)" } else { "the environment (preparing)" }.to_string());
+        }
+        for name in &self.items.used_custom {
+            if self.custom_draws.get(name).and_then(|m| m.draw.draw_vars.draw_shader_id).is_some_and(|id| !self.recorded_shader_ready(cx, id)) {
+                waits.push(format!("material {name}'s pipeline"));
+            }
+        }
+        if self.pbr_draw.as_ref().is_some_and(|d| !d.skinned.draw_vars.draw_shader_id.is_some_and(|id| self.recorded_shader_ready(cx, id))) {
+            waits.push("the PBR lane's pipeline".to_string());
+        }
+        if !self.stock_ibl_ready(cx) {
+            waits.push("the stock IBL program's pipeline".to_string());
+        }
+        if self.clustered.shadows.draws_waiting(cx) {
+            waits.push("the lamp shadows' depth pipelines".to_string());
+        }
+        waits
     }
 
     /// Items the model lanes skipped last frame (lines, points, cards,
@@ -313,15 +420,27 @@ impl Renderer {
             pbr.roughness = p.roughness;
             surface.emissive = [p.emissive.x, p.emissive.y, p.emissive.z];
             surface.clearcoat = p.clearcoat;
+            pbr.transmission = p.transmission;
+            pbr.ior = p.ior;
+            pbr.thickness = p.thickness;
+            pbr.attenuation_color = p.attenuation_color;
+            pbr.attenuation_distance = p.attenuation_distance;
+            pbr.subsurface = p.subsurface;
+            pbr.subsurface_color = p.subsurface_color;
+            pbr.clearcoat_roughness = p.clearcoat_roughness;
+            pbr.weathering = crate::shaders::weathering::weather_material(p.porosity, p.wear);
             surface.flake = p.flake;
             surface.rim = p.rim;
             surface.normal_scale = if p.normal_map.is_some() { p.normal_scale } else { 0.0 };
-            surface.occlusion_strength = if p.occlusion_map.is_some() { p.occlusion_strength } else { 0.0 };
+            // The occlusion rides the ORM map's red channel (`item_orm`):
+            // without a resident occlusion map, red holds nothing to read.
+            surface.occlusion_strength = if p.occlusion_map.is_some_and(|r| self.items.images.contains_key(&r)) { p.occlusion_strength } else { 0.0 };
         }
         match material.blend {
             Blend::Mask { cutoff } => {
                 surface.alpha_mode = 1;
                 surface.alpha_cutoff = cutoff;
+                surface.base_alpha = base_color(material).w.clamp(0.0, 1.0);
             }
             // The lanes take a layer's opacity from its material, not the
             // instance tint.
@@ -333,6 +452,7 @@ impl Renderer {
         }
         pbr.surface = Some(Arc::new(surface));
         let model = crate::model::StaticModel {
+            material_name: Default::default(),
             vertices,
             indices: data.indices.clone(),
             texture_uri: None,
@@ -373,22 +493,18 @@ impl Renderer {
             prepared.main.cutout = t.cutout();
             prepared.main.texture = t;
         }
-        if let Some(t) = orm.and_then(|r| self.item_image(r, PixelSemantic::Data)) {
+        if let Some(t) = self.item_orm(orm, occlusion) {
             prepared.main.orm = t;
             prepared.main.orm_on = true;
         }
         let normal = normal.and_then(|r| self.item_image(r, PixelSemantic::Normal));
         let emissive = emissive.and_then(|r| self.item_image(r, PixelSemantic::Color));
-        let occlusion = occlusion.and_then(|r| self.item_image(r, PixelSemantic::Data));
         if let Some(s) = prepared.main.surface.as_mut() {
             if let Some(t) = normal {
                 s.normal = (*t).clone();
             }
             if let Some(t) = emissive {
                 s.emissive = (*t).clone();
-            }
-            if let Some(t) = occlusion {
-                s.occlusion = (*t).clone();
             }
         }
         self.install_static_preview(cx, &id, prepared, false)?;
@@ -450,11 +566,13 @@ impl Renderer {
 
     /// Append this frame's item instances to the placed models (removed
     /// again by [`Self::pop_item_instances`]).
-    pub(super) fn push_item_instances(&mut self, cx: &mut Cx, world: &World) {
+    pub(super) fn push_item_instances(&mut self, cx: &mut Cx, world: &World, pass: DrawPassId) {
         self.items.appended = 0;
         self.items.glow.clear();
         self.items.skipped = 0;
         self.items.used_custom.clear();
+        self.items.recorded_pass = Some(pass);
+        self.items.fallback = false;
         if world.items.is_empty() {
             return;
         }
@@ -511,6 +629,7 @@ impl Renderer {
                 out.push(ModelInstance {
                     model: model.clone(),
                     custom_material: custom.clone().map(|name| CustomMaterialInstance { name, params }),
+                    layer_materials: Vec::new(),
                     transform,
                     tint: vec4(shade.x, shade.y, shade.z, color.w * tint.w),
                     color_adjust: vec4(0.0, 1.0, 1.0, 0.0),
@@ -522,12 +641,12 @@ impl Renderer {
             }
         }
         self.items.appended = out.len();
-        self.placed_models.extend(out);
+        self.placed_models.append_items(out);
     }
 
     pub(super) fn pop_item_instances(&mut self) {
         let keep = self.placed_models.len().saturating_sub(self.items.appended);
-        self.placed_models.truncate(keep);
+        self.placed_models.truncate_items(keep);
         self.items.appended = 0;
         self.items.glow.clear();
     }

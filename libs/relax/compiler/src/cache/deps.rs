@@ -38,6 +38,7 @@
 //! expansions (`exp_names`, recorded with its code: cache.rs KIND_EXP_NAMES).
 use crate::ast::{ItemKind, UseTree};
 use crate::parser::ParsedFile;
+use std::sync::atomic::{AtomicU64, Ordering};
 use crate::program::{DefId, DefKind, Program, NO_DEF};
 use crate::sip::Sip128;
 use std::collections::HashMap;
@@ -147,12 +148,10 @@ fn scan_at(src: &[u8], segs: &[(u32, u32)], skip: &[(u32, u32)], names: &mut Vec
             if keyword(w) { continue; }
             let n = name_of(w);
             names.push(n);
-            // an invocation: `!` (not `!=`), then an opening bracket, whitespace allowed between
-            let mut j = i;
-            while j < b && src[j].is_ascii_whitespace() { j += 1; }
+            // An invocation permits trivia on both sides of the bang.
+            let j = skip_trivia(src, i, b);
             if j < b && src[j] == b'!' && src.get(j + 1) != Some(&b'=') {
-                let mut k = j + 1;
-                while k < b && src[k].is_ascii_whitespace() { k += 1; }
+                let k = skip_trivia(src, j + 1, b);
                 if k < b && matches!(src[k], b'(' | b'[' | b'{') && s >= rules_end {
                     invoked.push(if quiet_macro(w) { n | QUIET_BIT } else { n & !QUIET_BIT });
                     at.push(s as u32);
@@ -163,8 +162,9 @@ fn scan_at(src: &[u8], segs: &[(u32, u32)], skip: &[(u32, u32)], names: &mut Vec
                 }
                 // `macro_rules! name { .. }`: its body is rules, not invocations
                 if w == b"macro_rules" && s >= rules_end {
-                    let mut k = j + 1;
-                    while k < b && (src[k].is_ascii_whitespace() || is_ident_char(src[k])) { k += 1; }
+                    let mut k = k;
+                    while k < b && is_ident_char(src[k]) { k += 1; }
+                    let k = skip_trivia(src, k, b);
                     if k < b && matches!(src[k], b'(' | b'[' | b'{') { rules_end = group_end(src, k, b); }
                 }
             }
@@ -189,6 +189,18 @@ fn group_end(src: &[u8], mut i: usize, b: usize) -> usize {
         i += 1;
     }
     b
+}
+
+fn skip_trivia(src: &[u8], mut i: usize, b: usize) -> usize {
+    while i < b {
+        match src[i] {
+            c if c.is_ascii_whitespace() => i += 1,
+            b'/' if src.get(i + 1) == Some(&b'/') => while i < b && src[i] != b'\n' { i += 1; },
+            b'/' if src.get(i + 1) == Some(&b'*') => i = skip_block_comment(src, i, b),
+            _ => break,
+        }
+    }
+    i
 }
 
 /// Past a block comment starting at `i` (nested ones included).
@@ -265,7 +277,7 @@ struct Raw {
     keys: Vec<Name>,
     /// loud macros invoked in its text whose expansion it does not have (deps.rs file_nodes)
     invoked: Vec<Name>,
-    /// where (diagnostics: MAKEPAD_RUN_DEPS_DUMP)
+    /// where (diagnostics: RELAX_DEPS_DUMP)
     invoked_at: Vec<u32>,
     always: bool,
     /// a macro item left unexpanded: coarse whatever it invokes
@@ -370,6 +382,8 @@ pub(crate) struct Deps {
     /// a graph of edited text (Cache::keys_follow_text): per version it took a file from, the boot
     /// file its rows are under
     pub(crate) file_versions: HashMap<u32, u32>,
+    /// The last file version `node_file` compared the text of, and its answer (in the low half).
+    node_file_memo: AtomicU64,
     pub(crate) nodes_n: usize,
     /// the nodes this build walked (the others' rows came from the stored graph it was built over)
     pub(crate) walked: usize,
@@ -443,7 +457,7 @@ fn reached(pf: &ParsedFile) -> Vec<(u32, Option<u32>)> {
             ItemKind::Trait(r) => ast.list(ast.row(*r).items),
             ItemKind::Impl(r) => ast.list(ast.row(*r).items),
             ItemKind::ForeignMod(r) => ast.list(ast.row(*r).items),
-            ItemKind::Mod(Some(items)) => ast.list(*items),
+            ItemKind::Mod(crate::ast::Opt::Some(items)) => ast.list(*items),
             _ => &[],
         };
         for k in kids.iter().rev() { stack.push((k.0, Some(i))); }
@@ -487,55 +501,14 @@ fn minus(mut segs: Vec<(u32, u32)>, cut: &mut Vec<(u32, u32)>) -> Vec<(u32, u32)
     out
 }
 
-/// A piece's hash: its segments' text without comments, whitespace runs as one space (string
-/// literals as written): an edit of a comment or of the layout of the text keeps it.
-fn piece_hash(src: &[u8], kind: u32, segs: &[(u32, u32)]) -> u128 {
+/// The same token stream as the interface and body keys, including
+/// punctuation boundaries, literal contents and doc attributes.
+fn piece_hash(pf: &ParsedFile, kind: u32, segs: &[(u32, u32)]) -> u128 {
     let mut h = Sip128::new();
     h.str("dep-piece");
     h.u32(kind);
-    let mut buf: Vec<u8> = Vec::new();
     for &(a, b) in segs {
-        let (a, b) = ((a as usize).min(src.len()), (b as usize).min(src.len()));
-        buf.clear();
-        let mut i = a;
-        let mut space = false;
-        while i < b {
-            let c = src[i];
-            let skip_to = if c == b'/' && src.get(i + 1) == Some(&b'/') {
-                let mut j = i;
-                while j < b && src[j] != b'\n' { j += 1; }
-                Some(j)
-            } else if c == b'/' && src.get(i + 1) == Some(&b'*') {
-                Some(skip_block_comment(src, i, b))
-            } else {
-                None
-            };
-            if let Some(j) = skip_to { space = true; i = j; continue; }
-            if c.is_ascii_whitespace() { space = true; i += 1; continue; }
-            if space && !buf.is_empty() { buf.push(b' '); }
-            space = false;
-            let end = match c {
-                b'"' => string(src, i + 1, b, 0, &mut Vec::new()),
-                b'\'' => char_or_lifetime(src, i, b),
-                _ => {
-                    // a raw string keeps its text: `r#"..."#` is copied whole
-                    if (c == b'r' || c == b'b' || c == b'c') && (i == a || !is_ident_char(src[i - 1])) {
-                        let mut j = i + 1;
-                        if c != b'r' && src.get(j) == Some(&b'r') { j += 1; }
-                        let mut hs = 0;
-                        while j < b && src[j] == b'#' { hs += 1; j += 1; }
-                        if j < b && src[j] == b'"' && (src[i + 1] == b'r' || c == b'r' || hs == 0) {
-                            string(src, j + 1, b, if c == b'r' || src[i + 1] == b'r' { hs + 1 } else { 0 }, &mut Vec::new())
-                        } else { i + 1 }
-                    } else { i + 1 }
-                }
-            };
-            let end = end.max(i + 1).min(b);
-            buf.extend_from_slice(&src[i..end]);
-            i = end;
-        }
-        h.write(&buf);
-        h.u8(0xfe);
+        crate::reload::hash_tokens(&mut h, pf, a, b);
     }
     h.finish128()
 }
@@ -551,20 +524,17 @@ fn ty_names(pf: &ParsedFile, t: crate::ast::TyId, params: &[&str], out: &mut Vec
         Ty::Path(p) => {
             let segs = ast.segs(p.segs);
             for s in segs {
-                let w = pf.text(s.name);
+                let w = pf.seg_text(*s);
                 if !w.is_empty() && !keyword(w.as_bytes()) { out.push(name_of(w.as_bytes())); }
-                if let Some(ga) = ast.gargs(s.args()) {
+                if let Some(ga) = ast.gargs_kind(ast.seg_args(*s)) {
                     match ga {
-                        crate::ast::GenericArgs::Angle(l) => for g in ast.list(*l) {
-                            match g {
-                                crate::ast::GenericArg::Type(t) => { ty_names(pf, *t, params, out, depth + 1); }
-                                crate::ast::GenericArg::Binding(_, _, t) => { ty_names(pf, *t, params, out, depth + 1); }
-                                _ => {}
-                            }
+                        crate::ast::GenericArgsKind::Angle(l) => for g in ast.list(l) {
+                            if let Some(t) = g.type_or_binding(ast) { ty_names(pf, t, params, out, depth + 1); }
                         },
-                        crate::ast::GenericArgs::Paren(l, r) => {
-                            for t in ast.list(*l) { ty_names(pf, *t, params, out, depth + 1); }
-                            if let Some(r) = r { ty_names(pf, *r, params, out, depth + 1); }
+                        crate::ast::GenericArgsKind::Paren(row) => {
+                            let row = ast.row(row);
+                            for t in ast.list(row.inputs) { ty_names(pf, *t, params, out, depth + 1); }
+                            if let Some(r) = &row.ret.get() { ty_names(pf, *r, params, out, depth + 1); }
                         }
                     }
                 }
@@ -572,7 +542,7 @@ fn ty_names(pf: &ParsedFile, t: crate::ast::TyId, params: &[&str], out: &mut Vec
             if ast.qself(p).is_some() { return false; }
             match segs {
                 [one] => {
-                    let w = pf.text(one.name);
+                    let w = pf.seg_text(*one);
                     !(params.contains(&w) || primitive(w) || w == "Self")
                 }
                 [] => false,
@@ -598,12 +568,12 @@ fn use_names(pf: &ParsedFile, t: &UseTree, last: Option<&str>, out: &mut Vec<Nam
     let ast = &pf.ast;
     match t {
         UseTree::Path(seg, sub) => {
-            let w = pf.text(seg.name);
+            let w = pf.seg_text(*seg);
             use_names(pf, ast.use_tree(*sub), Some(w), out, glob, depth + 1);
         }
         UseTree::Name(seg, rename) => {
-            let w = pf.text(seg.name);
-            let bound = match rename {
+            let w = pf.seg_text(*seg);
+            let bound = match &rename.get() {
                 Some(r) => pf.text(*r),
                 None if w == "self" => last.unwrap_or(w),
                 None => w,
@@ -622,7 +592,7 @@ fn holes(dg: &super::items::FileDigest) -> Vec<(u32, u32)> {
 }
 
 /// One file's nodes.
-fn file_nodes(pf: &ParsedFile, dg: &super::items::FileDigest, path: &str) -> Vec<Raw> {
+fn file_nodes(pf: &ParsedFile, dg: &super::items::FileDigest, path: &str, positions: &super::items::InterfacePositions) -> Vec<Raw> {
     let ast = &pf.ast;
     let src: &[u8] = &pf.src;
     let all_holes = holes(dg);
@@ -644,7 +614,7 @@ fn file_nodes(pf: &ParsedFile, dg: &super::items::FileDigest, path: &str) -> Vec
             eh.str("dep-exp");
             for (x, y) in exp {
                 let t = pf.bytes(x, y);
-                eh.u128(piece_hash(t, 0, &[(0, t.len() as u32)]));
+                eh.u128(piece_hash(pf, 0, &[(x, y)]));
                 scan(t, &[(0, t.len() as u32)], &[], names, &mut Vec::new());
             }
             eh.finish128()
@@ -691,8 +661,9 @@ fn file_nodes(pf: &ParsedFile, dg: &super::items::FileDigest, path: &str) -> Vec
             scan_at(src, &segs, &[], &mut names, &mut invoked, &mut at);
             let exp_piece = expanded(&segs, &mut invoked, &mut at, &mut names);
             let mut ph = Sip128::new();
-            ph.u128(piece_hash(src, 0, &segs));
+            ph.u128(piece_hash(pf, 0, &segs));
             ph.u128(exp_piece);
+            positions.hash(&mut ph, Some(&segs));
             out.push(Raw { items: Vec::new(), piece: ph.finish128(), names, keys: Vec::new(), invoked, invoked_at: at, always: true, mac: false, rules: false, header: None, trait_name: None, named_head: true });
         }
     }
@@ -705,7 +676,7 @@ fn file_nodes(pf: &ParsedFile, dg: &super::items::FileDigest, path: &str) -> Vec
     let ident = |i: u32| -> u128 {
         let mut h = Sip128::new();
         h.str("dep-ident");
-        h.str(path);
+        h.str(&crate::dirs::anchored(path));
         let mut at = parent_of.get(&i).copied().flatten();
         let mut depth = 0;
         while let Some(p) = at {
@@ -784,7 +755,7 @@ fn file_nodes(pf: &ParsedFile, dg: &super::items::FileDigest, path: &str) -> Vec
         };
         let header = parent.filter(|&p| matches!(kind_of(p), ItemKind::Impl(_) | ItemKind::ForeignMod(_)));
         match &it.kind {
-            ItemKind::Mod(Some(kids)) => { header_only(&mut cut, ast.list(*kids), false); own(&mut keys); }
+            ItemKind::Mod(crate::ast::Opt::Some(kids)) => { header_only(&mut cut, ast.list(*kids), false); own(&mut keys); }
             ItemKind::ForeignMod(r) => header_only(&mut cut, ast.list(ast.row(*r).items), false),
             ItemKind::Impl(r) => {
                 let im = ast.row(*r);
@@ -798,7 +769,7 @@ fn file_nodes(pf: &ParsedFile, dg: &super::items::FileDigest, path: &str) -> Vec
                     }
                     let params: Vec<&str> = ast.list(im.generics.params).iter().map(|g| pf.text(g.name)).collect();
                     named_head = ty_names(pf, im.self_ty, &params, &mut keys, 0);
-                    trait_name = im.trait_.as_ref().and_then(|p| ast.segs(p.segs).last()).map(|s| pf.text(s.name)).filter(|t| !t.is_empty()).map(|t| name_of(t.as_bytes()));
+                    trait_name = im.trait_.get().as_ref().and_then(|p| ast.segs(p.segs).last()).map(|s| pf.seg_text(*s)).filter(|t| !t.is_empty()).map(|t| name_of(t.as_bytes()));
                 }
             }
             ItemKind::Trait(r) => {
@@ -825,7 +796,7 @@ fn file_nodes(pf: &ParsedFile, dg: &super::items::FileDigest, path: &str) -> Vec
             }
             ItemKind::ExternCrate(alias) => {
                 skip.clear();
-                match alias { Some(a) => keys.push(name_of(pf.text(*a).as_bytes())), None => own(&mut keys) }
+                match &alias.get() { Some(a) => keys.push(name_of(pf.text(*a).as_bytes())), None => own(&mut keys) }
             }
             ItemKind::Mac(_) => { always = true; mac = true; }
             ItemKind::MacroRules(_) => { own(&mut keys); rules = true; }
@@ -841,11 +812,162 @@ fn file_nodes(pf: &ParsedFile, dg: &super::items::FileDigest, path: &str) -> Vec
         keys.dedup();
         let mut ph = Sip128::new();
         ph.u128(ident(i));
-        ph.u128(piece_hash(src, kind_code(&it.kind), &segs));
+        ph.u128(piece_hash(pf, kind_code(&it.kind), &segs));
         ph.u128(exp_piece);
+        positions.hash(&mut ph, Some(&segs));
         out.push(Raw { items: members, piece: ph.finish128(), names, keys, invoked, invoked_at: at, always, mac, rules, header, trait_name, named_head });
     }
     out
+}
+
+/// The skipped bodies of files `files` that hold a fn body in the interface (an `impl Trait`
+/// return, async, const, items inside) the load skipped and that invokes a macro, parsed: the
+/// expansions' names belong to the node; without them it would be coarse -- and whether it is must
+/// not depend on what ran before the nodes were made.
+pub(crate) fn parse_interface_parts(prog: &Program, parsed: &[std::sync::Arc<ParsedFile>], files: &[usize], digests: &[Option<std::sync::Arc<super::items::FileDigest>>]) {
+    for &f in files {
+        let (Some(pf), Some(Some(dg))) = (parsed.get(f), digests.get(f)) else { continue };
+        if pf.part.get().is_some() { continue; }
+        let needs = pf.ast.items.iter().enumerate().any(|(i, it)| {
+            matches!(it.kind, ItemKind::Fn(sig, body, _) if body.is_none() && pf.ast.fn_sig(sig).lazy_body.is_some())
+                && dg.body_span(crate::ast::ItemId(i as u32)).is_none()
+                && { let (mut n, mut inv) = (Vec::new(), Vec::new()); scan(&pf.src, &[(it.lo, it.hi)], &[], &mut n, &mut inv); inv.iter().any(|&m| m & QUIET_BIT == 0 || late_builtin(m)) }
+        });
+        if needs {
+            if let Some(&c) = prog.file_crate.get(f) { let _ = pf.part(&prog.crates[c as usize].cfg); }
+        }
+    }
+}
+
+/// The names of the macros and the type aliases defined outside the sysroot.
+pub(crate) struct UserNames {
+    /// `macro_rules!` anywhere in a file, a proc-macro crate's root fns: a quiet macro of such a
+    /// name may expand to anything
+    pub macros: std::collections::HashSet<Name>,
+    /// a trait impl for an alias applies to the type it names
+    pub aliases: std::collections::HashSet<Name>,
+}
+
+pub(crate) fn user_names(prog: &Program) -> UserNames {
+    let std_dir = crate::std_dir();
+    let user: Vec<bool> = (0..prog.crates.len()).map(|c| !sysroot(prog, c, &std_dir)).collect();
+    let mut out = UserNames { macros: Default::default(), aliases: Default::default() };
+    for (f, pf) in prog.files.iter().enumerate() {
+        let Some(&c) = prog.file_crate.get(f) else { continue };
+        if !user.get(c as usize).copied().unwrap_or(false) { continue; }
+        let proc_root = prog.crates[c as usize].proc_macro && f < prog.boot_files;
+        for (i, it) in pf.ast.items.iter().enumerate() {
+            let set = match it.kind {
+                ItemKind::MacroRules(_) => &mut out.macros,
+                ItemKind::Fn(..) if proc_root && pf.ast.root_items.iter().any(|r| r.0 as usize == i) => &mut out.macros,
+                ItemKind::TypeAlias(_) => &mut out.aliases,
+                _ => continue,
+            };
+            let n = pf.text(it.name);
+            if !n.is_empty() { set.insert(name_of(n.as_bytes())); }
+        }
+    }
+    out
+}
+
+/// A node of the item graph as a check's verdict reuse compares two interfaces of a crate by it
+/// (check_reuse.rs): the crates above see a change of the crate only through the names its changed
+/// nodes are found under, except through the nodes flagged here.
+pub(crate) struct CheckNode {
+    /// its piece with its identity (file_nodes)
+    pub piece: u128,
+    /// the names it is found under (file_nodes; a trait impl: the names of its self type), and an
+    /// inherent impl's or extern block's header under its items' names (they depend on it)
+    pub keys: Vec<Name>,
+    /// the names its piece writes
+    pub names: Vec<Name>,
+    /// a trait impl: its trait's name first, then its items' names and the names in its trait's
+    /// generic arguments. An impl that applies to types its self type does not name (`named_head`
+    /// false, or an alias: check_reuse.rs Dirty) is found under these too: `5u8.hi()` asks a
+    /// blanket impl of `hi`'s trait, `x.into()` asks `From<X> for u32` through core's blanket impl
+    pub wide: Vec<Name>,
+    /// a trait impl whose self type's head is a named path (file_nodes)
+    pub named_head: bool,
+    /// a trait definition (its keys: its name and its items' names)
+    pub trait_def: bool,
+    /// reached by every node of the crates that can see it: an always node (inner attributes, glob
+    /// and `as _` imports, an item macro outside a module), or one whose text defines an impl, a
+    /// macro or an extern block that no name finds (in a fn body or a constant's initializer). An
+    /// item macro of a module is not: the load expands it into a file of its own (a fragment, whose
+    /// nodes stand for its expansion)
+    pub always: bool,
+    /// it invokes a macro whose expansion it does not have (a loud one, or a quiet one of a name a
+    /// user macro has: `user_names`): what it names is not known
+    pub coarse: bool,
+}
+
+/// One file's nodes as a check's verdict reuse compares them (CheckNode).
+pub(crate) fn check_nodes(pf: &ParsedFile, dg: &super::items::FileDigest, path: &str, user_macros: &std::collections::HashSet<Name>) -> Vec<CheckNode> {
+    let ast = &pf.ast;
+    // The check store already accounts for every position read through check_extra.
+    let raws = file_nodes(pf, dg, path, &Default::default());
+    // the items of the modules (an item macro there is expanded into a fragment)
+    let mut in_module = vec![false; ast.items.len()];
+    for (i, parent) in reached(pf) {
+        let module = parent.is_none_or(|p| matches!(ast.item(crate::ast::ItemId(p)).kind, ItemKind::Mod(_)));
+        if let Some(m) = in_module.get_mut(i as usize) { *m = module; }
+    }
+    // where the global items no name finds were written: an impl, a macro definition or item
+    // macro, an extern block or crate outside the modules, impls and traits (file_nodes' nodes)
+    let mut reached_items = vec![false; ast.items.len()];
+    for (i, _) in reached(pf) { if let Some(r) = reached_items.get_mut(i as usize) { *r = true; } }
+    let mut hidden: Vec<u32> = ast.items.iter().enumerate()
+        .filter(|(i, it)| !reached_items[*i] && matches!(it.kind, ItemKind::Impl(_) | ItemKind::MacroRules(_) | ItemKind::Mac(_) | ItemKind::ForeignMod(_) | ItemKind::ExternCrate(_)))
+        .map(|(_, it)| pf.call_site(it.lo)).collect();
+    hidden.sort_unstable();
+    let mut header_keys: HashMap<u32, Vec<Name>> = HashMap::new();
+    for r in &raws {
+        if let Some(h) = r.header { header_keys.entry(h).or_default().extend_from_slice(&r.keys); }
+    }
+    raws.into_iter().map(|r| {
+        let item = r.items.first().copied();
+        let mut keys = r.keys;
+        let mut wide = Vec::new();
+        if let Some(t) = r.trait_name {
+            for &k in r.items.iter().skip(1) {
+                let n = pf.text(ast.item(crate::ast::ItemId(k)).name);
+                if !n.is_empty() { wide.push(name_of(n.as_bytes())); }
+            }
+            if let Some(ItemKind::Impl(row)) = item.map(|i| &ast.item(crate::ast::ItemId(i)).kind) {
+                let im = ast.row(*row);
+                let params: Vec<&str> = ast.list(im.generics.params).iter().map(|g| pf.text(g.name)).collect();
+                for s in im.trait_.get().as_ref().map_or(&[][..], |p| ast.segs(p.segs)) {
+                    match ast.gargs_kind(ast.seg_args(*s)) {
+                        Some(crate::ast::GenericArgsKind::Angle(l)) => for g in ast.list(l) {
+                            if let Some(t) = g.type_or_binding(ast) { ty_names(pf, t, &params, &mut wide, 0); }
+                        },
+                        Some(crate::ast::GenericArgsKind::Paren(row)) => {
+                            let row = ast.row(row);
+                            for t in ast.list(row.inputs) { ty_names(pf, *t, &params, &mut wide, 0); }
+                            if let Some(t) = &row.ret.get() { ty_names(pf, *t, &params, &mut wide, 0); }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            wide.sort_unstable();
+            wide.dedup();
+            wide.retain(|&n| n != t);
+            wide.insert(0, t);
+        }
+        let trait_def = item.is_some_and(|i| matches!(ast.item(crate::ast::ItemId(i)).kind, ItemKind::Trait(_)));
+        if let Some(v) = item.and_then(|i| header_keys.get(&i)) { keys.extend_from_slice(v); }
+        keys.sort_unstable();
+        keys.dedup();
+        let global = item.is_some_and(|i| {
+            let (lo, hi) = full_span(pf, i);
+            let k = hidden.partition_point(|&p| p < lo);
+            hidden.get(k).is_some_and(|&p| p < hi)
+        });
+        let module_mac = r.mac && item.is_some_and(|i| in_module.get(i as usize).copied().unwrap_or(false));
+        let coarse = (r.mac && !module_mac) || (!r.rules && r.invoked.iter().any(|&m| m & QUIET_BIT == 0 || user_macros.contains(&(m & !QUIET_BIT))));
+        CheckNode { piece: r.piece, keys, names: r.names, wide, named_head: r.named_head, trait_def, always: (r.always && !module_mac) || global, coarse }
+    }).collect()
 }
 
 fn kind_code(k: &ItemKind) -> u32 {
@@ -857,13 +979,19 @@ fn kind_code(k: &ItemKind) -> u32 {
     }
 }
 
+/// The files a graph is of: the boot files, then `added` (the files of modules live edits added,
+/// by the index each was loaded at: Program::edit_added_files; after every boot file).
+fn text_files<'a>(prog: &'a Program, added: &'a [u32]) -> impl Iterator<Item = usize> + 'a {
+    (0..prog.boot_files.min(prog.files.len())).chain(added.iter().map(|&f| f as usize).filter(|&f| f >= prog.boot_files && f < prog.files.len()))
+}
+
 impl Deps {
     /// Per crate: what its rows are built from, besides the crates it can see (CrateRow without its
     /// own lists and always hash).
-    fn crate_inputs(prog: &Program, parsed: &[std::sync::Arc<ParsedFile>], iface: &[u128], atomic: &[bool]) -> Vec<CrateRow> {
+    fn crate_inputs(prog: &Program, parsed: &[std::sync::Arc<ParsedFile>], added: &[u32], iface: &[u128], atomic: &[bool]) -> Vec<CrateRow> {
         let mut files: Vec<Sip128> = (0..prog.crates.len()).map(|_| { let mut h = Sip128::new(); h.str("deps-crate-files"); h }).collect();
         let mut place = vec![0u32; prog.crates.len()];
-        for f in 0..prog.boot_files.min(prog.files.len()) {
+        for f in text_files(prog, added) {
             if prog.front_macro_fragments.contains(&f) { continue; }
             let Some(&c) = prog.file_crate.get(f) else { continue };
             let Some(h) = files.get_mut(c as usize) else { continue };
@@ -871,7 +999,7 @@ impl Deps {
             // order (an edited crate restored after the kept ones), the places with the crate only
             h.u32(place[c as usize]);
             place[c as usize] += 1;
-            h.str(prog.file_paths.get(f).map_or("", |p| p.as_str()));
+            h.str(&crate::dirs::anchored(prog.file_paths.get(f).map_or("", |p| p.as_str())));
             h.u32(parsed[f].ast.items.len() as u32);
         }
         files.into_iter().enumerate().map(|(c, files)| {
@@ -879,7 +1007,7 @@ impl Deps {
             let mut ident = Sip128::new();
             ident.str("crate-ident");
             ident.str(prog.syms.str(ci.name));
-            ident.str(prog.mods.get(ci.root_mod as usize).and_then(|m| prog.file_paths.get(m.file as usize)).map_or("", |p| p.as_str()));
+            ident.str(&crate::dirs::anchored(prog.mods.get(ci.root_mod as usize).and_then(|m| prog.file_paths.get(m.file as usize)).map_or("", |p| p.as_str())));
             ident.u8(ci.cfg.holds("test") as u8);
             CrateRow { ident: h2(ident.finish128()), files: h2(files.finish128()),
                 iface: h2(iface.get(c).copied().unwrap_or(0)), always: [0; 2], always_at: [0; 2], aliases_at: [0; 2], macros_at: [0; 2],
@@ -887,11 +1015,17 @@ impl Deps {
         }).collect()
     }
 
-    /// Per boot file: its crate, NONE for one not in the graph (Deps::files).
-    fn file_crates(prog: &Program) -> Vec<u32> {
-        (0..prog.boot_files.min(prog.files.len()))
+    /// Per file up to the last of the graph's (`text_files`): its crate, NONE for one not in the
+    /// graph (Deps::files).
+    fn file_crates(prog: &Program, added: &[u32]) -> Vec<u32> {
+        let mut out: Vec<u32> = (0..prog.boot_files.min(prog.files.len()))
             .map(|f| if prog.front_macro_fragments.contains(&f) { NONE } else { prog.file_crate.get(f).copied().unwrap_or(NONE) })
-            .collect()
+            .collect();
+        for f in text_files(prog, added).skip(out.len()) {
+            if out.len() <= f { out.resize(f + 1, NONE); }
+            if !prog.front_macro_fragments.contains(&f) { out[f] = prog.file_crate.get(f).copied().unwrap_or(NONE); }
+        }
+        out
     }
 
     /// Per crate of this program: its index in `prev` (NONE: it had none), by identity -- a load
@@ -914,13 +1048,14 @@ impl Deps {
     }
 
     /// The crates whose rows a build over `prev` takes over (`build`): their files need no digests.
-    pub(crate) fn clean_crates(prog: &Program, parsed: &[std::sync::Arc<ParsedFile>], iface: &[u128], prev: Option<&Deps>) -> Vec<bool> {
+    pub(crate) fn clean_crates(prog: &Program, parsed: &[std::sync::Arc<ParsedFile>], added: &[u32], iface: &[u128], prev: Option<&Deps>) -> Vec<bool> {
         let atomic = atomic_crates(prog, iface.len());
-        Self::clean_with(prev, &Self::crate_inputs(prog, parsed, iface, &atomic), &universes(prog))
+        Self::clean_with(prev, &Self::crate_inputs(prog, parsed, added, iface, &atomic), &universes(prog))
     }
 
-    /// Builds the graph of the program's boot files, `parsed` per boot file (`prog.files`, or the
-    /// versions a live edit made current); `iface`: the crates' interface fingerprints
+    /// Builds the graph of the program's boot files and `added` (the files of modules live edits
+    /// added: `text_files`), `parsed` per file (`prog.files`, or the versions a live edit made
+    /// current); `iface`: the crates' interface fingerprints
     /// (what coarse nodes and sysroot crates are keyed by), `valid` what
     /// it is built from (Deps::valid). Over `prev` (the graph a start before this one stored), the
     /// rows of every crate that is clean (`clean_crates`) are taken over and only the other crates'
@@ -928,15 +1063,15 @@ impl Deps {
     /// closures and components are known. The result is the graph a build from scratch makes (the
     /// component ids aside). None: over `prev`, the names that decide clean crates' nodes (the
     /// program's alias and macro names) changed -- build without it.
-    pub(crate) fn build(prog: &Program, parsed: &[std::sync::Arc<ParsedFile>], digests: &[Option<std::sync::Arc<super::items::FileDigest>>], iface: &[u128], valid: u128, prev: Option<&Deps>) -> Option<Deps> {
+    pub(crate) fn build(prog: &Program, parsed: &[std::sync::Arc<ParsedFile>], added: &[u32], digests: &[Option<std::sync::Arc<super::items::FileDigest>>], iface: &[u128], valid: u128, prev: Option<&Deps>) -> Option<Deps> {
         let t0 = std::time::Instant::now();
         let n_crates = prog.crates.len();
         let atomic = atomic_crates(prog, iface.len());
         let universe = universes(prog);
-        let mut crates = Self::crate_inputs(prog, parsed, iface, &atomic);
+        let mut crates = Self::crate_inputs(prog, parsed, added, iface, &atomic);
         let clean = Self::clean_with(prev, &crates, &universe);
         let prev = prev.filter(|_| clean.iter().any(|&c| c));
-        let file_crate = Self::file_crates(prog);
+        let file_crate = Self::file_crates(prog, added);
         // `prev`'s numbering to this program's: crates by identity (`at`: ours to its; `cur`: its
         // to ours, clean crates only), a clean crate's files by their places among its own
         let at: Vec<u32> = prev.map_or_else(|| vec![NONE; n_crates], |p| Self::prev_crates(p, &crates));
@@ -956,49 +1091,37 @@ impl Deps {
                 }).collect()
             }
         };
-        // the files walked: boot files of the crates in the graph that are not clean
-        let files: Vec<usize> = (0..prog.boot_files.min(prog.files.len()))
+        // the files walked: the graph's files of the crates in it that are not clean
+        let files: Vec<usize> = text_files(prog, added)
             .filter(|&f| !prog.front_macro_fragments.contains(&f))
             .filter(|&f| prog.file_crate.get(f).is_some_and(|&c| !atomic.get(c as usize).copied().unwrap_or(true) && !clean[c as usize]))
             .filter(|&f| digests.get(f).is_some_and(|d| d.is_some()))
             .collect();
-        // a fn body in the interface (an `impl Trait` return, async, const, items inside) that the
-        // load skipped and that invokes a macro: its file's skipped bodies are parsed now (the
-        // expansions' names belong to the node; without them it would be coarse -- and whether it
-        // is must not depend on what ran before the graph was built)
-        for &f in &files {
-            let (Some(pf), Some(Some(dg))) = (parsed.get(f), digests.get(f)) else { continue };
-            if pf.part.get().is_some() { continue; }
-            let needs = pf.ast.items.iter().enumerate().any(|(i, it)| {
-                matches!(it.kind, ItemKind::Fn(sig, None, _) if pf.ast.fn_sig(sig).lazy_body.is_some())
-                    && dg.body_span(crate::ast::ItemId(i as u32)).is_none()
-                    && { let (mut n, mut inv) = (Vec::new(), Vec::new()); scan(&pf.src, &[(it.lo, it.hi)], &[], &mut n, &mut inv); inv.iter().any(|&m| m & QUIET_BIT == 0 || late_builtin(m)) }
-            });
-            if needs {
-                if let Some(&c) = prog.file_crate.get(f) { let _ = pf.part(&prog.crates[c as usize].cfg); }
-            }
-        }
+        parse_interface_parts(prog, parsed, &files, digests);
         struct Shared<'a>(&'a [std::sync::Arc<ParsedFile>]);
         unsafe impl Sync for Shared<'_> {}
         let pfs = Shared(parsed);
         let paths = &prog.file_paths;
-        let threads = std::thread::available_parallelism().map_or(4, |x| x.get()).clamp(1, 8);
+        let places = super::items::live_places(prog);
+        let threads = crate::unit_cache::frontend_workers();
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let per_file: Vec<Vec<(usize, Vec<Raw>)>> = std::thread::scope(|s| {
-            let hs: Vec<_> = (0..threads).map(|_| {
-                let (pfs, next, files, paths) = (&pfs, &next, &files, paths);
+        let per_file: Vec<Vec<(usize, Vec<Raw>)>> = crate::pool::scope(|s| {
+            let hs: Vec<_> = (0..threads.min(files.len())).map(|_| {
+                let (pfs, next, files, paths, places, crates) = (&pfs, &next, &files, paths, &places, &prog.file_crate);
                 s.spawn(move || {
                     let mut v = Vec::new();
                     loop {
                         let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(&f) = files.get(k) else { break };
                         let Some(Some(dg)) = digests.get(f) else { continue };
-                        v.push((f, file_nodes(&pfs.0[f], dg, paths.get(f).map_or("", |p| p.as_str()))));
+                        let pf = &pfs.0[f];
+                        let positions = super::items::InterfacePositions::new(pf, dg, &places[crates[f] as usize]);
+                        v.push((f, file_nodes(pf, dg, paths.get(f).map_or("", |p| p.as_str()), &positions)));
                     }
                     v
                 })
             }).collect();
-            hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
         });
         let t_files = t0.elapsed();
         let mut per_file: Vec<(usize, Vec<Raw>)> = per_file.into_iter().flatten().collect();
@@ -1110,8 +1233,8 @@ impl Deps {
             node_of.get(&(node_file[id], h)).copied()
         };
         let chunk = n_items.div_ceil(threads).max(1);
-        let parts: Vec<(Vec<u32>, Vec<u32>)> = std::thread::scope(|s| {
-            let hs: Vec<_> = (0..threads).map(|t| {
+        let parts: Vec<(Vec<u32>, Vec<u32>)> = crate::pool::scope(|s| {
+            let hs: Vec<_> = (0..n_items.div_ceil(chunk)).map(|t| {
                 let (raws, coarse, universe, node_crate, name_nodes, header_node, clean, cur) = (&raws, &coarse, &universe, &node_crate, &name_nodes, &header_node, &clean, &cur);
                 s.spawn(move || {
                     let (lo, hi) = ((t * chunk).min(n_items), ((t + 1) * chunk).min(n_items));
@@ -1146,7 +1269,7 @@ impl Deps {
                     (lens, tgt)
                 })
             }).collect();
-            hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
         });
         // the leaves: one node per component of the clean rows named (its closure is the row's)
         let mut leaf_of: HashMap<u32, u32> = HashMap::new();
@@ -1319,9 +1442,9 @@ impl Deps {
             lists.extend_from_slice(&own_macros[c]);
             crates[c].macros_at = at(&lists, s);
         }
-        // MAKEPAD_RUN_DEPS_DUMP=<file>: every item node walked (crate, file:offset, piece, closure,
+        // RELAX_DEPS_DUMP=<file>: every item node walked (crate, file:offset, piece, closure,
         // coarse and the macros that made it so): which piece an edit changed, and what reaches it
-        if let Ok(path) = std::env::var("MAKEPAD_RUN_DEPS_DUMP") {
+        if let Ok(path) = std::env::var("RELAX_DEPS_DUMP") {
             let mut out = String::new();
             for id in 0..n_items {
                 let f = node_file[id] as usize;
@@ -1358,7 +1481,7 @@ impl Deps {
         macros.sort_unstable();
         let phases = [t_files, t_edges, t_scc, t0.elapsed()].map(|d| d.as_secs_f64() * 1e3);
         Some(Deps { valid, nodes_n: nodes.len(), walked: nodes.len() - taken, nodes: Rows::Owned(nodes), names: Rows::Owned(names), macros: Rows::Owned(macros),
-            crates: Rows::Owned(crates), files: Rows::Owned(file_crate), lists: Rows::Owned(lists), comp_end: base + comps.len() as u32, universe, atomic, _store: None, file_versions: HashMap::new(),
+            crates: Rows::Owned(crates), files: Rows::Owned(file_crate), lists: Rows::Owned(lists), comp_end: base + comps.len() as u32, universe, atomic, _store: None, file_versions: HashMap::new(), node_file_memo: AtomicU64::new(u64::MAX),
             edges, coarse: ncoarse, phases })
     }
 
@@ -1425,7 +1548,7 @@ impl Deps {
         // every list range in bounds (a build over this graph slices them)
         if crates.iter().any(|r| [r.always_at, r.aliases_at, r.macros_at].iter().any(|at| at[0] as usize + at[1] as usize > nl) || r.always_at[1] % 2 != 0) { return None; }
         Some(Deps { valid, nodes: Rows::Mapped(nodes), names: Rows::Mapped(names), macros: Rows::Mapped(macros), crates: Rows::Mapped(crates), files: Rows::Mapped(files),
-            lists: Rows::Mapped(lists), comp_end, universe: universes(prog), atomic: atomic_crates(prog, ncr), _store: Some(store), file_versions: HashMap::new(),
+            lists: Rows::Mapped(lists), comp_end, universe: universes(prog), atomic: atomic_crates(prog, ncr), _store: Some(store), file_versions: HashMap::new(), node_file_memo: AtomicU64::new(u64::MAX),
             nodes_n: nn, walked: 0, edges: 0, coarse: 0, phases: [0.0; 4] })
     }
 
@@ -1435,7 +1558,7 @@ impl Deps {
     pub(crate) fn crate_count(&self) -> usize { self.crates.rows().len() }
     /// Whether a graph can be built over it (its component ids leave room for the new ones).
     pub(crate) fn ids_left(&self) -> bool { self.comp_end < 1 << 30 }
-    /// Whether the graph holds the same closures as `other` (MAKEPAD_RUN_DEPS_VERIFY: a graph built
+    /// Whether the graph holds the same closures as `other` (RELAX_DEPS_VERIFY: a graph built
     /// over a stored one against one built from scratch; component ids are not compared).
     pub(crate) fn same_closures(&self, other: &Deps) -> Result<(), String> {
         let (a, b) = (self.nodes.rows(), other.nodes.rows());
@@ -1467,7 +1590,7 @@ impl Deps {
         h.u32(prog.files.len() as u32);
         h.u32(prog.boot_files as u32);
         for (i, p) in prog.file_paths.iter().enumerate().take(prog.boot_files.min(prog.files.len())) {
-            h.str(p);
+            h.str(&crate::dirs::anchored(p));
             h.u32(prog.file_crate.get(i).copied().unwrap_or(u32::MAX));
             h.u32(prog.files.get(i).map_or(0, |f| f.ast.items.len() as u32));
         }
@@ -1486,7 +1609,7 @@ impl Deps {
             let def = prog.def(d);
             if self.atomic.get(def.krate as usize).copied().unwrap_or(true) { return None; }
             let rows = self.nodes.rows();
-            let file = self.file_versions.get(&def.file).copied().unwrap_or(def.file);
+            let file = self.node_file(prog, def.file);
             if let Ok(k) = rows.binary_search_by_key(&(file, def.item.0), |r| (r.file, r.item)) { return Some(u2(rows[k].closure)); }
             // a field, variant, closure, anonymous const or opaque type: its item's
             if !matches!(def.kind, DefKind::Field | DefKind::Variant | DefKind::AnonConst | DefKind::OpaqueTy | DefKind::Closure) || def.parent == NO_DEF {
@@ -1495,6 +1618,26 @@ impl Deps {
             d = def.parent;
         }
         None
+    }
+
+    /// The file number the nodes of version `f`'s items are under: its boot file's, where the graph
+    /// was made from the same text (an edit and its undo leave a new version of the text it has).
+    fn node_file(&self, prog: &Program, f: u32) -> u32 {
+        if let Some(&boot) = self.file_versions.get(&f) { return boot; }
+        let boot = prog.first_version(f);
+        if boot == f { return f; }
+        let memo = self.node_file_memo.load(Ordering::Relaxed);
+        if (memo >> 32) as u32 == f { return memo as u32; }
+        let held = self.file_versions.iter().find(|v| *v.1 == boot).map_or(boot, |v| *v.0);
+        let at = if prog.files[held as usize].src[..] == prog.files[f as usize].src[..] { boot } else { f };
+        self.node_file_memo.store((f as u64) << 32 | at as u64, Ordering::Relaxed);
+        at
+    }
+
+    /// Whether the graph's nodes are of file version `f`: a boot file, or the version a re-key
+    /// walked in its place (not one an edit made after it).
+    pub(crate) fn has_file(&self, prog: &Program, f: u32) -> bool {
+        self.file_versions.contains_key(&f) || (f as usize) < prog.boot_files
     }
 
     /// Whether `d`'s crate is in the graph.
@@ -1518,16 +1661,38 @@ impl Deps {
         h.finish128()
     }
 
+    /// What a lookup of name `n` from crate `c` reads, for a pool certificate (cache/pool_cert.rs):
+    /// the closure of what it finds, or None when it finds nothing. The negative answer is a read
+    /// too: a later item of that name changes what the lookup finds.
+    pub(crate) fn name_answer(&self, c: u32, n: Name) -> Option<u128> {
+        match self.name_closure(c, n) {
+            0 => None,
+            x => Some(x),
+        }
+    }
+
     /// Whether invocations of macro `m` (a `scan` invocation entry) can hide names.
     pub(crate) fn loud(&self, m: Name) -> bool {
         m & QUIET_BIT == 0 || self.macros.rows().binary_search(&(m & !QUIET_BIT)).is_ok()
     }
 }
 
-/// Whether `m` (a `scan` invocation entry) is a quiet built-in that reads an outside late input.
+/// Whether `m` (a `scan` invocation entry) is a built-in that reads an outside late input: its
+/// expansion's text goes into the key of the body that invokes it (`include!`'s file is no source
+/// of the program: a body's key named only the names of its text, so an edit of the file kept it).
+/// (A name's own top bit is the quiet mark's: `include_bytes`' has it, and compared whole it never
+/// matched, so a body's include_bytes! left its file out of the key.)
 pub(crate) fn late_builtin(m: Name) -> bool {
     let raw = m & !QUIET_BIT;
-    raw == name_of(b"include_str") || raw == name_of(b"include_bytes") || raw == name_of(b"env") || raw == name_of(b"option_env")
+    [&b"include"[..], b"include_str", b"include_bytes", b"env", b"option_env"].iter().any(|w| raw == name_of(w) & !QUIET_BIT)
+}
+
+/// Whether `text` invokes `include!` (as `scan` records invocations).
+pub(crate) fn invokes_include(text: &[u8]) -> bool {
+    let include = name_of(b"include") & !QUIET_BIT;
+    let mut invoked = Vec::new();
+    scan(text, &[(0, text.len() as u32)], &[], &mut Vec::new(), &mut invoked);
+    invoked.iter().any(|&m| m & !QUIET_BIT == include)
 }
 
 /// The expansion text digest and the names of the expansion text produced by macro invocations
@@ -1541,8 +1706,7 @@ pub(crate) fn exp_body(pf: &ParsedFile, lo: u32, hi: u32, lazy: bool) -> Option<
     let regions = file_regions(pf);
     for (a, b) in region_closure(&regions, &[(lo, hi)]) {
         let text = pf.bytes(a, b);
-        th.u64(text.len() as u64);
-        th.write(text);
+        crate::reload::hash_tokens(&mut th, pf, a, b);
         scan(text, &[(0, text.len() as u32)], &[], &mut names, &mut Vec::new());
     }
     names.sort_unstable();
@@ -1579,4 +1743,25 @@ pub(super) fn region_closure(regions: &[(u32, u32, u32)], seeds: &[(u32, u32)]) 
         }
     }
     out
+}
+
+#[cfg(test)]
+mod late_input_tests {
+    use super::*;
+
+    /// The built-ins that read an outside input are found in a body as `scan` records their calls
+    /// (quiet or not), include! among them: their expansions' text goes into the body's key.
+    #[test]
+    fn a_bodys_late_builtins_are_found_as_scan_records_them() {
+        let calls = [("include!(\"v.rs\")", true), ("include_str!(\"v.txt\")", true), ("include_bytes!(\"v.bin\")", true),
+            ("include /* nested /* x */ */ ! // gap\n (\"v.rs\")", true),
+            ("env!(\"V\")", true), ("option_env!(\"V\")", true), ("concat!(\"a\")", false), ("stringify!(a)", false), ("m!(a)", false)];
+        for (call, late) in calls {
+            let src = format!("fn f() {{ {call}; }}");
+            let (mut names, mut invoked) = (Vec::new(), Vec::new());
+            scan(src.as_bytes(), &[(0, src.len() as u32)], &[], &mut names, &mut invoked);
+            assert_eq!(invoked.len(), 1, "{call}: {invoked:?}");
+            assert_eq!(late_builtin(invoked[0]), late, "{call}");
+        }
+    }
 }

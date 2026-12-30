@@ -3,9 +3,10 @@ pub use makepad_shader::shader_ir_draw::*;
 use crate::{shader::{ShaderMode, ShaderType}, shader_lower::IrFnCompiler, shader_output::ShaderOutput, trap::NoTrap, value::ScriptObject, vm::ScriptVm};
 use makepad_live_id::{id, LiveId};
 /// How a draw shader is compiled (the platform's choices).
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct IrCompileOptions {
     pub const_table: bool,
+    pub max_sampler_anisotropy: u8,
     pub live_literals: Option<std::sync::Arc<crate::literal::LiveLiterals>>,
     /// The source is for Vulkan (GL keeps its clip z and video samplers).
     pub use_vulkan: bool,
@@ -15,9 +16,16 @@ pub struct IrCompileOptions {
     pub backend: crate::shader_backend::ShaderBackend,
 }
 
+impl Default for IrCompileOptions {
+    fn default() -> Self {
+        Self { backend: Default::default(), const_table: false, use_vulkan: false, glsl_webgl2: false, max_sampler_anisotropy: 16, live_literals: None }
+    }
+}
+
+#[relax_api::relax_api(loader = "the loader's shader compile reads the live literals: JIT code compiles with the `compile_shader` op")]
 impl IrCompileOptions {
     pub fn new(backend: crate::shader_backend::ShaderBackend, const_table: bool, use_vulkan: bool, glsl_webgl2: bool, live_literals: bool) -> Self {
-        Self { backend, const_table, use_vulkan, glsl_webgl2, live_literals: if live_literals { crate::literal::live() } else { None } }
+        Self { backend, const_table, use_vulkan, glsl_webgl2, max_sampler_anisotropy: 16, live_literals: if live_literals { crate::literal::live() } else { None } }
     }
 }
 
@@ -31,6 +39,7 @@ pub fn compile_draw_shader_ir_with(vm: &mut ScriptVm, io_self: ScriptObject, opt
     output.live_literals = opts.live_literals.clone();
     output.use_vulkan = opts.use_vulkan;
     output.glsl_webgl2 = opts.glsl_webgl2;
+    output.max_sampler_anisotropy = Some(opts.max_sampler_anisotropy.clamp(1, 16));
     output.pre_collect_rust_instance_io(vm, io_self);
     output.pre_collect_shader_io(vm, io_self);
     for (entry, mode) in [(id!(vertex), ShaderMode::Vertex), (id!(fragment), ShaderMode::Fragment)] {
@@ -45,6 +54,10 @@ pub fn compile_draw_shader_ir_with(vm: &mut ScriptVm, io_self: ScriptObject, opt
     }
     output.assign_uniform_buffer_indices(&vm.bx.heap, 3);
     output.ir.refresh_struct_names(&vm.bx.heap);
+    if let Err(error) = output.validate_shader_identifiers(&vm.bx.heap) {
+        output.push_error(error);
+        return output;
+    }
     output.ir.precise = vm.bx.heap.value(io_self, id!(precise_math).into(), NoTrap).as_bool() == Some(true);
     if !output.ir.globals.iter().any(|g| matches!(g.kind, crate::shader_ir::IrGlobalKind::Io(crate::shader_ir::IrIo::Storage(_)))) {
         return output;
@@ -67,6 +80,7 @@ pub fn compile_draw_shader_ir_with(vm: &mut ScriptVm, io_self: ScriptObject, opt
             let base = match target {
                 ComputeTarget::Msl => output.io.iter().filter_map(|io| if matches!(io.kind, crate::shader_output::ShaderIoKind::UniformBuffer) { io.buffer_index } else { None }).max().unwrap_or(2) as u32 + 2,
                 ComputeTarget::Hlsl => output.io.iter().filter(|io| matches!(io.kind, crate::shader_output::ShaderIoKind::Texture(_))).count() as u32 * 2 + 1,
+                ComputeTarget::Ptx => unreachable!("draw_storage_layout rejects PTX"),
                 ComputeTarget::Spirv => 0,
             };
             for b in &mut layout.buffers { b.index += base; }

@@ -15,8 +15,9 @@
 
 use super::*;
 use crate::stream::*;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// A resident or pending piece.
 enum Slot {
@@ -40,31 +41,69 @@ pub(super) struct Workers {
     jobs: Sender<BuildJob>,
     done: Receiver<BuildResult>,
     count: usize,
+    /// Single-threaded targets: no threads exist, so the UI thread builds the queued jobs itself
+    /// (`pump_inline`), delivering through the same `done` channel.
+    inline: Option<(Receiver<BuildJob>, Sender<BuildResult>)>,
 }
 
+/// Targets without std threads (wasm32, with or without atomics).
+const INLINE_BUILDS: bool = cfg!(target_arch = "wasm32");
+/// Pieces the UI thread builds per frame when there are no worker threads.
+const INLINE_BUILDS_PER_FRAME: usize = 2;
+
 fn start_workers() -> Workers {
-    let (jobs, rx) = channel::<BuildJob>();
-    let (tx, done) = channel::<BuildResult>();
-    let rx = Arc::new(Mutex::new(rx));
     // Half the cores, at least two: the sim, the renderer and other build
     // lanes (level products, models) share the machine.
     let count = std::thread::available_parallelism().map_or(4, |n| n.get()).div_ceil(2).clamp(2, 6);
+    workers_for(INLINE_BUILDS, count)
+}
+
+fn workers_for(inline: bool, count: usize) -> Workers {
+    let (jobs, rx) = channel::<BuildJob>();
+    let (tx, done) = channel::<BuildResult>();
+    if inline || INLINE_BUILDS {
+        return Workers { jobs, done, count: INLINE_BUILDS_PER_FRAME, inline: Some((rx, tx)) };
+    }
+    spawn_workers(rx, tx, count);
+    Workers { jobs, done, count, inline: None }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_workers(rx: Receiver<BuildJob>, tx: Sender<BuildResult>, count: usize) {
+    let rx = Arc::new(std::sync::Mutex::new(rx));
     for n in 0..count {
         let (rx, tx) = (rx.clone(), tx.clone());
         let _ = std::thread::Builder::new().name(format!("stream-build-{n}")).spawn(move || loop {
             // Only workers lock the queue; the UI thread only sends.
             let next = { let guard = rx.lock().unwrap_or_else(|p| p.into_inner()); guard.recv() };
             let Ok((generation, piece, source)) = next else { return };
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mesh = source.build(piece)?;
-                let bytes = mesh.geometry_bytes();
-                // Props never cast (only chunks and cells do).
-                prepared_from_stream(mesh, !matches!(piece, StreamPiece::Prop(_))).map(|(p, casts, scene, merged_bytes)| (p, bytes + merged_bytes, casts, scene))
-            })).unwrap_or_else(|_| Err("stream build panicked".into()));
-            if tx.send((generation, piece, result)).is_err() { return; }
+            if tx.send((generation, piece, build_piece(&*source, piece))).is_err() { return; }
         });
     }
-    Workers { jobs, done, count }
+}
+
+/// No std threads here: `workers_for` always builds inline.
+#[cfg(target_arch = "wasm32")]
+fn spawn_workers(_rx: Receiver<BuildJob>, _tx: Sender<BuildResult>, _count: usize) {}
+
+impl Workers {
+    /// Build up to `max` queued jobs on the calling thread (a no-op with worker threads).
+    fn pump_inline(&self, max: usize) {
+        let Some((rx, tx)) = &self.inline else { return };
+        for _ in 0..max {
+            let Ok((generation, piece, source)) = rx.try_recv() else { return };
+            let _ = tx.send((generation, piece, build_piece(&*source, piece)));
+        }
+    }
+}
+
+fn build_piece(source: &dyn TileSource, piece: StreamPiece) -> Result<(PreparedStaticPreview, usize, std::ops::Range<usize>, usize), String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mesh = source.build(piece)?;
+        let bytes = mesh.geometry_bytes();
+        // Props never cast (only chunks and cells do).
+        prepared_from_stream(mesh, !matches!(piece, StreamPiece::Prop(_))).map(|(p, casts, scene, merged_bytes)| (p, bytes + merged_bytes, casts, scene))
+    })).unwrap_or_else(|_| Err("stream build panicked".into()))
 }
 
 /// A streamed mesh as the renderer's prepared static payload: layers only,
@@ -107,10 +146,12 @@ fn prepared_from_stream(mut mesh: StreamMesh, merge: bool) -> Result<(PreparedSt
     // The layer's surface kind rides the metallic slot (DrawSceneCity reads
     // it); orm_on keeps upload from zeroing it as "not shiny".
     let mut layers = mesh.layers.into_iter().map(|l| PreparedStaticLayer {
+        cluster_bounds: None,
+        name: Default::default(),
         detail: l.detail.as_ref().map_or_else(|| detail.clone(), |(t, _)| t.clone()), detail_scale: l.detail.as_ref().map_or([0.0, 0.0], |(_, s)| *s),
         cutout: l.texture.cutout(), vertices: l.vertices, indices: l.indices, texture: l.texture,
         orm: l.material.orm.clone().unwrap_or_else(|| orm.clone()), orm_on: true, surface: None,
-        pbr: crate::model::PbrMaterial { metallic: l.material.kind.code(), roughness: 1.0, orm_png: None, surface: None, mag_nearest: false },
+        pbr: crate::model::PbrMaterial { metallic: l.material.kind.code(), roughness: 1.0, orm_png: None, surface: None, mag_nearest: false, ..Default::default() },
     });
     let main = layers.next().ok_or("streamed mesh has no triangles")?;
     let extra: Vec<_> = layers.collect();
@@ -176,6 +217,8 @@ pub(super) struct StreamState {
     wanted: Vec<(f32, StreamPiece)>,
     selection: Selection,
     raster: OcclusionRaster,
+    /// This frame's occluder candidates (score, box): rebuilt per frame into the same buffer.
+    occluder_candidates: Vec<(f32, Vec3f, Vec3f)>,
     /// This frame's pieces to draw: (piece, dither code, distance).
     draw_list: Vec<(StreamPiece, f32, f32)>,
     /// Props of near-drawn chunks and movers: (kind, transform, tint, dither).
@@ -237,13 +280,18 @@ impl StreamState {
 static STREAM_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl Renderer {
+    fn clear_stream_casters(&mut self) {
+        self.stream_casters.clear();
+        self.stream_caster_key = None;
+        self.gpu_baker.csm_casters_changed();
+    }
+
     /// Install (or with `None`, drop) a streamed world. Chunk bounds, props
     /// and occluders are read once here; geometry arrives from workers.
     pub fn set_tile_source(&mut self, source: Option<Arc<dyn TileSource>>, settings: StreamSettings) {
         // Keep the worker threads for the next source.
         if let Some(old) = self.stream.take() { if old.workers.is_some() { self.stream_workers = old.workers; } }
-        self.stream_casters.clear();
-        self.gpu_baker.csm_casters_changed();
+        self.clear_stream_casters();
         self.prune_texture_cache();
         let Some(source) = source else { return };
         let chunk_bounds: Vec<_> = (0..source.chunk_count()).map(|i| source.chunk_bounds(i)).collect();
@@ -273,7 +321,7 @@ impl Renderer {
             cell: (0..cells.len()).map(|_| Slot::Absent).collect(), prop_models: (0..kinds).map(|_| Slot::Absent).collect(),
             chunk_bounds, cells, props, occluders,
             inflight: 0, ready: Vec::new(), resident_bytes: 0, wanted: Vec::new(), selection: Selection::default(),
-            raster: OcclusionRaster::default(), draw_list: Vec::new(), prop_list: Vec::new(), movers: Vec::new(),
+            raster: OcclusionRaster::default(), occluder_candidates: Vec::new(), draw_list: Vec::new(), prop_list: Vec::new(), movers: Vec::new(),
             last_eye: None, velocity: Vec3f::default(), time: 0.0, extra_foci: Vec::new(), night: 0.0, headlight_radius: 0.0, stats: StreamStats::default(),
         };
         // Drain results of a previous source (generation mismatch drops them).
@@ -290,7 +338,10 @@ impl Renderer {
     /// frame before drawing; `live` should stream around every pane's
     /// camera ([`Self::set_stream_foci`]).
     pub fn mirror_stream_from(&mut self, live: &Renderer) {
-        let Some(src) = live.stream.as_ref() else { self.stream = None; return };
+        let Some(src) = live.stream.as_ref() else {
+            if self.stream.take().is_some() { self.clear_stream_casters(); }
+            return;
+        };
         if !self.stream.as_ref().is_some_and(|s| Arc::ptr_eq(&s.source, &src.source)) {
             let n = src.chunk_bounds.len();
             self.stream = Some(Box::new(StreamState {
@@ -300,7 +351,7 @@ impl Renderer {
                 near: (0..n).map(|_| Slot::Absent).collect(), proxy: (0..n).map(|_| Slot::Absent).collect(),
                 cell: (0..src.cells.len()).map(|_| Slot::Absent).collect(), prop_models: (0..src.prop_models.len()).map(|_| Slot::Absent).collect(),
                 inflight: 0, ready: Vec::new(), resident_bytes: 0, wanted: Vec::new(), selection: Selection::default(),
-                raster: OcclusionRaster::default(), draw_list: Vec::new(), prop_list: Vec::new(), movers: Vec::new(),
+                raster: OcclusionRaster::default(), occluder_candidates: Vec::new(), draw_list: Vec::new(), prop_list: Vec::new(), movers: Vec::new(),
                 last_eye: None, velocity: Vec3f::default(), time: 0.0, extra_foci: Vec::new(), night: 0.0, headlight_radius: 0.0, stats: StreamStats::default(),
             }));
         }
@@ -340,6 +391,7 @@ impl Renderer {
         let s = st.settings;
         let mut stats = StreamStats { chunks: st.chunk_bounds.len(), cells: st.cells.len(), ..Default::default() };
         // 1. finished builds.
+        if let Some(w) = &st.workers { w.pump_inline(INLINE_BUILDS_PER_FRAME); }
         while let Some(Ok((generation, piece, result))) = st.workers.as_ref().map(|w| w.done.try_recv()) {
             if generation != st.generation { continue; }
             st.inflight = st.inflight.saturating_sub(1);
@@ -424,13 +476,15 @@ impl Renderer {
         let mut selection = std::mem::take(&mut st.selection);
         select(&s, eye, &st.chunk_bounds, &st.cells, &Res(&st), &mut selection);
         let t_occ = Cx::monotonic_now();
-        let mut raster = std::mem::take(&mut st.raster);
+        // Borrowed for the frame and put back below (`take` would allocate a fresh raster each time).
+        let mut raster = std::mem::replace(&mut st.raster, OcclusionRaster::empty());
         let occlusion = s.occlusion && clip.is_some();
         if let (true, Some(clip)) = (occlusion, clip) {
             raster.begin(clip, eye);
             // The biggest boxes on screen first (extent over distance), up
             // to a budget — fewer occluders only ever means less culling.
-            let mut candidates: Vec<(f32, Vec3f, Vec3f)> = Vec::new();
+            let mut candidates = std::mem::take(&mut st.occluder_candidates);
+            candidates.clear();
             for (i, (lo, hi)) in st.chunk_bounds.iter().enumerate() {
                 if aabb_distance(*lo, *hi, eye) > s.occluder_range { continue; }
                 for (blo, bhi) in &st.occluders[i] {
@@ -445,6 +499,7 @@ impl Renderer {
                 candidates.truncate(OCCLUDERS);
             }
             for (_, lo, hi) in &candidates { raster.add_box(*lo, *hi); }
+            st.occluder_candidates = candidates;
             raster.finish();
             stats.occluders = raster.occluders;
         } else {
@@ -456,9 +511,12 @@ impl Renderer {
         st.draw_list.clear();
         let mut casters = std::mem::take(&mut self.stream_casters);
         casters.clear();
+        let mut caster_hash = DefaultHasher::new();
         for &(cell, w) in &selection.cells {
             let (lo, hi) = (st.cells[cell as usize].0, st.cells[cell as usize].1);
-            if let Some((m, n)) = st.cell[cell as usize].casting() { stream_casters_of(&mut casters, m, n); }
+            if let Some((m, n)) = st.cell[cell as usize].casting() {
+                stream_casters_of(&mut casters, &mut caster_hash, m, n);
+            }
             if frustum.is_some_and(|f| !f.intersects_aabb(lo, hi)) { stats.frustum_culled += 1; continue; }
             if occlusion && raster.occluded(lo, hi) { stats.occluded += 1; continue; }
             st.draw_list.push((StreamPiece::Cell(cell), w.encode(), aabb_distance(lo, hi, eye)));
@@ -475,7 +533,9 @@ impl Renderer {
             // selection — only its first entry casts.
             if cast_last != Some(chunk) {
                 cast_last = Some(chunk);
-                if let Some((m, n)) = st.proxy[ci].casting().or_else(|| st.near[ci].casting()) { stream_casters_of(&mut casters, m, n); }
+                if let Some((m, n)) = st.proxy[ci].casting().or_else(|| st.near[ci].casting()) {
+                    stream_casters_of(&mut casters, &mut caster_hash, m, n);
+                }
             }
             if frustum.is_some_and(|f| !f.intersects_aabb(lo, hi)) { stats.frustum_culled += 1; continue; }
             if occlusion && raster.occluded(lo, hi) { stats.occluded += 1; continue; }
@@ -507,11 +567,17 @@ impl Renderer {
         }
         st.movers = movers;
         stats.props = st.prop_list.len() - stats.movers;
-        // Group props by kind so each kind is one instanced draw.
-        st.prop_list.sort_by_key(|p| p.0);
+        // Group props by kind so each kind is one instanced draw. Unstable:
+        // the order within a kind is only its instances' order in that draw,
+        // and a stable sort allocates a scratch half of the list every frame.
+        st.prop_list.sort_unstable_by_key(|p| p.0);
         stats.casters = casters.len();
+        let key = (!casters.is_empty()).then(|| caster_hash.finish());
         self.stream_casters = casters;
-        self.gpu_baker.csm_casters_changed();
+        if self.stream_caster_key != key {
+            self.stream_caster_key = key;
+            self.gpu_baker.csm_casters_changed();
+        }
         st.selection = selection;
         st.raster = raster;
         stats.resident_near = st.near.iter().filter(|s| s.resident()).count();
@@ -580,7 +646,7 @@ impl Renderer {
                 let axis = vec3f(v[0] * dir.x + v[4] * dir.y + v[8] * dir.z, v[1] * dir.x + v[5] * dir.y + v[9] * dir.z, v[2] * dir.x + v[6] * dir.y + v[10] * dir.z).normalize();
                 self.host_asset_lights.push(crate::lightmap::LmLight {
                     pos, color: color * (st.source.mover_light_level(m.kind as usize, st.night) * fade), radius: 26.0, dir: axis, spot: 1.0, cone: Some((10.0, 34.0)), shadows: false,
-                    area: None,
+                    area: None, volumetric: false,
                 });
             }
         }
@@ -602,7 +668,7 @@ impl Renderer {
                 let (radius, strength) = crate::lightmap::lamp_photometry(*mount);
                 self.host_asset_lights.push(crate::lightmap::LmLight {
                     pos, color: *color * (strength * st.night), radius, dir: vec3f(0.0, -1.0, 0.0), spot: 1.0, cone: None, shadows: false,
-                    area: None,
+                    area: None, volumetric: false,
                 });
             }
         }
@@ -625,14 +691,13 @@ impl Renderer {
         // Until the city pipeline can draw (Metal compiles it asynchronously
         // after a shader change) or if it failed, the city draws matte
         // rather than not at all.
-        let hdr = self.hdr_output;
         // Ready: the city lane's shader for this frame's features (variants.rs).
         if let Some(c) = city.as_deref_mut() {
             c.pbr.skinned.draw_vars.refresh_after_reload(cx.cx);
         }
         let stock = city.as_ref().and_then(|c| c.pbr.skinned.draw_vars.draw_shader_id);
         let shader = if stock.is_some() { self.lane_shaders(cx.cx, super::variants::ModelLane::City, stock).0 } else { None };
-        let ready = shader.is_some_and(|id| cx.cx.draw_shader_ready(id, hdr));
+        let ready = shader.is_some_and(|id| cx.draw_shader_ready_here(id));
         let mut draw = match city.as_deref_mut().filter(|_| ready && city_shader_on()) {
             Some(c) => { c.pbr.skinned.draw_vars.set_uniform(cx.cx, live_id!(city), &[night, stream_time, 0.0, 0.0]); ModelDraw::City(c) }
             None => ModelDraw::Diffuse(diffuse),
@@ -655,10 +720,11 @@ impl Renderer {
         let opaque = match model_lane {
             Some(model_lane) => {
                 draw.base().draw_vars.refresh_after_reload(cx.cx);
-                let stock = draw.base().draw_vars.draw_shader_id;
-                let (full, opaque) = self.lane_shaders(cx.cx, model_lane, stock);
-                draw.base().draw_vars.draw_shader_id = full;
-                opaque.filter(|id| cx.cx.draw_shader_ready(*id, self.hdr_output))
+                let held = draw.base().draw_vars.draw_shader_id;
+                let (full, opaque) = self.lane_shaders(cx.cx, model_lane, held);
+                draw.base().draw_vars.draw_shader_id =
+                    self.select_lane_shader(cx.cx, model_lane, full, held, |id| cx.draw_shader_ready_here(id));
+                opaque.filter(|id| cx.draw_shader_ready_here(*id))
             }
             None => None,
         };
@@ -751,10 +817,18 @@ fn city_shader_on() -> bool {
 
 /// The shadow-casting layers of a streamed model (`prepared_from_stream`:
 /// its leading casting layers, or their merged caster-only layer).
-fn stream_casters_of(casters: &mut Vec<crate::gpu_lightmap::GpuBakeMesh>, m: &LoadedModel, casting: std::ops::Range<usize>) {
+fn stream_casters_of(
+    casters: &mut Vec<crate::gpu_lightmap::GpuBakeMesh>,
+    hash: &mut DefaultHasher,
+    m: &LoadedModel,
+    casting: std::ops::Range<usize>,
+) {
     for (k, g) in std::iter::once(&m.geometry).chain(m.extra_draws.iter().map(|(g, ..)| g)).enumerate() {
         if !casting.contains(&k) { continue; }
-        casters.push(crate::gpu_lightmap::GpuBakeMesh { geometry: g.geometry_id(), transform: Mat4f::identity(), min: m.min, max: m.max, cutout: None, band: Default::default() });
+        let geometry = g.geometry_id();
+        geometry.hash(hash);
+        [m.min.x, m.min.y, m.min.z, m.max.x, m.max.y, m.max.z].map(f32::to_bits).hash(hash);
+        casters.push(crate::gpu_lightmap::GpuBakeMesh { geometry, transform: Mat4f::identity(), min: m.min, max: m.max, material: None, cutout: None, msdf: None, band: Default::default() });
     }
 }
 
@@ -764,5 +838,77 @@ fn wanted_with_budget(s: &StreamSettings, foci: &[Vec3f], st: &StreamState, out:
     wanted(s, foci, &st.chunk_bounds, &st.cells, out);
     if st.resident_bytes > s.resident_bytes {
         out.retain(|(_, p)| !matches!(p, StreamPiece::Near(_)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::material_surface::{PixelSemantic, PreparedTexture};
+    use crate::stream::{StreamLayer, StreamMaterial};
+    use std::time::Duration;
+
+    struct Quad;
+    impl TileSource for Quad {
+        fn chunk_count(&self) -> usize { 1 }
+        fn chunk_bounds(&self, _: usize) -> (Vec3f, Vec3f) { (vec3f(0.0, 0.0, 0.0), vec3f(1.0, 1.0, 1.0)) }
+        fn cell_count(&self) -> usize { 0 }
+        fn cell_bounds(&self, _: usize) -> (Vec3f, Vec3f) { (Vec3f::default(), Vec3f::default()) }
+        fn cell_chunks(&self, _: usize) -> Vec<u32> { Vec::new() }
+        fn prop_kinds(&self) -> usize { 0 }
+        fn prop_draw_distance(&self, _: usize) -> f32 { 0.0 }
+        fn chunk_props(&self, _: usize, _: &mut Vec<StreamProp>) {}
+        fn chunk_occluders(&self, _: usize, _: &mut Vec<(Vec3f, Vec3f)>) {}
+        fn build(&self, piece: StreamPiece) -> Result<StreamMesh, String> {
+            if piece == StreamPiece::Near(9) { return Err("no such piece".into()); }
+            let mut image = ImageBuffer::default();
+            image.width = 1;
+            image.height = 1;
+            image.data = vec![0xffff_ffff];
+            let texture = Arc::new(PreparedTexture::prepare(image, PixelSemantic::Color));
+            let layer = |casts: bool| {
+                let mut vertices = Vec::new();
+                for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+                    crate::stream::pack_vertex(&mut vertices, p, [0.0, 0.0, 1.0], [0.0, 0.0], [1.0, 1.0, 1.0, 1.0]);
+                }
+                StreamLayer { vertices, indices: vec![0, 1, 2], texture: texture.clone(), detail: None, casts, material: StreamMaterial::default() }
+            };
+            Ok(StreamMesh { layers: vec![layer(false), layer(true), layer(true)], min: Vec3f::default(), max: vec3f(1.0, 1.0, 0.0) })
+        }
+    }
+
+    fn summary(r: &BuildResult) -> (StreamPiece, Result<(usize, usize, usize, std::ops::Range<usize>, usize), String>) {
+        let (_, piece, result) = r;
+        (*piece, result.as_ref().map(|(p, bytes, casts, scene)| (1 + p.extra.len(), p.mesh_indices.len(), *bytes, casts.clone(), *scene)).map_err(|e| e.clone()))
+    }
+
+    #[test]
+    fn inline_builds_match_the_threaded_workers_and_stay_bounded() {
+        let source: Arc<dyn TileSource> = Arc::new(Quad);
+        let pieces = [StreamPiece::Near(0), StreamPiece::Proxy(0), StreamPiece::Prop(0), StreamPiece::Near(9)];
+        let threaded = workers_for(false, 2);
+        let inline = workers_for(true, 2);
+        for (i, &piece) in pieces.iter().enumerate() {
+            threaded.jobs.send((i as u64, piece, source.clone())).unwrap();
+            inline.jobs.send((i as u64, piece, source.clone())).unwrap();
+        }
+        // A frame builds at most INLINE_BUILDS_PER_FRAME pieces; the rest wait for the next.
+        inline.pump_inline(INLINE_BUILDS_PER_FRAME);
+        assert_eq!(inline.done.try_iter().count(), INLINE_BUILDS_PER_FRAME);
+        let inline = workers_for(true, 2);
+        for (i, &piece) in pieces.iter().enumerate() { inline.jobs.send((i as u64, piece, source.clone())).unwrap(); }
+        inline.pump_inline(pieces.len());
+        let mut a: Vec<_> = inline.done.try_iter().map(|r| summary(&r)).collect();
+        let mut b: Vec<_> = (0..pieces.len()).map(|_| summary(&threaded.done.recv_timeout(Duration::from_secs(10)).unwrap())).collect();
+        a.sort_by_key(|(p, _)| format!("{p:?}"));
+        b.sort_by_key(|(p, _)| format!("{p:?}"));
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 4);
+        let near = a.iter().find(|(p, _)| *p == StreamPiece::Near(0)).unwrap().1.clone().unwrap();
+        // Three layers, two casters merged into a caster-only layer at the end: 4 layers, scene = 3.
+        assert_eq!(near.0, 4);
+        assert_eq!(near.3, 3..4);
+        assert_eq!(near.4, 3);
+        assert!(a.iter().any(|(p, r)| *p == StreamPiece::Near(9) && r.is_err()));
     }
 }

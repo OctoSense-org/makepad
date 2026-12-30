@@ -4,7 +4,7 @@ use super::*;
 use crate::consts::{ConstKind, InferConst, IsRigid};
 use crate::next_solver::{PredicateKind, ClauseKind, AliasTerm, Goal, Predicate, ProjectionClause, SubtypePredicate, Term};
 use crate::next_solver::ParamEnvId;
-use std::collections::HashSet;
+use crate::fxhash::HashSet;
 
 pub struct SolverRelating<'a, 'tcx> {
     pub(crate) infcx: &'a InferCtxt<'tcx>,
@@ -18,7 +18,7 @@ pub struct SolverRelating<'a, 'tcx> {
 impl<'a, 'tcx> SolverRelating<'a, 'tcx> {
     pub fn new(infcx: &'a InferCtxt<'tcx>,
     prog: &'a crate::program::Program, ambient_variance: V, param_env: ParamEnvId) -> Self {
-        Self { infcx, prog, param_env, ambient_variance, goals: Vec::new(), cache: HashSet::new() }
+        Self { infcx, prog, param_env, ambient_variance, goals: Vec::new(), cache: HashSet::default() }
     }
     fn register_predicate(&mut self, predicate: Predicate) { self.goals.push(Goal { param_env: self.param_env, predicate }); }
 }
@@ -93,8 +93,8 @@ impl<'tcx> TypeRelation<'tcx> for SolverRelating<'_, 'tcx> {
             (ConstKind::Infer(InferConst::Var(av)), ConstKind::Infer(InferConst::Var(bv))) => {
                 infcx.inner.borrow_mut().const_unification_table().union(av.0, bv.0);
             }
-            (ConstKind::Alias(IsRigid::No, alias), _) => self.register_predicate(Predicate::dummy(PredicateKind::Clause(ClauseKind::Projection(ProjectionClause { projection_term: AliasTerm::Const(alias), term: Term::Const(b) })))),
-            (_, ConstKind::Alias(IsRigid::No, alias)) => self.register_predicate(Predicate::dummy(PredicateKind::Clause(ClauseKind::Projection(ProjectionClause { projection_term: AliasTerm::Const(alias), term: Term::Const(a) })))),
+            (ConstKind::Alias(IsRigid::No, alias), _) => self.register_predicate(Predicate::dummy(PredicateKind::Clause(ClauseKind::Projection(ProjectionClause { projection_term: AliasTerm::from_const(alias), term: Term::Const(b) })))),
+            (_, ConstKind::Alias(IsRigid::No, alias)) => self.register_predicate(Predicate::dummy(PredicateKind::Clause(ClauseKind::Projection(ProjectionClause { projection_term: AliasTerm::from_const(alias), term: Term::Const(a) })))),
             (ConstKind::Infer(InferConst::Var(vid)), _) => infcx.instantiate_const_var(self, true, vid.0, b)?,
             (_, ConstKind::Infer(InferConst::Var(vid))) => infcx.instantiate_const_var(self, false, vid.0, a)?,
             _ => { structurally_relate_consts(self, a, b)?; }

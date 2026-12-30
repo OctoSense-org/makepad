@@ -616,7 +616,7 @@ fn websocket_roundtrip_via_http_server(transport: WebSocketTransport) {
                     data,
                     ..
                 } => {
-                    let _ = response_sender.send(data);
+                    let _ = response_sender.send(makepad_network::http_server::WebSocketOut::Binary(data));
                     break;
                 }
                 HttpServerRequest::DisconnectWebSocket { .. } => break,
@@ -665,9 +665,91 @@ fn websocket_roundtrip_via_http_server(transport: WebSocketTransport) {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn websocket_writer_preserves_frame_opcodes() {
+    use makepad_network::http_server::WebSocketOut;
+
+    let _guard = test_guard();
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, find_free_port().unwrap()));
+    let (request, events) = mpsc::channel();
+    let server = makepad_network::start_http_server(HttpServer {
+        listen_address: addr,
+        request,
+        post_max_size: 0,
+        post_max_size_overrides: Vec::new(),
+        pre_admit_posts: false,
+        client_ip_resolver: None,
+        trusted_proxy: None,
+        allowed_methods: None,
+    }).unwrap();
+    let mut socket = TcpStream::connect(addr).unwrap();
+    let timeout = Duration::from_secs(2);
+    socket.set_read_timeout(Some(timeout)).unwrap();
+    write!(socket, "GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").unwrap();
+    let HttpServerRequest::ConnectWebSocket { response_sender, .. } = events.recv_timeout(timeout).unwrap()
+        else { panic!("expected an upgrade") };
+    response_sender.send(WebSocketOut::Text("hi".into())).unwrap();
+    response_sender.send(WebSocketOut::Binary(Vec::new())).unwrap();
+    response_sender.send(WebSocketOut::Binary(vec![0xff])).unwrap();
+    response_sender.send(WebSocketOut::Close).unwrap();
+
+    let mut wire = Vec::new();
+    socket.read_to_end(&mut wire).unwrap();
+    let frames = &wire[find_header_end(&wire).expect("upgrade response") + 4..];
+    assert_eq!(frames, &[0x81, 2, b'h', b'i', 0x82, 0, 0x82, 1, 0xff]);
+    server.stop();
+    server.join().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn plain_websocket_roundtrip_via_http_server() {
     let _guard = test_guard();
     websocket_roundtrip_via_http_server(WebSocketTransport::PlainTcp);
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(makepad_os), any(feature = "pure-rust-tls", feature = "makepados")))]
+#[test]
+fn secure_websocket_upgrades_over_rust_tls() {
+    use makepad_network::tls::{generate_p256, TlsIdentity, TlsServer};
+    let _guard = test_guard();
+    let timeout = Duration::from_secs(3);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = TlsServer::new(TlsIdentity::in_memory(generate_p256().unwrap(), "localhost", None).unwrap()).unwrap();
+    let peer = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(timeout)).unwrap();
+        let mut tls = server.accept(tcp).unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            tls.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8(head).unwrap();
+        let key = head.lines().find_map(|line| line.strip_prefix("Sec-WebSocket-Key: ")).unwrap();
+        let upgrade = makepad_network::WebSocketParser::create_upgrade_response(key);
+        tls.write_all(upgrade.as_bytes()).unwrap();
+        let mut frame = [0; 8];
+        tls.read_exact(&mut frame).unwrap();
+        assert_eq!(&frame[..2], &[0x82, 0x82]);
+        assert_eq!([frame[6] ^ frame[2], frame[7] ^ frame[3]], *b"hi");
+        tls.write_all(b"\x82\x02ok").unwrap();
+        tls.flush().unwrap();
+    });
+    let runtime = NetworkRuntime::new(NetworkConfig::default());
+    let id = LiveId::from_str("secure.ws.test");
+    let mut request = HttpRequest::new(format!("wss://{addr}/"), HttpMethod::GET);
+    request.set_ignore_ssl_cert();
+    request.set_websocket_transport(WebSocketTransport::Platform);
+    runtime.ws_open(id, request).unwrap();
+    assert!(matches!(runtime.recv_timeout(timeout), Some(NetworkResponse::WsOpened { socket_id }) if socket_id == id));
+    runtime.ws_send(id, WsSend::Binary(b"hi".to_vec())).unwrap();
+    assert!(matches!(runtime.recv_timeout(timeout), Some(NetworkResponse::WsMessage {
+        socket_id, message: WsMessage::Binary(bytes)
+    }) if socket_id == id && bytes == b"ok"));
+    runtime.ws_close(id).unwrap();
+    peer.join().unwrap();
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -28,26 +28,39 @@ impl<T> Drop for InitGuard<T> {
 pub fn from_fn<T, const N: usize, F: FnMut(usize) -> T>(f: F) -> [T; N] {
     let mut f = f;
     let mut out: MaybeUninit<[T; N]> = MaybeUninit::uninit();
-    let p = out.as_mut_ptr() as *mut T;
-    if !crate::mem::needs_drop::<T>() {
-        // Nothing to drop if `f` panics: no guard. Its unwind path would hold `out`'s address
-        // (the drop call in a cleanup block), so `out` would stay in memory and the loop rolled:
-        // a `[bool; 4]` built by `map` stored byte by byte and reread as a word (a store-forward
-        // stall per use).
+    let array = out.as_mut_ptr();
+    let p = array as *mut T;
+    // SAFETY: this type query has no preconditions. Fold the branch even
+    // in code that does not inline core library calls.
+    if unsafe { im::needs_drop::<T>() } {
+        let mut guard = InitGuard { p, n: 0 };
+        while guard.n < N {
+            unsafe { im::ptr_write(im::ptr_add_mut(p, guard.n), f(guard.n)) };
+            guard.n += 1;
+        }
+        // A captured value can panic on drop. Keep all N elements guarded until then.
+        crate::mem::drop(f);
+        crate::mem::forget(guard);
+    } else {
+        // With no cleanup the address need not escape into an unwind block.
         let mut n = 0;
         while n < N {
             unsafe { im::ptr_write(im::ptr_add_mut(p, n), f(n)) };
             n += 1;
         }
-        return unsafe { out.assume_init() };
     }
-    let mut guard = InitGuard { p, n: 0 };
-    while guard.n < N {
-        unsafe { im::ptr_write(im::ptr_add_mut(p, guard.n), f(guard.n)) };
-        guard.n += 1;
-    }
-    crate::mem::forget(guard);
-    unsafe { out.assume_init() }
+    // SAFETY: all N elements are initialized and the guard is disarmed.
+    // Move them out once, without a by-value copy of the entire array
+    // for the receiver of MaybeUninit::assume_init.
+    unsafe { im::ptr_read(array as *const [T; N]) }
+}
+
+/// rustc 1.91.0 (array_repeat): fills an array with clones and moves the original into the last slot.
+#[must_use = "cloning is often expensive and is not expected to have side effects"]
+pub fn repeat<T: Clone, const N: usize>(val: T) -> [T; N] {
+    let mut iter = crate::iter::repeat_n(val, N);
+    // SAFETY: from_fn calls the closure N times, exactly the length of the iterator.
+    from_fn(move |_| unsafe { iter.next().unwrap_unchecked() })
 }
 
 pub const fn from_ref<T>(s: &T) -> &[T; 1] {
@@ -76,7 +89,6 @@ impl fmt::Display for TryFromSliceError {
 
 impl crate::error::Error for TryFromSliceError {}
 
-#[cfg(not(relax_check))]
 impl<T, const N: usize> [T; N] {
     pub const fn map<U, F: FnMut(T) -> U>(self, f: F) -> [U; N] {
         let mut f = f;
@@ -272,11 +284,24 @@ pub struct IntoIter<T, const N: usize> {
 }
 
 impl<T, const N: usize> IntoIter<T, N> {
+    /// rustc 1.51.0 (array_value_iter): creates an iterator that owns the array's elements.
+    #[deprecated(since = "1.59.0", note = "use `IntoIterator::into_iter` instead")]
+    pub fn new(array: [T; N]) -> Self {
+        IntoIterator::into_iter(array)
+    }
     fn base(&self) -> *const T {
         &*self.data as *const [T; N] as *const T
     }
+    /// the items' pointer for drops (from the unique borrow, as Drop's)
+    fn base_mut(&mut self) -> *mut T {
+        &mut *self.data as *mut [T; N] as *mut T
+    }
     pub fn as_slice(&self) -> &[T] {
         unsafe { im::slice_from_raw(im::ptr_add(self.base(), self.start), self.end - self.start) }
+    }
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        let (start, len) = (self.start, self.end - self.start);
+        unsafe { im::slice_from_raw_mut(im::ptr_add_mut(self.base_mut(), start), len) }
     }
 }
 
@@ -294,6 +319,20 @@ impl<T, const N: usize> Iterator for IntoIter<T, N> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         let n = self.end - self.start;
         (n, Some(n))
+    }
+    // core array iter.rs: the skipped items leave the live range first, then drop as one slice,
+    // so a panicking drop neither drops one twice (the iterator's Drop no longer has them) nor
+    // leaks the others (a slice's drop goes on past a panicking element)
+    fn advance_by(&mut self, n: usize) -> Result<(), usize> {
+        let len = self.end - self.start;
+        let k = if n < len { n } else { len };
+        let from = self.start;
+        self.start += k;
+        if crate::mem::needs_drop::<T>() {
+            // SAFETY: from..from + k were alive and are out of the live range now: dropped once
+            unsafe { crate::ptr::drop_in_place(crate::ptr::slice_from_raw_parts_mut(im::ptr_add_mut(self.base_mut(), from), k)) };
+        }
+        if k < n { Err(n - k) } else { Ok(()) }
     }
 }
 
@@ -349,11 +388,12 @@ impl<T, const N: usize> Drop for IntoIter<T, N> {
         if !crate::mem::needs_drop::<T>() {
             return;
         }
-        let p = &mut *self.data as *mut [T; N] as *mut T;
-        while self.start < self.end {
-            unsafe { im::drop_in_place(im::ptr_add_mut(p, self.start)) };
-            self.start += 1;
-        }
+        // core: the alive items as one slice (a panicking drop leaves the others to the slice's
+        // drop, which goes on with them)
+        let (from, k) = (self.start, self.end - self.start);
+        self.start = self.end;
+        // SAFETY: from..from + k are the alive items, dropped here once
+        unsafe { crate::ptr::drop_in_place(crate::ptr::slice_from_raw_parts_mut(im::ptr_add_mut(self.base_mut(), from), k)) };
     }
 }
 

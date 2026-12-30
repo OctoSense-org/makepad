@@ -26,6 +26,11 @@ pub struct Diagnostic {
 }
 
 pub const CODES: &[(&str, &str)] = &[
+    ("E9001", "effect contract violation"),
+    ("E9002", "lock rank inversion or interrupt lock ceiling violation"),
+    ("E9003", "unproven precondition at a call site"),
+    ("E9004", "unproven postcondition at a return"),
+    ("E9005", "invalid or undecidable contract predicate"),
     ("RB0001", "borrow checking failure"),
     ("RC0001", "code generation failure"),
     ("RC0002", "internal compiler error"),
@@ -53,6 +58,7 @@ pub const CODES: &[(&str, &str)] = &[
     ("RT0012", "unsupported expression"),
     ("RT0013", "value is not callable"),
     ("RU0001", "check setup or execution failure"),
+    ("RW0001", "lint warning"),
 ];
 
 pub fn quote(s: &str) -> String {
@@ -96,7 +102,7 @@ impl Diagnostic {
                 _ if phase == "typeck" && message.starts_with("array repeat count") => "RT0011",
                 _ if phase == "typeck" && message.starts_with("unsupported expression") => "RT0012",
                 _ if phase == "typeck" && message.contains("not callable") => "RT0013",
-                _ => match phase { "parse" => "RP0001", "resolve" => "RR0002", "macro" => "RM0003", "borrowck" => "RB0001", "lower" => "RL0001", "codegen" => "RC0001", "link" => "RK0001", "run" => "RU0001", _ => "RT0001" },
+                _ => match phase { "parse" => "RP0001", "resolve" => "RR0002", "macro" => "RM0003", "borrowck" => "RB0001", "lower" => "RL0001", "codegen" => "RC0001", "link" => "RK0001", "run" => "RU0001", "lint" => "RW0001", _ => "RT0001" },
             }.to_string()
         };
         let mut notes = Vec::new();
@@ -130,7 +136,12 @@ impl Diagnostic {
 // select only errors retained after retries/root filtering; speculative errors are not emitted.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static RECORDS: Mutex<Option<std::collections::HashMap<String, Diagnostic>>> = Mutex::new(None);
-pub fn enable() { EMITTED.store(0, Ordering::Relaxed); ENABLED.store(true, Ordering::Relaxed); *RECORDS.lock().unwrap() = Some(Default::default()); }
+pub fn enable() {
+    EMITTED.store(0, Ordering::Relaxed);
+    EMITTED_WARNINGS.store(0, Ordering::Relaxed);
+    ENABLED.store(true, Ordering::Relaxed);
+    *RECORDS.lock().unwrap() = Some(Default::default());
+}
 pub fn enabled() -> bool { ENABLED.load(Ordering::Relaxed) }
 pub fn record(human: String, d: Diagnostic) -> String {
     if enabled() { RECORDS.lock().unwrap().get_or_insert_with(Default::default).insert(human.clone(), d); }
@@ -151,6 +162,12 @@ pub fn from_legacy(text: &str, phase: &'static str) -> Diagnostic {
         return Diagnostic::new(phase, &text[..i], line, 0, rest.trim_start());
     }
     Diagnostic::new(phase, "", 0, 0, text)
+}
+
+pub fn warning_from_legacy(text: &str) -> Diagnostic {
+    let mut d = from_legacy(text, "lint");
+    d.severity = Severity::Warning;
+    d
 }
 
 /// Levenshtein distance, bounded to two edits, with deterministic lexical tie breaking.
@@ -177,13 +194,20 @@ mod tests {
     use super::*;
     #[test] fn encoding() {
         assert_eq!(quote("a\"\\\n\t\r\0é"), "\"a\\\"\\\\\\n\\t\\r\\u0000é\"");
-        let d = Diagnostic::new("typeck", "a.rs", 2, 3, "E0412: unknown");
-        assert_eq!(d.to_json(), "{\"severity\":\"error\",\"code\":\"E0412\",\"message\":\"unknown\",\"file\":\"a.rs\",\"line\":2,\"col\":3,\"end_line\":2,\"end_col\":3,\"phase\":\"typeck\",\"notes\":[],\"suggestion\":null}");
+        let d = Diagnostic::new("typeck", "a.rs", 2, 3, "E0425: unknown");
+        assert_eq!(d.to_json(), "{\"severity\":\"error\",\"code\":\"E0425\",\"message\":\"unknown\",\"file\":\"a.rs\",\"line\":2,\"col\":3,\"end_line\":2,\"end_col\":3,\"phase\":\"typeck\",\"notes\":[],\"suggestion\":null}");
     }
     #[test] fn code_table() {
         for pair in CODES.windows(2) { assert!(pair[0].0 < pair[1].0); }
         let titles: std::collections::HashSet<_> = CODES.iter().map(|x|x.1).collect();
         assert_eq!(titles.len(), CODES.len());
+    }
+    #[test] fn contract_codes_are_kept_from_their_messages() {
+        for code in ["E9001", "E9002", "E9003", "E9004", "E9005"] {
+            assert!(CODES.iter().any(|c| c.0 == code), "{code}");
+            let d = from_legacy(&format!("a.rs:3:4: {code}: a contract"), "post");
+            assert_eq!((d.code.as_str(), d.message.as_str()), (code, "a contract"));
+        }
     }
     #[test] fn fallback_and_distance() {
         let d = from_legacy("C:/a.rs:12:7: E0425: missing: x", "typeck");
@@ -194,11 +218,17 @@ mod tests {
 }
 
 static EMITTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static EMITTED_WARNINGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub fn emit(d: &Diagnostic) {
-    if d.severity == Severity::Error { EMITTED.fetch_add(1, Ordering::Relaxed); }
+    match d.severity {
+        Severity::Error => { EMITTED.fetch_add(1, Ordering::Relaxed); }
+        Severity::Warning => { EMITTED_WARNINGS.fetch_add(1, Ordering::Relaxed); }
+        Severity::Note => {}
+    }
     println!("{}", d.to_json());
 }
 pub fn emitted_errors() -> usize { EMITTED.load(Ordering::Relaxed) }
+pub fn emitted_warnings() -> usize { EMITTED_WARNINGS.load(Ordering::Relaxed) }
 
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
 pub(crate) unsafe fn reset_statics() {
@@ -206,4 +236,5 @@ pub(crate) unsafe fn reset_statics() {
     reset(&ENABLED, AtomicBool::new(false));
     reset(&RECORDS, Mutex::new(None));
     reset(&EMITTED, std::sync::atomic::AtomicUsize::new(0));
+    reset(&EMITTED_WARNINGS, std::sync::atomic::AtomicUsize::new(0));
 }

@@ -245,7 +245,7 @@ mod native {
 
         pub fn unload(&mut self) -> Result<(), AssetAiError> {
             if self.loaded.take().is_some() {
-                makepad_ai_common::backend::release_gpu_runtime_namespaces(&["yue2::", "yue2vae::"])
+                makepad_ai_common::backend::gpu_runtime_trim()
                     .map_err(|error| AssetAiError::Backend(format!("yue2 unload: {error}")))?;
             }
             Ok(())
@@ -317,7 +317,7 @@ mod native {
             let codec_expect = std::cell::Cell::new(0.0f64);
             let mut codec_start = None::<Instant>;
             let mut sink = |p: Yue2Progress| -> Result<(), DiffusionError> {
-                if cancel.is_cancelled() {
+                if cancel.yield_if_preempted().is_err() {
                     return Err(DiffusionError::Cancelled);
                 }
                 match p {

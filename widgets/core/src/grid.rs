@@ -6,9 +6,6 @@ use {
     std::collections::{HashMap, HashSet},
 };
 
-const MAX_TRACKS: usize = 4096;
-const MAX_CELLS: usize = 65_536;
-
 script_mod! {
     use mod.prelude.widgets_internal.*
 
@@ -500,7 +497,7 @@ pub struct Grid {
     #[rust]
     child_walks: Vec<Walk>,
     #[rust]
-    occupancy: HashSet<usize>,
+    occupancy: HashSet<(usize, usize)>,
     #[rust]
     prior_columns: Vec<Track>,
     #[rust]
@@ -509,12 +506,6 @@ pub struct Grid {
     prior_scalars: [f64; 4],
     #[rust]
     indefinite_logged: [bool; 2],
-    #[rust]
-    placement_cap_logged: bool,
-    #[rust]
-    occupancy_cap_logged: bool,
-    #[rust]
-    placement_failure_logged: bool,
 }
 
 impl ScriptHook for Grid {
@@ -951,19 +942,18 @@ impl Grid {
         }
     }
 
+    /// Where every visible child goes: named and fully explicit items first,
+    /// then each other one at the first free cells in flow order. The
+    /// occupancy is sparse, so a grid of any size places every child.
     fn prepare_placements(&mut self, cx: &mut Cx2d) {
+        let count = self.children.len();
         self.occupancy.clear();
         self.placements.clear();
-        let child_limit = self.children.len().min(MAX_CELLS);
-        if child_limit < self.children.len() && !self.placement_cap_logged {
-            self.placement_cap_logged = true;
-            error!("Grid child placement capped at {MAX_CELLS} entries");
-        }
-        self.placements.resize(child_limit, None);
+        self.placements.resize(count, None);
         self.child_walks.clear();
-        self.child_walks.resize(child_limit, Walk::default());
+        self.child_walks.resize(count, Walk::default());
 
-        for (index, (_, child)) in self.children.iter_mut().take(child_limit).enumerate() {
+        for (index, (_, child)) in self.children.iter_mut().enumerate() {
             if child.visible() {
                 self.child_walks[index] = child.walk(cx);
             }
@@ -971,8 +961,7 @@ impl Grid {
 
         // Named and fully explicit items reserve cells before automatic items,
         // while the final draw still follows source order.
-        let mut occupancy_saturated = false;
-        for index in 0..child_limit {
+        for index in 0..count {
             if !self.children[index].1.visible() {
                 continue;
             }
@@ -980,73 +969,49 @@ impl Grid {
             let named = (cell.area != LiveId(0))
                 .then(|| self.area_map.get(&cell.area).copied())
                 .flatten();
-            let explicit = if let Some(named) = named {
-                Some(named)
-            } else if cell.col != 0 && cell.row != 0 {
-                bounded_placement(
-                    cell.col as usize - 1,
-                    cell.row as usize - 1,
-                    normalized_span(cell.col_span),
-                    normalized_span(cell.row_span),
-                )
-            } else {
-                None
-            };
+            let explicit = named.or_else(|| {
+                (cell.col != 0 && cell.row != 0).then(|| Placement {
+                    col: cell.col as usize - 1,
+                    row: cell.row as usize - 1,
+                    col_span: normalized_span(cell.col_span),
+                    row_span: normalized_span(cell.row_span),
+                })
+            });
             if let Some(placement) = explicit {
                 self.ensure_implicit_tracks(placement);
-                occupancy_saturated |= !occupy(&mut self.occupancy, placement);
+                occupy(&mut self.occupancy, placement);
                 self.placements[index] = Some(placement);
             }
         }
 
-        occupancy_saturated |= self.occupancy.len() >= MAX_CELLS;
-        if occupancy_saturated && !self.occupancy_cap_logged {
-            self.occupancy_cap_logged = true;
-            error!("Grid occupancy capped at {MAX_CELLS} cells; automatic placement stopped");
-        }
-
-        for index in 0..child_limit {
-            if occupancy_saturated {
-                break;
-            }
+        let mut cursor = AutoCursor::default();
+        for index in 0..count {
             if !self.children[index].1.visible() || self.placements[index].is_some() {
                 continue;
             }
             let cell = self.child_walks[index].cell.unwrap_or_default();
-            let col_span = normalized_span(cell.col_span).min(MAX_TRACKS);
-            let row_span = normalized_span(cell.row_span).min(MAX_TRACKS);
             // `then`, not `then_some`: the latter takes its argument by
             // value and so evaluates it whatever the condition says. With a
             // cell at column zero that is `0usize - 1`, which panics in debug
             // and — far worse — wraps to usize::MAX in release, handing the
             // placer a fixed column that cannot exist.
-            let fixed_col = (cell.col != 0).then(|| cell.col as usize - 1);
-            let fixed_row = (cell.row != 0).then(|| cell.row as usize - 1);
+            let item = AutoItem {
+                col_span: normalized_span(cell.col_span),
+                row_span: normalized_span(cell.row_span),
+                fixed_col: (cell.col != 0).then(|| cell.col as usize - 1),
+                fixed_row: (cell.row != 0).then(|| cell.row as usize - 1),
+            };
             let placement = find_auto_placement(
                 &self.occupancy,
-                self.expanded_columns.len(),
-                self.expanded_rows.len(),
-                col_span,
-                row_span,
-                fixed_col,
-                fixed_row,
+                (self.expanded_columns.len(), self.expanded_rows.len()),
+                item,
                 self.auto_flow,
+                &mut cursor,
             );
-            if let Some(placement) = placement {
-                self.ensure_implicit_tracks(placement);
-                if occupy(&mut self.occupancy, placement) {
-                    self.placements[index] = Some(placement);
-                } else {
-                    occupancy_saturated = true;
-                    if !self.occupancy_cap_logged {
-                        self.occupancy_cap_logged = true;
-                        error!("Grid occupancy capped at {MAX_CELLS} cells; automatic placement stopped");
-                    }
-                }
-            } else if !self.placement_failure_logged {
-                self.placement_failure_logged = true;
-                error!("Grid automatic placement exceeded the definite grid limits; child omitted");
-            }
+            self.ensure_implicit_tracks(placement);
+            occupy(&mut self.occupancy, placement);
+            cursor.advance(&self.occupancy, self.auto_flow);
+            self.placements[index] = Some(placement);
         }
     }
 
@@ -1079,138 +1044,130 @@ impl Grid {
 }
 
 fn normalized_span(span: u32) -> usize {
-    usize::try_from(span.max(1)).unwrap_or(MAX_TRACKS)
+    span.max(1) as usize
 }
 
-fn bounded_placement(
-    col: usize,
-    row: usize,
-    col_span: usize,
-    row_span: usize,
-) -> Option<Placement> {
-    if col >= MAX_TRACKS || row >= MAX_TRACKS {
-        return None;
-    }
-    let col_span = col_span.max(1).min(MAX_TRACKS - col);
-    let mut row_span = row_span.max(1).min(MAX_TRACKS - row);
-    row_span = row_span.min((MAX_CELLS / col_span).max(1));
-    Some(Placement {
-        col,
-        row,
-        col_span,
-        row_span,
-    })
-}
-
-fn occupancy_key(col: usize, row: usize) -> usize {
-    row * MAX_TRACKS + col
-}
-
-fn occupy(occupancy: &mut HashSet<usize>, placement: Placement) -> bool {
+/// Marks the cells `placement` covers, keyed by (row, col): sparse, so it
+/// holds a grid of any size, at one entry per covered cell.
+fn occupy(occupancy: &mut HashSet<(usize, usize)>, placement: Placement) {
     for row in placement.row..placement.end_row() {
         for col in placement.col..placement.end_col() {
-            let key = occupancy_key(col, row);
-            if !occupancy.contains(&key) && occupancy.len() >= MAX_CELLS {
-                return false;
-            }
-            occupancy.insert(key);
+            occupancy.insert((row, col));
         }
     }
-    true
 }
 
-fn is_free(occupancy: &HashSet<usize>, placement: Placement) -> bool {
+fn is_free(occupancy: &HashSet<(usize, usize)>, placement: Placement) -> bool {
     (placement.row..placement.end_row()).all(|row| {
-        (placement.col..placement.end_col())
-            .all(|col| !occupancy.contains(&occupancy_key(col, row)))
+        (placement.col..placement.end_col()).all(|col| !occupancy.contains(&(row, col)))
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn find_auto_placement(
-    occupancy: &HashSet<usize>,
-    columns: usize,
-    rows: usize,
+/// An automatically placed item: its spans, and the line it is fixed to on
+/// one axis, if any.
+#[derive(Clone, Copy, Debug)]
+struct AutoItem {
     col_span: usize,
     row_span: usize,
     fixed_col: Option<usize>,
     fixed_row: Option<usize>,
-    flow: AutoFlow,
-) -> Option<Placement> {
-    let col_span = col_span.max(1).min(MAX_TRACKS);
-    let row_span = row_span.max(1).min(MAX_TRACKS);
-    if col_span.checked_mul(row_span)? > MAX_CELLS {
-        return None;
-    }
-    let mut attempts = 0usize;
-    let try_candidate = |col, row| {
-        let placement = bounded_placement(col, row, col_span, row_span)?;
-        (placement.col_span == col_span
-            && placement.row_span == row_span
-            && is_free(occupancy, placement))
-        .then_some(placement)
-    };
+}
 
-    if let Some(col) = fixed_col {
-        for row in 0..=MAX_TRACKS - row_span {
-            if attempts >= MAX_CELLS {
-                break;
-            }
-            attempts += 1;
-            if let Some(placement) = try_candidate(col, row) {
-                return Some(placement);
+/// The first cell in flow order that may be free, in a grid `across` tracks
+/// wide on the flow's inner axis (columns in row flow, rows in column flow):
+/// every cell before it is occupied, so no automatic item can start there and
+/// the scan starts here. It moves only forward while the grid keeps its
+/// width, so filling a grid costs one step per covered cell, not a scan from
+/// the first cell per item; a grid that grew wider starts it over.
+#[derive(Clone, Copy, Debug, Default)]
+struct AutoCursor {
+    across: usize,
+    /// `(major, minor)`: `(row, col)` in row flow, `(col, row)` in column flow.
+    at: (usize, usize),
+}
+
+impl AutoCursor {
+    /// Past the occupied cells it stands on (after a placement).
+    fn advance(&mut self, occupancy: &HashSet<(usize, usize)>, flow: AutoFlow) {
+        if self.across == 0 {
+            return;
+        }
+        while occupancy.contains(&flow_cell(flow, self.at)) {
+            self.at.1 += 1;
+            if self.at.1 == self.across {
+                self.at = (self.at.0 + 1, 0);
             }
         }
-        return None;
     }
-    if let Some(row) = fixed_row {
-        for col in 0..=MAX_TRACKS - col_span {
-            if attempts >= MAX_CELLS {
-                break;
-            }
-            attempts += 1;
-            if let Some(placement) = try_candidate(col, row) {
-                return Some(placement);
-            }
-        }
-        return None;
-    }
+}
 
+/// The `(row, col)` key of a `(major, minor)` flow position.
+fn flow_cell(flow: AutoFlow, (major, minor): (usize, usize)) -> (usize, usize) {
     match flow {
-        AutoFlow::Row => {
-            let columns = columns.max(col_span).min(MAX_TRACKS);
-            for row in 0..=MAX_TRACKS - row_span {
-                for col in 0..=columns - col_span {
-                    if attempts >= MAX_CELLS {
-                        return None;
-                    }
-                    attempts += 1;
-                    if let Some(placement) = try_candidate(col, row) {
-                        return Some(placement);
-                    }
-                }
+        AutoFlow::Row => (major, minor),
+        AutoFlow::Column => (minor, major),
+    }
+}
+
+/// The first place in flow order where `item` fits (dense: earlier holes are
+/// filled). There always is one: the grid grows along its flow without bound,
+/// so the scan ends past the last occupied cell at the latest.
+fn find_auto_placement(
+    occupancy: &HashSet<(usize, usize)>,
+    (columns, rows): (usize, usize),
+    item: AutoItem,
+    flow: AutoFlow,
+    cursor: &mut AutoCursor,
+) -> Placement {
+    let AutoItem { col_span, row_span, .. } = item;
+    let fits = |col: usize, row: usize| {
+        let placement = Placement { col, row, col_span, row_span };
+        is_free(occupancy, placement).then_some(placement)
+    };
+    if let Some(col) = item.fixed_col {
+        let mut row = 0;
+        loop {
+            if let Some(placement) = fits(col, row) {
+                return placement;
             }
-        }
-        AutoFlow::Column => {
-            let rows = rows.max(row_span).min(MAX_TRACKS);
-            for col in 0..=MAX_TRACKS - col_span {
-                for row in 0..=rows - row_span {
-                    if attempts >= MAX_CELLS {
-                        return None;
-                    }
-                    attempts += 1;
-                    if let Some(placement) = try_candidate(col, row) {
-                        return Some(placement);
-                    }
-                }
-            }
+            row += 1;
         }
     }
-    None
+    if let Some(row) = item.fixed_row {
+        let mut col = 0;
+        loop {
+            if let Some(placement) = fits(col, row) {
+                return placement;
+            }
+            col += 1;
+        }
+    }
+
+    let (across, minor_span) = match flow {
+        AutoFlow::Row => (columns, col_span),
+        AutoFlow::Column => (rows, row_span),
+    };
+    if cursor.across != across {
+        *cursor = AutoCursor { across, at: (0, 0) };
+    }
+    // An item wider than the grid starts at its first line, and the grid
+    // grows to hold it.
+    let last_minor = across.max(minor_span) - minor_span;
+    let (mut major, mut minor) = cursor.at;
+    loop {
+        while minor <= last_minor {
+            let (row, col) = flow_cell(flow, (major, minor));
+            if let Some(placement) = fits(col, row) {
+                return placement;
+            }
+            minor += 1;
+        }
+        major += 1;
+        minor = 0;
+    }
 }
 
 fn append_implicit(tracks: &mut Vec<ExpandedTrack>, required: usize, size: f64) {
-    let required = required.min(MAX_TRACKS);
     tracks.reserve(required.saturating_sub(tracks.len()));
     while tracks.len() < required {
         tracks.push(ExpandedTrack {
@@ -1230,8 +1187,8 @@ fn parse_named_areas(rows: &[String]) -> (HashMap<LiveId, Placement>, Vec<String
         .map(|row| row.split_whitespace().collect())
         .collect();
     let width = cells[0].len();
-    if width == 0 || width > MAX_TRACKS || cells.len() > MAX_TRACKS {
-        diagnostics.push("Grid named areas exceed the definite grid limits".to_string());
+    if width == 0 {
+        diagnostics.push("Grid named area rows must not be empty".to_string());
         return (HashMap::new(), diagnostics);
     }
     if cells.iter().any(|row| row.len() != width) {
@@ -1331,7 +1288,7 @@ fn expanded_once_count(track: &Track) -> usize {
         Track::Repeat {
             mode: RepeatMode::Count(count),
             ..
-        } => usize::try_from(*count).unwrap_or(MAX_TRACKS).min(MAX_TRACKS),
+        } => *count as usize,
         _ => 1,
     }
 }
@@ -1348,9 +1305,7 @@ fn expand_tracks(
     let mut remaining_count = declared
         .iter()
         .map(expanded_once_count)
-        .try_fold(0usize, usize::checked_add)
-        .unwrap_or(MAX_TRACKS)
-        .min(MAX_TRACKS);
+        .fold(0usize, usize::saturating_add);
     let mut remaining_measure = declared.iter().fold(0.0, |sum, track| {
         sum + track_count_size(track, definite, &mut eval_expr)
             * expanded_once_count(track) as f64
@@ -1358,9 +1313,6 @@ fn expand_tracks(
     let mut emitted_measure = 0.0;
 
     for track in declared {
-        if output.len() >= MAX_TRACKS {
-            break;
-        }
         let once_count = expanded_once_count(track);
         let once_measure = track_count_size(track, definite, &mut eval_expr);
         let once_total = once_measure * once_count as f64;
@@ -1375,7 +1327,7 @@ fn expand_tracks(
                 let minimum = track_minimum(&repeat_track, definite, &mut eval_expr);
                 let count_size = track_count_size(&repeat_track, definite, &mut eval_expr);
                 let count = match mode {
-                    RepeatMode::Count(count) => usize::try_from(*count).unwrap_or(MAX_TRACKS),
+                    RepeatMode::Count(count) => *count as usize,
                     RepeatMode::AutoFill | RepeatMode::AutoFit => {
                         if let Some(axis) =
                             definite.filter(|_| minimum > 0.0 && count_size > 0.0)
@@ -1392,8 +1344,7 @@ fn expand_tracks(
                             1
                         }
                     }
-                }
-                .min(MAX_TRACKS - output.len());
+                };
                 for _ in 0..count {
                     output.push(ExpandedTrack {
                         track: repeat_track.clone(),
@@ -1606,622 +1557,5 @@ fn span_length(geometry: &AxisGeometry, start: usize, span: usize) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::makepad_script::script;
-
-    fn expanded(tracks: Vec<Track>) -> Vec<ExpandedTrack> {
-        tracks
-            .into_iter()
-            .map(|track| ExpandedTrack {
-                track,
-                auto_fit: false,
-            })
-            .collect()
-    }
-
-    fn geometry(tracks: Vec<Track>, gap: f64, definite: Option<f64>) -> AxisGeometry {
-        let tracks = expanded(tracks);
-        resolve_axis(&tracks, &vec![true; tracks.len()], gap, definite, |_| None)
-    }
-
-    #[test]
-    fn definite_tracks_resolve_fixed_percent_expression_fr_minmax_and_gaps() {
-        let expression = SizeExprId(7);
-        let tracks = expanded(vec![
-            Track::Px(40.0),
-            Track::Pct(0.25),
-            Track::Expr(expression),
-            Track::MinMax {
-                min: TrackLen::Px(30.0),
-                max: TrackLen::Fr(1.0),
-            },
-            Track::Fr(2.0),
-        ]);
-        let result = resolve_axis(&tracks, &[true; 5], 5.0, Some(300.0), |id| {
-            (id == expression).then_some(20.0)
-        });
-        assert_eq!(&result.lengths[..3], &[40.0, 75.0, 20.0]);
-        // 115 px remains after fixed minima and four gaps: 1fr + 2fr.
-        assert!((result.lengths[3] - (30.0 + 115.0 / 3.0)).abs() < 1e-9);
-        assert!((result.lengths[4] - 230.0 / 3.0).abs() < 1e-9);
-        assert!((result.extent - 300.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn oversubscription_zero_nonfinite_fr_and_minmax_normalization_are_safe() {
-        let result = geometry(
-            vec![
-                Track::Px(90.0),
-                Track::Pct(0.5),
-                Track::Fr(0.0),
-                Track::Fr(f64::NAN),
-                Track::MinMax {
-                    min: TrackLen::Px(40.0),
-                    max: TrackLen::Px(10.0),
-                },
-            ],
-            4.0,
-            Some(100.0),
-        );
-        assert_eq!(result.lengths, vec![90.0, 50.0, 0.0, 0.0, 40.0]);
-        assert_eq!(result.extent, 196.0);
-        assert!(result.lengths.iter().all(|value| value.is_finite()));
-    }
-
-    #[test]
-    fn definite_minmax_grows_to_its_limit_before_fr_distribution() {
-        let result = geometry(
-            vec![
-                Track::MinMax {
-                    min: TrackLen::Px(10.0),
-                    max: TrackLen::Px(50.0),
-                },
-                Track::Fr(1.0),
-            ],
-            0.0,
-            Some(100.0),
-        );
-        assert_eq!(result.lengths, vec![50.0, 50.0]);
-
-        let capped = geometry(
-            vec![Track::MinMax {
-                min: TrackLen::Px(50.0),
-                max: TrackLen::Px(100.0),
-            }],
-            0.0,
-            Some(300.0),
-        );
-        assert_eq!(capped.lengths, vec![100.0]);
-        assert_eq!(capped.extent, 100.0);
-    }
-
-    #[test]
-    fn expression_tracks_use_the_draw_store_without_a_second_evaluator() {
-        let mut store = SizeExprStore::default();
-        let id = store.intern_id("calc(25% + 10px)").unwrap();
-        let result = resolve_axis(
-            &expanded(vec![Track::Expr(id)]),
-            &[true],
-            0.0,
-            Some(200.0),
-            |id| {
-                Some(store.eval(
-                    id,
-                    SizeExprContext {
-                        parent: 200.0,
-                        ..Default::default()
-                    },
-                ))
-            },
-        );
-        assert_eq!(result.lengths, vec![60.0]);
-        assert!(store.requires_parent_or_container(id));
-        let viewport = store.intern_id("10vw").unwrap();
-        assert!(!store.requires_parent_or_container(viewport));
-        let tracks = expanded(vec![Track::Expr(id), Track::Expr(viewport)]);
-        assert!(axis_has_indefinite_share(&tracks, |id| {
-            !store.requires_parent_or_container(id)
-        }));
-    }
-
-    #[test]
-    fn numeric_and_arithmetic_repeats_expand_with_limits() {
-        let numeric = vec![Track::Repeat {
-            mode: RepeatMode::Count(3),
-            min: TrackLen::Px(20.0),
-            max: TrackLen::Fr(1.0),
-        }];
-        let mut output = Vec::new();
-        expand_tracks(&numeric, 5.0, Some(100.0), |_| None, &mut output);
-        assert_eq!(output.len(), 3);
-
-        let auto = vec![
-            Track::Px(20.0),
-            Track::Repeat {
-                mode: RepeatMode::AutoFill,
-                min: TrackLen::Px(30.0),
-                max: TrackLen::Fr(1.0),
-            },
-        ];
-        expand_tracks(&auto, 5.0, Some(130.0), |_| None, &mut output);
-        assert_eq!(output.len(), 4); // 20 + 3*30 + three 5px gaps = 125
-
-        let capped = vec![Track::Repeat {
-            mode: RepeatMode::Count(u32::MAX),
-            min: TrackLen::Px(1.0),
-            max: TrackLen::Px(1.0),
-        }];
-        expand_tracks(&capped, 0.0, Some(1.0), |_| None, &mut output);
-        assert_eq!(output.len(), MAX_TRACKS);
-
-        let multiple_auto = vec![
-            Track::Repeat {
-                mode: RepeatMode::AutoFill,
-                min: TrackLen::Px(40.0),
-                max: TrackLen::Fr(1.0),
-            },
-            Track::Repeat {
-                mode: RepeatMode::AutoFill,
-                min: TrackLen::Px(30.0),
-                max: TrackLen::Fr(1.0),
-            },
-        ];
-        expand_tracks(&multiple_auto, 5.0, Some(200.0), |_| None, &mut output);
-        assert_eq!(output.len(), 5);
-        let minimum_extent = output
-            .iter()
-            .map(|track| track_minimum(&track.track, Some(200.0), &mut |_| None))
-            .sum::<f64>()
-            + 5.0 * output.len().saturating_sub(1) as f64;
-        assert!(minimum_extent <= 200.0);
-
-        let definite_max = vec![Track::Repeat {
-            mode: RepeatMode::AutoFill,
-            min: TrackLen::Px(30.0),
-            max: TrackLen::Px(100.0),
-        }];
-        expand_tracks(&definite_max, 0.0, Some(300.0), |_| None, &mut output);
-        assert_eq!(output.len(), 3);
-        assert_eq!(
-            resolve_axis(&output, &[true; 3], 0.0, Some(300.0), |_| None).lengths,
-            vec![100.0; 3]
-        );
-    }
-
-    #[test]
-    fn auto_fit_collapses_unused_repetitions_without_reindexing_later_tracks() {
-        let tracks = vec![
-            ExpandedTrack {
-                track: Track::Px(20.0),
-                auto_fit: false,
-            },
-            ExpandedTrack {
-                track: Track::Px(30.0),
-                auto_fit: true,
-            },
-            ExpandedTrack {
-                track: Track::Px(30.0),
-                auto_fit: true,
-            },
-            ExpandedTrack {
-                track: Track::Px(40.0),
-                auto_fit: false,
-            },
-        ];
-        let result = resolve_axis(
-            &tracks,
-            &[true, true, false, true],
-            5.0,
-            Some(200.0),
-            |_| None,
-        );
-        assert_eq!(result.lengths, vec![20.0, 30.0, 0.0, 40.0]);
-        assert_eq!(result.offsets, vec![0.0, 25.0, 55.0, 60.0]);
-        assert_eq!(result.extent, 100.0);
-    }
-
-    #[test]
-    fn indefinite_axes_expand_auto_once_and_zero_shares_but_keep_minima() {
-        let declared = vec![Track::Repeat {
-            mode: RepeatMode::AutoFit,
-            min: TrackLen::Px(25.0),
-            max: TrackLen::Fr(1.0),
-        }];
-        let mut output = Vec::new();
-        expand_tracks(&declared, 4.0, None, |_| None, &mut output);
-        assert_eq!(output.len(), 1);
-        let result = geometry(
-            vec![
-                Track::Pct(0.5),
-                Track::Fr(1.0),
-                Track::MinMax {
-                    min: TrackLen::Px(25.0),
-                    max: TrackLen::Fr(1.0),
-                },
-            ],
-            4.0,
-            None,
-        );
-        assert_eq!(result.lengths, vec![0.0, 0.0, 25.0]);
-        assert_eq!(result.extent, 33.0);
-    }
-
-    #[test]
-    fn unsupported_intrinsic_spellings_are_rejected_transactionally() {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.with_vm(|vm| {
-            assert!(parse_track(vm, "auto").is_err());
-            assert!(parse_track(vm, "minmax(min-content, 1fr)").is_err());
-            assert!(parse_track(vm, "repeat(auto-fill, 20px)").is_err());
-            assert_eq!(parse_track(vm, "25%").unwrap(), Track::Pct(0.25));
-            assert_eq!(parse_track(vm, "2fr").unwrap(), Track::Fr(2.0));
-        });
-    }
-
-    #[test]
-    fn grid_and_flattened_cell_metadata_parse_through_the_public_dsl() {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.with_vm(crate::script_mod);
-        let mut grid = cx.with_vm(|vm| {
-            let value = vm.eval(script! {
-                use mod.prelude.widgets.*
-                Grid{
-                    width: 320 height: Fit
-                    columns: ["70px", "25%", "1fr", "minmax(20px, 2fr)"]
-                    rows: ["repeat(2, minmax(30px, 1fr))"]
-                    areas: ["hero hero . ."]
-                    first := View{
-                        cell: CellPlacement{
-                            area: @hero
-                            col_span: 2
-                            justify_self: CellAlign.Center
-                        }
-                    }
-                    View{}
-                }
-            });
-            Grid::script_from_value(vm, value)
-        });
-        assert_eq!(grid.columns.len(), 4);
-        assert_eq!(grid.rows.len(), 1);
-        assert_eq!(grid.children.len(), 2);
-        assert_eq!(grid.children[0].0, live_id!(first));
-        let child_walk = grid.children[0].1.walk(&mut cx);
-        let cell = child_walk.cell.unwrap();
-        assert_eq!(cell.area, live_id!(hero));
-        assert_eq!(cell.col_span, 2);
-        assert_eq!(cell.justify_self, Some(CellAlign::Center));
-        assert_eq!(grid.area_map[&live_id!(hero)].col_span, 2);
-
-        cx.with_vm(|vm| {
-            let invalid = vm.eval(script! {
-                use mod.prelude.widgets.*
-                Grid{columns: ["auto"]}
-            });
-            grid.script_apply(vm, &Apply::Reload, &mut Scope::empty(), invalid);
-        });
-        assert_eq!(grid.columns.len(), 4);
-        assert_eq!(grid.columns[0], Track::Px(70.0));
-    }
-
-    #[test]
-    fn named_areas_require_nonragged_rectangles() {
-        let (areas, diagnostics) = parse_named_areas(&[
-            "head head side".into(),
-            "main main side".into(),
-        ]);
-        assert!(diagnostics.is_empty());
-        assert_eq!(
-            areas[&LiveId::from_str("main")],
-            Placement {
-                col: 0,
-                row: 1,
-                col_span: 2,
-                row_span: 1,
-            }
-        );
-
-        let (ragged, diagnostics) =
-            parse_named_areas(&["a a".into(), "a".into()]);
-        assert!(ragged.is_empty());
-        assert_eq!(diagnostics.len(), 1);
-
-        let (non_rectangular, diagnostics) =
-            parse_named_areas(&["a a".into(), "a .".into()]);
-        assert!(!non_rectangular.contains_key(&LiveId::from_str("a")));
-        assert_eq!(diagnostics.len(), 1);
-    }
-
-    #[test]
-    fn explicit_overlap_is_allowed_and_auto_placement_avoids_full_spans() {
-        let overlap = Placement {
-            col: 0,
-            row: 0,
-            col_span: 2,
-            row_span: 2,
-        };
-        let mut occupancy = HashSet::new();
-        occupy(&mut occupancy, overlap);
-        occupy(&mut occupancy, overlap);
-        assert_eq!(occupancy.len(), 4);
-
-        let placed = find_auto_placement(
-            &occupancy,
-            3,
-            2,
-            2,
-            1,
-            None,
-            None,
-            AutoFlow::Row,
-        )
-        .unwrap();
-        assert_eq!(placed, Placement { col: 0, row: 2, col_span: 2, row_span: 1 });
-    }
-
-    #[test]
-    fn row_and_column_auto_flow_are_stable() {
-        let mut occupancy = HashSet::new();
-        let first = find_auto_placement(
-            &occupancy, 2, 2, 1, 1, None, None, AutoFlow::Row,
-        )
-        .unwrap();
-        occupy(&mut occupancy, first);
-        let second = find_auto_placement(
-            &occupancy, 2, 2, 1, 1, None, None, AutoFlow::Row,
-        )
-        .unwrap();
-        assert_eq!((first.col, first.row), (0, 0));
-        assert_eq!((second.col, second.row), (1, 0));
-
-        occupancy.clear();
-        occupy(&mut occupancy, first);
-        let column = find_auto_placement(
-            &occupancy, 2, 2, 1, 1, None, None, AutoFlow::Column,
-        )
-        .unwrap();
-        assert_eq!((column.col, column.row), (0, 1));
-    }
-
-    #[test]
-    fn implicit_tracks_and_both_allocation_caps_are_bounded() {
-        let placement = bounded_placement(MAX_TRACKS - 1, 0, 100, MAX_CELLS).unwrap();
-        assert_eq!(placement.col_span, 1);
-        assert_eq!(placement.row_span, MAX_TRACKS);
-        assert!(placement.col_span * placement.row_span <= MAX_CELLS);
-        assert!(bounded_placement(MAX_TRACKS, 0, 1, 1).is_none());
-
-        let mut tracks = Vec::new();
-        append_implicit(&mut tracks, usize::MAX, 17.0);
-        assert_eq!(tracks.len(), MAX_TRACKS);
-        assert!(tracks
-            .iter()
-            .all(|track| track.track == Track::Px(17.0)));
-
-        let mut occupancy = HashSet::new();
-        assert!(!occupy(
-            &mut occupancy,
-            Placement {
-                col: 0,
-                row: 0,
-                col_span: MAX_TRACKS,
-                row_span: MAX_TRACKS,
-            },
-        ));
-        assert_eq!(occupancy.len(), MAX_CELLS);
-        assert!(!occupy(
-            &mut occupancy,
-            Placement {
-                col: 1,
-                row: 16,
-                col_span: 1,
-                row_span: 1,
-            },
-        ));
-    }
-
-    #[test]
-    fn empty_declared_tracks_and_fit_extent_are_preserved() {
-        let result = geometry(
-            vec![Track::Px(10.0), Track::Px(20.0), Track::Px(30.0)],
-            3.0,
-            None,
-        );
-        assert_eq!(result.lengths.len(), 3);
-        assert_eq!(result.extent, 66.0);
-        assert_eq!(result.offsets, vec![0.0, 13.0, 36.0]);
-    }
-
-    #[test]
-    fn cell_alignment_stretch_margins_overrides_and_clipping_match_contract() {
-        let authored = Walk {
-            abs_pos: Some(dvec2(900.0, 900.0)),
-            width: Size::Fixed(25.0),
-            height: Size::Fixed(30.0),
-            margin: Inset {
-                left: 2.0,
-                right: 3.0,
-                top: 4.0,
-                bottom: 6.0,
-            },
-            ..Default::default()
-        };
-        let stretched = child_walk_in_cell(
-            authored,
-            dvec2(100.0, 80.0),
-            CellAlign::Stretch,
-            CellAlign::Stretch,
-        );
-        assert_eq!(stretched.abs_pos, None);
-        assert_eq!(stretched.width, Size::Fixed(95.0));
-        assert_eq!(stretched.height, Size::Fixed(70.0));
-
-        for (align, factor) in [
-            (CellAlign::Start, 0.0),
-            (CellAlign::Center, 0.5),
-            (CellAlign::End, 1.0),
-        ] {
-            let preserved = child_walk_in_cell(authored, dvec2(100.0, 80.0), align, align);
-            assert_eq!(preserved.width, authored.width);
-            assert_eq!(preserved.height, authored.height);
-            assert_eq!(cell_layout(align, align).align.x, factor);
-            assert_eq!(cell_layout(align, align).align.y, factor);
-        }
-        let cell = cell_layout(CellAlign::Center, CellAlign::End);
-        assert!(!cell.clip_x && !cell.clip_y);
-        assert_eq!(cell.flow, Flow::Overlay);
-    }
-
-    #[test]
-    fn spans_include_internal_gaps_and_auto_fit_collapsed_tracks() {
-        let geometry = AxisGeometry {
-            lengths: vec![20.0, 0.0, 30.0],
-            offsets: vec![0.0, 25.0, 25.0],
-            extent: 55.0,
-        };
-        assert_eq!(span_length(&geometry, 0, 3), 55.0);
-        assert_eq!(span_length(&geometry, 2, 1), 30.0);
-    }
-
-    #[test]
-    fn oversized_child_is_not_cell_clipped_and_only_obeys_the_grid_clip() {
-        use crate::makepad_draw::cx_draw::CxDraw;
-
-        fn make_grid(cx: &mut Cx, clip: bool) -> Grid {
-            cx.with_vm(|vm| {
-                let source = script! {
-                    use mod.prelude.widgets.*
-                    Grid{
-                        width: 100 height: 40
-                        clip_x: #(clip) clip_y: false
-                        justify_items: CellAlign.Start
-                        columns: ["50px"] rows: ["40px"]
-                        child := View{width: 160 height: 20}
-                    }
-                };
-                let value = vm.eval(source);
-                Grid::script_from_value(vm, value)
-            })
-        }
-
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.with_vm(crate::script_mod);
-        let mut clipped = make_grid(&mut cx, true);
-        let mut unclipped = make_grid(&mut cx, false);
-        let pass = DrawPass::new(&mut cx);
-        pass.set_size(&mut cx, dvec2(300.0, 100.0));
-        let mut draw_list = DrawList2d::new(&mut cx);
-        let event = DrawEvent::default();
-        let mut draw = CxDraw::new(&mut cx, &event);
-        let mut cx2d = Cx2d::new(&mut draw);
-        cx2d.begin_pass(&pass, None);
-        draw_list.begin_always(&mut cx2d);
-        cx2d.begin_root_turtle(dvec2(300.0, 100.0), Layout::flow_overlay());
-        assert!(clipped
-            .draw_walk(&mut cx2d, &mut Scope::empty(), clipped.walk)
-            .is_done());
-        let clipped_area = clipped.children[0].1.area();
-        assert!(unclipped
-            .draw_walk(
-                &mut cx2d,
-                &mut Scope::empty(),
-                unclipped.walk.with_abs_pos(dvec2(120.0, 0.0)),
-            )
-            .is_done());
-        let unclipped_area = unclipped.children[0].1.area();
-        cx2d.end_pass_sized_turtle();
-        draw_list.end(&mut cx2d);
-        cx2d.end_pass(&pass);
-        drop(cx2d);
-        drop(draw);
-
-        assert_eq!(clipped_area.rect(&cx).size.x, 160.0);
-        assert_eq!(unclipped_area.rect(&cx).size.x, 160.0);
-        let clipped_values = match clipped_area {
-            Area::Rect(area) => {
-                let value = &cx.draw_lists[area.draw_list_id].rect_areas[area.rect_id];
-                (value.rect, value.draw_clip)
-            }
-            _ => panic!("expected a rect area"),
-        };
-        let unclipped_values = match unclipped_area {
-            Area::Rect(area) => {
-                let value = &cx.draw_lists[area.draw_list_id].rect_areas[area.rect_id];
-                (value.rect, value.draw_clip)
-            }
-            _ => panic!("expected a rect area"),
-        };
-        let raw_clipped = clipped_values.0.clip(clipped_values.1);
-        let raw_unclipped = unclipped_values.0.clip(unclipped_values.1);
-        assert_eq!(raw_clipped.size.x, 100.0);
-        assert_eq!(raw_unclipped.size.x, 160.0);
-    }
-
-    #[test]
-    fn yielding_child_resumes_in_the_same_cell_and_nested_grid_draws() {
-        use crate::makepad_draw::cx_draw::CxDraw;
-
-        fn assert_widget<T: Widget>() {}
-        assert_widget::<Grid>();
-
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.with_vm(crate::script_mod);
-        let mut grid = cx.with_vm(|vm| {
-            let value = vm.eval(script! {
-                use mod.prelude.widgets.*
-                Grid{
-                    columns: ["80px", "1fr"]
-                    rows: ["40px"]
-                    hidden := View{
-                        visible: false
-                        cell: CellPlacement{col: 1 row: 1}
-                    }
-                    step := TurtleStep{cell: CellPlacement{col: 1 row: 1}}
-                    nested := Grid{
-                        cell: CellPlacement{col: 2 row: 1}
-                        columns: ["20px"] rows: ["20px"]
-                        View{}
-                    }
-                }
-            });
-            Grid::script_from_value(vm, value)
-        });
-        let pass = DrawPass::new(&mut cx);
-        let mut draw_list = DrawList2d::new(&mut cx);
-        let event = DrawEvent::default();
-        let mut draw = CxDraw::new(&mut cx, &event);
-        let mut cx2d = Cx2d::new(&mut draw);
-        cx2d.begin_pass(&pass, None);
-        draw_list.begin_always(&mut cx2d);
-        cx2d.begin_root_turtle(dvec2(200.0, 100.0), Layout::default());
-        assert!(grid
-            .draw_walk(
-                &mut cx2d,
-                &mut Scope::empty(),
-                Walk::fixed(200.0, 100.0),
-            )
-            .is_step());
-        assert_eq!(grid.placements[0], None);
-        let Some(DrawState::Drawing {
-            child_index,
-            cell_open,
-        }) = grid.draw_state.get()
-        else {
-            panic!("Grid lost its yielding draw state")
-        };
-        assert_eq!(child_index, 1);
-        assert!(cell_open);
-        assert!(grid
-            .draw_walk(
-                &mut cx2d,
-                &mut Scope::empty(),
-                Walk::fixed(200.0, 100.0),
-            )
-            .is_done());
-        assert!(grid.draw_state.get().is_none());
-        cx2d.end_pass_sized_turtle();
-        draw_list.end(&mut cx2d);
-        cx2d.end_pass(&pass);
-    }
-}
+#[path = "grid_tests.rs"]
+mod tests;

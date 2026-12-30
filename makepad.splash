@@ -56,9 +56,11 @@ let RunRelease = RunItem{
 
 hub.set_run_items([
     RunStudioRelease{name: "makepad-example-hello-world"}
+    RunStudioRelease{name: "makepad-example-hello-3d"}
     RunStudioRelease{name: "makepad-example-aichat"}
     RunStudioRelease{name: "makepad-example-box3d"}
     RunStudioRelease{name: "makepad-example-browser"}
+    RunStudioRelease{name: "makepad-app-browser"}
     RunStudioRelease{name: "makepad-example-native-app-view"}
     RunStudioRelease{name: "makepad-example-charts"}
     RunStudioRelease{name: "makepad-example-windows-blur"}
@@ -70,13 +72,17 @@ hub.set_run_items([
     RunStudioRelease{name: "makepad-example-map"}
     RunStudioRelease{name: "makepad-app-route"}
     RunStudioRelease{name: "makepad-app-clock"}
-    RunStudioRelease{name: "makepad-app-devhub-panel"}
+    RunStudioRelease{name: "makepad-app-robot"}
+    RunStudioRelease{name: "makepad-app-aires"}
     RunStudioRelease{name: "makepad-app-desklink"}
     RunStudioRelease{name: "makepad-app-xr-bridge"}
     RunStudioRelease{name: "makepad-app-weather"}
     RunStudioRelease{name: "makepad-app-translator"}
     RunStudioRelease{name: "makepad-app-camera"}
+    RunStudioRelease{name: "makepad-example-ar"}
+    RunStudioRelease{name: "makepad-app-party"}
     RunStudioRelease{name: "makepad-app-amp"}
+    RunStudioRelease{name: "makepad-app-looper"}
     RunStudioRelease{name: "makepad-app-code"}
     RunStudioRelease{name: "makepad-example-todo"}
     RunStudioRelease{name: "makepad-example-glass"}
@@ -93,4 +99,5 @@ hub.set_run_items([
     RunStudioRelease{name: "makepad-example-xr"}
     RunStudioRelease{name: "makepad-example-cad"}
     RunStudioRelease{name: "makepad-example-screen-span"}
+    RunStudioRelease{name: "makepad-app-makepados-installer"}
 ])

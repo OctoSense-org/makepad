@@ -31,10 +31,11 @@ pub fn attach_parent_console() {
 #[macro_export]
 #[doc(hidden)]
 macro_rules! android_jni_entry {
-    ($app:path) => {
+    ($app:path, $init_process:expr) => {
         #[no_mangle]
         pub unsafe extern "system" fn JNI_OnLoad(vm: *mut std::ffi::c_void, _reserved: *mut std::ffi::c_void) -> i32 {
-            $crate::android_on_load(vm, $app)
+            // SAFETY: ART calls JNI_OnLoad once per process with its JavaVM, as `android_on_load` asks
+            $crate::android_on_load(vm, $app, $init_process)
         }
     };
 }
@@ -43,6 +44,31 @@ macro_rules! android_jni_entry {
 #[macro_export]
 #[doc(hidden)]
 macro_rules! android_jni_entry {
+    ($app:path, $init_process:expr) => {};
+}
+
+/// `app_main!`'s entry for a standalone OpenHarmony app: the ability loads libmakepad.so (the
+/// app crate as a cdylib), whose constructor registers it as the Node-API module `makepad`.
+#[cfg(all(target_env = "ohos", not(relax)))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! ohos_napi_entry {
+    ($app:path) => {
+        #[used]
+        #[link_section = ".init_array"]
+        static MAKEPAD_OHOS_ON_LOAD: extern "C" fn() = {
+            extern "C" fn on_load() {
+                unsafe { $crate::ohos_on_load($app) }
+            }
+            on_load
+        };
+    };
+}
+
+#[cfg(not(all(target_env = "ohos", not(relax))))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! ohos_napi_entry {
     ($app:path) => {};
 }
 
@@ -51,19 +77,51 @@ macro_rules! android_jni_entry {
 /// returns); the app, with its `Cx`, runs on its own thread. Elsewhere the app runs right here.
 /// JNI_OnLoad of a standalone Android app (its libmakepad.so is the app, natively compiled):
 /// the HAL shell registers its natives and runs `app` on its own thread once the Activity exists.
+/// The first component the system starts (the Activity, or a background receiver, job or
+/// intent activity) runs `init_process` ([`AppMain::init_process`]) before anything else.
 /// `app_main!` exports it; a packed app under makepad run never gets here (the host owns JNI).
 /// # Safety
 /// Called by ART with its JavaVM, once per process.
 #[cfg(all(target_os = "android", not(relax)))]
 #[doc(hidden)]
-pub unsafe fn android_on_load(vm: *mut std::ffi::c_void, app: fn()) -> i32 {
+pub unsafe fn android_on_load(vm: *mut std::ffi::c_void, app: fn(), init_process: fn()) -> i32 {
+    use crate::os::hal::android_background;
     makepad_android_state::jni_on_load(vm);
+    set_init_process(init_process);
     unsafe fn activity_ready(activity: makepad_jni_sys::jobject) {
-        if let Some(set) = makepad_android_state::get_activity_setter_fn() {
+        // The setter is handed out only once, and each later Activity needs it too.
+        static SET_ACTIVITY: std::sync::OnceLock<Option<unsafe fn(makepad_jni_sys::jobject)>> = std::sync::OnceLock::new();
+        if let Some(set) = SET_ACTIVITY.get_or_init(makepad_android_state::get_activity_setter_fn) {
             set(activity);
         }
     }
-    makepad_hal::backend::android::standalone::on_load(vm, app, activity_ready)
+    // SAFETY: ART's JavaVM, once per process (this fn's contract); `process_start` gets what
+    // `MakepadNative.onProcessStart` gets: the calling thread's `env` and the application Context
+    let loaded = makepad_hal::android::standalone::on_load(vm, app, activity_ready, android_background::process_start);
+    if loaded == makepad_jni_sys::JNI_ERR {
+        return loaded;
+    }
+    // the background components' natives: an APK that declares none loses nothing without them
+    // SAFETY: `vm` is ART's live JavaVM, and `env` this (JNI_OnLoad's) thread's environment
+    let vm = vm as *mut makepad_jni_sys::JavaVM;
+    let mut env: *mut makepad_jni_sys::JNIEnv = std::ptr::null_mut();
+    if ((**vm).GetEnv.unwrap())(vm, &mut env as *mut _ as _, makepad_jni_sys::JNI_VERSION_1_6) == 0 {
+        if let Err(error) = android_background::register_natives(env) {
+            crate::error!("Android background components: {error}");
+        }
+    }
+    loaded
+}
+
+/// The load of a standalone OpenHarmony app's library (its libmakepad.so is the app, natively
+/// compiled): the HAL shell registers the Node-API module and runs `app` on its own thread once
+/// the ability starts it. `app_main!` runs it from a constructor.
+/// # Safety
+/// Called once, as the library loads.
+#[cfg(all(target_env = "ohos", not(relax)))]
+#[doc(hidden)]
+pub unsafe fn ohos_on_load(app: fn()) {
+    makepad_hal::ohos::standalone::register(app)
 }
 
 /// `app` is the whole of the app's main: it creates its `Cx` itself.
@@ -76,13 +134,13 @@ pub fn run_app(app: fn()) {
     let hosted = std::relax::main_hosted();
     #[cfg(not(relax))]
     let hosted = false;
-    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows"))]
     if !hosted {
         /// Ends the main loop when the app thread is done, however it is done.
         struct Done;
         impl Drop for Done {
             fn drop(&mut self) {
-                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                #[cfg(any(all(target_os = "linux", not(target_env = "ohos")), target_os = "windows"))]
                 {
                     if std::env::var_os("MAKEPAD_HAL_LOG").is_some() {
                         eprintln!("[hal] app thread ending (panicking={}); closing remaining HAL sessions before stopping main loop", std::thread::panicking());
@@ -90,14 +148,14 @@ pub fn run_app(app: fn()) {
                     // A standalone app can return or unwind without submitting Quit. The
                     // process-global backend would then retain its swapchains forever,
                     // while the shell waited for their native window leases to retire.
-                    let hal = makepad_hal::Hal::global();
-                    for session in hal.with_world(|world| world.session_ids()) {
-                        hal.close(session);
-                    }
+                    makepad_hal::hal_close_all();
                 }
                 makepad_hal::stop_main_loop();
             }
         }
+        // UIKit's launch is where an iOS app sets itself up for the launch (its notification delegate)
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
+        makepad_hal::set_will_finish_launching(run_init_process);
         makepad_hal::expect_main_loop();
         let thread = std::thread::Builder::new()
             .name("makepad-app".into())
@@ -108,35 +166,34 @@ pub fn run_app(app: fn()) {
             })
             .expect("the app thread");
         makepad_hal::run_main_loop();
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         if std::env::var_os("MAKEPAD_HAL_LOG").is_some() {
             eprintln!("[hal-linux] main loop returned; joining app thread");
         }
         let panicked = thread.join().is_err();
-        // the process exits next (main returns): the HAL's driver threads stop and are joined
-        // before exit() runs the driver's exit handlers, which fault a thread still inside it
-        makepad_hal::Hal::global().before_exit();
-        if panicked {
-            std::process::exit(101);
-        }
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         if std::env::var_os("MAKEPAD_HAL_LOG").is_some() {
-            eprintln!("[hal-linux] app thread joined, HAL stopped; run_app returning");
+            eprintln!("[hal-linux] app thread joined; the process ends");
         }
-        return;
+        // the HAL's driver threads stop and are joined, then the process ends on its main thread
+        // through the C library's exit (process_end::end): every atexit handler (the process's
+        // own exit work once among them, a profile or sanitizer runtime's), the C streams' flushes
+        makepad_hal::hal_before_exit();
+        makepad_core_util::process_end::end(if panicked { 101 } else { 0 });
     }
     let _ = hosted;
     app();
 }
 
-/// Whether this process runs hosted: its host launched it as a `--stdin-loop` child, or a
-/// makepad window manager admitted it ([`discover_window_manager`]).
+/// Whether this process runs hosted: its host launched it as a `--stdin-loop` child. A makepad
+/// window manager hosts a Linux app through the app's HAL shell instead, whatever built it
+/// ([`hosted_by_window_manager`]).
 pub fn should_run_stdin_loop_from_env() -> bool {
-    launched_by_host() || admitted_by_window_manager().is_some()
+    launched_by_host()
 }
 
-/// The host started this process as its child (`--stdin-loop` / `MAKEPAD_STDIN_LOOP`): the
-/// child follows its parent's lifetime and the host serves its tools.
+/// The host started this process as its child (`--stdin-loop` / `MAKEPAD_STDIN_LOOP`).
+/// The child follows its parent's lifetime, serves its own tools, and joins the host's AI bus.
 pub fn launched_by_host() -> bool {
     std::env::args().any(|v| v == "--stdin-loop")
         || std::env::var("MAKEPAD_STDIN_LOOP").is_ok_and(|v| {
@@ -171,6 +228,35 @@ pub fn set_menu_bar_app(on: bool) {
     let _ = on;
 }
 
+/// Which asks for the remote-control endpoint an app honours ([`AppMain::remote_endpoint`]).
+/// Each policy only narrows the one rule of `makepad_remote::ask`; none opens an endpoint that
+/// rule leaves off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RemoteEndpoint {
+    /// Every ask: an agent's (`--remote`, `MAKEPAD_REMOTE=1`) and, on a developer computer, an
+    /// ordinary launch's (`MAKEPAD_REMOTE=local` or the per-user setting).
+    #[default]
+    AsAsked,
+    /// An agent's ask only: `MAKEPAD_REMOTE=local` and the per-user setting open nothing, so
+    /// the person's other processes cannot reach the app on a developer computer.
+    AgentOnly,
+    /// No ask at all: the app never opens the endpoint, not even for `--remote`.
+    Never,
+}
+
+static REMOTE_ENDPOINT: std::sync::OnceLock<RemoteEndpoint> = std::sync::OnceLock::new();
+
+/// `app_main!` records [`AppMain::remote_endpoint`] here before anything reads the remote
+/// request; the first record holds.
+pub fn set_remote_endpoint(endpoint: RemoteEndpoint) {
+    let _ = REMOTE_ENDPOINT.set(endpoint);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn remote_endpoint() -> RemoteEndpoint {
+    REMOTE_ENDPOINT.get().copied().unwrap_or_default()
+}
+
 /// This process is a window manager: it never becomes a client of another one.
 pub fn is_window_manager() -> bool {
     WINDOW_MANAGER.load(std::sync::atomic::Ordering::Acquire)
@@ -190,78 +276,31 @@ pub(crate) fn set_hal_window_manager(on: bool) {
     HAL_WINDOW_MANAGER.store(on, std::sync::atomic::Ordering::Release);
 }
 
-/// A makepad window manager hosts this app's windows, however it got there: the WM launched it
-/// (`MAKEPAD_WM_CAPTION_CONTENT=1`), it adopted the process at startup (native Linux), or the HAL
-/// shell the app runs on is the WM's client (`makepad run`). Its windows then draw their own caption
-/// with the WM's window controls.
-pub fn hosted_by_window_manager() -> bool {
+/// A makepad window manager started this process: it sets `MAKEPAD_WM_CAPTION_CONTENT=1` on every
+/// launch (`apps/wm/src/clients.rs`). Not an app a person starts from a terminal under the WM.
+pub fn launched_by_window_manager() -> bool {
     static LAUNCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *LAUNCHED.get_or_init(|| std::env::var("MAKEPAD_WM_CAPTION_CONTENT").is_ok_and(|value| value == "1"))
-        || admitted_by_window_manager().is_some()
-        || HAL_WINDOW_MANAGER.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Where a running makepad window manager admitted this process (Linux, native builds).
-#[derive(Clone, Copy, Debug)]
-pub struct WmAdmission {
-    pub port: u16,
-    pub client: u64,
-    pub crate_name: &'static str,
+/// A makepad window manager hosts this app's windows: the WM launched it
+/// (`MAKEPAD_WM_CAPTION_CONTENT=1`, from the first line), or the HAL shell the app runs on is the
+/// WM's client (set when the HAL starts; on Linux the shell is the one way an app becomes a WM's
+/// client, JIT run or compiled). Its windows then draw their own caption with the WM's window
+/// controls.
+pub fn hosted_by_window_manager() -> bool {
+    launched_by_window_manager() || HAL_WINDOW_MANAGER.load(std::sync::atomic::Ordering::Acquire)
 }
 
-#[cfg(all(target_os = "linux", not(relax)))]
-static ADMITTED: std::sync::OnceLock<Option<WmAdmission>> = std::sync::OnceLock::new();
-
-pub fn admitted_by_window_manager() -> Option<WmAdmission> {
-    #[cfg(all(target_os = "linux", not(relax)))]
-    return ADMITTED.get().copied().flatten();
-    #[cfg(not(all(target_os = "linux", not(relax))))]
-    None
-}
-
-/// Linux: a UI process looks for a makepad window manager before any display server. Unless
-/// the launch forced a backend (`--linux-backend=`, a backend token in `MAKEPAD`), its host
-/// launched it, it runs hidden or headless, or it is a window manager itself, a live WM that
-/// speaks a common hosted-protocol version adopts it: its windows become WM windows over the
-/// same hosted path as the apps the WM launches. An incompatible WM stops discovery; with no
-/// live WM the HAL picks Wayland, then X11.
-/// Under Relax the HAL shell does this for the whole `makepad run` process.
-pub fn discover_window_manager(crate_name: &'static str) {
-    // The name this process gives a WM that hosts it (also the HAL's own WM shell and its
-    // reattach to the next WM): its package, which the WM finds the app's label and icon by.
-    // Never the executable's file name: a rebuild replaces the binary under a running app and
-    // Linux then reads it as "<path> (deleted)".
-    #[cfg(all(target_os = "linux", not(relax)))]
+/// The name this process gives a makepad window manager that hosts it (Linux): its package, which
+/// the WM finds the app's label and icon by. The HAL's WM shell gives it when it attaches and at
+/// its reattach to the next WM; the shell, not this, makes the app the WM's client. Never the
+/// executable's file name: a rebuild replaces the binary under a running app and Linux then reads
+/// it as "<path> (deleted)". Under Relax `makepad run` names its process itself.
+pub fn name_for_window_manager(crate_name: &'static str) {
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os), not(relax)))]
     makepad_hal::wm_socket::set_client_name(crate_name);
-    #[cfg(all(target_os = "linux", not(relax)))]
-    ADMITTED.get_or_init(|| {
-        use makepad_hal::wm_socket::{self, Backend};
-        if launched_by_host() || is_window_manager() || OUTLIVES_WINDOW_MANAGER.load(std::sync::atomic::Ordering::Acquire)
-            || resolve_studio_host_from_env().is_some()
-            || std::env::var_os("MAKEPAD_HIDE_WINDOWS").is_some()
-            || std::env::var("MAKEPAD_HAL_BACKEND").is_ok_and(|b| !b.is_empty())
-        {
-            return None;
-        }
-        let forced = wm_socket::forced(std::env::args(), std::env::var("MAKEPAD").ok().as_deref());
-        let wire = makepad_studio_protocol::WIRE;
-        let (backend, reason) = wm_socket::choose(forced, false, false, || wm_socket::discovered(wire).clone());
-        if backend != Backend::Wm {
-            return None;
-        }
-        let path = wm_socket::discovery_path()?;
-        match wm_socket::adopt(&path, wire, std::process::id(), crate_name) {
-            Ok(admission) => {
-                crate::log!("makepad WM at {} hosts this app as client {} ({reason})", path.display(), admission.client);
-                Some(WmAdmission { port: admission.port, client: admission.client, crate_name })
-            }
-            Err(probe) => {
-                crate::error!("the makepad WM at {} did not adopt this app: {probe:?}", path.display());
-                None
-            }
-        }
-    });
-    #[cfg(not(all(target_os = "linux", not(relax))))]
+    #[cfg(not(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os), not(relax))))]
     let _ = crate_name;
 }
 
@@ -341,16 +380,10 @@ fn resolve_studio_host_from_env() -> Option<String> {
 }
 
 pub(crate) fn resolve_studio_host() -> String {
-    if let Some(wm) = admitted_by_window_manager() {
-        return normalize_studio_host(&format!("127.0.0.1:{}", wm.port));
-    }
     resolve_studio_host_from_env().unwrap_or_default()
 }
 
 pub(crate) fn resolve_studio_build() -> Option<String> {
-    if let Some(wm) = admitted_by_window_manager() {
-        return Some(wm.client.to_string());
-    }
     std::env::var("STUDIO_BUILD")
         .ok()
         .and_then(|build| {
@@ -365,9 +398,6 @@ pub(crate) fn resolve_studio_build() -> Option<String> {
 }
 
 pub(crate) fn resolve_studio_crate() -> Option<String> {
-    if let Some(wm) = admitted_by_window_manager() {
-        return Some(wm.crate_name.to_string());
-    }
     std::env::var("STUDIO_CRATE")
         .ok()
         .and_then(|crate_name| {
@@ -465,9 +495,60 @@ mod tests {
             format!("http://127.0.0.1:8001/app?crate=makepad-example-xr&{wire}")
         );
     }
+
+    /// `AppMain::init_process` runs once per process: not before `app_main!` recorded it, only
+    /// the first recorded one, and a panic in it is caught so the process goes on.
+    #[test]
+    fn init_process_runs_once_and_survives_a_panic() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RUNS: AtomicUsize = AtomicUsize::new(0);
+        fn init_process() {
+            RUNS.fetch_add(1, Ordering::SeqCst);
+            panic!("init_process panics in this test");
+        }
+        fn later_init_process() {
+            RUNS.fetch_add(100, Ordering::SeqCst);
+        }
+        run_init_process();
+        assert_eq!(RUNS.load(Ordering::SeqCst), 0, "nothing recorded yet");
+        set_init_process(init_process);
+        set_init_process(later_init_process);
+        run_init_process();
+        run_init_process();
+        assert_eq!(RUNS.load(Ordering::SeqCst), 1);
+    }
 }
 
 pub trait AppMain {
+    /// An app may answer a command line itself, before any window, log or single-instance
+    /// claim. Return the exit code, or `None` to start the app.
+    fn command_line() -> Option<i32>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
+    /// The app's file allowlist. The default leaves the process as it is.
+    /// The generated native main asks once, before the Cx or any app or HAL
+    /// thread starts. Under the JIT the loader's threads already exist.
+    fn confine() -> Option<crate::confine::ConfineRules>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
+    /// Which asks for the remote-control endpoint the app honours. The default honours every
+    /// ask; an app holding the person's data may refuse the developer computer's per-user
+    /// setting ([`RemoteEndpoint::AgentOnly`]) or every ask ([`RemoteEndpoint::Never`]).
+    fn remote_endpoint() -> RemoteEndpoint
+    where
+        Self: Sized,
+    {
+        RemoteEndpoint::AsAsked
+    }
+
     fn script_mod(_vm: &mut ScriptVm) -> ScriptValue
     where
         Self: Sized,
@@ -491,6 +572,18 @@ pub trait AppMain {
     /// `MAKEPAD_HIDE_WINDOWS`, `--stdin-loop`) and `MAKEPAD_NEW_INSTANCE=1`
     /// always run on their own. Mobile OSes keep one instance themselves.
     fn single_instance() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    /// With [`Self::single_instance`]: whether every build of the app is that one instance, not
+    /// one per build. For a service that holds what a machine has one of (the port it serves on,
+    /// a tray icon): a later launch of another build (an installed copy, a kept one, a worktree's)
+    /// hands off to the running one rather than run beside it. The launches exempt from the single
+    /// instance stay so.
+    fn single_instance_across_builds() -> bool
     where
         Self: Sized,
     {
@@ -552,6 +645,52 @@ pub trait AppMain {
         // This assumes there is only one `AppMain`, and that `0` is reserved for it.
         UiRunner::new(0)
     }
+
+    /// Runs once per process, before the app's UI: from the native main, on iOS in UIKit's
+    /// `willFinishLaunching`, on Android from whichever component the system starts first (also
+    /// a background receiver or job, which no `Cx` or UI follows), on the web before the `Cx`.
+    /// The place to register what the OS may call without the UI (notification delegates,
+    /// Android intent and job handlers). No `Cx` exists yet; keep it short. A panic in it is
+    /// logged and the process goes on.
+    fn init_process()
+    where
+        Self: Sized,
+    {
+    }
+
+    /// Whether the OS may launch the app for background work alone (a notification's action
+    /// button on macOS, COM activation on Windows): such a launch holds `Event::Startup`, and
+    /// with it the app's UI, until [`Cx::request_ui`]; [`Cx::quit_background_launch`] ends it.
+    /// The default: every launch starts the UI.
+    fn background_launch() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+}
+
+static INIT_PROCESS: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+static INIT_PROCESS_RAN: std::sync::Once = std::sync::Once::new();
+
+/// `app_main!` records [`AppMain::init_process`] here before anything of the app runs.
+#[doc(hidden)]
+pub fn set_init_process(init_process: fn()) {
+    let _ = INIT_PROCESS.set(init_process);
+}
+
+/// Runs [`AppMain::init_process`] the first time it is called in this process; later calls
+/// (another Android component, the app's own start after a receiver's) do nothing.
+#[doc(hidden)]
+pub fn run_init_process() {
+    let Some(&init_process) = INIT_PROCESS.get() else {
+        return;
+    };
+    INIT_PROCESS_RAN.call_once(|| {
+        if std::panic::catch_unwind(init_process).is_err() {
+            crate::error!("AppMain::init_process panicked; the app goes on");
+        }
+    });
 }
 
 /// Internal helper for [`app_main!`]. Emits the boxed event-handler
@@ -573,8 +712,7 @@ macro_rules! _app_main_event_closure {
         $crate::_app_main_event_closure!($app, |_cx: &mut Cx| {})
     };
     ($app:ident, $configure:expr) => {{
-        // This app's build inputs (package dir, icons), read in the app
-        // crate so they never rebuild platform; before `init_cx_os`.
+        // Also used by wasm and custom entry points that do not call app_start.
         $crate::app_meta::set_app_build_meta($crate::_app_build_meta!());
         // Event dispatch already excludes synchronous re-entry. Plain captured slots
         // also survive a caught wasm panic=abort trap; a RefCell borrow flag would not
@@ -738,7 +876,7 @@ macro_rules! embedded_shader_pack {
 pub fn install_embedded_shader_pack(cx: &mut Cx, pack: Option<&'static [u8]>) {
     if let Some(pack) = pack {
         match cx.install_shader_pack(pack) {
-            Ok(n) => crate::log!("shader pack: {n} shaders"),
+            Ok(n) => crate::log!("shader pack: {n} shaders, {} with WGSL", cx.draw_shaders.packs.wgsl_count()),
             Err(e) => crate::error!("shader pack refused: {e}"),
         }
     }
@@ -765,39 +903,25 @@ macro_rules! app_main {
         $crate::app_main!($app, configure: |_cx: &mut Cx| {});
     };
     ( $app:ident, configure: $configure:expr ) => {
-        #[cfg(target_arch = "wasm32")]
-        $crate::app_main!(@impl $app, $crate::FontSet::Latin, $crate::FontSet::Latin, $crate::LATIN_FONT_ASSET_PACKAGE_MANIFEST, [], $configure);
-        // iOS and tvOS draw CJK, emoji and the other scripts with the OS's fonts: an app bundle
-        // there carries the Latin faces alone
-        #[cfg(any(target_os = "ios", target_os = "tvos"))]
-        $crate::app_main!(@impl $app, $crate::FontSet::System, $crate::FontSet::Latin, $crate::SYSTEM_FONT_ASSET_MANIFEST, [], $configure);
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "tvos")))]
-        $crate::app_main!(@impl $app, $crate::FontSet::International, $crate::FontSet::Latin, $crate::INTERNATIONAL_FONT_ASSET_MANIFEST, [], $configure);
+        $crate::app_main!($app, font_assets: [], configure: $configure);
     };
     ( $app:ident, font_assets: [$($asset:expr),* $(,)?] ) => {
         $crate::app_main!($app, font_assets: [$($asset),*], configure: |_cx: &mut Cx| {});
     };
     ( $app:ident, font_assets: [$($asset:expr),* $(,)?], configure: $configure:expr ) => {
-        #[cfg(target_arch = "wasm32")]
-        $crate::app_main!(@impl $app, $crate::FontSet::Latin, $crate::FontSet::Latin, $crate::LATIN_FONT_ASSET_PACKAGE_MANIFEST, [$($asset),*], $configure);
-        // iOS and tvOS draw CJK, emoji and the other scripts with the OS's fonts: an app bundle
-        // there carries the Latin faces alone
-        #[cfg(any(target_os = "ios", target_os = "tvos"))]
-        $crate::app_main!(@impl $app, $crate::FontSet::System, $crate::FontSet::Latin, $crate::SYSTEM_FONT_ASSET_MANIFEST, [$($asset),*], $configure);
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "tvos")))]
-        $crate::app_main!(@impl $app, $crate::FontSet::International, $crate::FontSet::Latin, $crate::INTERNATIONAL_FONT_ASSET_MANIFEST, [$($asset),*], $configure);
+        $crate::app_main!(@impl $app, $crate::FontSet::APP_DEFAULT, $crate::FontSet::Latin, [$($asset),*], $configure);
     };
     ( $app:ident, font_set: Latin ) => {
         $crate::app_main!($app, font_set: Latin, configure: |_cx: &mut Cx| {});
     };
     ( $app:ident, font_set: Latin, configure: $configure:expr ) => {
-        $crate::app_main!(@impl $app, $crate::FontSet::Latin, $crate::FontSet::Latin, $crate::LATIN_FONT_ASSET_PACKAGE_MANIFEST, [], $configure);
+        $crate::app_main!(@impl $app, $crate::FontSet::Latin, $crate::FontSet::Latin, [], $configure);
     };
     ( $app:ident, font_set: International ) => {
         $crate::app_main!($app, font_set: International, configure: |_cx: &mut Cx| {});
     };
     ( $app:ident, font_set: International, configure: $configure:expr ) => {
-        $crate::app_main!(@impl $app, $crate::FontSet::International, $crate::FontSet::International, $crate::INTERNATIONAL_FONT_ASSET_MANIFEST, [], $configure);
+        $crate::app_main!(@impl $app, $crate::FontSet::International, $crate::FontSet::International, [], $configure);
     };
     // The OS draws CJK, emoji and every script the Latin faces miss; the web
     // build, which has no OS fonts to read, is `Latin`.
@@ -812,23 +936,23 @@ macro_rules! app_main {
     };
     ( $app:ident, font_set: System, font_assets: [$($asset:expr),* $(,)?], configure: $configure:expr ) => {
         #[cfg(target_arch = "wasm32")]
-        $crate::app_main!(@impl $app, $crate::FontSet::Latin, $crate::FontSet::Latin, $crate::LATIN_FONT_ASSET_PACKAGE_MANIFEST, [$($asset),*], $configure);
+        $crate::app_main!(@impl $app, $crate::FontSet::Latin, $crate::FontSet::Latin, [$($asset),*], $configure);
         #[cfg(not(target_arch = "wasm32"))]
-        $crate::app_main!(@impl $app, $crate::FontSet::System, $crate::FontSet::Latin, $crate::SYSTEM_FONT_ASSET_MANIFEST, [$($asset),*], $configure);
+        $crate::app_main!(@impl $app, $crate::FontSet::System, $crate::FontSet::Latin, [$($asset),*], $configure);
     };
     ( $app:ident, font_set: Latin, font_assets: [$($asset:expr),* $(,)?] ) => {
         $crate::app_main!($app, font_set: Latin, font_assets: [$($asset),*], configure: |_cx: &mut Cx| {});
     };
     ( $app:ident, font_set: Latin, font_assets: [$($asset:expr),* $(,)?], configure: $configure:expr ) => {
-        $crate::app_main!(@impl $app, $crate::FontSet::Latin, $crate::FontSet::Latin, $crate::LATIN_FONT_ASSET_PACKAGE_MANIFEST, [$($asset),*], $configure);
+        $crate::app_main!(@impl $app, $crate::FontSet::Latin, $crate::FontSet::Latin, [$($asset),*], $configure);
     };
     ( $app:ident, font_set: International, font_assets: [$($asset:expr),* $(,)?] ) => {
         $crate::app_main!($app, font_set: International, font_assets: [$($asset),*], configure: |_cx: &mut Cx| {});
     };
     ( $app:ident, font_set: International, font_assets: [$($asset:expr),* $(,)?], configure: $configure:expr ) => {
-        $crate::app_main!(@impl $app, $crate::FontSet::International, $crate::FontSet::International, $crate::INTERNATIONAL_FONT_ASSET_MANIFEST, [$($asset),*], $configure);
+        $crate::app_main!(@impl $app, $crate::FontSet::International, $crate::FontSet::International, [$($asset),*], $configure);
     };
-    (@impl $app:ident, $font_set:expr, $web_font_set:expr, $manifest:expr, [$($asset:expr),*], $configure:expr) => {
+    (@impl $app:ident, $font_set:expr, $web_font_set:expr, [$($asset:expr),*], $configure:expr) => {
         // The payload is line-oriented UTF-8. Lane B reads this section from
         // freshly linked wasm before any optional custom-section stripping.
         const MAKEPAD_EXTRA_FONT_ASSETS: &[&str] = &[$($asset),*];
@@ -843,9 +967,9 @@ macro_rules! app_main {
             link_section = ".makepad.font-assets.v1"
         )]
         static MAKEPAD_FONT_ASSETS_V1: [u8; $crate::font_asset_manifest_len(
-            $manifest,
+            ($font_set).manifest_bytes(),
             MAKEPAD_EXTRA_FONT_ASSETS,
-        )] = $crate::extend_font_asset_manifest($manifest, MAKEPAD_EXTRA_FONT_ASSETS);
+        )] = $crate::extend_font_asset_manifest(($font_set).manifest_bytes(), MAKEPAD_EXTRA_FONT_ASSETS);
 
         // The executable's own Info.plist (see app_meta.rs): the application
         // menu's title of an unbundled launch. Read here, in the app crate,
@@ -865,21 +989,50 @@ macro_rules! app_main {
             MAKEPAD_BUNDLE_IDENTIFIER,
         )] = $crate::app_meta::info_plist(MAKEPAD_BUNDLE_NAME, MAKEPAD_BUNDLE_IDENTIFIER);
 
+        #[cfg(target_arch = "wasm32")]
         fn main() {
             $crate::run_app(app_main);
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
+        fn main() {
+            app_start();
+            $crate::run_app(app_run);
+        }
+
         // A standalone Android app's entry (decided in this crate, which knows the `relax` cfg).
-        $crate::android_jni_entry!(app_main);
+        $crate::android_jni_entry!(app_main, <$app as AppMain>::init_process);
+        // ... and a standalone OpenHarmony app's.
+        $crate::ohos_napi_entry!(app_main);
 
         #[cfg(not(target_arch = "wasm32"))]
         pub fn app_main() {
+            app_start();
+            app_run();
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        fn app_start() {
             // the packager reads this section from the linked binary: `#[used]` is no GC root on
             // COFF outside MSVC, so GNU ld drops a section nothing references
             #[cfg(all(windows, target_env = "gnu"))]
             let _ = ::core::hint::black_box(&MAKEPAD_FONT_ASSETS_V1);
             $crate::relax_app_main();
             $crate::attach_parent_console();
+            $crate::set_remote_endpoint(<$app as AppMain>::remote_endpoint());
+            if let Some(code) = <$app as AppMain>::command_line() {
+                ::std::process::exit(code);
+            }
+            $crate::app_meta::set_app_build_meta($crate::_app_build_meta!());
+            $crate::confine::enter(<$app as AppMain>::confine());
+            $crate::set_init_process(<$app as AppMain>::init_process);
+            // UIKit's launch runs it on iOS (`run_app`)
+            #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+            $crate::run_init_process();
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        fn app_run() {
             Cx::init_log();
             // MAKEPAD_NET_AUDIT=1: log every socket from the first instruction on
             $crate::makepad_network::socket_audit::start_if_enabled();
@@ -887,7 +1040,7 @@ macro_rules! app_main {
             // A later launch of a single-instance app hands its command line
             // to the running instance and ends here, before the VM or a window.
             let single_instance = if <$app as AppMain>::single_instance() {
-                match $crate::app_open::claim_single_instance(env!("CARGO_PKG_NAME")) {
+                match $crate::app_open::claim_single_instance(env!("CARGO_PKG_NAME"), <$app as AppMain>::single_instance_across_builds()) {
                     $crate::app_open::SingleInstance::Forwarded => return,
                     $crate::app_open::SingleInstance::Primary(server) => Some(server),
                     $crate::app_open::SingleInstance::Standalone => None,
@@ -901,7 +1054,8 @@ macro_rules! app_main {
             $crate::set_window_manager(<$app as AppMain>::window_manager());
             $crate::set_outlives_window_manager(<$app as AppMain>::outlives_window_manager());
             $crate::set_menu_bar_app(<$app as AppMain>::menu_bar_app());
-            $crate::discover_window_manager(env!("CARGO_PKG_NAME"));
+            $crate::set_background_launch(<$app as AppMain>::background_launch());
+            $crate::name_for_window_manager(env!("CARGO_PKG_NAME"));
             $crate::startup_trace("pre_start (objc classes)");
 
             // The event-handler closure (which captures `app` and
@@ -941,6 +1095,8 @@ macro_rules! app_main {
         #[cfg(target_arch = "wasm32")]
         pub extern "C" fn create_wasm_app() -> u32 {
             Cx::init_log();
+            $crate::set_init_process(<$app as AppMain>::init_process);
+            $crate::run_init_process();
             let mut cx = Box::new($crate::new_cx_with_font_set(
                 $crate::_app_main_event_closure!($app, $configure),
                 $font_set,

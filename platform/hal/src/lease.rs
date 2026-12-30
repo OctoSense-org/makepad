@@ -1,8 +1,8 @@
 //! Ownership of readback memory, from GPU completion until the last application view drops.
 use std::{collections::HashMap, sync::{Mutex, OnceLock, atomic::{AtomicU64, Ordering}}};
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 use std::sync::Arc;
 
 pub const BLOCK_BYTES: u64 = 64 << 20;
@@ -19,6 +19,28 @@ pub struct Record {
     pub reserved: u32,
 }
 
+/// A delivered lease read in this process: its bytes, released on drop.
+pub struct Held { record: Record }
+impl Held {
+    /// # Safety
+    /// `payload` is the lease range of an event this process pumped from the HAL,
+    /// taken once (its release obligation moves here).
+    pub unsafe fn from_payload(payload: &[u8]) -> Option<Held> {
+        use crate::buffers::Wire;
+        (payload.len() == Record::SIZE).then(|| Held { record: Record::read(payload) })
+    }
+}
+impl std::ops::Deref for Held {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // SAFETY: the delivered lease keeps its immutable range alive until this guard drops.
+        unsafe { std::slice::from_raw_parts(self.record.ptr as *const u8, self.record.len as usize) }
+    }
+}
+impl Drop for Held {
+    fn drop(&mut self) { hal_lease_release(self.record.token); }
+}
+
 /// An undelivered lease. Discarding a completion releases its storage automatically.
 pub struct Lease {
     record: Record,
@@ -26,6 +48,7 @@ pub struct Lease {
     block: Option<(u64, u64)>,
 }
 
+#[relax_api::relax_api(marked)]
 impl Lease {
     /// # Safety
     /// `owner` must keep this range mapped and readable until dropped. Before delivery the
@@ -54,6 +77,7 @@ impl Lease {
     }
 
     /// Transfer exactly one release obligation to the receiver.
+    #[relax_api::relax_api(loader = "the HAL hands its leases to the app as records: JIT code receives records, it makes none")]
     pub fn into_record(mut self) -> Record {
         let token = NEXT.fetch_add(1, Ordering::Relaxed);
         assert_ne!(token, 0, "lease token space exhausted");
@@ -102,17 +126,17 @@ pub fn readback_copy_count() -> u64 { COPIES.load(Ordering::Relaxed) }
 pub fn count_readback_copy() { COPIES.fetch_add(1, Ordering::Relaxed); }
 
 /// A free block nothing leased for this long is released (`Pool::trim`).
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 const BLOCK_IDLE_NS: u64 = 5_000_000_000;
 
 /// A backend owns its pool on the encode thread. A block resets only after *all* GPU and
 /// application references are gone. Dropping the pool leaves old-device blocks readable.
 /// Blocks: (block, cursor, capacity, last leased at in HAL clock ns).
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 pub(crate) struct Pool<T> { blocks: Vec<(Arc<T>, u64, u64, u64)> }
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 impl<T> Default for Pool<T> { fn default() -> Self { Self { blocks: Vec::new() } } }
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 impl<T> Pool<T> {
     pub fn alloc(&mut self, len: u64, align: u64, mut create: impl FnMut(u64) -> Result<Arc<T>, String>) -> Result<(Arc<T>, u64), String> {
         let round = |n: u64| n.checked_add(align - 1).map(|n| n / align * align).ok_or_else(|| "lease size overflow".to_string());

@@ -41,7 +41,7 @@ fn ref_dir<'a>(git_dir: &'a Path, common_dir: &'a Path, name: &str) -> &'a Path 
 /// Read HEAD — returns Symbolic("refs/heads/main") or Direct(oid).
 pub fn read_head(git_dir: &Path) -> Result<RefTarget, GitError> {
     let head_path = git_dir.join("HEAD");
-    let content = fs::read_to_string(&head_path)?;
+    let content = fs::read_to_string(&head_path).map_err(|e| GitError::io_at("read HEAD", &head_path, e))?;
     let content = content.trim_end();
 
     if let Some(rest) = content.strip_prefix("ref: ") {
@@ -68,7 +68,7 @@ pub fn read_ref_in(
     // Try loose ref first
     let loose_path = ref_dir(git_dir, common_dir, name).join(name);
     if loose_path.is_file() {
-        let content = fs::read_to_string(&loose_path)?;
+        let content = fs::read_to_string(&loose_path).map_err(|e| GitError::io_at("read loose ref", &loose_path, e))?;
         let content = content.trim_end();
         if let Some(rest) = content.strip_prefix("ref: ") {
             return Ok(Some(RefTarget::Symbolic(rest.to_string())));
@@ -198,7 +198,7 @@ fn collect_refs_under(
     if prefix_path.is_dir() {
         collect_loose_refs(&prefix_path, prefix, result)?;
     } else if prefix_path.is_file() && !prefix.is_empty() {
-        let content = fs::read_to_string(&prefix_path)?;
+        let content = fs::read_to_string(&prefix_path).map_err(|e| GitError::io_at("read loose ref", &prefix_path, e))?;
         let content = content.trim_end();
         let target = if let Some(rest) = content.strip_prefix("ref: ") {
             RefTarget::Symbolic(rest.to_string())
@@ -229,7 +229,7 @@ pub fn read_packed_refs(git_dir: &Path) -> Result<Arc<HashMap<String, ObjectId>>
     let key = match fs::metadata(&packed_path) {
         Ok(meta) => PackedKey::of(&meta),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Arc::default()),
-        Err(e) => return Err(GitError::Io(e)),
+        Err(e) => return Err(GitError::io_at("stat packed refs", &packed_path, e)),
     };
     if let Some((k, refs)) = PARSED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&packed_path)) {
         if *k == key {
@@ -242,7 +242,7 @@ pub fn read_packed_refs(git_dir: &Path) -> Result<Arc<HashMap<String, ObjectId>>
     let content = match fs::read_to_string(&packed_path) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Arc::default()),
-        Err(e) => return Err(GitError::Io(e)),
+        Err(e) => return Err(GitError::io_at("read packed refs", &packed_path, e)),
     };
 
     for line in content.lines() {
@@ -296,12 +296,12 @@ pub fn write_ref(git_dir: &Path, name: &str, oid: &ObjectId) -> Result<(), GitEr
 
     // Ensure parent directory exists
     if let Some(parent) = ref_path.parent() {
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent).map_err(|e| GitError::io_at("create", parent, e))?;
     }
 
     let content = format!("{}\n", oid.to_hex());
-    fs::write(&lock_path, content.as_bytes())?;
-    fs::rename(&lock_path, &ref_path)?;
+    fs::write(&lock_path, content.as_bytes()).map_err(|e| GitError::io_at("write", &lock_path, e))?;
+    fs::rename(&lock_path, &ref_path).map_err(|e| GitError::io_at("rename", &lock_path, e))?;
     Ok(())
 }
 
@@ -320,6 +320,53 @@ pub fn update_head(git_dir: &Path, target: &RefTarget) -> Result<(), GitError> {
     Ok(())
 }
 
+/// Write a shared ref durably. Pass its common dir, not a worktree admin dir.
+pub fn write_ref_durable(common_dir: &Path, name: &str, oid: &ObjectId) -> Result<(), GitError> {
+    let path = crate::worktree::checked_worktree_path(common_dir, name)?;
+    write_durable(common_dir, &path, format!("{oid}\n").as_bytes())
+}
+
+/// Point a shared ref at another ref, durably.
+pub fn write_symbolic_ref_durable(common_dir: &Path, name: &str, target: &str) -> Result<(), GitError> {
+    let path = crate::worktree::checked_worktree_path(common_dir, name)?;
+    write_durable(common_dir, &path, format!("ref: {target}\n").as_bytes())
+}
+
+/// Publish a worktree HEAD after syncing its bytes, then sync the admin dir.
+pub fn update_head_durable(git_dir: &Path, target: &RefTarget) -> Result<(), GitError> {
+    let content = match target {
+        RefTarget::Symbolic(name) => format!("ref: {name}\n"),
+        RefTarget::Direct(oid) => format!("{oid}\n"),
+    };
+    write_durable(git_dir, &git_dir.join("HEAD"), content.as_bytes())
+}
+
+/// Replace `path` (below `root`) through `<path>.lock`, synced before the rename and up to `root`.
+pub(crate) fn write_durable(root: &Path, path: &Path, content: &[u8]) -> Result<(), GitError> {
+    use std::io::Write;
+    let parent = path.parent().ok_or_else(|| GitError::InvalidRef("ref has no parent".into()))?;
+    fs::create_dir_all(parent).map_err(|e| GitError::io_at("create", parent, e))?;
+    let mut lock = path.as_os_str().to_os_string();
+    lock.push(".lock");
+    let lock = PathBuf::from(lock);
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&lock).map_err(|e| GitError::io_at("create", &lock, e))?;
+    let result = file.write_all(content).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = result.and_then(|_| fs::rename(&lock, path)) {
+        let _ = fs::remove_file(&lock);
+        return Err(GitError::io_at("write ref", path, e));
+    }
+    // Parents may have just been created; persist their entries as well.
+    #[cfg(unix)]
+    for dir in parent.ancestors() {
+        fs::File::open(dir)?.sync_all()?;
+        if dir == root { break; }
+    }
+    #[cfg(not(unix))]
+    let _ = root;
+    Ok(())
+}
+
 pub fn list_refs(git_dir: &Path, prefix: &str) -> Result<Vec<Ref>, GitError> {
     list_refs_in(git_dir, git_dir, prefix)
 }
@@ -332,11 +379,11 @@ fn collect_loose_refs(
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(GitError::Io(e)),
+        Err(e) => return Err(GitError::io_at("list refs", dir, e)),
     };
 
     for entry in entries {
-        let entry = entry?;
+        let entry = entry.map_err(|e| GitError::io_at("list refs", dir, e))?;
         let path = entry.path();
         // Ref names are `/`-separated on every platform, so the name is
         // built from the components walked, never from the OS path.
@@ -359,7 +406,7 @@ fn collect_loose_refs(
             let content = match fs::read_to_string(&path) {
                 Ok(c) => c,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(GitError::Io(e)),
+                Err(e) => return Err(GitError::io_at("read loose ref", &path, e)),
             };
             let content = content.trim_end();
             let target = if let Some(rest) = content.strip_prefix("ref: ") {
@@ -388,6 +435,24 @@ pub fn delete_ref(git_dir: &Path, name: &str) -> Result<(), GitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durable_refs_roundtrip_and_keep_held_locks() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let common = dir.path();
+        let admin = common.join("worktrees/tree");
+        fs::create_dir_all(&admin).unwrap();
+        let oid = crate::oid::hash_object("blob", b"ref target");
+        write_ref_durable(common, "refs/devhub/checkout", &oid).unwrap();
+        update_head_durable(&admin, &RefTarget::Direct(oid)).unwrap();
+        assert_eq!(resolve_head_in(&admin, common).unwrap(), oid, "durable detached HEAD round-trip");
+        assert_eq!(resolve_ref(common, "refs/devhub/checkout").unwrap(), oid, "durable shared ref round-trip");
+        update_head_durable(&admin, &RefTarget::Symbolic("refs/devhub/checkout".into())).unwrap();
+        assert_eq!(resolve_head_in(&admin, common).unwrap(), oid, "durable symbolic HEAD round-trip");
+        fs::write(admin.join("HEAD.lock"), b"held").unwrap();
+        assert!(update_head_durable(&admin, &RefTarget::Direct(oid)).is_err(), "held HEAD lock is refused");
+        assert_eq!(fs::read(admin.join("HEAD.lock")).unwrap(), b"held", "held lock stays untouched");
+    }
 
     /// A ref update in flight (git's `<ref>.lock`, empty while it is created, then holding the
     /// new id until its rename) is no ref: the listing neither fails on it nor names it.

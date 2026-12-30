@@ -74,7 +74,10 @@ pub fn define_shader_builtins(
                 .heap
                 .value(args, id!(x).into(), vm.bx.threads.cur_ref().trap.pass());
             NumericValue::from_script_value_vm(vm, x_val)
-                .map_num(|v: f32| v.acos(), |v: f64| v.acos())
+                .map_num(
+                    makepad_math::deterministic::acos,
+                    makepad_math::deterministic_f64::acos,
+                )
                 .to_script_value_vm(vm)
         },
     );
@@ -89,7 +92,10 @@ pub fn define_shader_builtins(
                 .heap
                 .value(args, id!(x).into(), vm.bx.threads.cur_ref().trap.pass());
             NumericValue::from_script_value_vm(vm, x_val)
-                .map_num(|v: f32| v.acosh(), |v: f64| v.acosh())
+                .map_num(
+                    makepad_math::deterministic::acosh,
+                    makepad_math::deterministic_f64::acosh,
+                )
                 .to_script_value_vm(vm)
         },
     );
@@ -104,7 +110,10 @@ pub fn define_shader_builtins(
                 .heap
                 .value(args, id!(x).into(), vm.bx.threads.cur_ref().trap.pass());
             NumericValue::from_script_value_vm(vm, x_val)
-                .map_num(|v: f32| v.asin(), |v: f64| v.asin())
+                .map_num(
+                    makepad_math::deterministic::asin,
+                    makepad_math::deterministic_f64::asin,
+                )
                 .to_script_value_vm(vm)
         },
     );
@@ -119,7 +128,10 @@ pub fn define_shader_builtins(
                 .heap
                 .value(args, id!(x).into(), vm.bx.threads.cur_ref().trap.pass());
             NumericValue::from_script_value_vm(vm, x_val)
-                .map_num(|v: f32| v.asinh(), |v: f64| v.asinh())
+                .map_num(
+                    makepad_math::deterministic::asinh,
+                    makepad_math::deterministic_f64::asinh,
+                )
                 .to_script_value_vm(vm)
         },
     );
@@ -134,7 +146,10 @@ pub fn define_shader_builtins(
                 .heap
                 .value(args, id!(x).into(), vm.bx.threads.cur_ref().trap.pass());
             NumericValue::from_script_value_vm(vm, x_val)
-                .map_num(|v: f32| v.atan(), |v: f64| v.atan())
+                .map_num(
+                    makepad_math::deterministic::atan,
+                    makepad_math::deterministic_f64::atan,
+                )
                 .to_script_value_vm(vm)
         },
     );
@@ -155,7 +170,11 @@ pub fn define_shader_builtins(
             let y_nv = NumericValue::from_script_value_vm(vm, y_val);
             let x_nv = NumericValue::from_script_value_vm(vm, x_val);
             // atan2 computes atan(y/x) with correct quadrant
-            y_nv.zip_num(x_nv, |y: f32, x: f32| y.atan2(x), |y: f64, x: f64| y.atan2(x)).to_script_value_vm(vm)
+            y_nv.zip_num(
+                x_nv,
+                makepad_math::deterministic::atan2,
+                makepad_math::deterministic_f64::atan2,
+            ).to_script_value_vm(vm)
         },
     );
     native.add_method(
@@ -169,7 +188,10 @@ pub fn define_shader_builtins(
                 .heap
                 .value(args, id!(x).into(), vm.bx.threads.cur_ref().trap.pass());
             NumericValue::from_script_value_vm(vm, x_val)
-                .map_num(|v: f32| v.atanh(), |v: f64| v.atanh())
+                .map_num(
+                    makepad_math::deterministic::atanh,
+                    makepad_math::deterministic_f64::atanh,
+                )
                 .to_script_value_vm(vm)
         },
     );
@@ -199,7 +221,10 @@ pub fn define_shader_builtins(
                 .heap
                 .value(args, id!(x).into(), vm.bx.threads.cur_ref().trap.pass());
             NumericValue::from_script_value_vm(vm, x_val)
-                .map_num(|v: f32| v.cos(), |v: f64| v.cos())
+                .map_num(
+                    makepad_math::deterministic::cos,
+                    makepad_math::deterministic_f64::cos,
+                )
                 .to_script_value_vm(vm)
         },
     );
@@ -214,7 +239,10 @@ pub fn define_shader_builtins(
                 .heap
                 .value(args, id!(x).into(), vm.bx.threads.cur_ref().trap.pass());
             NumericValue::from_script_value_vm(vm, x_val)
-                .map_num(|v: f32| v.cosh(), |v: f64| v.cosh())
+                .map_num(
+                    makepad_math::deterministic::cosh,
+                    makepad_math::deterministic_f64::cosh,
+                )
                 .to_script_value_vm(vm)
         },
     );
@@ -244,7 +272,10 @@ pub fn define_shader_builtins(
                 .heap
                 .value(args, id!(x).into(), vm.bx.threads.cur_ref().trap.pass());
             NumericValue::from_script_value_vm(vm, x_val)
-                .map_num(|v: f32| v.exp(), |v: f64| v.exp())
+                .map_num(
+                    makepad_math::deterministic::exp,
+                    makepad_math::deterministic_f64::exp,
+                )
                 .to_script_value_vm(vm)
         },
     );
@@ -259,7 +290,10 @@ pub fn define_shader_builtins(
                 .heap
                 .value(args, id!(x).into(), vm.bx.threads.cur_ref().trap.pass());
             NumericValue::from_script_value_vm(vm, x_val)
-                .map_num(|v: f32| v.exp2(), |v: f64| v.exp2())
+                .map_num(
+                    makepad_math::deterministic::exp2,
+                    makepad_math::deterministic_f64::exp2,
+                )
                 .to_script_value_vm(vm)
         },
     );
@@ -304,7 +338,7 @@ pub fn define_shader_builtins(
                 .heap
                 .value(args, id!(x).into(), vm.bx.threads.cur_ref().trap.pass());
             NumericValue::from_script_value_vm(vm, x_val)
-                .map_num(|v: f32| v.sqrt().recip(), |v: f64| v.sqrt().recip())
+                .map_num(|v: f32| makepad_math::deterministic::sqrt(v).recip(), |v: f64| v.sqrt().recip())
                 .to_script_value_vm(vm)
         },
     );
@@ -372,7 +406,10 @@ pub fn define_shader_builtins(
                 .heap
                 .value(args, id!(x).into(), vm.bx.threads.cur_ref().trap.pass());
             NumericValue::from_script_value_vm(vm, x_val)
-                .map_num(|v: f32| v.ln(), |v: f64| v.ln())
+                .map_num(
+                    makepad_math::deterministic::ln,
+                    makepad_math::deterministic_f64::ln,
+                )
                 .to_script_value_vm(vm)
         },
     );
@@ -390,7 +427,10 @@ pub fn define_shader_builtins(
                 .heap
                 .value(args, id!(x).into(), vm.bx.threads.cur_ref().trap.pass());
             NumericValue::from_script_value_vm(vm, x_val)
-                .map_num(|v: f32| v.log2(), |v: f64| v.log2())
+                .map_num(
+                    makepad_math::deterministic::log2,
+                    makepad_math::deterministic_f64::log2,
+                )
                 .to_script_value_vm(vm)
         },
     );
@@ -454,7 +494,10 @@ pub fn define_shader_builtins(
                 .heap
                 .value(args, id!(x).into(), vm.bx.threads.cur_ref().trap.pass());
             NumericValue::from_script_value_vm(vm, x_val)
-                .map_num(|v: f32| v.sin(), |v: f64| v.sin())
+                .map_num(
+                    makepad_math::deterministic::sin,
+                    makepad_math::deterministic_f64::sin,
+                )
                 .to_script_value_vm(vm)
         },
     );
@@ -469,7 +512,10 @@ pub fn define_shader_builtins(
                 .heap
                 .value(args, id!(x).into(), vm.bx.threads.cur_ref().trap.pass());
             NumericValue::from_script_value_vm(vm, x_val)
-                .map_num(|v: f32| v.sinh(), |v: f64| v.sinh())
+                .map_num(
+                    makepad_math::deterministic::sinh,
+                    makepad_math::deterministic_f64::sinh,
+                )
                 .to_script_value_vm(vm)
         },
     );
@@ -484,7 +530,7 @@ pub fn define_shader_builtins(
                 .heap
                 .value(args, id!(x).into(), vm.bx.threads.cur_ref().trap.pass());
             NumericValue::from_script_value_vm(vm, x_val)
-                .map_num(|v: f32| v.sqrt(), |v: f64| v.sqrt())
+                .map_num(makepad_math::deterministic::sqrt, |v: f64| v.sqrt())
                 .to_script_value_vm(vm)
         },
     );
@@ -499,7 +545,10 @@ pub fn define_shader_builtins(
                 .heap
                 .value(args, id!(x).into(), vm.bx.threads.cur_ref().trap.pass());
             NumericValue::from_script_value_vm(vm, x_val)
-                .map_num(|v: f32| v.tan(), |v: f64| v.tan())
+                .map_num(
+                    makepad_math::deterministic::tan,
+                    makepad_math::deterministic_f64::tan,
+                )
                 .to_script_value_vm(vm)
         },
     );
@@ -514,7 +563,10 @@ pub fn define_shader_builtins(
                 .heap
                 .value(args, id!(x).into(), vm.bx.threads.cur_ref().trap.pass());
             NumericValue::from_script_value_vm(vm, x_val)
-                .map_num(|v: f32| v.tanh(), |v: f64| v.tanh())
+                .map_num(
+                    makepad_math::deterministic::tanh,
+                    makepad_math::deterministic_f64::tanh,
+                )
                 .to_script_value_vm(vm)
         },
     );
@@ -567,10 +619,22 @@ pub fn define_shader_builtins(
     );
 
     // Compute kernel builtins (shader-only; the script runtime gets zeros).
-    for name in [id_lut!(coopmat_fill), id_lut!(coopmat_convert), id_lut!(coopmat_scale)] {
+    for name in [id_lut!(coopmat_len), id_lut!(coopmat_row_sum)] {
+        native.add_method(heap, math, name, script_args!(a = NIL), |_vm, _args| ScriptValue::NIL);
+    }
+    for name in [
+        id_lut!(coopmat_fill), id_lut!(coopmat_convert), id_lut!(coopmat_scale), id_lut!(coopmat_get),
+        id_lut!(coopmat_row_of), id_lut!(coopmat_col_of), id_lut!(coopmat_row_max),
+        id_lut!(coopmat_row_scale), id_lut!(coopmat_repack_c_to_a),
+    ] {
         native.add_method(heap, math, name, script_args!(a = NIL, b = NIL), |_vm, _args| ScriptValue::NIL);
     }
-    native.add_method(heap, math, id_lut!(coopmat_mul_add), script_args!(a = NIL, b = NIL, c = NIL), |_vm, _args| ScriptValue::NIL);
+    for name in [id_lut!(coopmat_mul_add), id_lut!(coopmat_set)] {
+        native.add_method(heap, math, name, script_args!(a = NIL, b = NIL, c = NIL), |_vm, _args| ScriptValue::NIL);
+    }
+    native.add_method(heap, math, id_lut!(coopmat_mul_add_scaled),
+        script_args!(a = NIL, b = NIL, c = NIL, scale_a = NIL, scale_b = NIL, scale_fmt = NIL),
+        |_vm, _args| ScriptValue::NIL);
     for name in [id_lut!(coopmat_load), id_lut!(coopmat_store)] {
         native.add_method(heap, math, name, script_args!(a = NIL, b = NIL, stride = NIL, layout = NIL), |_vm, _args| ScriptValue::NIL);
     }
@@ -585,6 +649,7 @@ pub fn define_shader_builtins(
         native.add_method(heap, math, name, script_args!(), |_vm, _args| ScriptValue::from(0u32));
     }
     native.add_method(heap, math, id_lut!(barrier), script_args!(), |_vm, _args| ScriptValue::NIL);
+    native.add_method(heap, math, id_lut!(workgroup_barrier), script_args!(), |_vm, _args| ScriptValue::NIL);
     for name in [
         id_lut!(subgroup_add), id_lut!(subgroup_min), id_lut!(subgroup_max), id_lut!(subgroup_first),
     ] {
@@ -592,7 +657,7 @@ pub fn define_shader_builtins(
             vm.bx.heap.value(args, id!(x).into(), vm.bx.threads.cur_ref().trap.pass())
         });
     }
-    for name in [id_lut!(subgroup_shuffle), id_lut!(subgroup_shuffle_xor)] {
+    for name in [id_lut!(subgroup_shuffle), id_lut!(subgroup_shuffle_xor), id_lut!(subgroup_shuffle_down), id_lut!(subgroup_shuffle_up)] {
         native.add_method(heap, math, name, script_args!(x = 0.0, lane = 0.0), |vm, args| {
             vm.bx.heap.value(args, id!(x).into(), vm.bx.threads.cur_ref().trap.pass())
         });
@@ -601,10 +666,37 @@ pub fn define_shader_builtins(
     native.add_method(heap, math, id_lut!(unpack_half2), script_args!(u = 0.0), |_vm, _args| ScriptValue::NIL);
     native.add_method(heap, math, id_lut!(extract_bits), script_args!(x = 0.0, offset = 0.0, count = 0.0), |_vm, _args| ScriptValue::from(0u32));
     native.add_method(heap, math, id_lut!(dot4_u8), script_args!(a = 0.0, b = 0.0), |_vm, _args| ScriptValue::from(0u32));
-    for name in [id_lut!(atomic_add), id_lut!(atomic_min), id_lut!(atomic_max)] {
+    for name in [id_lut!(atomic_add), id_lut!(atomic_min), id_lut!(atomic_max), id_lut!(atomic_exch)] {
         native.add_method(heap, math, name, script_args!(x = 0.0, v = 0.0), |vm, args| {
             vm.bx.heap.value(args, id!(x).into(), vm.bx.threads.cur_ref().trap.pass())
         });
+    }
+
+    for name in [
+        id_lut!(subgroup_barrier), id_lut!(async_commit), id_lut!(async_wait_all),
+    ] {
+        native.add_method(heap, math, name, script_args!(), |_vm, _args| ScriptValue::NIL);
+    }
+    for name in [
+        id_lut!(erf), id_lut!(isnan), id_lut!(isinf), id_lut!(popcount),
+        id_lut!(clz), id_lut!(bitreverse), id_lut!(f32_to_bf16_rn), id_lut!(f32_to_bf16_trunc),
+        id_lut!(pack_bf16x2), id_lut!(unpack_bf16x2), id_lut!(pack_f8e4m3x2), id_lut!(unpack_f8e4m3x2),
+        id_lut!(pack_f4e2m1x2), id_lut!(unpack_f4e2m1x2), id_lut!(subgroup_ballot), id_lut!(subgroup_all),
+        id_lut!(subgroup_any), id_lut!(async_wait),
+    ] {
+        native.add_method(heap, math, name, script_args!(x = NIL), |_vm, _args| ScriptValue::NIL);
+    }
+    for name in [
+        id_lut!(mul_hi), id_lut!(dot4_i8), id_lut!(dot4_u8_i8),
+    ] {
+        native.add_method(heap, math, name, script_args!(a = NIL, b = NIL), |_vm, _args| ScriptValue::NIL);
+    }
+    native.add_method(heap, math, id_lut!(byte_perm), script_args!(a = NIL, b = NIL, selector = NIL), |_vm, _args| ScriptValue::NIL);
+    native.add_method(heap, math, id_lut!(atomic_cas), script_args!(place = NIL, expected = NIL, desired = NIL), |_vm, _args| ScriptValue::NIL);
+    for name in [
+        id_lut!(async_copy_8), id_lut!(async_copy_16),
+    ] {
+        native.add_method(heap, math, name, script_args!(dst = NIL, src = NIL, bytes = NIL), |_vm, _args| ScriptValue::NIL);
     }
 
     // Draw-local retained-instance ordinal; no instance-buffer storage.
@@ -729,7 +821,11 @@ pub fn define_shader_builtins(
                 .value(args, id!(x).into(), vm.bx.threads.cur_ref().trap.pass());
             let y_nv = NumericValue::from_script_value_vm(vm, y_val);
             let x_nv = NumericValue::from_script_value_vm(vm, x_val);
-            y_nv.zip_num(x_nv, |y: f32, x: f32| y.atan2(x), |y: f64, x: f64| y.atan2(x)).to_script_value_vm(vm)
+            y_nv.zip_num(
+                x_nv,
+                makepad_math::deterministic::atan2,
+                makepad_math::deterministic_f64::atan2,
+            ).to_script_value_vm(vm)
         },
     );
     native.add_method(
@@ -862,7 +958,11 @@ pub fn define_shader_builtins(
                 .value(args, id!(y).into(), vm.bx.threads.cur_ref().trap.pass());
             let x_nv = NumericValue::from_script_value_vm(vm, x_val);
             let y_nv = NumericValue::from_script_value_vm(vm, y_val);
-            x_nv.zip_num(y_nv, |a: f32, b: f32| a.powf(b), |a: f64, b: f64| a.powf(b)).to_script_value_vm(vm)
+            x_nv.zip_num(
+                y_nv,
+                makepad_math::deterministic::pow,
+                makepad_math::deterministic_f64::pow,
+            ).to_script_value_vm(vm)
         },
     );
     // Packed-attribute unpackers: two f16s / four unorm8s bitcast into one
@@ -1244,6 +1344,11 @@ pub fn type_table_builtin(
     let is_any_float = |t| is_float(t) || is_vec_float(t);
     let is_any_int = |t| is_int(t) || is_vec_int(t);
 
+    let is_ordered_numeric = |t| {
+        is_any_float(t) || is_any_int(t) || [builtins.pod_bf16, builtins.pod_i8,
+            builtins.pod_u8, builtins.pod_i64, builtins.pod_u64].contains(&t)
+    };
+
     let want = |n: usize| -> bool {
         if args.len() != n {
             script_err_invalid_args!(trap, "shader builtin {:?} takes {} argument{}, got {}", name, n, if n == 1 { "" } else { "s" }, args.len());
@@ -1251,6 +1356,26 @@ pub fn type_table_builtin(
         }
         true
     };
+    let signature: Option<(&[ScriptPodType], ScriptPodType)> = match name {
+        id!(pack_half2) | id!(pack_bf16x2) | id!(pack_f8e4m3x2) | id!(pack_f4e2m1x2) => Some((&[vec2f_t], u32_t)),
+        id!(unpack_half2) | id!(unpack_bf16x2) | id!(unpack_f8e4m3x2) | id!(unpack_f4e2m1x2) => Some((&[u32_t], vec2f_t)),
+        id!(popcount) | id!(clz) | id!(bitreverse) => Some((&[u32_t], u32_t)),
+        id!(byte_perm) => Some((&[u32_t, u32_t, u32_t], u32_t)),
+        id!(dot4_i8) | id!(dot4_u8_i8) => Some((&[u32_t, u32_t], i32_t)),
+        id!(dot4_u8) => Some((&[u32_t, u32_t], u32_t)),
+        id!(erf) => Some((&[f32_t], f32_t)),
+        id!(f32_to_bf16_rn) | id!(f32_to_bf16_trunc) => Some((&[f32_t], builtins.pod_bf16)),
+        id!(subgroup_ballot) => Some((&[builtins.pod_bool], u32_t)),
+        id!(subgroup_any) | id!(subgroup_all) => Some((&[builtins.pod_bool], builtins.pod_bool)),
+        id!(async_wait) => Some((&[u32_t], builtins.pod_void)),
+        _ => None,
+    };
+    if let Some((params, ret)) = signature {
+        if want(params.len()) && args != params {
+            script_err_type_mismatch!(trap, "{name} expects ({})", params.iter().map(|t| fmt_ty(*t)).collect::<Vec<_>>().join(", "));
+        }
+        return ret;
+    }
     match name {
         // ---- compute kernels ----
         id!(global_id) | id!(local_id) | id!(group_id) | id!(group_count) => {
@@ -1259,61 +1384,49 @@ pub fn type_table_builtin(
         id!(local_index) | id!(subgroup_size) | id!(subgroup_lane) | id!(subgroup_id) => {
             return if want(0) { u32_t } else { builtins.pod_void };
         }
-        id!(barrier) => {
+        id!(barrier) | id!(workgroup_barrier) | id!(subgroup_barrier) | id!(async_commit) | id!(async_wait_all) => {
             want(0);
             return builtins.pod_void;
         }
         id!(subgroup_add) | id!(subgroup_min) | id!(subgroup_max) | id!(subgroup_first) => {
-            if !want(1) {
-                return builtins.pod_void;
+            if !want(1) { return builtins.pod_void; }
+            return args[0];
+        }
+        id!(subgroup_shuffle) | id!(subgroup_shuffle_xor) | id!(subgroup_shuffle_down) | id!(subgroup_shuffle_up) => {
+            if !want(2) { return builtins.pod_void; }
+            if args[1] != u32_t { script_err_type_mismatch!(trap, "{name} selector must be u32"); }
+            return args[0];
+        }
+        id!(isnan) | id!(isinf) => {
+            if !want(1) { return builtins.pod_void; }
+            if ![f32_t, f16_t, builtins.pod_bf16].contains(&args[0]) {
+                script_err_type_mismatch!(trap, "{name} takes a floating-point scalar");
+            }
+            return builtins.pod_bool;
+        }
+        id!(mul_hi) => {
+            if !want(2) { return builtins.pod_void; }
+            if !is_int(args[0]) || args[0] != args[1] {
+                script_err_type_mismatch!(trap, "mul_hi takes two u32 or two i32 values");
             }
             return args[0];
         }
-        id!(subgroup_shuffle) | id!(subgroup_shuffle_xor) => {
-            if !want(2) {
-                return builtins.pod_void;
+        id!(atomic_add) | id!(atomic_min) | id!(atomic_max) | id!(atomic_cas) | id!(atomic_exch) => {
+            if !want(if name == id!(atomic_cas) { 3 } else { 2 }) { return builtins.pod_void; }
+            if !(is_int(args[0]) || (name == id!(atomic_add) && args[0] == f32_t))
+                || !args[1..].iter().all(|v| *v == args[0]) {
+                script_err_type_mismatch!(trap, "{name} needs a supported scalar element and values of the same type");
             }
             return args[0];
         }
-        id!(pack_half2) => {
-            if !want(1) {
-                return builtins.pod_void;
-            }
-            if args[0] != vec2f_t {
-                script_err_type_mismatch!(trap, "pack_half2 takes a vec2f, got {}", fmt_ty(args[0]));
-            }
-            return u32_t;
-        }
-        id!(unpack_half2) => {
-            if !want(1) {
-                return builtins.pod_void;
-            }
-            if args[0] != u32_t {
-                script_err_type_mismatch!(trap, "unpack_half2 takes a u32, got {}", fmt_ty(args[0]));
-            }
-            return vec2f_t;
+        id!(async_copy_16) | id!(async_copy_8) => {
+            if want(3) && args[2] != u32_t { script_err_type_mismatch!(trap, "{name} byte count must be u32"); }
+            return builtins.pod_void;
         }
         id!(extract_bits) => {
-            if !want(3) {
-                return builtins.pod_void;
-            }
-            if !is_int(args[0]) {
-                script_err_type_mismatch!(trap, "extract_bits takes a u32 or i32, got {}", fmt_ty(args[0]));
-            }
-            return args[0];
-        }
-        id!(dot4_u8) => {
-            if !want(2) {
-                return builtins.pod_void;
-            }
-            return u32_t;
-        }
-        id!(atomic_add) | id!(atomic_min) | id!(atomic_max) => {
-            if !want(2) {
-                return builtins.pod_void;
-            }
-            if !is_int(args[0]) {
-                script_err_type_mismatch!(trap, "atomic_add, atomic_min and atomic_max take a u32 or i32 element, got {}", fmt_ty(args[0]));
+            if !want(3) { return builtins.pod_void; }
+            if !is_int(args[0]) || args[1..] != [u32_t, u32_t] {
+                script_err_type_mismatch!(trap, "extract_bits takes an i32 or u32 and two u32 control arguments");
             }
             return args[0];
         }
@@ -1327,7 +1440,7 @@ pub fn type_table_builtin(
                 return builtins.pod_void;
             }
             return match args[0] {
-                t if t == f32_t || t == f16_t || t == u32_t => u32_t,
+                t if t == f32_t || t == f16_t || t == builtins.pod_bf16 || t == u32_t => u32_t,
                 t => {
                     script_err_type_mismatch!(
                         trap,
@@ -1513,7 +1626,7 @@ pub fn type_table_builtin(
                 return builtins.pod_void;
             }
             let t = args[0];
-            if is_any_float(t) || is_any_int(t) {
+            if is_ordered_numeric(t) {
                 return t;
             }
             script_err_type_mismatch!(
@@ -1537,7 +1650,7 @@ pub fn type_table_builtin(
             return builtins.pod_vec4f;
         }
         // Float 2 arguments
-        id!(atan2) | id!(pow) | id!(modf) => {
+        id!(atan2) | id!(pow) => {
             if args.len() != 2 {
                 script_err_invalid_args!(
                     trap,
@@ -1655,7 +1768,7 @@ pub fn type_table_builtin(
                 return builtins.pod_void;
             }
             let (t1, t2) = (args[0], args[1]);
-            if t1 == t2 && (is_any_float(t1) || is_any_int(t1)) {
+            if t1 == t2 && is_ordered_numeric(t1) {
                 return t1;
             }
             script_err_type_mismatch!(
@@ -1688,6 +1801,9 @@ pub fn type_table_builtin(
                 {
                     return t1;
                 }
+                if (t1 == vec2h_t || t1 == vec3h_t || t1 == vec4h_t) && t3 == f16_t {
+                    return t1;
+                }
             }
             script_err_type_mismatch!(trap, "shader builtin 'mix' requires matching float types for x,y and compatible alpha, got {}, {}, {}", fmt_ty(t1), fmt_ty(t2), fmt_ty(t3));
             return builtins.pod_void;
@@ -1703,7 +1819,7 @@ pub fn type_table_builtin(
                 return builtins.pod_void;
             }
             let (t1, t2, t3) = (args[0], args[1], args[2]);
-            if t1 == t2 && t2 == t3 && is_any_float(t1) {
+            if t1 == t2 && t2 == t3 && (is_any_float(t1) || (name == id!(fma) && t1 == builtins.pod_bf16)) {
                 return t1;
             }
             script_err_type_mismatch!(
@@ -1727,7 +1843,7 @@ pub fn type_table_builtin(
                 return builtins.pod_void;
             }
             let (t1, t2, t3) = (args[0], args[1], args[2]);
-            if t1 == t2 && t2 == t3 && (is_any_float(t1) || is_any_int(t1)) {
+            if t1 == t2 && t2 == t3 && is_ordered_numeric(t1) {
                 return t1;
             }
             script_err_type_mismatch!(

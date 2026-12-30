@@ -230,6 +230,18 @@ impl DeJsonState {
         T::de_json(self, i)
     }
 
+    /// A struct field's value after its name, into the field's slot: the colon,
+    /// then the value, which replaces one an earlier repeat of the name left.
+    /// Out of line, so each field type has one body and a derived struct a
+    /// call per field.
+    #[doc(hidden)]
+    #[inline(never)]
+    pub fn de_field_into<T: DeJson>(&mut self, i: &mut Chars, slot: &mut Option<T>) -> Result<(), DeJsonErr> {
+        self.next_colon(i)?;
+        *slot = Some(T::de_json(self, i)?);
+        Ok(())
+    }
+
     /// A field name the struct does not have: skipped when lenient, else an error.
     #[doc(hidden)]
     pub fn de_unknown_field(&mut self, i: &mut Chars) -> Result<(), DeJsonErr> {
@@ -905,36 +917,30 @@ impl DeJson for bool {
 
 impl SerJson for str {
     fn ser_json(&self, _d: usize, s: &mut SerJsonState) {
+        const CTRL: [&str; 32] = [
+            "\\u0000", "\\u0001", "\\u0002", "\\u0003", "\\u0004", "\\u0005", "\\u0006", "\\u0007",
+            "\\u0008", "\\t",     "\\n",     "\\u000b", "\\u000c", "\\r",     "\\u000e", "\\u000f",
+            "\\u0010", "\\u0011", "\\u0012", "\\u0013", "\\u0014", "\\u0015", "\\u0016", "\\u0017",
+            "\\u0018", "\\u0019", "\\u001a", "\\u001b", "\\u001c", "\\u001d", "\\u001e", "\\u001f",
+        ];
+        s.out.reserve(self.len() + 2);
         s.out.push('"');
-        for c in self.chars() {
-            match c {
-                '\n' => {
-                    s.out.push('\\');
-                    s.out.push('n');
-                }
-                '\r' => {
-                    s.out.push('\\');
-                    s.out.push('r');
-                }
-                '\t' => {
-                    s.out.push('\\');
-                    s.out.push('t');
-                }
-                '\\' => {
-                    s.out.push('\\');
-                    s.out.push('\\');
-                }
-                '"' => {
-                    s.out.push('\\');
-                    s.out.push('"');
-                }
-                // The remaining control characters (NUL included) have no
-                // short escape in JSON.
-                c if (c as u32) < 0x20 => {
-                    s.out.push_str(&format!("\\u{:04x}", c as u32));
-                }
-                _ => s.out.push(c),
+        let mut start = 0;
+        for (i, &b) in self.as_bytes().iter().enumerate() {
+            let esc = match b {
+                0x00..=0x1f => CTRL[b as usize],
+                b'\\' => "\\\\",
+                b'"' => "\\\"",
+                _ => continue,
+            };
+            if start < i {
+                s.out.push_str(&self[start..i]);
             }
+            s.out.push_str(esc);
+            start = i + 1;
+        }
+        if start < self.len() {
+            s.out.push_str(&self[start..]);
         }
         s.out.push('"');
     }
@@ -1637,6 +1643,28 @@ mod tests {
         // The short escapes JSON defines, and the legacy `\0`.
         let back: String = DeJson::deserialize_json(r#""\b\f\/\0""#).unwrap();
         assert_eq!(back, "\u{8}\u{c}/\0");
+
+        for b in 0u8..=0x1f {
+            let s = format!("é{}—", b as char);
+            let expected = match b {
+                b'\t' => "\"é\\t—\"".to_string(),
+                b'\n' => "\"é\\n—\"".to_string(),
+                b'\r' => "\"é\\r—\"".to_string(),
+                _ => format!("\"é\\u{:04x}—\"", b),
+            };
+            let json = s.serialize_json();
+            assert_eq!(json, expected, "exact escape for control byte 0x{b:02x}");
+            assert_eq!(String::deserialize_json(&json).unwrap(), s, "round-trip for control byte 0x{b:02x}");
+        }
+
+        // Byte-identical on mixed input. 2-, 3- and 4-byte chars pass through untouched beside
+        // escapes; DEL and U+2028 are not escaped; an escape at the very start and very end
+        // exercises both slice boundaries.
+        let mixed = "\"é€𝄞\u{7f}\u{2028}\u{1}z\\";
+        let json = mixed.serialize_json();
+        assert_eq!(json, "\"\\\"é€𝄞\u{7f}\u{2028}\\u0001z\\\\\"", "mixed escapes and non-ASCII serialize byte-identically");
+        assert_eq!(String::deserialize_json(&json).unwrap(), mixed, "the mixed string round-trips");
+        assert_eq!("".serialize_json(), "\"\"", "the empty string serializes as two quotes");
     }
 
     #[test]
@@ -1740,6 +1768,37 @@ mod tests {
         assert_eq!(empty.serialize_json_pretty(), "[]");
         let empty: HashMap<String, u8> = HashMap::new();
         assert_eq!(empty.serialize_json_pretty(), "{}");
+    }
+
+    #[derive(DeJson, PartialEq, Debug)]
+    enum Shape {
+        Dot,
+        Circle { r: f64, label: Option<String>, id: u32 },
+        Pair(u32, String),
+    }
+
+    /// Derived structs and named variants: fields come in any order, a
+    /// repeated name keeps its last value, an absent or null `Option` is
+    /// `None`, and a missing required field is an error naming the first one
+    /// in declaration order.
+    #[test]
+    fn derived_fields_fill_their_slots_and_name_the_first_missing_one() {
+        let r = Record::deserialize_json(r#"{"tags":["a"],"t":2,"event":"x","t":3}"#).unwrap();
+        assert_eq!(r, Record { event: "x".into(), t: 3.0, speed: None, tags: vec!["a".into()] });
+        assert_eq!(Record::deserialize_json(r#"{"event":"x","t":1,"speed":null,"tags":[]}"#).unwrap().speed, None);
+        assert_eq!(Record::deserialize_json(r#"{"event":"x","t":1,"speed":4.5,"tags":[]}"#).unwrap().speed, Some(4.5));
+        assert_eq!(Record::deserialize_json(r#"{"tags":[]}"#).unwrap_err().msg, "Key not found event");
+        assert_eq!(Record::deserialize_json(r#"{"event":"x","tags":[]}"#).unwrap_err().msg, "Key not found t");
+        assert_eq!(Record::deserialize_json(r#"{"event":"x","t":1}"#).unwrap_err().msg, "Key not found tags");
+        assert_eq!(
+            Shape::deserialize_json(r#"{"Circle":{"id":7,"r":1.5}}"#).unwrap(),
+            Shape::Circle { r: 1.5, label: None, id: 7 }
+        );
+        assert_eq!(Shape::deserialize_json(r#"{"Circle":{"label":"c"}}"#).unwrap_err().msg, "Key not found r");
+        assert_eq!(Shape::deserialize_json(r#"{"Circle":{"r":1}}"#).unwrap_err().msg, "Key not found id");
+        assert_eq!(Shape::deserialize_json(r#"{"Dot":[]}"#).unwrap(), Shape::Dot);
+        assert_eq!(Shape::deserialize_json(r#"{"Pair":[1,"p"]}"#).unwrap(), Shape::Pair(1, "p".into()));
+        assert_eq!(Shape::deserialize_json(r#"{"Oval":[]}"#).unwrap_err().msg, "Unexpected key Oval");
     }
 
     #[test]

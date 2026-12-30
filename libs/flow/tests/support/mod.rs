@@ -12,13 +12,13 @@ use makepad_ai_hub::job::{GenPick, GenRouter};
 use makepad_flow::engine::executors::http::{HttpReq, HttpResp, HttpSeam};
 use makepad_flow::document::Registry;
 use makepad_flow::engine::providers::ExecutorRegistry;
-use makepad_flow::engine::{spawn_run, RunEvent, RunId, RunInput, Seams};
+use makepad_flow::engine::{spawn_run, NetPolicy, RunEvent, RunId, RunInput, RunStep, RunTask, Seams};
 use makepad_flow::graph::evaluate;
 use makepad_flow::{Graph, Value};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use makepad_flow::PortValue;
 
 #[derive(Clone)]
@@ -320,21 +320,62 @@ pub fn run_graph(
     receiver.try_iter().collect()
 }
 
-pub fn receive_until(
-    receiver: &mpsc::Receiver<RunEvent>,
-    predicate: impl Fn(&RunEvent) -> bool,
-) -> Vec<RunEvent> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut events = Vec::new();
-    loop {
-        let event = receiver
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .expect("run event before deadline");
-        let found = predicate(&event);
-        events.push(event);
-        if found {
-            return events;
+/// Steps a [`SteppedRun`] takes at most to reach a fact a test waits for.
+/// The fakes answer within two polls, so every such fact comes within a few
+/// steps; one that never comes fails the test here instead of hanging it.
+const STEPS: usize = 16;
+
+/// One run stepped on the test's own thread, as the engine's run lanes step
+/// it. A test waits on the run's own progress, counted in steps, never on
+/// the wall clock: a cold JIT compile or a busy box makes a step slower but
+/// cannot fail the test.
+pub struct SteppedRun {
+    task: Option<RunTask>,
+    pub cancel: Arc<AtomicBool>,
+    pub events: Vec<RunEvent>,
+}
+
+impl SteppedRun {
+    pub fn start(input: RunInput, seams: Seams) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut events = Vec::new();
+        let task = RunTask::start(input, seams, NetPolicy::default(), cancel.clone(), None, &mut |event| {
+            events.push(event)
+        });
+        Self { task, cancel, events }
+    }
+
+    /// Advance the run once; what it emits is appended to `events`.
+    pub fn step(&mut self) -> RunStep {
+        let Some(task) = self.task.as_mut() else {
+            panic!("the run has finished: {:#?}", self.events);
+        };
+        let events = &mut self.events;
+        let step = task.step(&mut |event| events.push(event));
+        if step == RunStep::Finished {
+            self.task = None;
         }
+        step
+    }
+
+    pub fn answer(&mut self, node: &str, value: Value) {
+        let task = self.task.as_mut().expect("an answer for a live run");
+        task.answer(node.to_string(), value);
+    }
+
+    /// Step until a step emits an event that matches.
+    pub fn step_until(&mut self, what: &str, predicate: impl Fn(&RunEvent) -> bool) {
+        for _ in 0..STEPS {
+            let from = self.events.len();
+            let step = self.step();
+            if self.events[from..].iter().any(&predicate) {
+                return;
+            }
+            if step == RunStep::Finished {
+                panic!("the run finished before {what}: {:#?}", self.events);
+            }
+        }
+        panic!("no {what} within {STEPS} steps: {:#?}", self.events);
     }
 }
 

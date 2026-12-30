@@ -62,6 +62,18 @@ impl OsStr {
     pub fn to_ascii_lowercase(&self) -> OsString {
         OsString { inner: self.inner.to_ascii_lowercase() }
     }
+    /// rustc 1.53.0 (osstring_ascii): converts ASCII letters to lowercase in place.
+    pub fn make_ascii_lowercase(&mut self) {
+        self.inner.make_ascii_lowercase()
+    }
+    /// rustc 1.53.0 (osstring_ascii): converts ASCII letters to uppercase in place.
+    pub fn make_ascii_uppercase(&mut self) {
+        self.inner.make_ascii_uppercase()
+    }
+    /// rustc 1.53.0 (osstring_ascii): tests whether every byte is ASCII.
+    pub fn is_ascii(&self) -> bool {
+        self.inner.is_ascii()
+    }
     pub fn to_ascii_uppercase(&self) -> OsString {
         OsString { inner: self.inner.to_ascii_uppercase() }
     }
@@ -122,9 +134,28 @@ impl OsString {
     pub fn reserve(&mut self, additional: usize) {
         self.inner.reserve(additional)
     }
+    pub fn reserve_exact(&mut self, additional: usize) {
+        self.inner.reserve_exact(additional)
+    }
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), core::collections::TryReserveError> {
+        self.inner.try_reserve(additional)
+    }
+    pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), core::collections::TryReserveError> {
+        self.inner.try_reserve_exact(additional)
+    }
+    pub fn shrink_to_fit(&mut self) {
+        self.inner.shrink_to_fit()
+    }
+    pub fn shrink_to(&mut self, min_capacity: usize) {
+        self.inner.shrink_to(min_capacity)
+    }
     pub fn into_boxed_os_str(self) -> Box<OsStr> {
         let b = self.inner.into_boxed_slice();
         unsafe { Box::from_raw(Box::into_raw(b) as *mut OsStr) }
+    }
+    /// rustc 1.89.0 (os_string_pathbuf_leak): the buffer leaked, as a `&mut OsStr` that lives as long as asked
+    pub fn leak<'a>(self) -> &'a mut OsStr {
+        unsafe { &mut *(self.inner.leak() as *mut [u8] as *mut OsStr) }
     }
     pub fn display(&self) -> Display<'_> {
         self.as_os_str().display()
@@ -153,6 +184,14 @@ impl From<String> for OsString {
 impl<T: ?Sized + AsRef<OsStr>> From<&T> for OsString {
     fn from(s: &T) -> OsString {
         s.as_ref().to_os_string()
+    }
+}
+
+/// `"x".parse::<OsString>()`, as real std (it never fails).
+impl core::str::FromStr for OsString {
+    type Err = core::convert::Infallible;
+    fn from_str(s: &str) -> Result<OsString, core::convert::Infallible> {
+        Ok(OsString::from(s))
     }
 }
 
@@ -266,6 +305,24 @@ impl ToOwned for OsStr {
     }
 }
 
+// std ffi/os_str.rs: `[S]::join` with an OsStr separator (a `Vec<&OsStr>` of path components
+// joined with "/", as ring's build script does)
+impl<S: Borrow<OsStr>> core::slice::Join<&OsStr> for [S] {
+    type Output = OsString;
+
+    fn join(slice: &Self, sep: &OsStr) -> OsString {
+        let Some((first, suffix)) = slice.split_first() else {
+            return OsString::new();
+        };
+        let first_owned = first.borrow().to_owned();
+        suffix.iter().fold(first_owned, |mut a, b| {
+            a.push(sep);
+            a.push(b.borrow());
+            a
+        })
+    }
+}
+
 impl AsRef<OsStr> for OsStr {
     fn as_ref(&self) -> &OsStr {
         self
@@ -306,6 +363,11 @@ impl PartialEq<OsStr> for str {
 impl PartialOrd for OsStr {
     fn partial_cmp(&self, other: &OsStr) -> Option<Ordering> {
         Some(self.inner.cmp(&other.inner))
+    }
+}
+impl PartialOrd<str> for OsStr {
+    fn partial_cmp(&self, other: &str) -> Option<Ordering> {
+        Some(self.inner.cmp(other.as_bytes()))
     }
 }
 impl Ord for OsStr {
@@ -350,6 +412,47 @@ impl PartialOrd for OsString {
         Some(self.inner.cmp(&other.inner))
     }
 }
+impl PartialOrd<str> for OsString {
+    fn partial_cmp(&self, other: &str) -> Option<Ordering> {
+        Some(self.inner.as_slice().cmp(other.as_bytes()))
+    }
+}
+
+// Real std's impl_cmp: equality and order both ways between OsStr's owned, borrowed and Cow
+// forms, as OsStr compares (relax issue 72: `Cow<OsStr> == &OsStr` found no impl).
+macro_rules! impl_cmp {
+    (<$($life:lifetime),*> $lhs:ty, $rhs:ty) => {
+        impl<$($life),*> PartialEq<$rhs> for $lhs {
+            #[inline]
+            fn eq(&self, other: &$rhs) -> bool {
+                <OsStr as PartialEq>::eq(self, other)
+            }
+        }
+        impl<$($life),*> PartialEq<$lhs> for $rhs {
+            #[inline]
+            fn eq(&self, other: &$lhs) -> bool {
+                <OsStr as PartialEq>::eq(self, other)
+            }
+        }
+        impl<$($life),*> PartialOrd<$rhs> for $lhs {
+            #[inline]
+            fn partial_cmp(&self, other: &$rhs) -> Option<Ordering> {
+                <OsStr as PartialOrd>::partial_cmp(self, other)
+            }
+        }
+        impl<$($life),*> PartialOrd<$lhs> for $rhs {
+            #[inline]
+            fn partial_cmp(&self, other: &$lhs) -> Option<Ordering> {
+                <OsStr as PartialOrd>::partial_cmp(self, other)
+            }
+        }
+    };
+}
+impl_cmp!(<> OsString, OsStr);
+impl_cmp!(<'a> OsString, &'a OsStr);
+impl_cmp!(<'a> Cow<'a, OsStr>, OsStr);
+impl_cmp!(<'a, 'b> Cow<'a, OsStr>, &'b OsStr);
+impl_cmp!(<'a> Cow<'a, OsStr>, OsString);
 impl Ord for OsString {
     fn cmp(&self, other: &OsString) -> Ordering {
         self.inner.cmp(&other.inner)
@@ -361,8 +464,41 @@ impl Hash for OsString {
     }
 }
 
+/// Real std's Windows OsStr Debug (WTF-8).
+#[cfg(windows)]
+pub(crate) fn debug_os_bytes(bytes: &[u8], f: &mut fmt::Formatter) -> fmt::Result {
+    // Windows strings are WTF-8 (real std's sys/os_str/wtf8.rs Debug): an unpaired surrogate is
+    // `\u{d800}`
+    f.write_str("\"")?;
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (valid, after) = match core::str::from_utf8(rest) {
+            Ok(s) => (s, &rest[rest.len()..]),
+            Err(e) => (unsafe { core::str::from_utf8_unchecked(&rest[..e.valid_up_to()]) }, &rest[e.valid_up_to()..]),
+        };
+        for c in valid.chars() {
+            if c == '\'' {
+                f.write_str("'")?;
+            } else {
+                write!(f, "{}", c.escape_debug())?;
+            }
+        }
+        rest = after;
+        if rest.len() >= 3 && rest[0] == 0xED && (0xA0..=0xBF).contains(&rest[1]) && (0x80..=0xBF).contains(&rest[2]) {
+            let surrogate = 0xD000u32 | ((rest[1] as u32 & 0x3F) << 6) | (rest[2] as u32 & 0x3F);
+            write!(f, "\\u{{{:x}}}", surrogate)?;
+            rest = &rest[3..];
+        } else if !rest.is_empty() {
+            write!(f, "\\x{:02X}", rest[0])?;
+            rest = &rest[1..];
+        }
+    }
+    f.write_str("\"")
+}
+
 /// Real std's unix OsStr Debug (Utf8Chunks debug): chars via escape_debug, invalid bytes
 /// as `\xNN` (upper-case hex).
+#[cfg(not(windows))]
 pub(crate) fn debug_os_bytes(bytes: &[u8], f: &mut fmt::Formatter) -> fmt::Result {
     f.write_str("\"")?;
     for chunk in bytes.utf8_chunks() {
@@ -420,7 +556,6 @@ impl<'a> fmt::Debug for Display<'a> {
 }
 
 /// Byte copy of the whole value (real std's CloneToUninit for OsStr), for Rc/Arc::make_mut.
-#[cfg(not(relax_shim))]
 unsafe impl core::clone::CloneToUninit for OsStr {
     unsafe fn clone_to_uninit(&self, dest: *mut u8) {
         let n = core::mem::size_of_val(self);
@@ -435,7 +570,7 @@ impl From<&OsStr> for Box<OsStr> {
 }
 
 impl Clone for Box<OsStr> {
-    fn clone(&self) -> Box<OsStr> {
+    fn clone(&self) -> Self {
         self.to_os_string().into_boxed_os_str()
     }
 }

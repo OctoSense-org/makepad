@@ -48,7 +48,7 @@ const STARTUP: Duration = Duration::from_secs(300);
 /// first frames, with a floor): a leg shares its box, and elapsed time there says nothing of a
 /// boot that goes on (4 of 16 legs of one run read as hung, the 12 others took 16 to 55 s).
 const FIRST_FRAME: Duration = Duration::from_secs(60);
-/// From a close's quit request to the end of the app's exit work: its `makepad-run exit:` line, or
+/// From a close's quit request to the end of the app's exit work: its `relax exit:` line, or
 /// for an app that prints none (not under the JIT) the process gone. The grab before it does not
 /// count: a slow frame of a big cold window is not a slow exit.
 const CLOSE_EXIT: Duration = Duration::from_secs(10);
@@ -500,12 +500,12 @@ impl Runtime {
         let index = self.apps.len();
         let report = self.run.path(&format!("{}-{index}-report", safe_name(&name)));
         let _ = std::fs::remove_file(&report);
-        let loader = crate::loader();
+        let (loader, _) = crate::loader()?;
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
         let data = std::env::temp_dir().join(format!("ci-leg-data-{}-{index}-{stamp}", std::process::id()));
         let fresh = fresh_data(&data)?;
-        let mut command = Command::new(&loader[0]);
-        command.args(&loader[1..]).arg("run").arg("--report-to").arg(&report).arg(&target.package);
+        let mut command = Command::new(&loader);
+        command.arg("run").arg("--report-to").arg(&report).arg(&target.package);
         if target.binary != target.package {
             command.arg("--bin").arg(&target.binary);
         }
@@ -514,11 +514,9 @@ impl Runtime {
             .arg("--remote")
             .current_dir(cwd)
             .env("MAKEPAD_HIDE_WINDOWS", "1")
-            .env("SANDBOX_MUTE", "1")
             .env("MAKEPAD_MUTE", "1")
-            .env("MUSIC_MUTE", "1")
             // a close's bound ends at the line this prints
-            .env("MAKEPAD_RUN_EXIT_TRACE", "1")
+            .env("RELAX_EXIT_TRACE", "1")
             .env_remove("MAKEPAD_FOCUS")
             .env_remove("MAKEPAD_LAN")
             // the smoke boots this tree: a WM it starts runs its apps from here, not from the
@@ -568,14 +566,12 @@ impl Runtime {
         let gpu_reply = startup_gpu(socket, remote_up + STARTUP);
         let mut gpu_seen = false;
         let mut slow_said = false;
-        let first_frame_line = format!("makepad: {} first frame at ", target.package);
         loop {
             if !self.alive(index)? {
                 return Err(format!("app died before its first frame\n{}", tail(&self.apps[index].child.text, 30)));
             }
             let report = std::fs::read_to_string(&self.apps[index].report).unwrap_or_default();
-            let presented = report.lines().any(|line| line.trim() == "present")
-                || self.apps[index].child.text.lines().any(|line| line.starts_with(&first_frame_line));
+            let presented = first_presented(&report, &self.apps[index].child.text, &target.package);
             if !presented && Instant::now() >= first_frame_deadline {
                 self.apps[index].remote.as_ref().unwrap().client.set_timeout(Some(Duration::from_secs(10)));
                 let said = self.request(index, &argv(&["jit", "ms=5000"]), false).unwrap_or_else(|e| e);
@@ -587,6 +583,13 @@ impl Runtime {
                     }
                     first_frame_deadline = Instant::now();
                     gpu_deadline = first_frame_deadline + FIRST_FRAME;
+                    continue;
+                }
+                // the sample takes its window (`ms=5000`): a first frame within it is no hang (a
+                // cold Fab presented a second after its verdict, 11-18)
+                let _ = self.drain_app(index);
+                let report = std::fs::read_to_string(&self.apps[index].report).unwrap_or_default();
+                if first_presented(&report, &self.apps[index].child.text, &target.package) {
                     continue;
                 }
                 let why = format!("hang: no first frame {} s after its remote came up", remote_up.elapsed().as_secs());
@@ -737,20 +740,28 @@ impl Runtime {
         Ok(lines.join("\n"))
     }
 
-    /// No `[E]` line, panic or JIT compile error in the app's log and output, and alive.
-    /// A warning, never a failure, and it only reads what is already captured.
+    /// A warning, never a failure: the app keeps drawing untouched ([`idle_drawing`]). Only when
+    /// its last readings say so does it wait for one more ([`still_drawing`]).
     fn flag_idle_drawing(&mut self, i: usize) -> Result<()> {
         if self.dry {
             return Ok(());
         }
         self.drain_app(i)?;
         let app = &self.apps[i];
-        if let Some(warning) = app.child.text.get(app.started_at..).and_then(idle_drawing) {
+        let before = app.child.text.get(app.started_at..).unwrap_or_default().to_string();
+        if idle_drawing(&before).is_none() {
+            return Ok(());
+        }
+        std::thread::sleep(READING_EVERY);
+        self.drain_app(i)?;
+        let app = &self.apps[i];
+        if let Some(warning) = app.child.text.get(app.started_at..).and_then(|after| still_drawing(&before, after)) {
             self.warning = warning;
         }
         Ok(())
     }
 
+    /// No `[E]` line, panic or JIT compile error in the app's log and output, and alive.
     fn no_errors(&mut self, i: usize) -> Result<()> {
         if self.dry {
             return Ok(());
@@ -938,7 +949,7 @@ impl Runtime {
         let mut grab_failed = None;
         let mut grabbing = asked.is_some();
         let mut answered = asked.is_none();
-        let exit_line = format!("makepad-run exit: pid={} ", self.apps[i].run_pid);
+        let exit_line = format!("relax exit: pid={} ", self.apps[i].run_pid);
         let mut exit_done = None;
         let mut quit_at = Instant::now();
         let mut end = quit_at + if grabbing { last_grab + close_exit } else { close_exit };
@@ -1027,6 +1038,13 @@ impl Runtime {
 /// cannot extend the first-frame deadline. No process is stopped here.
 /// Whether a `jit` line says the UI thread gets on with its boot: first compiles finished in its
 /// window, and the UI thread waited for them. Background tiers build on while a UI thread hangs.
+/// Whether an app presented its first frame: its JIT report's `present` line, or the platform's
+/// own `makepad: <app> first frame at` line in its output (a native app writes no report).
+fn first_presented(report: &str, out: &str, package: &str) -> bool {
+    let line = format!("makepad: {package} first frame at ");
+    report.lines().any(|l| l.trim() == "present") || out.lines().any(|l| l.starts_with(&line))
+}
+
 fn ui_thread_compiling(jit_line: &str) -> bool {
     let after = |word: &str| jit_line.split(word).nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).and_then(|n| n.parse::<u64>().ok());
     after("lazy ").is_some_and(|n| n > 0) && after("UI JIT duty ").is_some_and(|n| n > 0)
@@ -1064,19 +1082,10 @@ fn startup_gpu(socket: String, deadline: Instant) -> std::sync::mpsc::Receiver<R
     rx
 }
 
-/// The pid and remote endpoint a line announces: the platform's `[makepad-remote] pid=<pid>
-/// app=<app> socket=<path>`, or the JIT's `makepad-remote: pid <pid> app <app> socket <path> (...)`.
+/// The pid and socket the app announced in the combined child log.
 fn parse_startup(line: &str) -> Option<(u32, String)> {
-    if let Some(rest) = line.strip_prefix("makepad-remote: pid ") {
-        let (pid, rest) = rest.split_once(' ')?;
-        let socket = rest.split_once(" socket ")?.1;
-        let socket = socket.rsplit_once(" (").map_or(socket, |(s, _)| s).trim();
-        return if socket.is_empty() { None } else { Some((pid.parse().ok()?, socket.to_string())) };
-    }
-    let rest = line.strip_prefix("[makepad-remote] pid=")?;
-    let (pid, rest) = rest.split_once(' ')?;
-    let socket = rest.split_once(" socket=")?.1.trim();
-    if socket.is_empty() { None } else { Some((pid.parse().ok()?, socket.to_string())) }
+    let (pid, _, socket) = makepad_remote::parse_startup_line(line)?;
+    Some((pid, socket.into_os_string().into_string().ok()?))
 }
 
 /// `script errors`' answer (makepad inspect's): its error sites and the first ten as
@@ -1326,6 +1335,19 @@ fn idle_drawing(log: &str) -> Option<String> {
 }
 
 const IDLE_FRAMES_PER_S: f64 = 30.0;
+
+/// [`idle_drawing`] of `after`, the app's output [`READING_EVERY`] past `before`, if a reading came
+/// in between. An app whose drawing ended (an animation that ran its course) prints no reading
+/// until its next event, so its last two stay those of the animation however long it is quiet
+/// after: aires' demo question moved in for 2.4 s and read as drawing untouched 8 s later (11-18).
+fn still_drawing(before: &str, after: &str) -> Option<String> {
+    let readings = |log: &str| log.matches("[frame-sources] ").count();
+    if readings(after) > readings(before) { idle_drawing(after) } else { None }
+}
+
+/// An app that draws prints a `[frame-sources]` reading at its first frame a second after the
+/// last: within this, one comes.
+const READING_EVERY: Duration = Duration::from_millis(1500);
 
 fn allow(vm: &mut ScriptVm) -> bool {
     if vm.has_captured_errors() {
@@ -1753,7 +1775,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_two_full_seconds_in_a_row_at_the_end_are_flagged() {
+    fn only_two_full_seconds_in_a_row_at_the_end_are_flagged_while_readings_still_come() {
         let busy = "[frame-sources] 1.00s beats=60 next_frame=60 redraw=2\n    60 next_frame  a.rs:1\n";
         let gap = "[frame-sources] 7.50s beats=2 next_frame=1 redraw=1\n";
         assert!(idle_drawing("").is_none(), "a quiet app prints nothing");
@@ -1761,6 +1783,10 @@ mod tests {
         assert!(idle_drawing(&format!("{busy}{busy}")).is_some());
         assert!(idle_drawing(&format!("{busy}{busy}{gap}")).is_none(), "it went quiet");
         assert!(idle_drawing(&format!("{busy}{gap}{busy}")).is_none());
+        let flagged = format!("{busy}{busy}");
+        assert!(still_drawing(&flagged, &flagged).is_none(), "no reading since: its drawing ended");
+        assert!(still_drawing(&flagged, &format!("{flagged}{busy}")).is_some(), "a new reading at its rate: it still draws");
+        assert!(still_drawing(&flagged, &format!("{flagged}{gap}")).is_none(), "the new reading is a quiet one");
     }
 
     /// One app for a close (an endpoint per process): a drawn window, the quit noted, and a frame
@@ -1825,12 +1851,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_close_bounds_the_exit_line_and_then_the_tree_gone_apart() {
-        let line = "echo \"makepad-run exit: pid=$$ total_ms=1\"\n";
+        let line = "echo \"relax exit: pid=$$ total_ms=1\"\n";
         let long = Duration::from_secs(20);
         assert_eq!(close_script("late-gone", &format!("{line}sleep 1\n"), long), Ok(()), "past the first limit, after its line");
         let e = close_script("no-line", "sleep 30\n", long).unwrap_err();
         assert!(e.contains("required forced cleanup"), "{e}");
-        let e = close_script("other-pid", "echo 'makepad-run exit: pid=1 total_ms=1'\nsleep 30\n", long).unwrap_err();
+        let e = close_script("other-pid", "echo 'relax exit: pid=1 total_ms=1'\nsleep 30\n", long).unwrap_err();
         assert!(e.contains("required forced cleanup"), "another process's line says nothing of this one: {e}");
         let e = close_script("never-gone", &format!("{line}sleep 30\n"), Duration::from_millis(300)).unwrap_err();
         assert!(e.contains("ended its exit work, then was still there"), "{e}");
@@ -1876,10 +1902,21 @@ mod tests {
     }
 
     #[test]
+    fn a_first_frame_shows_in_the_report_or_in_the_apps_own_line() {
+        // the platform's line as a cold Fab printed it (11-18): the leg read `relax: ` there, a
+        // prefix the line lost on 10-31, so only the report could answer
+        let out = "lan: local network off\nmakepad: makepad-fab first frame at 71.41 s (main at 20.18 s, cache cold, ahead balanced), first frame held 430 ms for 48 pipelines, 0 glyphs\n";
+        assert!(first_presented("", out, "makepad-fab"), "the app's own first-frame line");
+        assert!(first_presented("fns\t45490\t71211\npresent\nfns\t45756\t71586\n", "", "makepad-fab"), "the JIT report's present line");
+        assert!(!first_presented("fns\t45490\t71211\n", "makepad: makepad-app-wm first frame at 3.10 s\n", "makepad-fab"), "another app's first frame");
+        assert!(!first_presented("fns\t45490\t71211\n", "relax: first-frame timeout 180 s\n", "makepad-fab"), "no first frame yet");
+    }
+
+    #[test]
     fn startup_lines_name_their_pid_and_logs_match_with_stars() {
         assert_eq!(parse_startup("[makepad-remote] pid=7 app=test socket=/tmp/a b/makepad-remote-7.sock"), Some((7, "/tmp/a b/makepad-remote-7.sock".to_string())));
         assert_eq!(parse_startup("[makepad-remote] cannot listen: nope"), None);
-        assert_eq!(parse_startup("makepad-remote: pid 7 app calc socket /h/t/L1/makepad-remote-7.sock (makepad inspect 7 help)"), Some((7, "/h/t/L1/makepad-remote-7.sock".to_string())));
+        assert_eq!(parse_startup("[makepad-remote] run=3 pid=7"), None, "the restart parent announces no socket");
         assert!(log_has("x\nterminal client 4 first frame\n", "terminal client * first frame"));
         assert!(!log_has("terminal client 4\n", "terminal client * first frame"));
         assert_eq!(end_seq("{\"end\":\"snap\",\"ms\":3,\"user_seq\":12,\"user_seq_start\":11}"), Some(12));
@@ -1895,7 +1932,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ci-leg-parks-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("log");
-        std::fs::write(dir.join("app.sh"), "sleep 600 & echo $! > child; echo 'makepad: panic parked on thread main (boom) for 600 s'; sleep 600").unwrap();
+        std::fs::write(dir.join("app.sh"), "sleep 600 & echo $! > child; echo 'relax: panic parked on thread main (boom) for 600 s'; sleep 600").unwrap();
         let mut app = ChildLog::spawn(Command::new("/bin/sh").arg("app.sh").current_dir(&dir), path.clone()).unwrap();
         let parked = Arc::new(Mutex::new(None));
         let t = Instant::now();
@@ -1984,20 +2021,36 @@ mod tests {
     fn the_scripts_run_on_the_real_vm_without_io() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
         let mut scripts = vec![("tools/ci_leg/default.ci.splash".to_string(), 3), ("apps/wm/ci.splash".to_string(), 7)];
-        let mut apps: Vec<String> = std::fs::read_dir(root.join("apps")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|app| app != "wm" && root.join("apps").join(app).join("ci.splash").is_file()).collect();
+        let mut apps = Vec::new();
+        for (dir, minimum) in [("apps", 6), ("apps/apps", 26)] {
+            let base = root.join(dir);
+            if dir == "apps/apps" && !base.join("Cargo.toml").is_file() {
+                continue;
+            }
+            let start = apps.len();
+            for entry in std::fs::read_dir(base).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().into_string().unwrap();
+                if name != "wm" && entry.path().join("ci.splash").is_file() {
+                    apps.push((dir, name));
+                }
+            }
+            assert!(apps.len() - start >= minimum, "missing app scripts in {dir}: {apps:?}");
+        }
         apps.sort();
-        assert!(apps.len() >= 20, "the app scripts are missing: {apps:?}");
         // the default shape: check, launch, comes up. The terminal also builds the pty helper it
-        // starts its shell through; Desk Host is a windowless service, the AI Hub and devhub tray
-        // apps open no window at start; the browser host only builds.
-        scripts.extend(apps.into_iter().map(|app| {
+        // starts its shell through; Desk Host is a windowless service and the AI Hub's tray app
+        // opens no window at start; the browser host only builds, and devhub's panel widgets are a
+        // library its app shows (devhub's own script smokes the panel's window alone, 11-24).
+        scripts.extend(apps.into_iter().map(|(dir, app)| {
             let steps = match app.as_str() {
+                "aires" => 5, // also launches the design preview window
                 "terminal" => 4,
                 "browser_host" => 2,
-                "deskhost" | "aihub" | "devhub" => 1,
+                "deskhost" | "aihub" | "devhub_panel" => 1,
                 _ => 3,
             };
-            (format!("apps/{app}/ci.splash"), steps)
+            (format!("{dir}/{app}/ci.splash"), steps)
         }));
         let target = Target { package: "test".into(), binary: "test".into(), cwd: ".".into() };
         let out = std::env::temp_dir().join(format!("ci-leg-contract-{}", std::process::id()));
@@ -2011,7 +2064,7 @@ mod tests {
 
     #[test]
     fn panics_and_jit_compile_errors_fail_an_app() {
-        let out = "ok\nmakepad-run: [t=5251 ms] compile error in glue4: x\nmakepad: panic parked on thread model (boom) for 30 s\n[E] bad\nfine";
+        let out = "ok\nrelax: [t=5251 ms] compile error in glue4: x\nrelax: panic parked on thread model (boom) for 30 s\n[E] bad\nfine";
         assert_eq!(error_lines(out).len(), 3);
         assert!(error_lines("all good\n[I] info").is_empty());
         assert_eq!(Target::parse("makepad-scope:scope:apps/commercial/scope"), Some(Target { package: "makepad-scope".into(), binary: "scope".into(), cwd: "apps/commercial/scope".into() }));

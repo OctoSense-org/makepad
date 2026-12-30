@@ -2,6 +2,98 @@
 
 use super::*;
 
+#[derive(Default)]
+struct SlabBuilder {
+    indices: std::collections::HashMap<(i32, i32), usize>,
+    bounds: Vec<SlabChunk>,
+    opaque: Vec<[Vec<f32>; 5]>,
+    alpha: Vec<[Vec<f32>; 5]>,
+    count: u64,
+}
+
+impl SlabBuilder {
+    /// Each populated cell contributes one segment per shape. The draw
+    /// keeps this publication while visibility changes independently.
+    fn publish(mut cells: Vec<[Vec<f32>; 5]>, slots: usize) -> [SlabStream; 5] {
+        use makepad_platform::retained_instances::{InstanceSegment, RetainedInstances};
+        std::array::from_fn(|shape| {
+            let mut stream = SlabStream::default();
+            let mut segments = Vec::new();
+            let mut first = 0;
+            for (i, cell) in cells.iter_mut().enumerate() {
+                let data = std::mem::take(&mut cell[shape]);
+                if data.is_empty() { continue; }
+                let end = first + (data.len() / slots) as u32;
+                stream.chunks.push((i, first..end));
+                segments.push(InstanceSegment::new(data.into()));
+                first = end;
+            }
+            if !segments.is_empty() {
+                stream.rows = Some(ResidentRows::new(RetainedInstances::from_segments(slots, segments).expect("complete primitive instances")));
+            }
+            stream
+        })
+    }
+
+    /// PERF: pack one instance in the exact slice layout `DrawCube::draw`
+    /// emits (DrawVars::as_slice covers the trailing glow/fog instance
+    /// fields), so slab content and immediate draws are indistinguishable.
+    /// Instances land in the world-grid chunk under their centre; the
+    /// chunk's content bounds grow by the rotation-invariant half-diagonal,
+    /// so any orientation of the box stays inside them.
+    fn pack(
+        &mut self,
+        draws: &mut SceneDraws,
+        bucket: PrimitiveBucket,
+        out_index: usize,
+        transform: Mat4f,
+        size: Vec3f,
+        color: Vec4f,
+        glow: f32,
+        color_adjust: Vec4f,
+    ) {
+        let center = vec3f(transform.v[12], transform.v[13], transform.v[14]);
+        let r = size.length() * 0.5;
+        let cell = chunk_cell(center.x, center.z);
+        let at = *self.indices.entry(cell).or_insert_with(|| {
+            let at = self.bounds.len();
+            self.bounds.push(SlabChunk { min: Vec3f::all(f32::MAX), max: Vec3f::all(f32::MIN) });
+            self.opaque.push(Default::default());
+            self.alpha.push(Default::default());
+            at
+        });
+        let chunk = &mut self.bounds[at];
+        chunk.min = vec3f(
+            chunk.min.x.min(center.x - r),
+            chunk.min.y.min(center.y - r),
+            chunk.min.z.min(center.z - r),
+        );
+        chunk.max = vec3f(
+            chunk.max.x.max(center.x + r),
+            chunk.max.y.max(center.y + r),
+            chunk.max.z.max(center.z + r),
+        );
+        let (draw, cells) = match bucket {
+            PrimitiveBucket::Opaque => (draws.cube.as_deref_mut(), &mut self.opaque),
+            PrimitiveBucket::Alpha => (draws.alpha.as_deref_mut().map(|d| &mut d.cube), &mut self.alpha),
+        };
+        let Some(draw) = draw else { return };
+        draw.cube.transform = transform;
+        draw.cube.cube_pos = vec3(0.0, 0.0, 0.0);
+        draw.cube.cube_size = size;
+        draw.cube.color = color;
+        draw.cube.depth_clip = 1.0;
+        draw.glow = glow;
+        draw.color_adjust_ctl = color_adjust;
+        // One publication can serve dry, submerged and volume-fog views.
+        // Only its row asks cube_density for fog_eye.w.
+        let density = std::mem::replace(&mut draw.fog_density, -1.0);
+        cells[at][out_index].extend_from_slice(draw.cube.draw_vars.as_slice());
+        draw.fog_density = density;
+        self.count += 1;
+    }
+}
+
 impl Renderer {
     /// Ground height under a caster: the terrain, or the tallest static box
     /// top it stands over. `None` when it is over a hole.
@@ -12,7 +104,14 @@ impl Renderer {
             .and_then(|t| t.floor_under(e.pos, e.half));
         let feet = e.pos.y - e.half.y;
         for s in world.entities.iter() {
-            if s.alpha_primitive || s.hidden || !matches!(s.kind, BodyKind::Static | BodyKind::Kinematic) {
+            // The same tops that receive (`refresh_shadow_receivers`): a
+            // hidden solid whose faces are drawn is ground at any thickness,
+            // so a caster on a merged brush platform still casts; any other
+            // hidden collider's top may be an invisible lid and is not.
+            if s.alpha_primitive
+                || !Self::top_is_drawn(s)
+                || !matches!(s.kind, BodyKind::Static | BodyKind::Kinematic)
+            {
                 continue;
             }
             let top = s.pos.y + s.half.y;
@@ -24,6 +123,15 @@ impl Renderer {
             }
         }
         ground
+    }
+
+    /// Whether an entity's top is a drawn surface: it is visible, or it is a
+    /// hidden solid its creator declared drawn by another mesh
+    /// ([`Entity::faces_drawn`]: a level brush, a merged floor). The one rule
+    /// for both a caster's ground and the receivers, so a draped shadow never
+    /// lies on a top that a body's own shadow cannot reach, or the reverse.
+    pub(super) fn top_is_drawn(e: &Entity) -> bool {
+        !e.hidden || e.faces_drawn
     }
 
     /// Casters for this frame, tagged with which shadow tier they get.
@@ -251,7 +359,7 @@ impl Renderer {
     /// its fixed owner-local pose. Movers use this same path every frame, so
     /// translating/turning the body carries every part without simulation or
     /// script writes. Procedural gait is a rotation overlay only.
-    pub(super) fn part_transform(owner: &Entity, part: &Part) -> Mat4f {
+    pub fn part_transform(owner: &Entity, part: &Part) -> Mat4f {
         let mut owner_frame = Self::entity_rotation(owner);
         owner_frame.v[12] = owner.pos.x;
         owner_frame.v[13] = owner.pos.y;
@@ -267,90 +375,11 @@ impl Renderer {
         }
     }
 
-    /// PERF: pack one instance in the exact slice layout `DrawCube::draw`
-    /// emits (DrawVars::as_slice covers the trailing glow/fog instance
-    /// fields), so slab content and immediate draws are indistinguishable.
-    /// Instances land in the world-grid chunk under their centre; the
-    /// chunk's content bounds grow by the rotation-invariant half-diagonal,
-    /// so any orientation of the box stays inside them.
-    pub(super) fn pack_cube_instance(
-        &mut self,
-        draws: &mut SceneDraws,
-        bucket: PrimitiveBucket,
-        out_index: usize,
-        transform: Mat4f,
-        size: Vec3f,
-        color: Vec4f,
-        glow: f32,
-        color_adjust: Vec4f,
-    ) {
-        let center = vec3f(transform.v[12], transform.v[13], transform.v[14]);
-        let r = size.length() * 0.5;
-        let cell = chunk_cell(center.x, center.z);
-        let at = match self.static_chunks.iter().position(|c| c.cell == cell) {
-            Some(at) => at,
-            None => {
-                self.static_chunks.push(SlabChunk {
-                    cell,
-                    min: vec3f(f32::MAX, f32::MAX, f32::MAX),
-                    max: vec3f(f32::MIN, f32::MIN, f32::MIN),
-                    slab: Default::default(),
-                    slab_alpha: Default::default(),
-                });
-                self.static_chunks.len() - 1
-            }
-        };
-        let chunk = &mut self.static_chunks[at];
-        chunk.min = vec3f(
-            chunk.min.x.min(center.x - r),
-            chunk.min.y.min(center.y - r),
-            chunk.min.z.min(center.z - r),
-        );
-        chunk.max = vec3f(
-            chunk.max.x.max(center.x + r),
-            chunk.max.y.max(center.y + r),
-            chunk.max.z.max(center.z + r),
-        );
-        // (the caller rebuilds slabs only for a host with both draws)
-        if bucket == PrimitiveBucket::Alpha {
-            let Some(draw) = draws.alpha.as_deref_mut() else { return };
-            draw.cube.cube.transform = transform;
-            draw.cube.cube.cube_pos = vec3(0.0, 0.0, 0.0);
-            draw.cube.cube.cube_size = size;
-            draw.cube.cube.color = color;
-            draw.cube.cube.depth_clip = 1.0;
-            draw.cube.glow = glow;
-            draw.cube.color_adjust_ctl = color_adjust;
-            let slice = draw.cube.cube.draw_vars.as_slice();
-            chunk.slab_alpha[out_index].extend_from_slice(slice);
-            self.slab_instance_count += 1;
-        } else {
-            let Some(draw) = draws.cube.as_deref_mut() else { return };
-            draw.cube.transform = transform;
-            draw.cube.cube_pos = vec3(0.0, 0.0, 0.0);
-            draw.cube.cube_size = size;
-            draw.cube.color = color;
-            draw.cube.depth_clip = 1.0;
-            draw.glow = glow;
-            draw.color_adjust_ctl = color_adjust;
-            let slice = draw.cube.draw_vars.as_slice();
-            match bucket {
-                PrimitiveBucket::Opaque => chunk.slab[out_index].extend_from_slice(slice),
-                PrimitiveBucket::Alpha => unreachable!(),
-            }
-            self.slab_instance_count += 1;
-        }
-    }
-
     /// PERF: rebuild the packed static instance slabs. Only runs when
     /// `world.render_rev` moved — the world bumps it on every mutation that
     /// changes what static content looks like (see mark_render_dirty).
     pub(super) fn rebuild_static_slabs(&mut self, draws: &mut SceneDraws, world: &World) {
-        // Chunks are dropped, not cleared: a vacated cell must not linger as
-        // an empty entry the per-frame loops keep testing. Rebuilds run at
-        // edit cadence, so the reallocation is not a per-frame cost.
-        self.static_chunks.clear();
-        self.slab_instance_count = 0;
+        let mut builder = SlabBuilder::default();
         // Static entities (opaque and sensor/alpha).
         for e in world
             .entities
@@ -374,7 +403,7 @@ impl Renderer {
             // no extra instance field, no shader work, no draw call.
             color = shade_color(color, self.bake.static_shade(e.id), e.glow);
             let Some(bucket) = primitive_bucket(e) else { continue };
-            self.pack_cube_instance(
+            builder.pack(
                 draws,
                 bucket,
                 e.shape.index(),
@@ -407,7 +436,7 @@ impl Renderer {
             );
             // A part inherits its owner's bake — it is bolted to it.
             let color = shade_color(p.color, self.bake.static_shade(owner.id), p.glow);
-            self.pack_cube_instance(
+            builder.pack(
                 draws,
                 PrimitiveBucket::Opaque,
                 p.shape.index(),
@@ -418,6 +447,12 @@ impl Renderer {
                 owner.color_adjust.instance(),
             );
         }
+        let opaque_slots = draws.cube.as_ref().map_or(0, |d| d.cube.draw_vars.as_slice().len());
+        let alpha_slots = draws.alpha.as_ref().map_or(0, |d| d.cube.cube.draw_vars.as_slice().len());
+        self.static_chunks = builder.bounds;
+        self.slab_instance_count = builder.count;
+        self.static_opaque = SlabBuilder::publish(builder.opaque, opaque_slots);
+        self.static_alpha = SlabBuilder::publish(builder.alpha, alpha_slots);
     }
 
     /// Refresh the receiver/occluder box sets after the world settles. The
@@ -432,13 +467,13 @@ impl Renderer {
     /// of them and was deleted.
     pub(super) fn refresh_shadow_receivers(&mut self, world: &World) {
         // Tops that can catch a draped shadow: visible, solid static boxes —
-        // road slabs, platforms, crate lids. TALL hidden colliders stay
-        // excluded (their tops are the invisible lids the roof surfaces
-        // replaced; draping onto those floats shadows mid-air), but THIN
-        // hidden slabs are floor stand-ins for visible model floors — a
-        // generated dungeon's tiles. Without them shadows draped onto the
-        // terrain UNDER the floors and surfaced coplanar with the visible
-        // ground: the arena's floor-wide z-fighting sheets.
+        // road slabs, platforms, crate lids — and hidden solids whose faces
+        // are drawn by another mesh (`top_is_drawn`). Other hidden colliders
+        // stay excluded: their tops may be the invisible lids the roof
+        // surfaces replaced, and draping onto those floats shadows mid-air.
+        // Without the drawn floors, shadows draped onto the terrain UNDER
+        // them and surfaced coplanar with the visible ground: the arena's
+        // floor-wide z-fighting sheets.
         self.occluder_boxes = world
             .entities
             .iter()
@@ -466,22 +501,16 @@ impl Renderer {
             .iter()
             .filter(|e| {
                 // Receivers: what a draped shadow may land on. Visible solid
-                // statics, PLUS the mesh voxel boxes that are genuinely
-                // FLOORS — wide flat slabs (a generated dungeon's walkable
-                // surface lives in the mesh at its true height; the old
-                // mask stand-ins sat 10cm below the drawn floor and every
-                // draped shadow was buried under it). Curbs, decks and
-                // braces stay excluded: wide+flat only.
-                let h = (
-                    e.half.x * e.scale.x,
-                    e.half.y * e.scale.y,
-                    e.half.z * e.scale.z,
-                );
-                let flat_slab = h.1 <= 0.25 && h.0 >= 0.8 && h.2 >= 0.8;
+                // statics, PLUS hidden solids whose faces are drawn (a level
+                // brush, a merged mesh's floor slab: the walkable surface
+                // lives in the mesh at the collider's height). Other hidden
+                // colliders stay out: their tops may be invisible lids, and a
+                // shadow on one floats. Roofs stay out by
+                // `RECEIVER_TOP_MAX` (shadow_mesh.rs).
                 e.kind == BodyKind::Static
                     && !e.alpha_primitive
                     && e.shape == Shape::Box
-                    && (!e.hidden || flat_slab)
+                    && Self::top_is_drawn(e)
             })
             .map(|e| {
                 let h = vec3f(

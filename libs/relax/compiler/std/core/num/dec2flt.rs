@@ -32,7 +32,6 @@ impl fmt::Display for ParseFloatError {
     }
 }
 
-#[cfg(not(relax_check))]
 impl crate::error::Error for ParseFloatError {
     fn description(&self) -> &str {
         self.description_str()
@@ -318,6 +317,7 @@ fn parse_19digits(s: &[u8], i: &mut usize, mantissa: &mut u64) {
 /// at a Gigabyte per Second" in section 5, "Fast Algorithm", and
 /// section 6, "Exact Numbers And Ties", available online:
 /// <https://arxiv.org/abs/2101.11408.pdf>.
+#[relax(keep_reachable)]
 fn compute_float(q: i64, mut w: u64, fmt: &Format) -> (u64, i32) {
     let fp_zero = (0, 0);
     let fp_inf = (0, fmt.infinite_power);

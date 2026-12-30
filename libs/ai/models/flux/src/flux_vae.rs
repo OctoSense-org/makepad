@@ -1,3 +1,4 @@
+use crate::backend::WeightOwner;
 use crate::backend::{
     create_graph_session, gpu_add, gpu_attention_planar_single, gpu_conv2d_planar_cached,
     gpu_device_available, gpu_download, gpu_group_norm_planar, gpu_pool_cap_override,
@@ -6,26 +7,40 @@ use crate::backend::{
     try_matmul_nt_f32, BufferStorageMode, GpuTensor, GraphSession, GraphTensorWrite, Runtime,
 };
 use crate::flux::FluxLatentShape;
+use crate::graph_growth::{build_with_graph_growth, GraphReserve};
 use crate::{emit_progress, DiffusionError, ProgressHook, Result};
 use makepad_ai_common::{
     bf16_to_f32, f16_to_f32, f32_to_f16, ggml_pad, BufferUsage, Context, Graph, InitParams, Op,
     ScaleMode, Tensor, TensorDesc, TensorId, TensorLayout, TensorType, UnaryOp, GGML_MEM_ALIGN,
 };
 use makepad_ai_loader::{MlxDType, MlxSafetensorsHeader, MlxTensorEntry};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const VAE_GROUP_NORM_EPSILON: f32 = 1.0e-6;
 // Graph intermediates are no_alloc; this only covers input + metadata.
 const DEFAULT_GRAPH_EXTRA_BYTES: usize = 64 * 1024 * 1024;
-const MAX_GRAPH_GROWTH_ATTEMPTS: usize = 3;
 
 #[derive(Clone, Debug)]
 pub struct LoadedFluxVaeWeights {
+    pub(crate) owner: Arc<WeightOwner>,
     pub ctx: Context,
     pub tensor_ids: BTreeMap<String, TensorId>,
     pub path: PathBuf,
+    /// The combined-checkpoint component these weights were read from.
+    prefix: Option<String>,
+    /// The key layout of the file, so a reload reads it the same way.
+    layout: VaeKeyLayout,
     graph_extra_bytes: usize,
+}
+
+/// How a VAE file names its tensors. The code reads BFL names (`ae.safetensors`); a diffusers
+/// `AutoencoderKL` file is renamed on load by [`flux_vae_tensors_from_diffusers`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VaeKeyLayout {
+    Bfl,
+    Diffusers,
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +134,11 @@ struct ConvKernel {
 }
 
 impl LoadedFluxVaeWeights {
+    pub(crate) fn load_component_with_owner(path: impl AsRef<Path>, prefix: Option<&str>,
+        owner: Option<Arc<WeightOwner>>) -> Result<Self> {
+        Self::load_scoped_with_owner(path, prefix, DEFAULT_GRAPH_EXTRA_BYTES, owner)
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         Self::load_with_extra(path, DEFAULT_GRAPH_EXTRA_BYTES)
     }
@@ -141,20 +161,52 @@ impl LoadedFluxVaeWeights {
         prefix: Option<&str>,
         extra_bytes: usize,
     ) -> Result<Self> {
-        let header = crate::flux::flux_component_header(path.as_ref(), prefix)?;
+        Self::load_scoped_with_owner(path, prefix, extra_bytes, None)
+    }
+
+    pub(crate) fn load_scoped_with_owner(
+        path: impl AsRef<Path>,
+        prefix: Option<&str>,
+        extra_bytes: usize,
+        owner: Option<Arc<WeightOwner>>,
+    ) -> Result<Self> {
+        Self::load_layout(path.as_ref(), prefix, VaeKeyLayout::Bfl, extra_bytes, owner)
+    }
+
+    /// Load the FLUX.1 VAE from a diffusers `AutoencoderKL` file (a bundle's `vae/` safetensors):
+    /// its tensors are renamed to the BFL names this module reads, failing closed unless they are
+    /// exactly the FLUX.1 VAE's 244 (see [`flux_vae_tensors_from_diffusers`]).
+    pub fn load_diffusers(path: impl AsRef<Path>) -> Result<Self> {
+        Self::load_layout(path.as_ref(), None, VaeKeyLayout::Diffusers, DEFAULT_GRAPH_EXTRA_BYTES, None)
+    }
+
+    fn load_layout(
+        path: &Path,
+        prefix: Option<&str>,
+        layout: VaeKeyLayout,
+        extra_bytes: usize,
+        owner: Option<Arc<WeightOwner>>,
+    ) -> Result<Self> {
+        let mut header = crate::flux::flux_component_header(path, prefix)?;
+        if layout == VaeKeyLayout::Diffusers {
+            header.tensors = flux_vae_tensors_from_diffusers(&header.tensors)?;
+        }
         let total_bytes = vae_weight_total_bytes(&header, extra_bytes)?;
         let mut ctx = Context::new(InitParams {
             mem_size: total_bytes,
             mem_buffer: None,
             no_alloc: false,
         });
-        let tensor_ids = allocate_vae_weight_tensors(&mut ctx, &header)?;
+        let tensor_ids = allocate_vae_weight_tensors(&mut ctx, &header.tensors)?;
         load_vae_weight_bytes(&mut ctx, &header, &tensor_ids)?;
 
         Ok(Self {
+            owner: owner.unwrap_or_else(|| Arc::new(WeightOwner::new("flux_vae"))),
             ctx,
             tensor_ids,
             path: header.path,
+            prefix: prefix.map(str::to_owned),
+            layout,
             graph_extra_bytes: extra_bytes,
         })
     }
@@ -177,10 +229,6 @@ impl LoadedFluxVaeWeights {
 
     fn has_tensor(&self, name: &str) -> bool {
         self.tensor_ids.contains_key(name)
-    }
-
-    fn graph_reserve_bytes(&self) -> usize {
-        self.graph_extra_bytes
     }
 }
 
@@ -235,39 +283,24 @@ impl CompiledFluxVae {
         weights: &mut LoadedFluxVaeWeights,
         latent_shape: FluxLatentShape,
     ) -> Result<Self> {
-        for attempt in 0..=MAX_GRAPH_GROWTH_ATTEMPTS {
-            let graph = match build_flux_vae_decoder_graph(weights, latent_shape) {
-                Ok(graph) => graph,
-                Err(err) if is_context_oom(&err) && attempt < MAX_GRAPH_GROWTH_ATTEMPTS => {
-                    let next_extra = next_graph_reserve_bytes(weights)?;
-                    *weights =
-                        LoadedFluxVaeWeights::load_with_extra(weights.path.clone(), next_extra)?;
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
-            let prepared = prepare_graph(&runtime, &weights.ctx, &graph.graph)?;
-            eprintln!(
-                "flux vae compiled main_buffer={} used={} arena={}",
-                prepared.main_buffer_size,
-                weights.ctx.used_mem(),
-                weights.ctx.mem_buffer().len()
-            );
-            let session = create_graph_session(
-                &runtime,
-                &weights.ctx,
-                &prepared,
-                BufferStorageMode::Shared,
-                BufferStorageMode::Shared,
-            )?;
-            return Ok(Self {
-                inner: FluxVaeExecutor::Compiled(CompiledFluxVaeGraph { graph, session }),
-            });
-        }
-
-        Err(DiffusionError::model(
-            "flux vae graph compilation exhausted context growth attempts",
-        ))
+        let graph = build_with_graph_growth(weights, |weights| build_flux_vae_decoder_graph(weights, latent_shape))?;
+        let prepared = prepare_graph(&runtime, &weights.ctx, &graph.graph)?;
+        eprintln!(
+            "flux vae compiled main_buffer={} used={} arena={}",
+            prepared.main_buffer_size,
+            weights.ctx.used_mem(),
+            weights.ctx.mem_buffer().len()
+        );
+        let session = create_graph_session(
+            &runtime,
+            &weights.ctx,
+            &prepared,
+            BufferStorageMode::Shared,
+            BufferStorageMode::Shared,
+        )?;
+        Ok(Self {
+            inner: FluxVaeExecutor::Compiled(CompiledFluxVaeGraph { graph, session }),
+        })
     }
 
     pub fn backend_name(&self) -> &'static str {
@@ -519,7 +552,7 @@ impl LazyFluxVae {
                 latents_whcb.len()
             )));
         }
-        let namespace = flux_vae_cache_namespace(weights);
+        let namespace = flux_vae_owner(weights);
         // Phase boundary: drop the denoise loop's pooled activation buckets
         // so the transformer and VAE working sets never coexist in VRAM, and
         // clamp the idle-pool cap for the decode — its multi-GB planes on top
@@ -1876,20 +1909,19 @@ struct GpuSpatial {
     channels: usize,
 }
 
-pub(crate) fn flux_vae_cache_namespace(weights: &LoadedFluxVaeWeights) -> String {
-    format!("flux_vae:{}", weights.path.display())
+pub(crate) fn flux_vae_owner(weights: &LoadedFluxVaeWeights) -> &WeightOwner {
+    &weights.owner
 }
 
 /// Drops every device weight-cache entry belonging to these vae weights.
-/// Called on a model switch — combined checkpoints key all components on
-/// the outgoing checkpoint path.
+/// Called on a model switch; owner drop also retires the entries.
 pub(crate) fn evict_device_weight_cache(weights: &LoadedFluxVaeWeights) -> usize {
-    crate::backend::gpu_weight_cache_evict_prefix(&flux_vae_cache_namespace(weights)).unwrap_or(0)
+    crate::backend::gpu_weight_cache_evict_owner(&flux_vae_owner(weights)).unwrap_or(0)
 }
 
 fn conv2d_device(
     weights: &LoadedFluxVaeWeights,
-    namespace: &str,
+    namespace: &WeightOwner,
     input: &GpuSpatial,
     weight_name: &str,
     bias_name: &str,
@@ -1936,7 +1968,7 @@ fn conv2d_device(
 
 fn group_norm_device(
     weights: &LoadedFluxVaeWeights,
-    namespace: &str,
+    namespace: &WeightOwner,
     input: &GpuSpatial,
     weight_name: &str,
     bias_name: &str,
@@ -2005,7 +2037,7 @@ fn upsample_nearest2x_device(input: &GpuSpatial) -> Result<GpuSpatial> {
 
 fn resnet_block_device(
     weights: &LoadedFluxVaeWeights,
-    namespace: &str,
+    namespace: &WeightOwner,
     input: &GpuSpatial,
     prefix: &str,
 ) -> Result<GpuSpatial> {
@@ -2067,7 +2099,7 @@ fn resnet_block_device(
 
 fn mid_attention_device(
     weights: &LoadedFluxVaeWeights,
-    namespace: &str,
+    namespace: &WeightOwner,
     input: &GpuSpatial,
     prefix: &str,
 ) -> Result<GpuSpatial> {
@@ -2274,15 +2306,178 @@ fn softmax_in_place(values: &mut [f32], width: usize) -> Result<()> {
     Ok(())
 }
 
+/// The FLUX.1 VAE's tensors under the BFL names, with their shapes: an
+/// AutoencoderKL with 3 image channels, 16 latent channels, stages of
+/// 128/256/512/512 channels, 2 resnets per encoder stage and 3 per decoder
+/// stage, a 1x1 shortcut where a resnet changes width, and one 512-wide
+/// mid attention per side (q, k, v and proj_out as 1x1 convs).
+fn flux1_vae_bfl_shapes() -> BTreeMap<String, Vec<u64>> {
+    type Shapes = BTreeMap<String, Vec<u64>>;
+    const CHANNELS: [u64; 4] = [128, 256, 512, 512];
+    fn conv(shapes: &mut Shapes, name: &str, out: u64, inp: u64, kernel: u64) {
+        shapes.insert(format!("{name}.weight"), vec![out, inp, kernel, kernel]);
+        shapes.insert(format!("{name}.bias"), vec![out]);
+    }
+    fn norm(shapes: &mut Shapes, name: &str, channels: u64) {
+        shapes.insert(format!("{name}.weight"), vec![channels]);
+        shapes.insert(format!("{name}.bias"), vec![channels]);
+    }
+    fn resnet(shapes: &mut Shapes, name: &str, inp: u64, out: u64) {
+        norm(shapes, &format!("{name}.norm1"), inp);
+        conv(shapes, &format!("{name}.conv1"), out, inp, 3);
+        norm(shapes, &format!("{name}.norm2"), out);
+        conv(shapes, &format!("{name}.conv2"), out, out, 3);
+        if inp != out {
+            conv(shapes, &format!("{name}.nin_shortcut"), out, inp, 1);
+        }
+    }
+    fn mid(shapes: &mut Shapes, side: &str) {
+        resnet(shapes, &format!("{side}.mid.block_1"), 512, 512);
+        norm(shapes, &format!("{side}.mid.attn_1.norm"), 512);
+        for projection in ["q", "k", "v", "proj_out"] {
+            conv(shapes, &format!("{side}.mid.attn_1.{projection}"), 512, 512, 1);
+        }
+        resnet(shapes, &format!("{side}.mid.block_2"), 512, 512);
+    }
+    let mut shapes = Shapes::new();
+    let s = &mut shapes;
+    conv(s, "encoder.conv_in", CHANNELS[0], 3, 3);
+    let mut width = CHANNELS[0];
+    for (level, &channels) in CHANNELS.iter().enumerate() {
+        for block in 0..2 {
+            resnet(s, &format!("encoder.down.{level}.block.{block}"), width, channels);
+            width = channels;
+        }
+        if level < 3 {
+            conv(s, &format!("encoder.down.{level}.downsample.conv"), channels, channels, 3);
+        }
+    }
+    mid(s, "encoder");
+    norm(s, "encoder.norm_out", 512);
+    conv(s, "encoder.conv_out", 32, 512, 3);
+    conv(s, "decoder.conv_in", 512, 16, 3);
+    mid(s, "decoder");
+    let mut width = 512;
+    for (level, &channels) in CHANNELS.iter().enumerate().rev() {
+        for block in 0..3 {
+            resnet(s, &format!("decoder.up.{level}.block.{block}"), width, channels);
+            width = channels;
+        }
+        if level > 0 {
+            conv(s, &format!("decoder.up.{level}.upsample.conv"), channels, channels, 3);
+        }
+    }
+    norm(s, "decoder.norm_out", 128);
+    conv(s, "decoder.conv_out", 3, 128, 3);
+    shapes
+}
+
+/// The BFL name of one diffusers `AutoencoderKL` key (the key layout of
+/// diffusers' `AutoencoderKL` state dict; names only): `down_blocks.{i}` and
+/// `up_blocks.{i}` become `down.{i}` and `up.{3-i}` (the decoder's stages run
+/// in reverse), `resnets.{j}` `block.{j}` (`mid.block_{j+1}` in the mid
+/// block), `conv_shortcut` `nin_shortcut`, `downsamplers.0`/`upsamplers.0`
+/// `downsample`/`upsample`, the mid attention's `group_norm`, `to_{q,k,v}`
+/// and `to_out.0` `norm`, `{q,k,v}` and `proj_out`, `conv_norm_out`
+/// `norm_out`. `None` for a key outside that layout.
+fn flux_vae_bfl_name(key: &str) -> Option<String> {
+    fn index(part: &str, below: usize) -> Option<usize> {
+        let value: usize = part.parse().ok()?;
+        (value < below && value.to_string() == part).then_some(value)
+    }
+    fn resnet_leaf(leaf: &str) -> Option<&str> {
+        match leaf {
+            "norm1" | "norm2" | "conv1" | "conv2" => Some(leaf),
+            "conv_shortcut" => Some("nin_shortcut"),
+            _ => None,
+        }
+    }
+    let parts: Vec<&str> = key.split('.').collect();
+    let (&side, rest) = parts.split_first()?;
+    let (&param, path) = rest.split_last()?;
+    if !matches!(side, "encoder" | "decoder") || !matches!(param, "weight" | "bias") {
+        return None;
+    }
+    let encoder = side == "encoder";
+    let mapped = match path {
+        [layer @ ("conv_in" | "conv_out")] => layer.to_string(),
+        ["conv_norm_out"] => "norm_out".to_string(),
+        ["down_blocks", i, "resnets", j, leaf] if encoder => {
+            format!("down.{}.block.{}.{}", index(i, 4)?, index(j, 2)?, resnet_leaf(leaf)?)
+        }
+        ["down_blocks", i, "downsamplers", "0", "conv"] if encoder => format!("down.{}.downsample.conv", index(i, 3)?),
+        ["up_blocks", i, "resnets", j, leaf] if !encoder => {
+            format!("up.{}.block.{}.{}", 3 - index(i, 4)?, index(j, 3)?, resnet_leaf(leaf)?)
+        }
+        ["up_blocks", i, "upsamplers", "0", "conv"] if !encoder => format!("up.{}.upsample.conv", 3 - index(i, 3)?),
+        ["mid_block", "resnets", j, leaf] => format!("mid.block_{}.{}", index(j, 2)? + 1, resnet_leaf(leaf)?),
+        ["mid_block", "attentions", "0", "group_norm"] => "mid.attn_1.norm".to_string(),
+        ["mid_block", "attentions", "0", projection @ ("to_q" | "to_k" | "to_v")] => {
+            format!("mid.attn_1.{}", &projection[3..])
+        }
+        ["mid_block", "attentions", "0", "to_out", "0"] => "mid.attn_1.proj_out".to_string(),
+        _ => return None,
+    };
+    Some(format!("{side}.{mapped}.{param}"))
+}
+
+/// Renames a diffusers `AutoencoderKL` header table of the FLUX.1 VAE to the
+/// BFL names this module reads, as a header view (same byte ranges). The
+/// mid attention's linear `[512, 512]` projections become the `[512, 512, 1, 1]`
+/// convs the code expects (same bytes). Fails closed, naming the tensor,
+/// unless the result is exactly [`flux1_vae_bfl_shapes`]: an unmapped,
+/// duplicate, missing or mis-shaped tensor is refused.
+fn flux_vae_tensors_from_diffusers(
+    tensors: &HashMap<String, MlxTensorEntry>,
+) -> Result<HashMap<String, MlxTensorEntry>> {
+    let expected = flux1_vae_bfl_shapes();
+    let mut names: Vec<&String> = tensors.keys().collect();
+    names.sort();
+    let mut renamed = HashMap::with_capacity(tensors.len());
+    for name in names {
+        let Some(bfl) = flux_vae_bfl_name(name) else {
+            return Err(DiffusionError::model(format!(
+                "flux vae: diffusers tensor '{name}' is not part of the FLUX.1 AutoencoderKL"
+            )));
+        };
+        let Some(shape) = expected.get(&bfl) else {
+            return Err(DiffusionError::model(format!(
+                "flux vae: diffusers tensor '{name}' maps to '{bfl}', which the FLUX.1 VAE does not have"
+            )));
+        };
+        let mut entry = tensors[name].clone();
+        if entry.shape.len() == 2 && shape.len() == 4 && shape[2..] == [1, 1] {
+            entry.shape.extend([1, 1]);
+        }
+        if entry.shape != *shape {
+            return Err(DiffusionError::model(format!(
+                "flux vae: diffusers tensor '{name}' ({bfl}) has shape {:?}, expected {shape:?}",
+                entry.shape
+            )));
+        }
+        if renamed.insert(bfl.clone(), entry).is_some() {
+            return Err(DiffusionError::model(format!(
+                "flux vae: two diffusers tensors map to '{bfl}'"
+            )));
+        }
+    }
+    if let Some(missing) = expected.keys().find(|name| !renamed.contains_key(*name)) {
+        return Err(DiffusionError::model(format!(
+            "flux vae: the diffusers file has no tensor for '{missing}'"
+        )));
+    }
+    Ok(renamed)
+}
+
 fn allocate_vae_weight_tensors(
     ctx: &mut Context,
-    header: &MlxSafetensorsHeader,
+    tensors: &HashMap<String, MlxTensorEntry>,
 ) -> Result<BTreeMap<String, TensorId>> {
     let mut tensor_ids = BTreeMap::new();
-    let mut names = header.tensors.keys().cloned().collect::<Vec<_>>();
+    let mut names = tensors.keys().cloned().collect::<Vec<_>>();
     names.sort();
     for name in names {
-        let entry = header.tensor(&name).ok_or_else(|| {
+        let entry = tensors.get(&name).ok_or_else(|| {
             DiffusionError::model(format!(
                 "flux vae header lost tensor '{}' while allocating",
                 name
@@ -2511,20 +2706,19 @@ fn require_tensor_id(tensor_ids: &BTreeMap<String, TensorId>, name: &str) -> Res
     })
 }
 
+impl GraphReserve for LoadedFluxVaeWeights {
+    fn graph_reserve_bytes(&self) -> usize {
+        self.graph_extra_bytes
+    }
+
+    fn reloaded_with_graph_reserve(&self, extra_bytes: usize) -> Result<Self> {
+        Self::load_layout(&self.path, self.prefix.as_deref(), self.layout, extra_bytes, Some(self.owner.clone()))
+    }
+}
+
 fn require_tensor<'a>(ctx: &'a Context, id: TensorId) -> Result<&'a Tensor> {
     ctx.tensor(id)
         .ok_or_else(|| DiffusionError::model(format!("invalid flux vae tensor id {}", id)))
-}
-
-fn is_context_oom(err: &DiffusionError) -> bool {
-    matches!(err, DiffusionError::Model(message) if message.starts_with("context out of memory allocating "))
-}
-
-fn next_graph_reserve_bytes(weights: &LoadedFluxVaeWeights) -> Result<usize> {
-    weights
-        .graph_reserve_bytes()
-        .checked_mul(2)
-        .ok_or_else(|| DiffusionError::model("flux vae graph reserve overflow"))
 }
 
 // ---------------------------------------------------------------------------
@@ -2624,7 +2818,8 @@ pub fn encode_control_image_hooked(
     let mean = match mode {
         FluxVaeExecutionMode::Compiled => {
             let runtime = new_runtime()?;
-            encode_compiled_once(runtime, &mut weights, pixel_chw_neg1_to_1, image_width, image_height)?
+            CompiledFluxVaeEncoder::compile(runtime, &mut weights, image_width, image_height)?
+                .encode_mean(&weights, pixel_chw_neg1_to_1)?
         }
         FluxVaeExecutionMode::Lazy => {
             encode_spatial(&weights, pixel_chw_neg1_to_1, image_width, image_height)?
@@ -2660,55 +2855,81 @@ pub fn encode_control_image(
     )
 }
 
-/// Builds + prepares + runs the encoder graph exactly once (no OOM-retry
-/// growth loop — unlike decode/transformer, this is a small one-shot ~335MB
-/// checkpoint, not a resident multi-GB stack, so a fixed default reserve is
-/// expected to be plenty; the [`DiffusionError`] still surfaces clearly if
-/// not). The session and graph are dropped at the end of this call.
-fn encode_compiled_once(
-    runtime: Runtime,
-    weights: &mut LoadedFluxVaeWeights,
-    pixel_chw_neg1_to_1: &[f32],
-    image_width: usize,
-    image_height: usize,
-) -> Result<Vec<f32>> {
-    let graph = build_flux_vae_encoder_graph(weights, image_width, image_height)?;
-    let prepared = prepare_graph(&runtime, &weights.ctx, &graph.graph)?;
-    let session = create_graph_session(
-        &runtime,
-        &weights.ctx,
-        &prepared,
-        BufferStorageMode::Shared,
-        BufferStorageMode::Shared,
-    )?;
-    let pixel_bytes = f32s_to_le_bytes(pixel_chw_neg1_to_1);
-    let execution = session
-        .execute(
+/// The encoder graph and its session, built once for one image size and run
+/// per image: a tiled job (every Kandinsky ImageSR tile is 1024x1024) encodes
+/// all its tiles through one compile, with no weight reload or graph rebuild
+/// per tile. No OOM-retry growth loop: the encoder's activations live in the
+/// session, and the context reserve only holds the input image (12 MiB at
+/// 1024 px) and graph metadata.
+pub struct CompiledFluxVaeEncoder {
+    graph: FluxVaeEncoderGraph,
+    session: GraphSession,
+}
+
+impl CompiledFluxVaeEncoder {
+    pub fn compile(
+        runtime: Runtime,
+        weights: &mut LoadedFluxVaeWeights,
+        image_width: usize,
+        image_height: usize,
+    ) -> Result<Self> {
+        let graph = build_flux_vae_encoder_graph(weights, image_width, image_height)?;
+        let prepared = prepare_graph(&runtime, &weights.ctx, &graph.graph)?;
+        let session = create_graph_session(
+            &runtime,
             &weights.ctx,
-            &[GraphTensorWrite {
-                tensor_id: graph.input_image,
-                bytes: &pixel_bytes,
-            }],
-            &[graph.result_moments],
-        )
-        .map_err(DiffusionError::model)?;
-    let moments_bytes = execution.outputs.get(&graph.result_moments).ok_or_else(|| {
-        DiffusionError::model("flux vae encode did not return the moments tensor")
-    })?;
-    let moments = f32_bytes_to_vec(moments_bytes)?;
-    let z_channels = 16usize;
-    let plane = graph.latent_width * graph.latent_height;
-    if moments.len() != 2 * z_channels * plane {
-        return Err(DiffusionError::model(format!(
-            "flux vae encode moments length {} != 2*{}*{}",
-            moments.len(),
-            z_channels,
-            plane
-        )));
+            &prepared,
+            BufferStorageMode::Shared,
+            BufferStorageMode::Shared,
+        )?;
+        Ok(Self { graph, session })
     }
-    // Moments are [2*z_channels][h][w] channel-planar; the first half is the
-    // posterior mean (see the module doc: mean, never sample()).
-    Ok(moments[..z_channels * plane].to_vec())
+
+    /// The raw posterior mean `[16][h/8][w/8]` of `pixel_chw_neg1_to_1`
+    /// (`[3][h][w]` in [-1, 1]): no shift and no scaling; each caller applies
+    /// its own (FLUX's `(mean - shift) * scale`, Kandinsky ImageSR's
+    /// `mean * 0.3611`).
+    pub fn encode_mean(&self, weights: &LoadedFluxVaeWeights, pixel_chw_neg1_to_1: &[f32]) -> Result<Vec<f32>> {
+        let graph = &self.graph;
+        let expected = 3 * graph.image_width * graph.image_height;
+        if pixel_chw_neg1_to_1.len() != expected {
+            return Err(DiffusionError::workflow(format!(
+                "flux vae encoder compiled for {}x{} expects {expected} CHW values, got {}",
+                graph.image_width,
+                graph.image_height,
+                pixel_chw_neg1_to_1.len()
+            )));
+        }
+        let pixel_bytes = f32s_to_le_bytes(pixel_chw_neg1_to_1);
+        let execution = self
+            .session
+            .execute(
+                &weights.ctx,
+                &[GraphTensorWrite {
+                    tensor_id: graph.input_image,
+                    bytes: &pixel_bytes,
+                }],
+                &[graph.result_moments],
+            )
+            .map_err(DiffusionError::model)?;
+        let moments_bytes = execution.outputs.get(&graph.result_moments).ok_or_else(|| {
+            DiffusionError::model("flux vae encode did not return the moments tensor")
+        })?;
+        let moments = f32_bytes_to_vec(moments_bytes)?;
+        let z_channels = 16usize;
+        let plane = graph.latent_width * graph.latent_height;
+        if moments.len() != 2 * z_channels * plane {
+            return Err(DiffusionError::model(format!(
+                "flux vae encode moments length {} != 2*{}*{}",
+                moments.len(),
+                z_channels,
+                plane
+            )));
+        }
+        // Moments are [2*z_channels][h][w] channel-planar; the first half is the
+        // posterior mean (see the module doc: mean, never sample()).
+        Ok(moments[..z_channels * plane].to_vec())
+    }
 }
 
 /// Builds the one-shot encoder graph: `encoder.conv_in` -> 4 downsample
@@ -3021,9 +3242,12 @@ mod encoder_tests {
         ctx.write_tensor_data(b_id, &f32s_to_le_bytes(&bias)).unwrap();
         tensor_ids.insert(bias_name, b_id);
         LoadedFluxVaeWeights {
+            owner: Arc::new(WeightOwner::new("flux_vae")),
             ctx,
             tensor_ids,
             path: PathBuf::from("<test>"),
+            prefix: None,
+            layout: VaeKeyLayout::Bfl,
             graph_extra_bytes: DEFAULT_GRAPH_EXTRA_BYTES,
         }
     }
@@ -3225,6 +3449,8 @@ mod tests {
 
         let mut graph = Graph::new();
         graph.build_forward_expand(&ctx, restored).unwrap();
+        // Views are metadata-only (no plan node, no binding of their own): leaf them to read them back.
+        graph.add_leaf(restored);
         let prepared = prepare_graph(&runtime, &ctx, &graph).unwrap();
         let session = create_graph_session(
             &runtime,
@@ -3370,9 +3596,12 @@ mod tests {
             tensor_ids.insert(name.to_string(), id);
         }
         LoadedFluxVaeWeights {
+            owner: Arc::new(WeightOwner::new("flux_vae")),
             ctx,
             tensor_ids,
             path: PathBuf::from("<test>"),
+            prefix: None,
+            layout: VaeKeyLayout::Bfl,
             graph_extra_bytes: 0,
         }
     }
@@ -3499,5 +3728,384 @@ mod tests {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod diffusers_tests {
+    use super::*;
+    use std::collections::{BTreeSet, HashSet};
+
+    /// Every tensor name and shape of the Kandinsky ImageSR 2.0 bundle's `vae/` file
+    /// (`kandinskylab/Kandinsky-ImageSR-2.0` @ 44f95143, its safetensors header; names and shapes
+    /// only, all BF16): diffusers' `AutoencoderKL` layout of the FLUX.1-schnell VAE.
+    const KSR_VAE_HEADER: &str = "
+        decoder.conv_in.bias 512
+        decoder.conv_in.weight 512,16,3,3
+        decoder.conv_norm_out.bias 128
+        decoder.conv_norm_out.weight 128
+        decoder.conv_out.bias 3
+        decoder.conv_out.weight 3,128,3,3
+        decoder.mid_block.attentions.0.group_norm.bias 512
+        decoder.mid_block.attentions.0.group_norm.weight 512
+        decoder.mid_block.attentions.0.to_k.bias 512
+        decoder.mid_block.attentions.0.to_k.weight 512,512
+        decoder.mid_block.attentions.0.to_out.0.bias 512
+        decoder.mid_block.attentions.0.to_out.0.weight 512,512
+        decoder.mid_block.attentions.0.to_q.bias 512
+        decoder.mid_block.attentions.0.to_q.weight 512,512
+        decoder.mid_block.attentions.0.to_v.bias 512
+        decoder.mid_block.attentions.0.to_v.weight 512,512
+        decoder.mid_block.resnets.0.conv1.bias 512
+        decoder.mid_block.resnets.0.conv1.weight 512,512,3,3
+        decoder.mid_block.resnets.0.conv2.bias 512
+        decoder.mid_block.resnets.0.conv2.weight 512,512,3,3
+        decoder.mid_block.resnets.0.norm1.bias 512
+        decoder.mid_block.resnets.0.norm1.weight 512
+        decoder.mid_block.resnets.0.norm2.bias 512
+        decoder.mid_block.resnets.0.norm2.weight 512
+        decoder.mid_block.resnets.1.conv1.bias 512
+        decoder.mid_block.resnets.1.conv1.weight 512,512,3,3
+        decoder.mid_block.resnets.1.conv2.bias 512
+        decoder.mid_block.resnets.1.conv2.weight 512,512,3,3
+        decoder.mid_block.resnets.1.norm1.bias 512
+        decoder.mid_block.resnets.1.norm1.weight 512
+        decoder.mid_block.resnets.1.norm2.bias 512
+        decoder.mid_block.resnets.1.norm2.weight 512
+        decoder.up_blocks.0.resnets.0.conv1.bias 512
+        decoder.up_blocks.0.resnets.0.conv1.weight 512,512,3,3
+        decoder.up_blocks.0.resnets.0.conv2.bias 512
+        decoder.up_blocks.0.resnets.0.conv2.weight 512,512,3,3
+        decoder.up_blocks.0.resnets.0.norm1.bias 512
+        decoder.up_blocks.0.resnets.0.norm1.weight 512
+        decoder.up_blocks.0.resnets.0.norm2.bias 512
+        decoder.up_blocks.0.resnets.0.norm2.weight 512
+        decoder.up_blocks.0.resnets.1.conv1.bias 512
+        decoder.up_blocks.0.resnets.1.conv1.weight 512,512,3,3
+        decoder.up_blocks.0.resnets.1.conv2.bias 512
+        decoder.up_blocks.0.resnets.1.conv2.weight 512,512,3,3
+        decoder.up_blocks.0.resnets.1.norm1.bias 512
+        decoder.up_blocks.0.resnets.1.norm1.weight 512
+        decoder.up_blocks.0.resnets.1.norm2.bias 512
+        decoder.up_blocks.0.resnets.1.norm2.weight 512
+        decoder.up_blocks.0.resnets.2.conv1.bias 512
+        decoder.up_blocks.0.resnets.2.conv1.weight 512,512,3,3
+        decoder.up_blocks.0.resnets.2.conv2.bias 512
+        decoder.up_blocks.0.resnets.2.conv2.weight 512,512,3,3
+        decoder.up_blocks.0.resnets.2.norm1.bias 512
+        decoder.up_blocks.0.resnets.2.norm1.weight 512
+        decoder.up_blocks.0.resnets.2.norm2.bias 512
+        decoder.up_blocks.0.resnets.2.norm2.weight 512
+        decoder.up_blocks.0.upsamplers.0.conv.bias 512
+        decoder.up_blocks.0.upsamplers.0.conv.weight 512,512,3,3
+        decoder.up_blocks.1.resnets.0.conv1.bias 512
+        decoder.up_blocks.1.resnets.0.conv1.weight 512,512,3,3
+        decoder.up_blocks.1.resnets.0.conv2.bias 512
+        decoder.up_blocks.1.resnets.0.conv2.weight 512,512,3,3
+        decoder.up_blocks.1.resnets.0.norm1.bias 512
+        decoder.up_blocks.1.resnets.0.norm1.weight 512
+        decoder.up_blocks.1.resnets.0.norm2.bias 512
+        decoder.up_blocks.1.resnets.0.norm2.weight 512
+        decoder.up_blocks.1.resnets.1.conv1.bias 512
+        decoder.up_blocks.1.resnets.1.conv1.weight 512,512,3,3
+        decoder.up_blocks.1.resnets.1.conv2.bias 512
+        decoder.up_blocks.1.resnets.1.conv2.weight 512,512,3,3
+        decoder.up_blocks.1.resnets.1.norm1.bias 512
+        decoder.up_blocks.1.resnets.1.norm1.weight 512
+        decoder.up_blocks.1.resnets.1.norm2.bias 512
+        decoder.up_blocks.1.resnets.1.norm2.weight 512
+        decoder.up_blocks.1.resnets.2.conv1.bias 512
+        decoder.up_blocks.1.resnets.2.conv1.weight 512,512,3,3
+        decoder.up_blocks.1.resnets.2.conv2.bias 512
+        decoder.up_blocks.1.resnets.2.conv2.weight 512,512,3,3
+        decoder.up_blocks.1.resnets.2.norm1.bias 512
+        decoder.up_blocks.1.resnets.2.norm1.weight 512
+        decoder.up_blocks.1.resnets.2.norm2.bias 512
+        decoder.up_blocks.1.resnets.2.norm2.weight 512
+        decoder.up_blocks.1.upsamplers.0.conv.bias 512
+        decoder.up_blocks.1.upsamplers.0.conv.weight 512,512,3,3
+        decoder.up_blocks.2.resnets.0.conv_shortcut.bias 256
+        decoder.up_blocks.2.resnets.0.conv_shortcut.weight 256,512,1,1
+        decoder.up_blocks.2.resnets.0.conv1.bias 256
+        decoder.up_blocks.2.resnets.0.conv1.weight 256,512,3,3
+        decoder.up_blocks.2.resnets.0.conv2.bias 256
+        decoder.up_blocks.2.resnets.0.conv2.weight 256,256,3,3
+        decoder.up_blocks.2.resnets.0.norm1.bias 512
+        decoder.up_blocks.2.resnets.0.norm1.weight 512
+        decoder.up_blocks.2.resnets.0.norm2.bias 256
+        decoder.up_blocks.2.resnets.0.norm2.weight 256
+        decoder.up_blocks.2.resnets.1.conv1.bias 256
+        decoder.up_blocks.2.resnets.1.conv1.weight 256,256,3,3
+        decoder.up_blocks.2.resnets.1.conv2.bias 256
+        decoder.up_blocks.2.resnets.1.conv2.weight 256,256,3,3
+        decoder.up_blocks.2.resnets.1.norm1.bias 256
+        decoder.up_blocks.2.resnets.1.norm1.weight 256
+        decoder.up_blocks.2.resnets.1.norm2.bias 256
+        decoder.up_blocks.2.resnets.1.norm2.weight 256
+        decoder.up_blocks.2.resnets.2.conv1.bias 256
+        decoder.up_blocks.2.resnets.2.conv1.weight 256,256,3,3
+        decoder.up_blocks.2.resnets.2.conv2.bias 256
+        decoder.up_blocks.2.resnets.2.conv2.weight 256,256,3,3
+        decoder.up_blocks.2.resnets.2.norm1.bias 256
+        decoder.up_blocks.2.resnets.2.norm1.weight 256
+        decoder.up_blocks.2.resnets.2.norm2.bias 256
+        decoder.up_blocks.2.resnets.2.norm2.weight 256
+        decoder.up_blocks.2.upsamplers.0.conv.bias 256
+        decoder.up_blocks.2.upsamplers.0.conv.weight 256,256,3,3
+        decoder.up_blocks.3.resnets.0.conv_shortcut.bias 128
+        decoder.up_blocks.3.resnets.0.conv_shortcut.weight 128,256,1,1
+        decoder.up_blocks.3.resnets.0.conv1.bias 128
+        decoder.up_blocks.3.resnets.0.conv1.weight 128,256,3,3
+        decoder.up_blocks.3.resnets.0.conv2.bias 128
+        decoder.up_blocks.3.resnets.0.conv2.weight 128,128,3,3
+        decoder.up_blocks.3.resnets.0.norm1.bias 256
+        decoder.up_blocks.3.resnets.0.norm1.weight 256
+        decoder.up_blocks.3.resnets.0.norm2.bias 128
+        decoder.up_blocks.3.resnets.0.norm2.weight 128
+        decoder.up_blocks.3.resnets.1.conv1.bias 128
+        decoder.up_blocks.3.resnets.1.conv1.weight 128,128,3,3
+        decoder.up_blocks.3.resnets.1.conv2.bias 128
+        decoder.up_blocks.3.resnets.1.conv2.weight 128,128,3,3
+        decoder.up_blocks.3.resnets.1.norm1.bias 128
+        decoder.up_blocks.3.resnets.1.norm1.weight 128
+        decoder.up_blocks.3.resnets.1.norm2.bias 128
+        decoder.up_blocks.3.resnets.1.norm2.weight 128
+        decoder.up_blocks.3.resnets.2.conv1.bias 128
+        decoder.up_blocks.3.resnets.2.conv1.weight 128,128,3,3
+        decoder.up_blocks.3.resnets.2.conv2.bias 128
+        decoder.up_blocks.3.resnets.2.conv2.weight 128,128,3,3
+        decoder.up_blocks.3.resnets.2.norm1.bias 128
+        decoder.up_blocks.3.resnets.2.norm1.weight 128
+        decoder.up_blocks.3.resnets.2.norm2.bias 128
+        decoder.up_blocks.3.resnets.2.norm2.weight 128
+        encoder.conv_in.bias 128
+        encoder.conv_in.weight 128,3,3,3
+        encoder.conv_norm_out.bias 512
+        encoder.conv_norm_out.weight 512
+        encoder.conv_out.bias 32
+        encoder.conv_out.weight 32,512,3,3
+        encoder.down_blocks.0.downsamplers.0.conv.bias 128
+        encoder.down_blocks.0.downsamplers.0.conv.weight 128,128,3,3
+        encoder.down_blocks.0.resnets.0.conv1.bias 128
+        encoder.down_blocks.0.resnets.0.conv1.weight 128,128,3,3
+        encoder.down_blocks.0.resnets.0.conv2.bias 128
+        encoder.down_blocks.0.resnets.0.conv2.weight 128,128,3,3
+        encoder.down_blocks.0.resnets.0.norm1.bias 128
+        encoder.down_blocks.0.resnets.0.norm1.weight 128
+        encoder.down_blocks.0.resnets.0.norm2.bias 128
+        encoder.down_blocks.0.resnets.0.norm2.weight 128
+        encoder.down_blocks.0.resnets.1.conv1.bias 128
+        encoder.down_blocks.0.resnets.1.conv1.weight 128,128,3,3
+        encoder.down_blocks.0.resnets.1.conv2.bias 128
+        encoder.down_blocks.0.resnets.1.conv2.weight 128,128,3,3
+        encoder.down_blocks.0.resnets.1.norm1.bias 128
+        encoder.down_blocks.0.resnets.1.norm1.weight 128
+        encoder.down_blocks.0.resnets.1.norm2.bias 128
+        encoder.down_blocks.0.resnets.1.norm2.weight 128
+        encoder.down_blocks.1.downsamplers.0.conv.bias 256
+        encoder.down_blocks.1.downsamplers.0.conv.weight 256,256,3,3
+        encoder.down_blocks.1.resnets.0.conv_shortcut.bias 256
+        encoder.down_blocks.1.resnets.0.conv_shortcut.weight 256,128,1,1
+        encoder.down_blocks.1.resnets.0.conv1.bias 256
+        encoder.down_blocks.1.resnets.0.conv1.weight 256,128,3,3
+        encoder.down_blocks.1.resnets.0.conv2.bias 256
+        encoder.down_blocks.1.resnets.0.conv2.weight 256,256,3,3
+        encoder.down_blocks.1.resnets.0.norm1.bias 128
+        encoder.down_blocks.1.resnets.0.norm1.weight 128
+        encoder.down_blocks.1.resnets.0.norm2.bias 256
+        encoder.down_blocks.1.resnets.0.norm2.weight 256
+        encoder.down_blocks.1.resnets.1.conv1.bias 256
+        encoder.down_blocks.1.resnets.1.conv1.weight 256,256,3,3
+        encoder.down_blocks.1.resnets.1.conv2.bias 256
+        encoder.down_blocks.1.resnets.1.conv2.weight 256,256,3,3
+        encoder.down_blocks.1.resnets.1.norm1.bias 256
+        encoder.down_blocks.1.resnets.1.norm1.weight 256
+        encoder.down_blocks.1.resnets.1.norm2.bias 256
+        encoder.down_blocks.1.resnets.1.norm2.weight 256
+        encoder.down_blocks.2.downsamplers.0.conv.bias 512
+        encoder.down_blocks.2.downsamplers.0.conv.weight 512,512,3,3
+        encoder.down_blocks.2.resnets.0.conv_shortcut.bias 512
+        encoder.down_blocks.2.resnets.0.conv_shortcut.weight 512,256,1,1
+        encoder.down_blocks.2.resnets.0.conv1.bias 512
+        encoder.down_blocks.2.resnets.0.conv1.weight 512,256,3,3
+        encoder.down_blocks.2.resnets.0.conv2.bias 512
+        encoder.down_blocks.2.resnets.0.conv2.weight 512,512,3,3
+        encoder.down_blocks.2.resnets.0.norm1.bias 256
+        encoder.down_blocks.2.resnets.0.norm1.weight 256
+        encoder.down_blocks.2.resnets.0.norm2.bias 512
+        encoder.down_blocks.2.resnets.0.norm2.weight 512
+        encoder.down_blocks.2.resnets.1.conv1.bias 512
+        encoder.down_blocks.2.resnets.1.conv1.weight 512,512,3,3
+        encoder.down_blocks.2.resnets.1.conv2.bias 512
+        encoder.down_blocks.2.resnets.1.conv2.weight 512,512,3,3
+        encoder.down_blocks.2.resnets.1.norm1.bias 512
+        encoder.down_blocks.2.resnets.1.norm1.weight 512
+        encoder.down_blocks.2.resnets.1.norm2.bias 512
+        encoder.down_blocks.2.resnets.1.norm2.weight 512
+        encoder.down_blocks.3.resnets.0.conv1.bias 512
+        encoder.down_blocks.3.resnets.0.conv1.weight 512,512,3,3
+        encoder.down_blocks.3.resnets.0.conv2.bias 512
+        encoder.down_blocks.3.resnets.0.conv2.weight 512,512,3,3
+        encoder.down_blocks.3.resnets.0.norm1.bias 512
+        encoder.down_blocks.3.resnets.0.norm1.weight 512
+        encoder.down_blocks.3.resnets.0.norm2.bias 512
+        encoder.down_blocks.3.resnets.0.norm2.weight 512
+        encoder.down_blocks.3.resnets.1.conv1.bias 512
+        encoder.down_blocks.3.resnets.1.conv1.weight 512,512,3,3
+        encoder.down_blocks.3.resnets.1.conv2.bias 512
+        encoder.down_blocks.3.resnets.1.conv2.weight 512,512,3,3
+        encoder.down_blocks.3.resnets.1.norm1.bias 512
+        encoder.down_blocks.3.resnets.1.norm1.weight 512
+        encoder.down_blocks.3.resnets.1.norm2.bias 512
+        encoder.down_blocks.3.resnets.1.norm2.weight 512
+        encoder.mid_block.attentions.0.group_norm.bias 512
+        encoder.mid_block.attentions.0.group_norm.weight 512
+        encoder.mid_block.attentions.0.to_k.bias 512
+        encoder.mid_block.attentions.0.to_k.weight 512,512
+        encoder.mid_block.attentions.0.to_out.0.bias 512
+        encoder.mid_block.attentions.0.to_out.0.weight 512,512
+        encoder.mid_block.attentions.0.to_q.bias 512
+        encoder.mid_block.attentions.0.to_q.weight 512,512
+        encoder.mid_block.attentions.0.to_v.bias 512
+        encoder.mid_block.attentions.0.to_v.weight 512,512
+        encoder.mid_block.resnets.0.conv1.bias 512
+        encoder.mid_block.resnets.0.conv1.weight 512,512,3,3
+        encoder.mid_block.resnets.0.conv2.bias 512
+        encoder.mid_block.resnets.0.conv2.weight 512,512,3,3
+        encoder.mid_block.resnets.0.norm1.bias 512
+        encoder.mid_block.resnets.0.norm1.weight 512
+        encoder.mid_block.resnets.0.norm2.bias 512
+        encoder.mid_block.resnets.0.norm2.weight 512
+        encoder.mid_block.resnets.1.conv1.bias 512
+        encoder.mid_block.resnets.1.conv1.weight 512,512,3,3
+        encoder.mid_block.resnets.1.conv2.bias 512
+        encoder.mid_block.resnets.1.conv2.weight 512,512,3,3
+        encoder.mid_block.resnets.1.norm1.bias 512
+        encoder.mid_block.resnets.1.norm1.weight 512
+        encoder.mid_block.resnets.1.norm2.bias 512
+        encoder.mid_block.resnets.1.norm2.weight 512
+    ";
+
+    fn ksr_vae_header() -> HashMap<String, MlxTensorEntry> {
+        let mut offset = 0;
+        KSR_VAE_HEADER
+            .lines()
+            .filter_map(|line| line.trim().split_once(' '))
+            .map(|(name, shape)| {
+                let shape: Vec<u64> = shape.split(',').map(|extent| extent.parse().unwrap()).collect();
+                let bytes = shape.iter().product::<u64>() * 2;
+                let entry = MlxTensorEntry { dtype: MlxDType::BF16, shape, data_offsets: [offset, offset + bytes] };
+                offset += bytes;
+                (name.to_string(), entry)
+            })
+            .collect()
+    }
+
+    /// The weight names `graph` reads from `weights`.
+    fn graph_weight_names(weights: &LoadedFluxVaeWeights, graph: &Graph, names: &mut BTreeSet<String>) {
+        let by_id: HashMap<TensorId, &String> = weights.tensor_ids.iter().map(|(name, &id)| (id, name)).collect();
+        let mut stack: Vec<TensorId> = graph.nodes.iter().chain(&graph.leafs).copied().collect();
+        let mut seen = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(name) = by_id.get(&id) {
+                names.insert(name.to_string());
+            }
+            let tensor = weights.ctx.tensor(id).unwrap();
+            stack.extend(tensor.src.iter().flatten().chain(&tensor.view_src));
+        }
+    }
+
+    fn refusal(tensors: &HashMap<String, MlxTensorEntry>) -> String {
+        format!("{:?}", flux_vae_tensors_from_diffusers(tensors).unwrap_err())
+    }
+
+    #[test]
+    fn ksr_vae_name_map() {
+        let header = ksr_vae_header();
+        assert_eq!(header.len(), 244);
+        let payload: u64 = header.values().map(MlxTensorEntry::expected_len_bytes).sum();
+        assert_eq!(payload, 167_639_366);
+
+        // 244 diffusers names map to 244 distinct BFL names, exactly the FLUX.1 VAE's, with the mid
+        // attention's linear projections as 1x1 convs.
+        let renamed = flux_vae_tensors_from_diffusers(&header).unwrap();
+        let expected = flux1_vae_bfl_shapes();
+        assert_eq!(renamed.len(), 244);
+        assert_eq!(expected.len(), 244);
+        for (name, shape) in &expected {
+            assert_eq!(&renamed[name].shape, shape, "{name}");
+        }
+        assert_eq!(renamed["decoder.mid.attn_1.proj_out.weight"].shape, [512, 512, 1, 1]);
+        assert_eq!(
+            renamed["decoder.up.1.block.0.nin_shortcut.weight"].data_offsets,
+            header["decoder.up_blocks.2.resnets.0.conv_shortcut.weight"].data_offsets
+        );
+        assert_eq!(
+            renamed["encoder.mid.attn_1.q.weight"].data_offsets,
+            header["encoder.mid_block.attentions.0.to_q.weight"].data_offsets
+        );
+
+        // And those are exactly the weights flux_vae.rs's encoder and decoder graphs read, built here
+        // on metadata-only tensors at the 1024 px tile size.
+        let mut ctx = Context::new(InitParams { mem_size: 1 << 20, mem_buffer: None, no_alloc: true });
+        let tensor_ids = allocate_vae_weight_tensors(&mut ctx, &renamed).unwrap();
+        let mut weights = LoadedFluxVaeWeights {
+            owner: Arc::new(WeightOwner::new("flux_vae")),
+            ctx,
+            tensor_ids,
+            path: PathBuf::from("<test>"),
+            prefix: None,
+            layout: VaeKeyLayout::Diffusers,
+            graph_extra_bytes: 0,
+        };
+        let mut used = BTreeSet::new();
+        let encoder = build_flux_vae_encoder_graph(&mut weights, 1024, 1024).unwrap();
+        assert_eq!((encoder.latent_width, encoder.latent_height), (128, 128));
+        graph_weight_names(&weights, &encoder.graph, &mut used);
+        let shape = FluxLatentShape::from_image_size(1024, 1024).unwrap();
+        let decoder = build_flux_vae_decoder_graph(&mut weights, shape).unwrap();
+        graph_weight_names(&weights, &decoder.graph, &mut used);
+        let expected_names: BTreeSet<String> = expected.keys().cloned().collect();
+        assert_eq!(used, expected_names);
+    }
+
+    #[test]
+    fn ksr_vae_name_map_fails_closed() {
+        let header = ksr_vae_header();
+        let mut tensors = header.clone();
+        tensors.insert("encoder.down_blocks.0.resnets.0.time_emb_proj.weight".into(), header["encoder.conv_in.bias"].clone());
+        assert!(refusal(&tensors).contains("time_emb_proj"));
+
+        let mut tensors = header.clone();
+        tensors.insert("decoder.up_blocks.4.upsamplers.0.conv.bias".into(), header["encoder.conv_in.bias"].clone());
+        assert!(refusal(&tensors).contains("up_blocks.4"));
+
+        let mut tensors = header.clone();
+        tensors.insert("quant_conv.weight".into(), header["encoder.conv_in.bias"].clone());
+        assert!(refusal(&tensors).contains("quant_conv.weight"));
+
+        let mut tensors = header.clone();
+        tensors.insert("encoder.down_blocks.01.resnets.0.conv1.bias".into(), header["encoder.conv_in.bias"].clone());
+        assert!(refusal(&tensors).contains("down_blocks.01"));
+
+        let mut tensors = header.clone();
+        tensors.remove("decoder.up_blocks.0.upsamplers.0.conv.weight");
+        assert!(refusal(&tensors).contains("decoder.up.3.upsample.conv.weight"));
+
+        let mut tensors = header.clone();
+        tensors.get_mut("encoder.down_blocks.1.resnets.0.conv_shortcut.weight").unwrap().shape = vec![256, 128, 3, 3];
+        assert!(refusal(&tensors).contains("conv_shortcut"));
+
+        let mut tensors = header;
+        tensors.get_mut("decoder.mid_block.attentions.0.to_v.weight").unwrap().shape = vec![512, 256];
+        assert!(refusal(&tensors).contains("to_v"));
+
+        assert_eq!(flux_vae_bfl_name("decoder.up_blocks.0.resnets.2.norm1.weight").as_deref(), Some("decoder.up.3.block.2.norm1.weight"));
+        assert_eq!(flux_vae_bfl_name("encoder.mid_block.resnets.1.conv2.bias").as_deref(), Some("encoder.mid.block_2.conv2.bias"));
+        assert_eq!(flux_vae_bfl_name("encoder.up_blocks.0.resnets.0.norm1.weight"), None);
+        assert_eq!(flux_vae_bfl_name("decoder.conv_in.running_mean"), None);
     }
 }

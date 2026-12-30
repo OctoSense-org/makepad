@@ -73,9 +73,9 @@ impl GpuSide {
             if ops.is_empty() || self.link.send(GpuMsg::Ops { session: self.session, epoch, ops, reply: None }) {
                 return Ok(Vec::new());
             }
-            return Err(GpuError::DeviceLost);
+            return Err(GpuError::Ended);
         }
-        self.send_later()?.recv().unwrap_or(Err(GpuError::DeviceLost))
+        self.send_later()?.recv().unwrap_or(Err(GpuError::Ended))
     }
 
     /// Sends the batch with a reply, not waiting for it: the device's answer comes on the
@@ -86,7 +86,7 @@ impl GpuSide {
         let epoch = self.stop.load(Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         if !self.link.send(GpuMsg::Ops { session: self.session, epoch, ops, reply: Some(tx) }) {
-            return Err(GpuError::DeviceLost);
+            return Err(GpuError::Ended);
         }
         Ok(rx)
     }
@@ -246,7 +246,7 @@ fn run_program(vm: &mut ScriptVm, program: &Program, config: &SessionConfig) -> 
         let shared = state(vm).shared.clone();
         *lock(&shared.vm_interrupt) = Some(interrupt.clone());
         if shared.cancelled() {
-            interrupt.interrupt();
+            interrupt.stop();
         }
     }
     let mut fuel = limits.fuel;
@@ -264,6 +264,9 @@ fn run_program(vm: &mut ScriptVm, program: &Program, config: &SessionConfig) -> 
         .filter(|f| vm.is_fn(*f))
         .ok_or_else(|| ProgramError::Load(format!("{}: the document's last value is {{run: fn(s, p) {{..}}}}", program.name)))?;
     let params = to_script(vm, &config.params);
+    if vm.heap_mut().take_heap_limit_exceeded() {
+        return Err(ProgramError::OverBudget("heap"));
+    }
     let result = limited(vm, &limits, &mut fuel, |vm| vm.call(run.into(), &[s.into(), params]));
     let result = outcome(vm, result)?;
     // The value, read before the end's boundary: nothing in the VM holds it once `run`
@@ -329,12 +332,19 @@ fn native(vm: &mut ScriptVm, f: impl FnOnce(&mut ScriptVm, &mut Driver) -> Res<S
     // SAFETY: see `state`.
     let d = unsafe { &mut *state_ptr(vm) };
     if let Some(e) = &d.fatal {
+        if matches!(e, ProgramError::Cancelled) {
+            return cancelled(vm);
+        }
         let m = e.to_string();
         return script_err_limit!(vm.bx.threads.cur_ref().trap, "{}", m);
     }
     match f(vm, d) {
         Ok(v) => v,
         Err(Fail::Arg(m)) => script_err_invalid_args!(vm.bx.threads.cur_ref().trap, "{}", m),
+        Err(Fail::Fatal(ProgramError::Cancelled)) => {
+            d.fatal = Some(ProgramError::Cancelled);
+            cancelled(vm)
+        }
         Err(Fail::Fatal(e)) => {
             let m = e.to_string();
             d.fatal = Some(e);
@@ -343,6 +353,14 @@ fn native(vm: &mut ScriptVm, f: impl FnOnce(&mut ScriptVm, &mut Driver) -> Res<S
             script_err_limit!(vm.bx.threads.cur_ref().trap, "{}", m)
         }
     }
+}
+
+/// A cancelled session's op: the program ends here, uncatchably, and with no script error. A
+/// cancel is the caller's own end of the program (the app quit, the work gave way to newer
+/// work); raised as an error it was logged as one, at every quit.
+fn cancelled(vm: &mut ScriptVm) -> ScriptValue {
+    vm.bx.stop_run();
+    NIL
 }
 
 macro_rules! op {
@@ -529,6 +547,8 @@ fn gpu_fatal(e: GpuError) -> ProgramError {
     match e {
         GpuError::Stopped => ProgramError::Cancelled,
         GpuError::DeviceLost => ProgramError::DeviceLost,
+        // (the device's owner is gone, and with it whoever waits on this program)
+        GpuError::Ended => ProgramError::Cancelled,
         GpuError::Failed(why) => ProgramError::Program(format!("the GPU device: {why}")),
     }
 }
@@ -554,8 +574,10 @@ fn handle(vm: &mut ScriptVm, slot: usize, gen: u32, ty: ElemTy, len: usize) -> S
 
 fn object(vm: &mut ScriptVm, fields: &[(&str, ScriptValue)]) -> ScriptValue {
     let o = vm.new_object();
+    if vm.heap().allocation_error_pending() { return NIL; }
     for (k, v) in fields {
         vm.set_value_def(o, key_id(k), *v);
+        if vm.heap().allocation_error_pending() { return NIL; }
     }
     o.into()
 }
@@ -589,7 +611,8 @@ fn op_buffer(vm: &mut ScriptVm, d: &mut Driver, ty: ScriptValue, n: ScriptValue,
     let mut available = d.limits.buffer_bytes.saturating_sub(d.buffer_bytes);
     if gpu {
         let g = gpu_of(d, what)?;
-        available = available.min(g.link.info().budget_bytes.saturating_sub(g.bytes));
+        let info = g.link.info();
+        available = available.min(info.budget_bytes.saturating_sub(g.bytes)).min(info.max_buffer_bytes);
     }
     if words > i32::MAX as usize || bytes > available {
         // A value the program answers (a coarser level, fewer buffers), not an error.
@@ -759,7 +782,7 @@ fn code_key(code: &KernelCode) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     match code {
         KernelCode::Spirv(words) => words.hash(&mut h),
-        KernelCode::Msl(text) | KernelCode::Hlsl(text) => text.hash(&mut h),
+        KernelCode::Msl(text) | KernelCode::Hlsl(text) | KernelCode::Ptx(text) => text.hash(&mut h),
     }
     h.finish()
 }
@@ -885,13 +908,17 @@ fn shader_params(vm: &ScriptVm, layout: &ComputeLayout, params: ScriptValue, wha
         }
         let mut bytes: Vec<u8> = Vec::with_capacity(slot.size as usize);
         for x in values {
-            bytes.extend(match scalar {
-                IrScalar::F32 => (x as f32).to_le_bytes(),
-                IrScalar::U32 => (x as u32).to_le_bytes(),
-                IrScalar::I32 => (x as i32).to_le_bytes(),
-                IrScalar::Bool => ((x != 0.0) as u32).to_le_bytes(),
-                IrScalar::F16 => return Err(format!("{what}: param `{name}` is f16, which a program does not set").into()),
-            });
+            match scalar {
+                IrScalar::F32 => bytes.extend((x as f32).to_le_bytes()),
+                IrScalar::U32 => bytes.extend((x as u32).to_le_bytes()),
+                IrScalar::I32 => bytes.extend((x as i32).to_le_bytes()),
+                IrScalar::Bool => bytes.extend(((x != 0.0) as u32).to_le_bytes()),
+                IrScalar::I64 => bytes.extend((x as i64).to_le_bytes()),
+                IrScalar::U64 => bytes.extend((x as u64).to_le_bytes()),
+                IrScalar::F16 | IrScalar::BF16 | IrScalar::I8 | IrScalar::U8 | IrScalar::I16 | IrScalar::U16 => {
+                    return Err(format!("{what}: narrow scalar {scalar:?} is unsupported for param `{name}`").into());
+                }
+            }
         }
         bytes.resize(slot.size as usize, 0);
         out.push((name, bytes));
@@ -1382,9 +1409,11 @@ fn boundary(vm: &mut ScriptVm, d: &mut Driver) -> Res<bool> {
 
 fn words_to_array(vm: &mut ScriptVm, ty: ElemTy, words: &[u32]) -> ScriptValue {
     let a = vm.heap_mut().new_array();
+    if vm.heap().allocation_error_pending() { return NIL; }
     if ty == ElemTy::F64 {
         for w in words.chunks_exact(2) {
             vm.array_push_trap(a, num(f64::from_bits(w[0] as u64 | (w[1] as u64) << 32)));
+            if vm.heap().allocation_error_pending() { return NIL; }
         }
     } else {
         for w in words {
@@ -1394,6 +1423,7 @@ fn words_to_array(vm: &mut ScriptVm, ty: ElemTy, words: &[u32]) -> ScriptValue {
                 _ => f32::from_bits(*w) as f64,
             };
             vm.array_push_trap(a, num(x));
+            if vm.heap().allocation_error_pending() { return NIL; }
         }
     }
     a.into()
@@ -1469,7 +1499,7 @@ fn op_take(vm: &mut ScriptVm, d: &mut Driver, f: ScriptValue) -> Res<ScriptValue
         Fetch::Ready(words, ty) => (words, ty),
         Fetch::Gpu(rx, ty) => match {
             let t = Instant::now();
-            let answer = rx.recv().unwrap_or(Err(GpuError::DeviceLost));
+            let answer = rx.recv().unwrap_or(Err(GpuError::Ended));
             waited(d, t);
             answer
         } {
@@ -1505,12 +1535,16 @@ fn inbox_value(vm: &mut ScriptVm, d: &mut Driver, defaults: ScriptValue) -> Res<
     };
     d.rev = rev;
     let m = vm.new_object();
+    if vm.heap().allocation_error_pending() { return Ok(NIL); }
     for (key, value) in defaults {
         vm.set_value_def(m, key, value);
+        if vm.heap().allocation_error_pending() { return Ok(NIL); }
     }
     for (key, value) in &msgs {
         let v = to_script(vm, value);
+        if vm.heap().allocation_error_pending() { return Ok(NIL); }
         vm.set_value_def(m, key_id(key), v);
+        if vm.heap().allocation_error_pending() { return Ok(NIL); }
     }
     Ok(object(vm, &[("rev", num(rev as f64)), ("msgs", m.into()), ("interrupted", ScriptValue::from_bool(interrupted))]))
 }
@@ -1709,8 +1743,9 @@ fn op_device(vm: &mut ScriptVm, d: &mut Driver) -> Res<ScriptValue> {
                 ComputeTarget::Spirv => "spirv",
                 ComputeTarget::Msl => "msl",
                 ComputeTarget::Hlsl => "hlsl",
+                ComputeTarget::Ptx => "ptx",
             });
-            object(vm, &[("target", target), ("buffer_bytes", num(info.budget_bytes as f64))])
+            object(vm, &[("target", target), ("buffer_bytes", num(info.budget_bytes as f64)), ("max_buffer_bytes", num(info.max_buffer_bytes as f64))])
         }
         None => NIL,
     };
@@ -1727,8 +1762,10 @@ fn op_device(vm: &mut ScriptVm, d: &mut Driver) -> Res<ScriptValue> {
 
 fn op_stats(vm: &mut ScriptVm, d: &mut Driver) -> Res<ScriptValue> {
     let a = vm.heap_mut().new_array();
-    for (label, s) in d.stats.clone() {
-        let l = vm.new_string(&label);
+    if vm.heap().allocation_error_pending() { return Ok(NIL); }
+    for (label, s) in &d.stats {
+        let l = vm.new_string(label);
+        if vm.heap().allocation_error_pending() { return Ok(NIL); }
         let o = object(vm, &[
             ("label", l),
             ("calls", num(s.calls as f64)),
@@ -1736,8 +1773,62 @@ fn op_stats(vm: &mut ScriptVm, d: &mut Driver) -> Res<ScriptValue> {
             ("work", num(s.work as f64)),
             ("elements", num(s.elements as f64)),
         ]);
+        if vm.heap().allocation_error_pending() { return Ok(NIL); }
         vm.array_push_trap(a, o);
+        if vm.heap().allocation_error_pending() { return Ok(NIL); }
     }
     let work = num(d.work as f64);
     Ok(object(vm, &[("work", work), ("kernels", a.into())]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_to_array_and_op_stats_stop_on_refusal() {
+        let mut host = ScriptVmHost::new((), ());
+        let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+        vm.capture_errors();
+        while !vm.with_heap_allocation_limit(0, |vm| vm.heap_mut().new_array()).1.exceeded {}
+        vm.take_errors();
+        vm.capture_errors();
+        let one_word = size_of::<ScriptArrayData>() + size_of::<ScriptValue>();
+        let reads = [0, one_word].map(|budget| {
+            let (result, report) = vm.with_heap_allocation_limit(budget, |vm| {
+                words_to_array(vm, ElemTy::F32, &[0; 8])
+            });
+            assert!(report.exceeded, "converting eight words must exhaust the {budget}-byte budget");
+            result.is_nil()
+        });
+
+        let mut driver = Driver {
+            shared: Arc::default(),
+            device: CpuDevice::new(None, 1, crate::Backend::Interp, 0),
+            limits: Limits::default(),
+            inputs: Vec::new(),
+            pending: Vec::new(),
+            kernels: Vec::new(),
+            shaders: Vec::new(),
+            gpu: None,
+            seed: 0,
+            work: 0,
+            buffer_bytes: 0,
+            rev: 0,
+            versions: Vec::new(),
+            fatal: None,
+            stats: ["too_long", "ok1", "ok2"].map(|label| (label.to_owned(), Stat::default())).into(),
+            fetches: HashMap::new(),
+            next_fetch: 0,
+            keep: None,
+            input_hashes: Vec::new(),
+        };
+        vm.heap_mut().set_max_string_bytes(Some(4));
+        let before = vm.heap().gc_live_counts().objects;
+        let stats = op_stats(&mut vm, &mut driver);
+        let allocated = vm.heap().gc_live_counts().objects - before;
+        assert!(vm.heap_mut().take_string_limit_exceeded(), "the first stat label must hit the string limit");
+        assert_eq!((reads, matches!(stats, Ok(v) if v.is_nil()), allocated), ([true, true], true, 0),
+            "refused reads must return NIL, and a refused stat label must return Ok(NIL) before allocating any objects");
+    }
 }

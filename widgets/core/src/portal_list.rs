@@ -6,6 +6,7 @@ use {
         flat_list::WidgetItem,
         makepad_derive_widget::*,
         makepad_draw::*,
+        next_frame_gate::NextFrameGate,
         scroll_bar::{ScrollAxis, ScrollBar, ScrollBarAction},
         scroll_motion::{
             drag_origin, estimate_release_velocity, press_settles_finger_scroll, push_sample,
@@ -13,7 +14,7 @@ use {
             rubber_band_bounce, soften_bounce_velocity, stretch_displayed, stretch_raw, Fling,
             FrameClock, MomentumStream, ScrollSample, CATCH_PRESS_WINDOW, FLING_BOOST_MAX_DWELL,
             FLING_DECEL_RATE_PER_MS, FLING_MIN_TOTAL_DELTA, PER_FRAME_TO_PER_SECOND,
-            RUBBER_BAND_TOUCH_RANGE,
+            rubber_band_touch_range,
         },
         widget::*,
         widget_async::CxSplashVmExt,
@@ -195,6 +196,9 @@ pub enum ScrollState {
         /// Whether this drag has exceeded the minimum threshold to be treated
         /// as scroll rather than a tap. Until committed, no scroll deltas are applied.
         committed: bool,
+        /// Whether the press has traveled the tap distance our way, so it's a scroll and not a tap.
+        /// Unlike `committed`, a press away from interactive items doesn't start out with it.
+        has_traveled: bool,
     },
     Flick {
         /// The momentum-fling animation state (native iOS-style exponential decay,
@@ -238,6 +242,8 @@ pub enum ScrollState {
         /// See `smooth_scroll_to_end()`. If the end moves during the scroll (e.g., new items get
         /// added), the scroll keeps going to the new end.
         to_end: bool,
+        /// The list went out of sight mid-scroll, so the scroll waits for its next draw to finish.
+        waits_for_draw: bool,
     },
     Tailing {
         next_frame: NextFrame,
@@ -282,9 +288,10 @@ enum ListDrawState {
 
 #[derive(Clone, Debug, Default)]
 pub enum PortalListAction {
-    /// The viewport position changed since the last completed draw. Emitted at
-    /// most once per frame, from the draw, so every kind of scrolling (events,
-    /// animations, draw-side renormalization) reports identically.
+    /// The viewport position or `at_end` state changed since the last settled
+    /// draw. Emitted at most once per frame, from the draw, so every kind of
+    /// scrolling (events, animations, draw-side renormalization, or content
+    /// resizing) reports identically.
     Scroll,
     /// The start of the list is now on screen (within `reached_start_margin`
     /// items). Sent once; not repeated while the start stays on screen. Sent
@@ -296,6 +303,17 @@ pub enum PortalListAction {
     /// items); same behavior as [`Self::ReachedStart`].
     ReachedEnd,
     SmoothScrollReached,
+    /// A primary click or tap on bare content. Empty list space has no item id.
+    /// `taps` is the consecutive tap count at the press (one for a single click).
+    ItemClicked {
+        item_id: Option<usize>,
+        abs: DVec2,
+        taps: u32,
+        /// Modifier keys held when the pointer was released.
+        modifiers: KeyModifiers,
+    },
+    /// A secondary press or touch long-press on an item, in window coordinates.
+    ItemContextMenu { item_id: usize, abs: DVec2 },
     #[default]
     None,
 }
@@ -313,6 +331,14 @@ struct AlignItem {
     /// then where `end()` moved it to.
     shift: f64,
     index: usize,
+}
+
+/// An item that `keep_nearby_items` kept alive, but that wasn't drawn last time.
+struct ParkedItem {
+    item_id: usize,
+    /// Whether it still needs an `Event::ClearHover`, since it left the viewport without its hover-outs.
+    needs_clear_hover: bool,
+    frame_gate: NextFrameGate,
 }
 
 /// Where an item was in a list's last draw (see [`PortalList::drawn_slot()`]).
@@ -412,6 +438,29 @@ impl HeightTree {
             }
         }
         edit(self.tree.get_mut(1..).unwrap_or_default(), &mut self.measured);
+        self.sum_up();
+    }
+
+    /// Splices plain heights in O(n), keeping surviving measurements and estimating new items.
+    fn splice(&mut self, at: usize, removed: usize, added: usize) {
+        let at = at.min(self.size);
+        let removed = removed.min(self.size - at);
+        if removed == 0 && added == 0 {
+            return;
+        }
+        // Undo the sums in place, just as `edit_heights` does.
+        for i in (1..=self.size).rev() {
+            let parent = i + (i & i.wrapping_neg());
+            if parent <= self.size {
+                self.tree[parent] -= self.tree[i];
+            }
+        }
+        if self.tree.is_empty() {
+            self.tree.push(0.0);
+        }
+        drop(self.tree.splice(at + 1..at + removed + 1, std::iter::repeat_n(self.default_height, added)));
+        drop(self.measured.splice(at..at + removed, std::iter::repeat_n(false, added)));
+        self.size = self.measured.len();
         self.sum_up();
     }
 
@@ -620,6 +669,29 @@ impl HeightTree {
 struct SkippedRanges(Vec<Range<usize>>);
 
 impl SkippedRanges {
+    /// Shifts surviving skipped items, clipping removed portions and leaving new items unskipped.
+    fn splice(&mut self, at: usize, removed: usize, added: usize) {
+        if removed == 0 && added == 0 {
+            return;
+        }
+        let mut ranges = Vec::with_capacity(self.0.len() + 1);
+        for range in &self.0 {
+            let before_end = range.end.min(at);
+            if range.start < before_end {
+                ranges.push(range.start..before_end);
+            }
+            let after_start = range.start.max(at.saturating_add(removed));
+            if after_start < range.end {
+                let start = spliced_id(after_start, at, removed, added).unwrap();
+                let end = spliced_id(range.end, at, removed, added).unwrap();
+                if start < end {
+                    ranges.push(start..end);
+                }
+            }
+        }
+        self.0 = ranges;
+    }
+
     /// Returns the skipped range that item `id` is in, if any.
     fn range_containing(&self, id: usize) -> Option<&Range<usize>> {
         let i = self.0.partition_point(|range| range.end <= id);
@@ -730,6 +802,18 @@ fn tree_indices(ids: Range<usize>, range_start: usize, size: usize) -> Range<usi
     ids.start.saturating_sub(range_start)..ids.end.saturating_sub(range_start).min(size)
 }
 
+/// Where id `id` went in a splice: unchanged before `at`, `None` inside the removed range,
+/// shifted after it.
+fn spliced_id(id: usize, at: usize, removed: usize, added: usize) -> Option<usize> {
+    if id < at {
+        Some(id)
+    } else if id - at < removed {
+        None
+    } else {
+        Some((id - removed).saturating_add(added))
+    }
+}
+
 /// Returns the parts of `ranges` that aren't in `minus`.
 ///
 /// Both must be in order, with no overlaps.
@@ -823,11 +907,14 @@ pub struct PortalList {
     /// flicks build up speed; consumed by the press's release either way.
     #[rust] caught_fling: Option<(f64, f64)>,
     /// Viewport position (`first_id`, `first_scroll`, `bounce_overshoot`) of the most
-    /// recent `Scroll` action, compared at the end of each draw. Scrolling of every kind
-    /// funnels through a draw, so this coalesces notification to at most one action per
-    /// frame in which the viewport actually moved, wherever the motion came from
-    /// (events, animations, or draw-side renormalization).
+    /// recent `Scroll` action, compared at the end of each settled draw. Scrolling of
+    /// every kind funnels through a draw, so this coalesces notification to at most one
+    /// action per frame in which the viewport moved or its `at_end` state changed,
+    /// wherever the change came from (events, animations, draw-side renormalization, or
+    /// content resizing).
     #[rust] last_notified_pos: (usize, f64, f64),
+    /// `at_end` state of the most recent `Scroll` action (see [`Self::last_notified_pos`]).
+    #[rust] last_notified_at_end: bool,
     /// Whether we already told the app the start of the list is on screen
     /// (so `ReachedStart` is sent once, not on every draw).
     #[rust] told_reached_start: bool,
@@ -836,6 +923,9 @@ pub struct PortalList {
     /// Whether the last mouse move was inside the list, so the move that leaves
     /// is still forwarded to items (their hover-out) before fan-out stops.
     #[rust] pointer_was_inside: bool,
+    /// A mouse press began over the list and a button is still down: a drag that leaves the
+    /// list keeps its moves (see `forward_event_to_items`).
+    #[rust] mouse_down_inside: bool,
     /// Whether content rubber-bands past the start (top) edge. The stretch and the
     /// bounce follow the incoming gesture's momentum (see `scroll_motion`); there is
     /// no fixed cap.
@@ -844,12 +934,12 @@ pub struct PortalList {
     /// Whether content rubber-bands past the end (bottom) edge.
     #[live(true)]
     pub bounce_at_end: bool,
-    /// Whether to emit [`PortalListAction::Scroll`] whenever the viewport moves, at
-    /// most once per frame. On by default; lists with no scroll-position consumers
-    /// can disable it to skip the per-frame action. The one-shot edge sentinels
-    /// are controlled separately by [`Self::reached_start_margin`] and
-    /// [`Self::reached_end_margin`].
-    #[live(true)]
+    /// Whether to emit [`PortalListAction::Scroll`] whenever the viewport moves or
+    /// its `at_end` state changes, at most once per frame. Off by default, since each
+    /// one is another event through the whole widget tree, so a list turns it on when
+    /// something reads its scroll actions. The one-shot edge sentinels are controlled
+    /// separately by [`Self::reached_start_margin`] and [`Self::reached_end_margin`].
+    #[live(false)]
     emit_scroll_actions: bool,
     /// Whether (and how early) to emit [`PortalListAction::ReachedStart`]:
     /// `Some(0)` (the default) fires exactly when the first item is drawn; a
@@ -872,6 +962,10 @@ pub struct PortalList {
     /// scrollable around it, like CSS `overscroll-behavior: contain`.
     #[live(false)]
     contain_scroll: bool,
+    /// Whether a drag that scrolls us hides the soft keyboard when it ends (the focused text input loses its focus),
+    /// like a tap elsewhere does. It's off by default, since most apps keep the keyboard up while you scroll.
+    #[live]
+    hide_keyboard_on_scroll: bool,
     /// Whether a horizontal list also scrolls sideways on vertical scrolls, like a mouse wheel's.
     #[live]
     use_vertical_finger_scroll: bool,
@@ -883,6 +977,12 @@ pub struct PortalList {
     #[rust(TAP_COUNT_DISTANCE)]
     #[doc(hidden)]
     pub drag_scroll_threshold: f64,
+    /// The move that takes a drag scrolls by all the travel since the press, so the
+    /// content catches up with the finger (on Android less the touch slop). Off, it
+    /// scrolls by that move alone: the content follows on from where the drag was
+    /// taken, without a jump.
+    #[live(true)]
+    drag_catches_up: bool,
 
     /// Whether the current gesture should be suppressed from child widgets.
     /// Set when either:
@@ -918,11 +1018,13 @@ pub struct PortalList {
     pub capture_overload: bool,
     #[live(false)]
     keep_invisible: bool,
+    /// Whether items that scroll out of view stay alive while they're within a viewport's length
+    /// of it, so scrolling back to them doesn't rebuild them. More distant items can be recycled.
+    #[live(false)]
+    keep_nearby_items: bool,
     /// How many rows on each side of the ones on screen stay alive once they leave it (0: a
     /// row goes the moment it is not drawn, and is built again from its template when it
-    /// comes back). A row that returns from within that distance is the widget it was: a
-    /// timeline read back and forth does not build every message again on every pass.
-    /// Ignored with `reuse_items` (rows are recycled) and with `keep_invisible` (all stay).
+    /// comes back). Ignored with `reuse_items` and with `keep_invisible`.
     #[live(0usize)]
     keep_invisible_rows: usize,
     #[live(true)]
@@ -943,8 +1045,20 @@ pub struct PortalList {
     /// Scratch list of the live item ids, for sending events to them in order.
     #[rust]
     event_item_ids: Vec<usize>,
+    /// The items that `keep_nearby_items` kept alive but that weren't drawn last time, by item id.
+    ///
+    /// They get every event except pointer events, and their animations wait until they're drawn again.
+    #[rust]
+    parked_items: Vec<ParkedItem>,
     #[rust]
     detect_tail_in_draw: bool,
+    /// Whether the list drew since a smooth scroll last moved it.
+    #[rust]
+    drawn_since_scroll_step: bool,
+    /// The list's size at its last draw. Scrolling goes by this since the area has no rect once
+    /// the list's draw list gets redrawn without it, like when it's out of sight.
+    #[rust]
+    drawn_size: Vec2d,
 
     #[live(false)]
     auto_tail: bool,
@@ -954,6 +1068,12 @@ pub struct PortalList {
     /// Speed factor for smooth tail animation (0.0-1.0, lower = slower). Default 0.25.
     #[live(0.25)]
     smooth_tail_speed: f64,
+    /// Whether the end of the list stays put when the viewport gets shorter or longer, like a chat
+    /// timeline whose latest messages stay right above its input as the soft keyboard shrinks it.
+    #[live(false)]
+    keep_end_on_resize: bool,
+    #[rust]
+    last_viewport_size: f64,
 
     #[rust(false)]
     tail_range: bool,
@@ -965,6 +1085,9 @@ pub struct PortalList {
     not_filling_viewport: bool,
     #[live(false)]
     reuse_items: bool,
+    /// Reapply the template when recycling a widget. A host that fully binds every row can opt out.
+    #[live(true)]
+    reset_reused_items: bool,
 
     /// Whether a list whose rows don't fill the viewport carries its ruling on
     /// past the last row, so the leftover space reads as blank paper rather
@@ -1000,6 +1123,12 @@ pub struct PortalList {
     #[live(1)]
     keep_visible_lead: usize,
 
+    /// The rows a collect run spawns (`scan: [@Row, @Header]` names templates; an object is one
+    /// itself); without it, every template. The scan hook reads it from the source object
+    /// (`crate::scan::scan_list`).
+    #[live]
+    scan: ScriptValue,
+
     // Templates stored as rooted ScriptObjectRef - populated in on_after_apply
     #[rust]
     templates: FastHashMap<LiveId, ScriptObjectRef>,
@@ -1023,6 +1152,13 @@ pub struct PortalList {
     #[rust]
     user_scroll_travel: f64,
 
+    /// Report item clicks and context menus. Touch drags scroll and long presses request a menu.
+    #[live] emit_item_actions: bool,
+    #[rust] item_press: Option<(DigitId, Option<usize>, u32)>,
+
+    /// A triple click selects the newline-delimited paragraph under the pointer.
+    #[live] triple_click_paragraph: bool,
+
     // Cross-boundary text selection support
     /// Enable text selection across items (for TextFlow content)
     #[live(false)]
@@ -1044,7 +1180,7 @@ pub struct PortalList {
     /// Auto-scroll state during selection
     #[rust]
     select_scroll_state: Option<SelectScrollState>,
-    /// A double- or triple-click selected this range (a word, a whole
+    /// A double- or triple-click selected this range (a word, a paragraph or a whole
     /// entry): a drag from it keeps it whole and extends past it.
     #[rust]
     select_unit: Option<((usize, usize), (usize, usize))>,
@@ -1099,6 +1235,10 @@ impl ScriptHook for PortalList {
 
         // Update existing items if templates changed
         if apply.is_reload() {
+            if !self.reset_reused_items {
+                // A spare built from the old template would otherwise skip the reload on reuse.
+                self.reusable_items.clear();
+            }
             for (_, item) in self.items.iter_mut() {
                 if let Some(template_ref) = self.templates.get(&item.template) {
                     let template_value: ScriptValue = template_ref.as_object().into();
@@ -1113,6 +1253,8 @@ impl ScriptHook for PortalList {
         } else {
             self.vec_index = Vec2Index::X;
         }
+        // Dragging our scroll bar scrolls us too.
+        self.scroll_bar.hide_keyboard_on_scroll = self.hide_keyboard_on_scroll;
 
         // Only a new list starts out following its end; a reload keeps the user's scroll intent.
         if self.auto_tail && apply.is_new() {
@@ -1146,23 +1288,24 @@ impl PortalList {
     }
 
     fn end(&mut self, cx: &mut Cx2d) {
-        // Note: we intentionally do NOT reset `at_end` here. It is explicitly
-        // set to true or false in every code path below. If the draw cycle
-        // doesn't reach the calculation (e.g., draw_state isn't End, or list
-        // is empty), we preserve the previous value rather than introducing
-        // a spurious `false` that would cause downstream consumers to flicker.
+        // Preserve `at_end` until a draw reaches End and can report its layout.
         self.not_filling_viewport = false;
 
         let vi = self.vec_index;
         let mut visible_items = 0;
+        let mut tail_jumped = false;
         let mut filler_plan = None;
         let mut last_visible_id: Option<usize> = None;
+        let mut nearby_ids = 0..0;
 
         if let Some(ListDrawState::End { viewport }) = self.draw_state.get() {
             let list = &mut self.draw_align_list;
-            if !list.is_empty() {
+            if list.is_empty() {
+                self.at_end = false;
+                self.not_filling_viewport = viewport.size.index(vi) > 0.0;
+            } else {
                 list.sort_by(|a, b| a.index.cmp(&b.index));
-                let first_index = list.iter().position(|v| v.index == self.first_id).unwrap();
+                let first_index = list.partition_point(|v| v.index < self.first_id);
 
                 let mut first_pos = self.first_scroll;
                 for i in (0..first_index).rev() {
@@ -1181,6 +1324,14 @@ impl PortalList {
                         last_drawn_index = Some(item.index);
                     } else {
                         break;
+                    }
+                }
+                // If first_id drew nothing, the last row drawn above it ends at first_scroll.
+                if last_item_pos.is_none() && first_index > 0 {
+                    let prev = &list[first_index - 1];
+                    if prev.index < self.range_end {
+                        last_item_pos = Some(self.first_scroll);
+                        last_drawn_index = Some(prev.index);
                     }
                 }
                 // Whether the very last item in the range was actually drawn.
@@ -1408,6 +1559,18 @@ impl PortalList {
                     tree.update_default_height(new_avg);
                 }
 
+                // With `keep_nearby_items`, we keep the items within a viewport's length above
+                // or below the viewport, so a short scroll back and forth never rebuilds them.
+                if let Some(tree) = self.height_tree.as_ref().filter(|tree| self.keep_nearby_items && tree.size > 0) {
+                    let viewport_size = viewport.size.index(vi);
+                    let first_idx = self.first_id.saturating_sub(self.range_start);
+                    let height_before = if first_idx > 0 { tree.prefix_sum(first_idx - 1) } else { 0.0 };
+                    let viewport_start = height_before - self.first_scroll;
+                    let (first_nearby, _) = tree.find_position(viewport_start - viewport_size);
+                    let (last_nearby, _) = tree.find_position(viewport_start + 2.0 * viewport_size);
+                    nearby_ids = self.range_start + first_nearby..self.range_start + last_nearby + 1;
+                }
+
                 // An active scroll gesture/animation — a momentum fling, a pulldown bounce, or a
                 // finger drag — owns `first_scroll` directly. The tail auto-scroll below re-asserts
                 // position by subtracting `overflow` from `first_scroll` on every draw; during such
@@ -1461,7 +1624,7 @@ impl PortalList {
                         // Instant jump: adjust first_scroll to scroll down
                         self.first_scroll -= self.tail_adjustment_needed;
                         self.tail_adjustment_needed = 0.0;
-                        self.area.redraw(cx);
+                        tail_jumped = true;
                     }
                 }
             }
@@ -1497,7 +1660,7 @@ impl PortalList {
         // programmatic reposition (set_first_id_and_scroll) instead of
         // lagging one frame; re-asserted after the draw once view_total is
         // known so the clamp is exact.
-        if !self.scroll_bar.animator_in_state(cx, ids!(hover.drag)) {
+        if !self.scroll_bar.is_dragging() && !self.scroll_bar.animator_in_state(cx, ids!(hover.drag)) {
             self.update_scroll_bar(cx);
         }
         match self.vec_index {
@@ -1521,7 +1684,7 @@ impl PortalList {
 
         // Update scroll bar position AFTER draw_scroll_bar sets view_total
         // This ensures the position is clamped correctly
-        if !self.scroll_bar.animator_in_state(cx, ids!(hover.drag)) {
+        if !self.scroll_bar.is_dragging() && !self.scroll_bar.animator_in_state(cx, ids!(hover.drag)) {
             self.update_scroll_bar(cx);
         }
 
@@ -1534,16 +1697,17 @@ impl PortalList {
             // its press is taken away: its captures are cancelled (the list
             // keeps its own) and a FingerCancel follows right after this
             // draw, which this list also hands to its recycled rows.
+            // Never cancel a digit currently dragging this list's own scroll bar.
             let area = self.area;
+            let bar_digit = cx.fingers.find_digit_for_captured_area(self.scroll_bar.area());
             // rows near the view stay alive (`keep_invisible_rows`)
             let near = (!self.reuse_items && self.keep_invisible_rows > 0).then(|| {
                 let last = last_visible_id.unwrap_or(self.first_id);
                 (self.first_id.saturating_sub(self.keep_invisible_rows), last.saturating_add(self.keep_invisible_rows))
             });
             let keep_selected = |id: &usize| {
-                !self.reuse_items
-                    && (selection_range.is_some_and(|(start, end)| *id >= start.0 && *id <= end.0)
-                        || near.is_some_and(|(first, last)| *id >= first && *id <= last))
+                selection_range.is_some_and(|(start, end)| *id >= start.0 && *id <= end.0)
+                    || near.is_some_and(|(first, last)| *id >= first && *id <= last)
             };
             let items = &self.items;
             let (leaving, staying): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pressed_rows)
@@ -1551,25 +1715,70 @@ impl PortalList {
                 .partition(|(id, _)| items.contains_key(id) && !items.is_visible(id) && !keep_selected(id));
             self.pressed_rows = staying;
             for (_, digit) in leaving {
-                cx.fingers.cancel_digit_except(digit, area);
+                if bar_digit != Some(digit) {
+                    cx.fingers.cancel_digit_except(digit, area);
+                }
             }
-            if self.reuse_items {
-                let reusable_items = &mut self.reusable_items;
-                self.items.retain_visible_with(|v: WidgetItem| {
-                    reusable_items.entry(v.template).or_default().push(v);
-                });
-            } else if selection_range.is_some() || near.is_some() {
-                self.items.retain_visible_and(|item_id, _| {
-                    selection_range.is_some_and(|(start, end)| *item_id >= start.0 && *item_id <= end.0)
-                        || near.is_some_and(|(first, last)| *item_id >= first && *item_id <= last)
-                });
-            } else {
-                self.items.retain_visible();
+            // Skipped items never stay around, even near the viewport.
+            let skipped = &self.skipped;
+            let is_nearby = |item_id: &usize| {
+                nearby_ids.contains(item_id) && skipped.range_containing(*item_id).is_none()
+            };
+            let recycle = std::cell::RefCell::new(|item: &WidgetItem| {
+                Self::recycle(cx, self.area, &mut self.reusable_items, item);
+            });
+            let before = self.items.len();
+            self.items.retain_visible_and(|id, item| {
+                if keep_selected(id) || is_nearby(id) { return true }
+                if self.reuse_items { recycle.borrow_mut()(item); }
+                false
+            });
+            if self.items.len() < before {
+                cx.widget_tree_mark_dirty(self.uid);
             }
-            cx.widget_tree_mark_dirty(self.uid);
+        }
+        let mut was_parked = std::mem::take(&mut self.parked_items);
+        if self.keep_nearby_items {
+            let drawn = &self.draw_align_list;
+            self.parked_items.extend(
+                self.items.keys()
+                    .filter(|item_id| !drawn.iter().any(|row| row.index == **item_id))
+                    .map(|&item_id| ParkedItem {
+                        item_id,
+                        needs_clear_hover: true,
+                        frame_gate: NextFrameGate::default(),
+                    })
+            );
+            self.parked_items.sort_unstable_by_key(|parked| parked.item_id);
+            // Parked rows never see a finger-up, so a press on one has to end now,
+            // even if a selection or `keep_invisible` is what kept the row alive.
+            // Never cancel a digit currently dragging this list's own scroll bar.
+            let bar_digit = cx.fingers.find_digit_for_captured_area(self.scroll_bar.area());
+            for (row, digit) in std::mem::take(&mut self.pressed_rows) {
+                if self.is_parked(row) {
+                    if bar_digit != Some(digit) {
+                        cx.fingers.cancel_digit_except(digit, self.area);
+                    }
+                } else {
+                    self.pressed_rows.push((row, digit));
+                }
+            }
+        }
+        for old in &mut was_parked {
+            match self.parked_items.binary_search_by_key(&old.item_id, |parked| parked.item_id) {
+                // An item that stays parked keeps its gate and any ClearHover it still needs.
+                Ok(index) => std::mem::swap(&mut self.parked_items[index], old),
+                // A parked item that we just drew again gets a frame for any it skipped.
+                Err(_) if self.items.contains_key(&old.item_id) => old.frame_gate.mark_drawn(cx),
+                Err(_) => {}
+            }
         }
 
-        cx.end_turtle_with_area(&mut self.area);
+        self.drawn_size = cx.end_turtle_with_area(&mut self.area).size;
+        // A tail jump only shows in the next draw, and a plain redraw does nothing mid-draw.
+        if tail_jumped {
+            cx.redraw_area_in_draw(self.area);
+        }
         self.visible_items = visible_items;
         self.last_visible_id = last_visible_id;
 
@@ -1589,7 +1798,7 @@ impl PortalList {
                 let edge_bounces = if reached_start {
                     self.bounce_at_start
                 } else {
-                    self.bounce_at_end
+                    self.bounce_at_end && !self.is_pinned_to_top()
                 };
                 if edge_bounces && velocity.abs() > 0.0 {
                     self.momentum = MomentumStream::Idle;
@@ -1630,12 +1839,17 @@ impl PortalList {
         }
 
         // Scrolling of every kind funnels through a draw, so one comparison here
-        // notifies every viewport move — event-driven, animated, or draw-side
-        // renormalization — at most once per frame.
-        if self.emit_scroll_actions {
+        // notifies every viewport move or `at_end` transition — event-driven,
+        // animated, draw-side renormalization, or content resizing — at most once
+        // per frame. Skip frames that just performed an instant tail jump: their
+        // `first_scroll` already points at the next draw while `at_end` still
+        // describes the overflowing draw, and `redraw_area_in_draw` above has
+        // already queued the settled catch-up frame that will notify once.
+        if self.emit_scroll_actions && !tail_jumped {
             let pos = (self.first_id, self.first_scroll, self.bounce_overshoot);
-            if pos != self.last_notified_pos {
+            if pos != self.last_notified_pos || self.at_end != self.last_notified_at_end {
                 self.last_notified_pos = pos;
+                self.last_notified_at_end = self.at_end;
                 cx.widget_action(self.widget_uid(), PortalListAction::Scroll);
             }
         }
@@ -1645,6 +1859,13 @@ impl PortalList {
         // measured where it now is rather than where it was, and after the
         // notifications above, which belong to the position just drawn.
         self.apply_keep_visible(cx);
+
+        // A smooth scroll that went on out of sight finishes from where this draw put the list.
+        self.drawn_since_scroll_step = true;
+        if let ScrollState::ScrollingTo { next_frame, waits_for_draw: waits @ true, .. } = &mut self.scroll_state {
+            *waits = false;
+            *next_frame = cx.new_next_frame();
+        }
 }
 
     /// Draws the continuation rows of a short list: one quad per row, at the
@@ -1696,7 +1917,31 @@ impl PortalList {
         if let Some(draw_state) = self.draw_state.get() {
             match draw_state {
                 ListDrawState::Begin => {
+                    // If the range shrank past the item we last showed first, we'd only draw items outside of it,
+                    // so we show the last items instead.
+                    if self.first_id >= self.range_end && self.range_end > self.range_start {
+                        self.first_id = self.range_end - 1;
+                        self.first_scroll = 0.0;
+                    }
                     let viewport = cx.turtle().inner_rect();
+                    let viewport_size = viewport.size.index(vi);
+                    // A list with no size isn't laid out yet, so it has no end to keep in place.
+                    if viewport_size > 0.0 {
+                        if self.keep_end_on_resize && self.last_viewport_size > 0.0 {
+                            let mut delta = viewport_size - self.last_viewport_size;
+                            // Growing taller can't pull down more content than there is above the viewport.
+                            if delta > 0.0 {
+                                let first_index = self.first_id.saturating_sub(self.range_start);
+                                let height_before = match &self.height_tree {
+                                    Some(tree) if first_index > 0 => tree.prefix_sum(first_index - 1),
+                                    _ => 0.0,
+                                };
+                                delta = delta.min((height_before - self.first_scroll).max(0.0));
+                            }
+                            self.first_scroll += delta;
+                        }
+                        self.last_viewport_size = viewport_size;
+                    }
                     self.draw_state.set(ListDrawState::Down {
                         index: self.first_id,
                         pos: self.first_scroll,
@@ -1750,12 +1995,14 @@ impl PortalList {
                     let did_draw = cx.turtle_has_align_items();
                     let align_range = cx.get_turtle_align_range();
                     let rect = cx.end_turtle();
-                    self.draw_align_list.push(AlignItem {
-                        align_range,
-                        shift: pos,
-                        size: rect.size,
-                        index,
-                    });
+                    if did_draw {
+                        self.draw_align_list.push(AlignItem {
+                            align_range,
+                            shift: pos,
+                            size: rect.size,
+                            index,
+                        });
+                    }
 
                     if !did_draw || pos + rect.size.index(vi) > viewport.size.index(vi) + VIEWPORT_END_TOLERANCE {
                         if self.first_id > self.range_start && !is_down_again {
@@ -1862,12 +2109,14 @@ impl PortalList {
                     let did_draw = cx.turtle_has_align_items();
                     let align_range = cx.get_turtle_align_range();
                     let rect = cx.end_turtle();
-                    self.draw_align_list.push(AlignItem {
-                        align_range,
-                        size: rect.size,
-                        shift: 0.0,
-                        index,
-                    });
+                    if did_draw {
+                        self.draw_align_list.push(AlignItem {
+                            align_range,
+                            size: rect.size,
+                            shift: 0.0,
+                            index,
+                        });
+                    }
                     if index == self.range_start {
                         if pos - rect.size.index(vi) > 0.0 {
                             if let Some(last_index) =
@@ -1997,6 +2246,15 @@ impl PortalList {
         (widget, existed)
     }
 
+    /// Recompute this entry's selection after its owner binds new text or changes which children are visible.
+    pub fn sync_item_selection(&self, entry_id: usize) {
+        if self.selectable {
+            if let Some(item) = self.items.get(&entry_id) {
+                self.apply_selection_to(entry_id, &item.widget);
+            }
+        }
+    }
+
     fn apply_selection_to(&self, item_id: usize, widget: &WidgetRef) {
         let Some((start, end)) = self.get_selection_range() else {
             widget.selection_clear();
@@ -2013,6 +2271,39 @@ impl PortalList {
             widget.selection_set(0, end.1.min(len));
         } else {
             widget.selection_select_all();
+        }
+    }
+
+    fn recycle(cx: &mut Cx, list_area: Area, pools: &mut FastHashMap<LiveId, Vec<WidgetItem>>, item: &WidgetItem) {
+        fn contains_area(widget: &WidgetRef, area: Area) -> bool {
+            if widget.area() == area { return true }
+            let mut found = false;
+            widget.children(&mut |_, child| found = found || contains_area(&child, area));
+            found
+        }
+
+        let owns = |area: Area| !area.is_empty() && area != list_area && contains_area(&item.widget, area);
+        let focus = cx.key_focus();
+        let next = cx.next_key_focus();
+        let focused = owns(focus);
+        let requested = if next == focus { focused } else { owns(next) };
+        if requested {
+            cx.set_key_focus(Area::Empty);
+        }
+        let mut scope = Scope::empty();
+        if focused {
+            // Event::hits reports KeyFocusLost for the previous area of a KeyFocus event.
+            let lost = Event::KeyFocus(KeyFocusEvent { prev: focus, focus: cx.next_key_focus() });
+            item.widget.handle_event(cx, &lost, &mut scope);
+        }
+        item.widget.handle_event(cx, &Event::ClearHover, &mut scope);
+        // Focus changes settle after the event. A splice can draw the replacement before
+        // then, migrating the focused area to a new entry. A scrolled-out stale area
+        // cannot even hit-test focus loss. Retire the instance in either case.
+        if focused || requested { return }
+        let pool = pools.entry(item.template).or_default();
+        if pool.len() < 32 {
+            pool.push(WidgetItem { template: item.template, widget: item.widget.clone() });
         }
     }
 
@@ -2039,82 +2330,34 @@ impl PortalList {
                 // comment above warns about.
                 return (WidgetRef::empty(), false);
             };
-            match self.items.entry(entry_id) {
-                Entry::Occupied(mut occ) => {
-                    if occ.get().template == template {
-                        (occ.get().widget.clone(), true)
-                    } else {
-                        let widget_ref = if let Some(reused) = self
-                            .reusable_items
-                            .get_mut(&template)
-                            .and_then(|pool| pool.pop())
-                        {
-                            let widget_ref = reused.widget;
-                            // Reused items must be reset to template defaults, otherwise
-                            // stale instance/animator state (e.g. selected) can leak to a new entry.
-                            cx.with_script_vm_id(vm_id, |vm| {
-                                let mut widget_ref = widget_ref.clone();
-                                widget_ref.script_apply(
-                                    vm,
-                                    &Apply::Reload,
-                                    &mut Scope::empty(),
-                                    template_value,
-                                );
-                            });
-                            widget_ref
-                        } else {
-                            cx.with_script_vm_id(vm_id, |vm| {
-                                WidgetRef::script_from_value(vm, template_value)
-                            })
-                        };
-                        occ.insert(WidgetItem {
-                            template,
-                            widget: widget_ref.clone(),
-                        });
-                        cx.widget_tree_insert_child(
-                            self.uid,
-                            LiveId(entry_id as u64),
-                            widget_ref.clone(),
-                        );
-                        (widget_ref, false)
-                    }
-                }
-                Entry::Vacant(vac) => {
-                    let widget_ref = if let Some(reused) = self
-                        .reusable_items
-                        .get_mut(&template)
-                        .and_then(|pool| pool.pop())
-                    {
-                        let widget_ref = reused.widget;
-                        // Reused items must be reset to template defaults, otherwise
-                        // stale instance/animator state (e.g. selected) can leak to a new entry.
-                        cx.with_script_vm_id(vm_id, |vm| {
-                            let mut widget_ref = widget_ref.clone();
-                            widget_ref.script_apply(
-                                vm,
-                                &Apply::Reload,
-                                &mut Scope::empty(),
-                                template_value,
-                            );
-                        });
-                        widget_ref
-                    } else {
-                        cx.with_script_vm_id(vm_id, |vm| {
-                            WidgetRef::script_from_value(vm, template_value)
-                        })
-                    };
-                    vac.insert(WidgetItem {
-                        template,
-                        widget: widget_ref.clone(),
-                    });
-                    cx.widget_tree_insert_child(
-                        self.uid,
-                        LiveId(entry_id as u64),
-                        widget_ref.clone(),
-                    );
-                    (widget_ref, false)
+            let entry = self.items.entry(entry_id);
+            if let Entry::Occupied(occupied) = &entry {
+                if occupied.get().template == template {
+                    return (occupied.get().widget.clone(), true);
                 }
             }
+            let widget = if let Some(item) = self.reusable_items.get_mut(&template).and_then(Vec::pop) {
+                let mut widget = item.widget;
+                if self.reset_reused_items {
+                    cx.with_script_vm_id(vm_id, |vm| {
+                        widget.script_apply(vm, &Apply::Reload, &mut Scope::empty(), template_value);
+                    });
+                } else if !self.selectable {
+                    // Selectable lists clear or apply the entry's selection in item_with_existed.
+                    widget.selection_clear();
+                }
+                widget
+            } else {
+                cx.with_script_vm_id(vm_id, |vm| WidgetRef::script_from_value(vm, template_value))
+            };
+            let item = WidgetItem { template, widget: widget.clone() };
+            match entry {
+                Entry::Vacant(slot) => { slot.insert(item); }
+                Entry::Occupied(mut slot) => { slot.insert(item); }
+            }
+            cx.widget_tree_insert_child(self.uid, LiveId(entry_id as u64), widget.clone());
+            cx.widget_tree_mark_dirty(self.uid);
+            (widget, false)
         } else {
             error!("Template not found: {template}. Did you add it to the <PortalList> instance?");
             (WidgetRef::empty(), false)
@@ -2181,9 +2424,130 @@ impl PortalList {
             if self.tail_range {
                 self.first_id = self.range_end.max(1) - 1;
                 self.first_scroll = 0.0;
+                self.last_viewport_size = 0.0;
             }
             self.update_scroll_bar(cx);
         }
+    }
+
+    /// The host's items changed places from `at` on: the `removed` items at `at` are gone, `added`
+    /// new ones stand there now, and every item after them is the same item under an id shifted by
+    /// `added - removed`. For a list over a document whose edits insert and remove rows in its
+    /// middle. Keeps each other item's measured height (a new item is estimated with the average
+    /// until it is drawn), the widgets of the items before and after the splice (those after are
+    /// re-keyed; the removed items' widgets are dropped, or parked for reuse where `reuse_items`
+    /// says so, the way items leaving the list already are), the viewport anchor (`first_id`
+    /// shifts with its item; inside the removed range it becomes `at`, keeping `first_scroll`),
+    /// the skipped ranges and the selection (shifted, clipped at the splice, and cleared if
+    /// nothing remains), and the range end (`range_end` moves by `added - removed`). A pending
+    /// item press follows its item and clears if that item was removed. Nothing is drawn;
+    /// the next draw lays the list out from the new state.
+    pub fn splice_items(&mut self, cx: &mut Cx, at: usize, removed: usize, added: usize) {
+        let at = at.clamp(self.range_start, self.range_end);
+        let removed = removed.min(self.range_end - at);
+        let added = added.min(usize::MAX - (self.range_end - removed));
+        if removed == 0 && added == 0 {
+            return;
+        }
+        let remap = |id| spliced_id(id, at, removed, added);
+
+        if let Some(tree) = &mut self.height_tree {
+            tree.splice(at - self.range_start, removed, added);
+        }
+        self.range_end = remap(self.range_end).unwrap();
+        self.first_id = remap(self.first_id).unwrap_or(at);
+        self.last_notified_pos.0 = remap(self.last_notified_pos.0).unwrap_or(at);
+        self.last_visible_id = self.last_visible_id.and_then(remap);
+        self.keep_visible_in_draw = self.keep_visible_in_draw.and_then(remap);
+        self.skipped.splice(at, removed, added);
+        if let ScrollState::ScrollingTo { target_id, .. } = &mut self.scroll_state {
+            *target_id = remap(*target_id).unwrap_or(at);
+        }
+        match self.draw_state.as_mut() {
+            Some(ListDrawState::Down { index, .. }
+                | ListDrawState::Up { index, .. }
+                | ListDrawState::DownAgain { index, .. }) => {
+                *index = remap(*index).unwrap_or(at);
+            }
+            _ => {}
+        }
+        // These slots still describe the surviving widgets' last drawn geometry.
+        self.draw_align_list.retain_mut(|item| {
+            let Some(id) = remap(item.index) else { return false };
+            item.index = id;
+            true
+        });
+        self.parked_items.retain_mut(|item| {
+            let Some(id) = remap(item.item_id) else { return false };
+            item.item_id = id;
+            true
+        });
+        self.event_item_ids.retain_mut(|id| {
+            let Some(new_id) = remap(*id) else { return false };
+            *id = new_id;
+            true
+        });
+        let bar_digit = cx.fingers.find_digit_for_captured_area(self.scroll_bar.area());
+        self.pressed_rows.retain_mut(|(id, digit)| {
+            if let Some(new_id) = remap(*id) {
+                *id = new_id;
+                true
+            } else {
+                if bar_digit != Some(*digit) {
+                    cx.fingers.cancel_digit_except(*digit, self.area);
+                }
+                false
+            }
+        });
+        self.item_press = self.item_press.and_then(|(digit, item_id, taps)| match item_id {
+            Some(id) => remap(id).map(|new_id| (digit, Some(new_id), taps)),
+            None => Some((digit, None, taps)),
+        });
+
+        // Rebuild both the keys and ComponentMap's visible set, without collisions between old and new ids.
+        let mut old_items = std::mem::take(&mut self.items);
+        let ids: Vec<_> = old_items.keys().copied().collect();
+        for id in ids {
+            let visible = old_items.is_visible(&id);
+            let item = old_items.remove(&id).unwrap();
+            if let Some(new_id) = remap(id) {
+                if visible {
+                    self.items.entry(new_id).or_insert(item);
+                } else {
+                    self.items.insert(new_id, item);
+                }
+            } else if self.reuse_items {
+                Self::recycle(cx, self.area, &mut self.reusable_items, &item);
+            }
+        }
+        let had_selection = self.selection_anchor.is_some()
+            || self.selection_cursor.is_some()
+            || self.select_unit.is_some()
+            || self.is_selecting;
+        if had_selection {
+            let remap_position = |(id, character)| {
+                let (id, character) = remap(id).map_or((at, 0), |id| (id, character));
+                if id >= self.range_end && self.range_end > self.range_start {
+                    let last = self.range_end - 1;
+                    let len = self.items.get(&last).map_or(usize::MAX, |item| item.widget.selection_text_len());
+                    (last, len)
+                } else {
+                    (id, character)
+                }
+            };
+            self.selection_anchor = self.selection_anchor.map(remap_position);
+            self.selection_cursor = self.selection_cursor.map(remap_position);
+            self.select_unit = self.select_unit
+                .map(|(start, end)| (remap_position(start), remap_position(end)))
+                .filter(|(start, end)| start != end);
+            if self.range_end == self.range_start || !self.has_selection() {
+                self.clear_selection(cx);
+            } else {
+                self.update_item_selections(cx);
+            }
+        }
+        cx.widget_tree_mark_dirty(self.uid);
+        self.update_scroll_bar(cx);
     }
 
     /// Every area this list owns for the question "whose press is this": its
@@ -2454,6 +2818,38 @@ impl PortalList {
             || press_settles_finger_scroll(self.last_finger_scroll_time, time)
     }
 
+    /// Builds the bounce that springs back a stretch past either edge when a press lets go,
+    /// starting with the press's release `velocity`, or `None` if nothing is stretched.
+    fn build_release_bounce(&self, cx: &mut Cx, velocity: f64) -> Option<ScrollState> {
+        if self.bounce_at_start
+            && self.first_id == self.range_start
+            && self.first_scroll > 0.0
+        {
+            Some(ScrollState::Pulldown {
+                next_frame: cx.new_next_frame(),
+                x0: self.first_scroll,
+                v0: velocity,
+                clock: FrameClock::default(),
+                at_start: true,
+                touch: true,
+            })
+        } else if self.bounce_at_end && self.bounce_overshoot > 0.0 {
+            // The lift velocity carries into the bounce here too:
+            // positive into the overscroll, so a flick released
+            // mid-stretch springs farther before returning.
+            Some(ScrollState::Pulldown {
+                next_frame: cx.new_next_frame(),
+                x0: self.bounce_overshoot,
+                v0: -velocity,
+                clock: FrameClock::default(),
+                at_start: false,
+                touch: true,
+            })
+        } else {
+            None
+        }
+    }
+
     fn delta_top_scroll(
         &mut self,
         cx: &mut Cx,
@@ -2469,7 +2865,8 @@ impl PortalList {
             self.user_scroll_travel += delta;
         }
         let fingers_down = !clip_top && !transition_to_pulldown;
-        let extent = self.area.rect(cx).size.index(self.vec_index);
+        let extent = self.drawn_size.index(self.vec_index);
+        let pinned_to_top = self.is_pinned_to_top();
 
         // A finger-driven gesture past the end edge stretches the rubber band
         // instead of scrolling. A finger on the screen follows the loose iOS
@@ -2477,6 +2874,7 @@ impl PortalList {
         // movement back toward the content unwinds along the same curve first.
         if fingers_down
             && self.bounce_at_end
+            && !pinned_to_top
             && self.at_end
             && (delta < 0.0 || self.bounce_overshoot > 0.0)
         {
@@ -2524,6 +2922,12 @@ impl PortalList {
         } else {
             self.first_scroll += delta;
         }
+        // A finger pushing pinned rows toward the end can only unwind a stretch at the top.
+        // The rest of that push goes nowhere, so the drag carries on.
+        if fingers_down && pinned_to_top && delta < 0.0 {
+            self.first_scroll = self.first_scroll.max(0.0);
+            delta = 0.0;
+        }
 
         // One huge downward wheel delta (a fast coast) used to leave the whole
         // travel as negative first_scroll backlog: the draw loop then
@@ -2533,7 +2937,11 @@ impl PortalList {
         // backlog into a first_id jump through the height tree first — the
         // same mapping a scroll-bar drag lands by — so the draw only ever
         // walks the rows around the viewport.
-        if extent > 0.0 && self.first_scroll < -extent {
+        // Scrolling up out of sight (a fling or a smooth scroll) leaves the same backlog above
+        // `first_id`, except at the start, where a gap is overscroll.
+        if extent > 0.0
+            && (self.first_scroll < -extent || (self.first_scroll > extent && self.first_id > self.range_start))
+        {
             if let Some(tree) = self.height_tree.as_ref() {
                 let first_idx = self.first_id.saturating_sub(self.range_start);
                 let height_before =
@@ -2567,6 +2975,7 @@ impl PortalList {
             self.was_scrolling = false;
             if transition_to_pulldown
                 && self.bounce_at_end
+                && !pinned_to_top
                 && bounce_velocity < 0.0
                 && !matches!(self.scroll_state, ScrollState::Pulldown { .. })
             {
@@ -2595,10 +3004,29 @@ impl PortalList {
         self.at_end
     }
 
+    /// How many pixels the end of the list lies past the end of the viewport, or `0.0` once the
+    /// end is on screen.
+    ///
+    /// Items not drawn yet count at their estimated size, the same estimate the scroll bar and
+    /// [`Self::smooth_scroll_to_end`] use. Returns `None` before the first draw.
+    pub fn distance_to_end(&self) -> Option<f64> {
+        let end = self.item_top_from_height_tree(self.range_end)?;
+        if self.at_end {
+            return Some(0.0);
+        }
+        Some((end - self.viewport_size()).max(0.0))
+    }
+
     /// Whether the items don't all fit in the viewport, so the list has somewhere to scroll.
     pub fn is_scrollable(&self) -> bool {
         let is_at_start = self.first_id <= self.range_start && self.first_scroll > -0.5;
         self.range_end > self.range_start && !(is_at_start && self.at_end)
+    }
+
+    /// Whether the rows sit at the top of a list they don't fill. The draw never lets them move
+    /// up from there, so they can't stretch, bounce or fling toward the end.
+    fn is_pinned_to_top(&self) -> bool {
+        self.align_top_when_empty && self.not_filling_viewport && self.at_end
     }
 
     /// Whether a press may drag-scroll this list: a nested scrollable that took the drag keeps
@@ -2608,6 +3036,17 @@ impl PortalList {
             cx.is_scroll_drag_owner(digit_id, self.vec_index, self.area)
         } else {
             cx.fingers.scroll_drag_owner(digit_id, self.vec_index).is_none()
+        }
+    }
+
+    /// Whether something else holds the mouse, so our drag scroll leaves the press to it. A widget inside us
+    /// that didn't claim its drag, like a button, doesn't count, since we take its press over once it's a drag.
+    fn is_mouse_held_outside_drag_scroll(&self, cx: &Cx) -> bool {
+        let mouse: DigitId = live_id!(mouse).into();
+        if cx.fingers.is_drag_claimed(mouse) || cx.fingers.is_press_held_outside(mouse, self.area) {
+            cx.fingers.is_mouse_held_outside_scrollers(&[self.area])
+        } else {
+            cx.fingers.is_mouse_held_outside_drag_scroller(self.area)
         }
     }
 
@@ -2678,7 +3117,7 @@ impl PortalList {
             // The list was repositioned by code, so showing an end of it now
             // is news again — the same rule `set_first_id_and_scroll` follows.
             self.forget_reached_edges();
-            self.area.redraw(cx);
+            cx.redraw_area_in_draw(self.area);
         }
     }
 
@@ -2735,6 +3174,8 @@ impl PortalList {
         // The list was repositioned by code, so showing the start/end now is
         // news again (e.g. a list re-purposed for other content).
         self.forget_reached_edges();
+        // The new position is meant for the viewport we'll draw next, not the last one.
+        self.last_viewport_size = 0.0;
     }
 
     /// Sets the first visible item and scroll offset to keep showing the same content.
@@ -2787,9 +3228,9 @@ impl PortalList {
     /// Returns the viewport's length along the list, inside its padding.
     ///
     /// `end()` uses this same size when it moves the bottom of the list to the bottom of the viewport.
-    fn viewport_size(&self, cx: &Cx) -> f64 {
+    fn viewport_size(&self) -> f64 {
         let vi = self.vec_index;
-        (self.area.rect(cx).size.index(vi) - self.layout.padding.size().index(vi)).max(0.0)
+        (self.drawn_size.index(vi) - self.layout.padding.size().index(vi)).max(0.0)
     }
 
     /// Computes the top position of `target_id` relative to the viewport top
@@ -2855,7 +3296,7 @@ impl PortalList {
         // Compute the target's top position relative to viewport using first_id,
         // first_scroll, and the height_tree — this avoids relying on widget rects
         // which may be clipped for partially-visible items.
-        let viewport_size = self.viewport_size(cx);
+        let viewport_size = self.viewport_size();
         let item_top = self.item_top_from_height_tree(target_id);
         if viewport_size > 0.0 {
             if let Some(item_top) = item_top {
@@ -2936,6 +3377,7 @@ impl PortalList {
             next_frame: cx.new_next_frame(),
             top_offset,
             to_end,
+            waits_for_draw: false,
         };
     }
 
@@ -2957,7 +3399,7 @@ impl PortalList {
         // `speed` is a per-frame pixel delta. Scale it to the distance so the
         // animation takes the same time from anywhere in the list. Measure from the bottom
         // of the list to the bottom of the viewport, since that's where this scroll stops.
-        let viewport_size = self.viewport_size(cx);
+        let viewport_size = self.viewport_size();
         let speed = match self.item_top_from_height_tree(self.range_end) {
             Some(bottom) => ((bottom - viewport_size).abs() / SMOOTH_SCROLL_TO_END_FRAMES).max(speed),
             None => speed,
@@ -3000,7 +3442,7 @@ impl PortalList {
 
         if let Some(item) = self.items.get(&entry_id) {
             let item_rect = item.widget.area().rect(cx);
-            if item_rect == ZEROED {
+            if self.is_parked(entry_id) || item_rect == ZEROED {
                 return None;
             }
             let self_rect = self.area.rect(cx);
@@ -3016,15 +3458,16 @@ impl PortalList {
 
     // ---- Cross-boundary text selection methods ----
 
-    /// Check if we have an active selection
+    /// Whether the endpoints enclose a range (a single caret selects no text).
     pub fn has_selection(&self) -> bool {
-        self.selection_anchor.is_some() && self.selection_cursor.is_some()
+        self.get_selection_range().is_some_and(|(a, b)| a != b)
     }
 
     /// Clear the selection state
     pub fn clear_selection(&mut self, cx: &mut Cx) {
         self.selection_anchor = None;
         self.selection_cursor = None;
+        self.select_unit = None;
         self.is_selecting = false;
         self.select_scroll_state = None;
 
@@ -3036,7 +3479,6 @@ impl PortalList {
         self.area.redraw(cx);
     }
 
-    /// Get the selection range (start_item, start_char) to (end_item, end_char) in sorted order
     /// Find which item and character index is at the given absolute position
     fn hit_test_selection(&self, cx: &Cx, abs: DVec2) -> Option<(usize, usize)> {
         let vi = self.vec_index;
@@ -3057,9 +3499,8 @@ impl PortalList {
         let mut bottom_edge = list_top;
 
         for (&item_id, item) in self.items.iter() {
-            let rect = item.widget.area().rect(cx);
-            // Only consider items with valid (non-zero) rects
-            if rect.size.index(vi) > 0.0 {
+            let rect = item.widget.area().clipped_rect(cx);
+            if !self.is_parked(item_id) && rect.size.index(vi) > 0.0 {
                 if first_visible_id.is_none() || item_id < first_visible_id.unwrap() {
                     first_visible_id = Some(item_id);
                 }
@@ -3091,7 +3532,7 @@ impl PortalList {
         // Mouse is within the viewport - find which item contains this position
         for (item_id, item) in self.items.iter() {
             let item_rect = item.widget.area().rect(cx);
-            if item_rect.contains(abs) {
+            if !self.is_parked(*item_id) && item_rect.contains(abs) {
                 // Found the item, now get char index
                 let char_idx = item.widget.selection_point_to_char_index(cx, abs);
                 if let Some(char_idx) = char_idx {
@@ -3122,7 +3563,7 @@ impl PortalList {
             let item_bottom = item_top + item_rect.size.index(vi);
 
             // Skip items with zero-size rects (not currently visible)
-            if item_rect.size.index(vi) <= 0.0 {
+            if self.is_parked(*item_id) || item_rect.size.index(vi) <= 0.0 {
                 continue;
             }
 
@@ -3148,7 +3589,19 @@ impl PortalList {
         Some((first_id, 0))
     }
 
-    fn get_selection_range(&self) -> Option<((usize, usize), (usize, usize))> {
+    fn extend_selection_to(&mut self, cx: &mut Cx, abs: DVec2) {
+        if let Some(at) = self.hit_test_selection(cx, abs) {
+            let (anchor, cursor) = extend_from_unit(self.select_unit, self.selection_anchor, at);
+            if self.selection_cursor == Some(cursor) && self.selection_anchor == anchor { return }
+            self.selection_anchor = anchor;
+            self.selection_cursor = Some(cursor);
+            self.item_press = None;
+            self.update_item_selections(cx);
+        }
+    }
+
+    /// Selected endpoints in reading order, as (item id, byte offset).
+    pub fn get_selection_range(&self) -> Option<((usize, usize), (usize, usize))> {
         selection_range(self.selection_anchor, self.selection_cursor)
     }
 }
@@ -3211,37 +3664,8 @@ fn word_bounds(text: &str, at: usize) -> (usize, usize) {
 }
 
 #[cfg(test)]
-mod selection_unit_tests {
-    use super::{extend_from_unit, selection_range, word_bounds};
-
-    #[test]
-    fn words_whitespace_and_punctuation() {
-        let t = "read apps/code/src/main.rs:1-80";
-        assert_eq!(word_bounds(t, 1), (0, 4));
-        // A caret right after a word is on that word.
-        assert_eq!(word_bounds(t, 4), (0, 4));
-        assert_eq!(word_bounds(t, 6), (5, 9));
-        assert_eq!(word_bounds(t, 9), (5, 9));
-        assert_eq!(word_bounds(t, 10), (10, 14));
-        assert_eq!(word_bounds("a  b", 2), (1, 3));
-        assert_eq!(word_bounds("x->y", 2), (2, 3));
-        assert_eq!(word_bounds(t, t.len()), (29, 31));
-        assert_eq!(word_bounds("", 0), (0, 0));
-        assert_eq!(word_bounds("héllo wörld", 8), (7, 13));
-    }
-
-    #[test]
-    fn ranges_read_in_order_and_units_stay_whole() {
-        assert_eq!(selection_range(Some((5, 3)), Some((2, 9))), Some(((2, 9), (5, 3))));
-        assert_eq!(selection_range(Some((4, 9)), Some((4, 2))), Some(((4, 2), (4, 9))));
-        assert_eq!(selection_range(None, Some((1, 1))), None);
-        let word = Some(((3, 5), (3, 9)));
-        assert_eq!(extend_from_unit(word, Some((3, 5)), (6, 2)), (Some((3, 5)), (6, 2)));
-        assert_eq!(extend_from_unit(word, Some((3, 5)), (1, 0)), (Some((3, 9)), (1, 0)));
-        assert_eq!(extend_from_unit(word, Some((3, 5)), (3, 7)), (Some((3, 5)), (3, 9)));
-        assert_eq!(extend_from_unit(None, Some((2, 2)), (4, 4)), (Some((2, 2)), (4, 4)));
-    }
-}
+#[path = "portal_list_selection_unit_tests.rs"]
+mod selection_unit_tests;
 
 impl PortalList {
 
@@ -3288,7 +3712,7 @@ impl PortalList {
         for item_id in start.0..=end.0 {
             if let Some(item) = self.items.get(&item_id) {
                 let rect = item.widget.area().rect(cx);
-                if rect.size.x <= 0.0 || rect.size.y <= 0.0 {
+                if self.is_parked(item_id) || rect.size.x <= 0.0 || rect.size.y <= 0.0 {
                     continue;
                 }
                 out = Some(if let Some(acc) = out {
@@ -3356,21 +3780,50 @@ impl PortalList {
         self.area.redraw(cx);
     }
 
+    fn item_at(&self, cx: &Cx, abs: DVec2) -> Option<usize> {
+        self.items.iter().find_map(|(id, item)|
+            (!self.is_parked(*id) && item.widget.point_hits_area(cx, abs)).then_some(*id))
+    }
+
     /// Check if a point hits any interactive widget (link, button, etc.) in any of the visible items.
     fn point_hits_interactive_item(&self, cx: &Cx, abs: DVec2) -> bool {
-        for item in self.items.values() {
+        for (item_id, item) in self.items.iter() {
             // The item's root counts too: a row that IS a control (`Row :=
             // Button{}`) is interactive, not just its descendants.
-            if (item.widget.is_interactive() && item.widget.point_hits_area(cx, abs))
-                || item
-                    .widget
-                    .find_interactive_widget_from_point(cx, abs)
-                    .is_some()
+            if !self.is_parked(*item_id)
+                && ((item.widget.is_interactive() && item.widget.point_hits_area(cx, abs))
+                    || item
+                        .widget
+                        .find_interactive_widget_from_point(cx, abs)
+                        .is_some())
             {
                 return true;
             }
         }
         false
+    }
+
+    fn secondary_menu_item(&self, cx: &Cx, abs: DVec2) -> Option<usize> {
+        let target = self.item_at(cx, abs)?;
+        let mut allowed = vec![self.area];
+        let blocked = self.items.iter().any(|(id, item)| {
+            if self.is_parked(*id) { return false }
+            let mut blocked = false;
+            item.widget.find_widgets_from_point(cx, abs, &mut |widget| {
+                if widget.lets_secondary_press_through() {
+                    allowed.push(widget.area());
+                } else if widget.is_interactive() {
+                    blocked = true;
+                }
+            });
+            blocked
+        });
+        (!blocked && !cx.fingers.is_mouse_held_outside(&allowed)).then_some(target)
+    }
+
+    /// Returns whether `keep_nearby_items` kept this item alive without drawing it last time.
+    fn is_parked(&self, item_id: usize) -> bool {
+        self.parked_items.binary_search_by_key(&item_id, |parked| parked.item_id).is_ok()
     }
 }
 
@@ -3414,8 +3867,10 @@ impl WidgetNode for PortalList {
     }
 
     fn find_widgets_from_point(&self, cx: &Cx, point: DVec2, found: &mut dyn FnMut(&WidgetRef)) {
-        for item in self.items.values() {
-            item.widget.find_widgets_from_point(cx, point, found);
+        for (item_id, item) in self.items.iter() {
+            if !self.is_parked(*item_id) {
+                item.widget.find_widgets_from_point(cx, point, found);
+            }
         }
     }
 }
@@ -3459,7 +3914,7 @@ impl Widget for PortalList {
     }
     fn semantics_parts(&self, cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
         for (index, item) in self.items.iter() {
-            if !item.widget.area().is_valid(cx) {
+            if self.is_parked(*index) || !item.widget.area().is_valid(cx) {
                 continue;
             }
             out.push((
@@ -3499,8 +3954,28 @@ impl Widget for PortalList {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        let uid = self.widget_uid();
+        self.handle_scroll_bar_event(cx, event);
+        self.forward_event_to_items(cx, event, scope);
+        self.step_scroll_animation(cx, event);
+        self.handle_list_hit(cx, event, scope);
+    }
 
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        if self.draw_state.begin(cx, ListDrawState::Begin) {
+            self.begin(cx, walk);
+            return DrawStep::make_step();
+        }
+        if self.draw_state.get().is_some() {
+            self.scan_spawned.draw(cx, scope);
+            self.end(cx);
+            self.draw_state.end();
+        }
+        DrawStep::done()
+    }
+}
+
+impl PortalList {
+    fn handle_scroll_bar_event(&mut self, cx: &mut Cx, event: &Event) {
         // Selection autoscroll is driven by next-frame ticks. If pointer-up happens outside
         // hit testing, selection can get "stuck" and keep scheduling frames. Clear it on
         // global release/wheel-without-button as a safety net.
@@ -3517,6 +3992,13 @@ impl Widget for PortalList {
             if clear_selection_autoscroll {
                 self.is_selecting = false;
                 self.select_scroll_state = None;
+            }
+        }
+
+        // A mouse press that something outside us already holds (like an overlay drawn over us) is never ours to take over.
+        if let Event::MouseDown(e) = event {
+            if self.drag_scrolling && !e.handled.get().is_empty() {
+                cx.fingers.mark_press_as_held_outside(live_id!(mouse).into(), self.area);
             }
         }
 
@@ -3578,6 +4060,10 @@ impl Widget for PortalList {
                 self.area.redraw(cx);
             }
         }
+    }
+
+    fn forward_event_to_items(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        let uid = self.widget_uid();
 
         // When selectable, we handle mouse/touch events at PortalList level for cross-item selection.
         // However, we need to pass through events to interactive items (links, buttons, etc.)
@@ -3609,11 +4095,12 @@ impl Widget for PortalList {
         // A live trackpad coast moves the list while `scroll_state` is `Stopped`, so it
         // counts as animating too. A press during any motion — including the pulldown
         // bounce, via `motion_live` — only stops the motion, never reaching a child;
-        // the bounce spring itself keeps settling through it.
+        // a press that can drag holds the bounce where it is, and its lift springs it back.
         let coasting_now = match event {
             Event::MouseDown(e) => self.motion_live(e.time) || self.press_is_catch(e.time),
             Event::MouseMove(e) => self.momentum.is_live(e.time),
-            Event::TouchUpdate(e) => self.momentum.is_live(e.time),
+            Event::TouchUpdate(e) => self.momentum.is_live(e.time)
+                || (e.touches.iter().any(|t| t.state == TouchState::Start) && self.motion_live(e.time)),
             _ => false,
         };
         let is_scroll_animating = matches!(
@@ -3692,30 +4179,61 @@ impl Widget for PortalList {
         // A pointer move only matters to items when the pointer is over the
         // list, or just left it (so the last hovered item still sees its
         // hover-out). One rect test here guards the entire item subtree
-        // from high-rate mouse-move fan-out — but ONLY while no button is
-        // held: with a button down a captured child may be mid-drag, and
-        // its FingerMoves must keep flowing wherever the pointer (or a
+        // from high-rate mouse-move fan-out — but NOT while a press that
+        // began over the list is held: a captured child may be mid-drag,
+        // and its FingerMoves must keep flowing wherever the pointer (or a
         // scrub pin's virtual abs) goes. Gating those dropped every move
         // once a drag left the list rect — the "scrubbing goes lossy when
-        // the pointer leaves the panel" bug.
-        if let Event::MouseMove(e) = event {
-            let inside = self.area.is_valid(cx) && self.area.clipped_rect(cx).contains(e.abs);
-            if !inside
-                && !self.pointer_was_inside
-                && cx.fingers.first_mouse_button.is_none()
-            {
-                pass_through_to_children = false;
+        // the pointer leaves the panel" bug. A press held elsewhere (a
+        // drag in another panel, a game firing) leaves the items alone.
+        // An open popover (it holds the sweep lock) can draw outside the
+        // list, and while the pointer is locked its moves are deltas: the
+        // list keeps what it had when the lock began.
+        match event {
+            Event::MouseDown(e) => {
+                self.mouse_down_inside |= self.area.is_valid(cx) && self.area.clipped_rect(cx).contains(e.abs);
             }
-            self.pointer_was_inside = inside;
+            Event::WindowLostFocus(_) => self.mouse_down_inside = false,
+            Event::MouseMove(e) => {
+                if cx.fingers.first_mouse_button.is_none() {
+                    self.mouse_down_inside = false;
+                }
+                let inside = self.area.is_valid(cx) && self.area.clipped_rect(cx).contains(e.abs);
+                if !inside
+                    && !self.pointer_was_inside
+                    && !self.mouse_down_inside
+                    && cx.sweep_lock_area().is_none()
+                {
+                    pass_through_to_children = false;
+                }
+                if !cx.is_mouse_pointer_locked() {
+                    self.pointer_was_inside = inside;
+                }
+            }
+            _ => {}
         }
 
         // Which row a press lands in (see `pressed_rows`); a lift forgets it.
+        // A press already handled before reaching items — in particular a drag started on the
+        // list's own scroll bar overlaid on top of the rows — is never a pressed row; recording
+        // it would cancel the scroll bar's capture as soon as that row scrolls out of view.
+        let bar_digit = cx.fingers.find_digit_for_captured_area(self.scroll_bar.area());
         let presses: Vec<(DVec2, DigitId)> = match event {
-            Event::MouseDown(e) if e.button.is_primary() => vec![(e.abs, live_id!(mouse).into())],
+            Event::MouseDown(e)
+                if e.button.is_primary()
+                    && e.handled.get().is_empty()
+                    && bar_digit != Some(live_id!(mouse).into()) =>
+            {
+                vec![(e.abs, live_id!(mouse).into())]
+            }
             Event::TouchUpdate(e) => e
                 .touches
                 .iter()
-                .filter(|t| t.state == TouchState::Start)
+                .filter(|t| {
+                    t.state == TouchState::Start
+                        && t.handled.get().is_empty()
+                        && bar_digit != Some(live_id_num!(touch, t.uid).into())
+                })
                 .map(|t| (t.abs, live_id_num!(touch, t.uid).into()))
                 .collect(),
             _ => Vec::new(),
@@ -3751,7 +4269,7 @@ impl Widget for PortalList {
             let row = self
                 .items
                 .iter()
-                .find(|(_, item)| item.widget.area().is_valid(cx) && item.widget.area().rect(cx).contains(abs))
+                .find(|(id, item)| !self.is_parked(**id) && item.widget.area().is_valid(cx) && item.widget.area().rect(cx).contains(abs))
                 .map(|(id, _)| *id);
             if let Some(row) = row {
                 self.pressed_rows.retain(|(_, d)| *d != digit);
@@ -3770,6 +4288,18 @@ impl Widget for PortalList {
             },
             _ => [false, false],
         };
+        // Parked items left the viewport without seeing their hover-outs or finger-ups,
+        // so we clear their hovers the same way closing an overlay does.
+        for parked in self.parked_items.iter_mut().filter(|parked| parked.needs_clear_hover) {
+            parked.needs_clear_hover = false;
+            let Some(item) = self.items.get_mut(&parked.item_id) else { continue };
+            let item_uid = item.widget.widget_uid();
+            parked.frame_gate.deliver_event(cx, &Event::ClearHover, false, |cx| {
+                cx.group_widget_actions(uid, item_uid, |cx| {
+                    item.widget.handle_event(cx, &Event::ClearHover, scope);
+                });
+            });
+        }
         cx.begin_scroll_container(container_axes);
         if pass_through_to_children {
             // Iterate in visual order (by item_id) for deterministic event handling.
@@ -3779,17 +4309,38 @@ impl Widget for PortalList {
             item_ids.clear();
             item_ids.extend(self.items.keys().copied());
             item_ids.sort_unstable();
+            // Hidden views still get finger-ups, long presses and drops, but parked items can't,
+            // since a texture-cached subtree's areas stay valid at their old spot.
+            let is_pointer_event = event.requires_visibility()
+                || matches!(event, Event::MouseUp(_) | Event::LongPress(_) | Event::Drag(_) | Event::Drop(_));
+            let is_next_frame = matches!(event, Event::NextFrame(_));
             for &item_id in &item_ids {
-                if let Some(item) = self.items.get_mut(&item_id) {
-                    let item_uid = item.widget.widget_uid();
-                    cx.group_widget_actions(uid, item_uid, |cx| {
-                        item.widget.handle_event(cx, event, scope);
-                    });
+                let Some(item) = self.items.get_mut(&item_id) else { continue };
+                let item_uid = item.widget.widget_uid();
+                let mut deliver = |cx: &mut Cx| cx.group_widget_actions(uid, item_uid, |cx| {
+                    item.widget.handle_event(cx, event, scope);
+                });
+                match self.parked_items.binary_search_by_key(&item_id, |parked| parked.item_id) {
+                    Ok(_) if is_pointer_event => {}
+                    Ok(index) => {
+                        let frame_gate = &mut self.parked_items[index].frame_gate;
+                        frame_gate.deliver_event(cx, event, false, deliver);
+                        // Off screen, an animation would just redraw the whole list every frame,
+                        // so it waits until the item is drawn again, which gets it a catch-up frame.
+                        if is_next_frame {
+                            frame_gate.withhold_frames();
+                        }
+                    }
+                    Err(_) => deliver(cx),
                 }
             }
             self.event_item_ids = item_ids;
         }
         cx.end_scroll_container(container_axes);
+    }
+
+    fn step_scroll_animation(&mut self, cx: &mut Cx, event: &Event) {
+        let uid = self.widget_uid();
 
         // Handle auto-scroll during selection
         if let Some(mut scroll_state) = self.select_scroll_state.take() {
@@ -3802,24 +4353,30 @@ impl Widget for PortalList {
                 let bottom_edge = rect.pos.index(vi) + rect.size.index(vi);
                 let mouse_pos = scroll_state.last_abs.index(vi);
 
-                if mouse_pos < top_edge + scroll_margin {
+                if self.item_press.is_none() && mouse_pos < top_edge + scroll_margin {
                     // Mouse above viewport - scroll up (only if not already at top).
                     // Selection auto-scroll clips at the edges instead of stretching
                     // the rubber band: nothing would spring a selection's stretch back.
                     if self.first_id > self.range_start || self.first_scroll < 0.0 {
                         let distance = (top_edge + scroll_margin - mouse_pos).max(1.0);
                         let scroll_speed = (5.0 + distance * 0.5).clamp(5.0, 50.0);
+                        self.tail_range = false;
+                        self.detect_tail_in_draw = true;
                         self.delta_top_scroll(cx, scroll_speed, true, false, 0.0, false, true);
                         self.area.redraw(cx);
                     }
-                } else if mouse_pos > bottom_edge - scroll_margin {
+                } else if self.item_press.is_none() && mouse_pos > bottom_edge - scroll_margin {
                     // Mouse below viewport - scroll down (only if not already at end)
                     if !self.at_end {
                         let distance = (mouse_pos - (bottom_edge - scroll_margin)).max(1.0);
                         let scroll_speed = -(5.0 + distance * 0.5).clamp(5.0, 50.0);
+                        self.detect_tail_in_draw = true;
                         self.delta_top_scroll(cx, scroll_speed, true, false, 0.0, false, true);
                         self.area.redraw(cx);
                     }
+                }
+                if (mouse_pos < top_edge || mouse_pos > bottom_edge) && self.item_press.is_none() {
+                    self.extend_selection_to(cx, scroll_state.last_abs);
                 }
                 // Always request next frame while selecting
                 scroll_state.next_frame = cx.new_next_frame();
@@ -3835,6 +4392,7 @@ impl Widget for PortalList {
                 next_frame,
                 top_offset,
                 to_end,
+                ..
             } => {
                 if next_frame.is_event(event).is_some() {
                     // Copy values out of the borrow so we can call &self methods.
@@ -3842,10 +4400,13 @@ impl Widget for PortalList {
                     let delta_val = *delta;
                     let top_offset = *top_offset;
                     let to_end = *to_end;
+                    // With no draw since the last step, the list is out of sight and can't measure the rows it
+                    // passes. So it goes straight to where it thinks the target is, and finishes once it's drawn.
+                    let out_of_sight = !self.drawn_since_scroll_step;
 
                     // Going to the end lines up the bottom of the list with the bottom of the viewport.
                     let (aligned_id, goal) = if to_end {
-                        (self.range_end, self.viewport_size(cx))
+                        (self.range_end, self.viewport_size())
                     } else {
                         (target_id, top_offset.max(0.0))
                     };
@@ -3857,7 +4418,7 @@ impl Widget for PortalList {
                         Some(aligned_top) => smooth_scroll_step(
                             aligned_top,
                             goal,
-                            delta_val.abs(),
+                            if out_of_sight { f64::INFINITY } else { delta_val.abs() },
                             self.first_id == self.range_start && self.first_scroll >= 0.0,
                             self.at_end,
                         ),
@@ -3874,11 +4435,20 @@ impl Widget for PortalList {
                         }
                     };
 
-                    if let Some(step) = step {
+                    if out_of_sight {
+                        if let Some(step) = step {
+                            self.delta_top_scroll(cx, step, true, false, 0.0, false, false);
+                            self.area.redraw(cx);
+                        }
+                        if let ScrollState::ScrollingTo { waits_for_draw, .. } = &mut self.scroll_state {
+                            *waits_for_draw = true;
+                        }
+                    } else if let Some(step) = step {
                         if let ScrollState::ScrollingTo { next_frame, .. } = &mut self.scroll_state
                         {
                             *next_frame = cx.new_next_frame();
                         }
+                        self.drawn_since_scroll_step = false;
                         self.delta_top_scroll(cx, step, true, false, 0.0, false, false);
                         self.area.redraw(cx);
                     } else {
@@ -3963,7 +4533,7 @@ impl Widget for PortalList {
                     // velocity is softened against the headroom (huge flicks compress,
                     // gentle ones keep their feel), and the clamp below is a backstop.
                     let max_overscroll =
-                        self.area.rect(cx).size.index(self.vec_index) * RUBBER_BAND_TOUCH_RANGE;
+                        self.area.rect(cx).size.index(self.vec_index) * rubber_band_touch_range();
                     if clock.not_started() {
                         *v0 = soften_bounce_velocity(*v0, *x0, max_overscroll, *touch);
                     }
@@ -4045,7 +4615,9 @@ impl Widget for PortalList {
             }
             _ => (),
         }
+    }
 
+    fn handle_list_hit(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         let vi = self.vec_index;
         let is_scroll = matches!(event, Event::Scroll(_));
         if self.scroll_bar.is_area_captured(cx) {
@@ -4075,6 +4647,7 @@ impl Widget for PortalList {
                     delta -= e.scroll.y;
                 }
                 if is_owner || is_vertical_owner || (is_over && e.phase == ScrollPhase::Touched) {
+                    self.item_press = None;
                     self.handle_scroll(cx, e, delta);
                 }
             }
@@ -4158,481 +4731,16 @@ impl Widget for PortalList {
                     _ => (),
                     }
                 }
-                Hit::FingerDown(fe) => {
-                    // Who owns this press? A control that is dragged
-                    // continuously — a slider, a fader, a scroll bar, a
-                    // resizer — takes the pointer on its press, and from then
-                    // until the release the interaction is locked to it:
-                    // nothing else may take a gesture, a hover or a focus from
-                    // that same pointer. This list is exactly the host that
-                    // would break that rule, because `capture_overload` makes
-                    // it co-capture every press landing inside it, child
-                    // controls included — so the answer has to be asked for
-                    // rather than assumed from having been handed a hit. Its
-                    // own co-capture is `mine` and does not count.
-                    //
-                    // Only the MOUSE locks. A touch that starts on a control
-                    // may still drag-scroll the list under it, the way every
-                    // native list behaves, so `is_mouse_held_outside` answers
-                    // `false` for touch captures and the touch paths below are
-                    // left exactly as they were.
-                    // The gestures below ask with `self.area` alone: this
-                    // list's own scroll bar IS an outside holder to them, for
-                    // the reason spelled out on `own_press_areas`.
-                    let held_elsewhere = cx.fingers.is_mouse_held_outside(&[self.area]);
-                    // A press a child control holds is that control's, so this
-                    // list does not pull the key focus off it on the way past.
-                    // The focus asks with everything the list owns, its bar
-                    // included: a press on its own bar is its own press and
-                    // still brings the keyboard here.
-                    let held_by_another_widget =
-                        cx.fingers.is_mouse_held_outside(&self.own_press_areas());
-                    if self.grab_key_focus && !held_by_another_widget {
-                        cx.set_key_focus(self.area);
-                    }
-                    // A press that doesn't end up moving us off the end shouldn't stop
-                    // tailing, so let the next draw re-arm it like the scroll paths do.
-                    self.tail_range = false;
-                    self.detect_tail_in_draw = true;
-                    self.was_scrolling = match &self.scroll_state {
-                        ScrollState::Drag { samples, .. } => samples.len() > 1,
-                        // A press while anything moves the list (a coast, active finger
-                        // scrolling, the bounce) or whose own touch just stopped motion
-                        // is a stop, not a click. The bounce spring itself keeps settling.
-                        _ => self.motion_live(fe.time) || self.press_is_catch(fe.time),
-                    };
-                    // One press consumes the catch; later presses are ordinary clicks.
-                    self.touch_caught_motion_at = None;
-                    self.drag_claimed = false;
-
-                    // If the list was animating (flick, pulldown, etc.) when the user
-                    // tapped/clicked, suppress forwarding this entire gesture to children.
-                    // The tap should only stop the scroll, not activate a child widget.
-                    // If the list was NOT scrolling, clear any previous suppression.
-                    self.suppress_child_events = self.was_scrolling;
-
-                    // A press stops an active momentum fling or pulldown bounce, the "press to
-                    // catch the scroll" behavior that iOS, Android, and macOS all have. It runs
-                    // before the selection and drag branches below so it works even when the
-                    // list is `selectable`: on a selectable list a tap on text takes the
-                    // selection branch, which would otherwise leave the fling running. `Drag`
-                    // below still supersedes `Stopped` for drag-scroll, and `suppress_child_events`
-                    // (set above from `was_scrolling`) keeps this press from also activating a child.
-                    // A press kills the momentum stream outright, so a still-live trackpad
-                    // stream (e.g. a mouse click during a trackpad coast) can't restart
-                    // motion. A pulldown bounce is left running: stopping it would freeze
-                    // the list with an open gap at the top, and it settles on its own.
-                    self.momentum = MomentumStream::Idle;
-                    if let ScrollState::Flick { fling, parked, .. } = &self.scroll_state {
-                        // Remember the caught speed briefly: a quick same-direction
-                        // re-flick adds it back, so repeated flicks build up speed
-                        // the way Chrome and native scrollers allow. A hold, a tap,
-                        // or an opposite-direction flick discards it.
-                        self.caught_fling = (!parked).then_some((fling.velocity, fe.time));
-                        self.scroll_state = ScrollState::Stopped;
-                    }
-
-                    // Handle selection when selectable, but not if clicking on interactive items
-                    // Interactive also when something inside took this very
-                    // press (a row whose root is the control): the list waits
-                    // for the drag threshold before the finger is its own.
-                    let on_interactive = self.point_hits_interactive_item(cx, fe.abs)
-                        || cx.fingers.is_digit_captured_elsewhere(fe.digit_id, self.area);
-                    // A selection drag is a gesture of this list's, so it takes
-                    // a press only on bare text: not over an interactive item
-                    // (`on_interactive`), and not while a control owns the
-                    // mouse — a control whose own area the item walk misses
-                    // still holds the pointer, and `held_elsewhere` catches it.
-                    if self.selectable && fe.is_primary_hit() && !on_interactive && !held_elsewhere {
-                        let hit = self.hit_test_selection(cx, fe.abs);
-                        if let Some((item_id, char_idx)) = hit {
-                            cx.set_key_focus(self.area);
-                            if fe.device.is_touch() {
-                                cx.hide_clipboard_actions();
-                            }
-                            // Shift extends what is selected; a double click
-                            // takes the word, a triple click the whole entry
-                            // (a message, a tool line); a press starts afresh.
-                            let text = || self.items.get(&item_id).map(|i| i.widget.selection_get_full_text()).unwrap_or_default();
-                            let unit = match fe.tap_count {
-                                2 => {
-                                    let (a, b) = word_bounds(&text(), char_idx);
-                                    Some(((item_id, a), (item_id, b)))
-                                }
-                                n if n >= 3 => Some(((item_id, 0), (item_id, text().len()))),
-                                _ => None,
-                            };
-                            self.select_unit = unit;
-                            match unit {
-                                Some((a, b)) => {
-                                    self.selection_anchor = Some(a);
-                                    self.selection_cursor = Some(b);
-                                }
-                                None if fe.modifiers.shift && self.selection_anchor.is_some() => {
-                                    self.selection_cursor = Some((item_id, char_idx));
-                                }
-                                None => {
-                                    self.selection_anchor = Some((item_id, char_idx));
-                                    self.selection_cursor = Some((item_id, char_idx));
-                                }
-                            }
-                            self.is_selecting = true;
-                            self.select_scroll_state = Some(SelectScrollState {
-                                next_frame: cx.new_next_frame(),
-                                last_abs: fe.abs,
-                            });
-                            self.update_item_selections(cx);
-                        }
-                    } else if press_starts_drag_scroll(
-                        // On a selectable list the mouse selects; only touch drags it.
-                        self.drag_scrolling
-                            && !(self.selectable && !fe.device.is_touch())
-                            && (!fe.device.is_mouse() || cx.fingers.can_mouse_drag_scroll()),
-                        fe.is_primary_hit(),
-                        cx.is_scrolling_allowed_within(&self.area),
-                        fe.device.is_touch(),
-                        // Another drag scroller holding the press doesn't count: nested scrollers split a drag by axis.
-                        cx.fingers.is_mouse_held_outside_scrollers(&[self.area]),
-                    ) {
-                        // So a scroller around us can share this drag along an axis we don't take.
-                        cx.hold_scroll_drag(fe.digit_id, self.area);
-                        if self.is_drag_scroll_allowed(cx, fe.digit_id) {
-                            // A touch enters the drag state over interactive widgets
-                            // too — that is how a finger scrolls a list of buttons —
-                            // and the threshold below keeps a tap from micro-scrolling;
-                            // children use `was_tap()` to tell a tap from a drag on
-                            // FingerUp. A mouse press a control holds never gets here:
-                            // dragging a slider's thumb must not also scroll the list
-                            // the slider sits in. A nested scrollable that took the
-                            // drag keeps it.
-                            let initial = fe.abs.index(vi);
-                            self.scroll_state = ScrollState::Drag {
-                                samples: vec![ScrollSample {
-                                    abs: initial,
-                                    time: fe.time,
-                                }],
-                                initial_abs: initial,
-                                // When on interactive items, require a drag threshold before
-                                // committing to scroll (for both touch and mouse).
-                                // For non-interactive areas, commit immediately since
-                                // there's no ambiguity.
-                                committed: !on_interactive,
-                            };
-                        }
+                // While we hold a press, we also get every other finger that lands, wherever it lands, so we leave those be.
+                Hit::FingerDown(fe) if cx.fingers.find_digit_for_captured_area(self.area).is_some_and(|digit| digit != fe.digit_id) => {}
+                Hit::FingerDown(fe) => self.handle_finger_down(cx, &fe),
+                Hit::FingerLongPress(e) if self.item_press.is_some_and(|(digit, _, _)| digit == e.digit_id) => {
+                    if let Some((_, Some(item_id), _)) = self.item_press.take() {
+                        cx.widget_action(self.widget_uid(), PortalListAction::ItemContextMenu { item_id, abs: e.abs });
                     }
                 }
-                Hit::FingerMove(e) => {
-                    // The other half of the rule for the selection drag, asked
-                    // again on every move for the same reason the scroll drag
-                    // below asks again: the press and a control's capture can
-                    // land in either order inside one event, so a control can
-                    // take the pointer after this selection began. The moment
-                    // it does the selection stands down, keeping what it has
-                    // already selected but extending it no further.
-                    if self.is_selecting
-                        && selection_drag_stands_down(
-                            e.device.is_touch(),
-                            cx.fingers.is_mouse_held_outside(&[self.area]),
-                        )
-                    {
-                        self.is_selecting = false;
-                        self.select_scroll_state = None;
-                    }
-                    // Handle selection when selecting
-                    if self.is_selecting {
-                        cx.set_cursor(MouseCursor::Text);
-
-                        // Update last_abs for auto-scroll
-                        if let Some(state) = &mut self.select_scroll_state {
-                            state.last_abs = e.abs;
-                        }
-
-                        // Update cursor position
-                        let hit = self.hit_test_selection(cx, e.abs);
-                        if let Some(at) = hit {
-                            let (anchor, cursor) = extend_from_unit(self.select_unit, self.selection_anchor, at);
-                            self.selection_anchor = anchor;
-                            self.selection_cursor = Some(cursor);
-                            self.update_item_selections(cx);
-                        }
-                    } else {
-                        // Only update cursor for mouse — skip the expensive
-                        // interactive-widget hit test for touch events entirely.
-                        if !e.device.is_touch() && !self.point_hits_interactive_item(cx, e.abs) {
-                            cx.set_cursor(MouseCursor::Default);
-                        }
-                        // The other half of the rule, asked again on every move:
-                        // a press and a child's capture can land in either order
-                        // within one event, and a control may take the pointer
-                        // after this drag started. The moment something else owns
-                        // the mouse this drag stands down — and gives the children
-                        // back the events it was swallowing.
-                        if matches!(self.scroll_state, ScrollState::Drag { .. })
-                            && drag_scroll_stands_down(
-                                e.device.is_touch(),
-                                cx.fingers.is_mouse_held_outside_scrollers(&[self.area]),
-                            )
-                        {
-                            self.scroll_state = ScrollState::Stopped;
-                            self.suppress_child_events = false;
-                        }
-                        // A list that only rubber-bands yields its drag to a scrollable around it.
-                        if matches!(self.scroll_state, ScrollState::Drag { .. })
-                            && !cx.is_scroll_drag_owner(e.digit_id, vi, self.area)
-                        {
-                            self.scroll_state = ScrollState::Stopped;
-                            self.suppress_child_events = false;
-                        }
-                        // A drag we share with a scroller along the other axis keeps to the way it started out,
-                        // so it doesn't need to be mostly along our axis below.
-                        let direction = match self.scroll_state {
-                            ScrollState::Drag { .. } if !self.drag_claimed => {
-                                cx.lock_scroll_drag(e.digit_id, e.abs - e.abs_start)
-                            }
-                            _ => Some(ScrollDirection::Free),
-                        };
-                        if matches!(direction, Some(direction) if !direction.allows(vi)) {
-                            self.scroll_state = ScrollState::Stopped;
-                            self.suppress_child_events = false;
-                        }
-                        let is_shared = cx.fingers.is_scroll_drag_shared(e.digit_id);
-                        // Scrolling takes the finger the moment it is committed
-                        // and past the threshold, once: this list becomes the
-                        // gesture's one owner and the presses its children
-                        // took end at once, cancelled (whatever the finger's
-                        // point, whatever gets recycled later). A finger
-                        // another scroller already owns is not this list's —
-                        // it stands down.
-                        // Ownership needs intent: travel along this list's axis
-                        // past the threshold and at least as far as across it —
-                        // whether or not the press committed at once on bare
-                        // content. Until then the drag only tracks the finger.
-                        let travel = e.abs - e.abs_start;
-                        let across_axis = if vi == Vec2Index::X { Vec2Index::Y } else { Vec2Index::X };
-                        let (along, across) = (travel.index(vi).abs(), travel.index(across_axis).abs());
-                        // Touch only: a mouse drag keeps its desktop behaviour —
-                        // it takes the pointer on its first move over bare
-                        // content, past the threshold over an interactive row.
-                        let intent = direction.is_some()
-                            && match &self.scroll_state {
-                                ScrollState::Drag { committed, .. } if !e.device.is_touch() => {
-                                    *committed || along >= self.drag_scroll_threshold
-                                }
-                                ScrollState::Drag { .. } => {
-                                    along >= touch_drag_slop(self.drag_scroll_threshold, true)
-                                        && (along >= across || is_shared)
-                                }
-                                _ => false,
-                            };
-                        let takes = intent && !self.drag_claimed;
-                        let mut just_claimed = false;
-                        if takes {
-                            if cx.claim_finger_gesture(e.digit_id, self.area) {
-                                self.drag_claimed = true;
-                                just_claimed = true;
-                                let cancel = Event::FingerCancel(FingerCancelEvent {
-                                    window_id: e.window_id,
-                                    digit_id: e.digit_id,
-                                    device: e.device.clone(),
-                                    abs: e.abs,
-                                    time: e.time,
-                                    modifiers: e.modifiers,
-                                });
-                                // Every entry the list holds — the live items in
-                                // order, then the recycled ones (a row recycled
-                                // while pressed still owes its press an end).
-                                let mut ids: Vec<usize> = self.items.keys().copied().collect();
-                                ids.sort_unstable();
-                                let mut owed: Vec<WidgetRef> = ids
-                                    .iter()
-                                    .filter_map(|id| self.items.get(id).map(|item| item.widget.clone()))
-                                    .collect();
-                                let mut templates: Vec<_> = self.reusable_items.keys().copied().collect();
-                                templates.sort_unstable();
-                                for template in templates {
-                                    owed.extend(self.reusable_items[&template].iter().map(|item| item.widget.clone()));
-                                }
-                                for widget in owed {
-                                    let item_uid = widget.widget_uid();
-                                    cx.group_widget_actions(uid, item_uid, |cx| {
-                                        widget.handle_event(cx, &cancel, scope);
-                                    });
-                                }
-                            } else {
-                                // Another scroller owns this finger: stand down.
-                                // Its terminal cancel arrives as a cancelled
-                                // FingerUp below; nothing flings.
-                                self.scroll_state = ScrollState::Stopped;
-                                self.suppress_child_events = false;
-                            }
-                        }
-                        if let ScrollState::Drag {
-                            samples,
-                            initial_abs,
-                            committed,
-                        } = &mut self.scroll_state
-                        {
-                            let new_abs = e.abs.index(vi);
-
-                            // Not the list's finger yet: track samples, don't scroll.
-                            if !self.drag_claimed {
-                                push_sample(samples, new_abs, e.time);
-                                return;
-                            }
-                            *committed = true;
-                            self.suppress_child_events = true;
-                            // The claiming move scrolls by the travel since the
-                            // press (on Android less the touch slop, so the
-                            // content doesn't jump and stays under the finger).
-                            let from = if just_claimed {
-                                let slop = touch_drag_slop(self.drag_scroll_threshold, e.device.is_touch());
-                                drag_origin(*initial_abs, new_abs, slop, e.device.is_touch())
-                            } else {
-                                samples.last().unwrap().abs
-                            };
-                            push_sample(samples, new_abs, e.time);
-                            // Android keeps sending moves for a still finger.
-                            if new_abs != from {
-                                self.delta_top_scroll(cx, new_abs - from, false, false, 0.0, true, true);
-                                self.area.redraw(cx);
-                            }
-                        }
-                    }
-                }
-                Hit::FingerUp(fe) if fe.is_primary_hit() => {
-                    if fe.cancelled && cx.fingers.press_taken_away(fe.digit_id) {
-                        self.stop_all_scroll_motion();
-                        self.is_selecting = false;
-                        self.select_scroll_state = None;
-                        self.suppress_child_events = false;
-                        self.drag_claimed = false;
-                        if self.first_id == self.range_start {
-                            self.first_scroll = self.first_scroll.min(0.0);
-                        }
-                        self.area.redraw(cx);
-                        return;
-                    }
-                    // The press's release settles the fate of any fling it caught:
-                    // only a qualifying same-direction flick below adds it back.
-                    // A tap or a slow lift discards it — a catch stays a stop.
-                    let caught_fling = self.caught_fling.take();
-
-                    // End selection if we were selecting
-                    if self.is_selecting {
-                        self.is_selecting = false;
-                        self.select_scroll_state = None;
-                    }
-
-                    // A press taken away offers no clipboard actions.
-                    if self.selectable && fe.device.is_touch() && !fe.cancelled {
-                        let has_selection = self.has_selection();
-                        if has_selection {
-                            let selection_rect = self.selection_clipboard_rect(cx);
-                            cx.show_clipboard_actions(true, selection_rect, cx.keyboard_shift);
-                        } else {
-                            cx.hide_clipboard_actions();
-                        }
-                    }
-
-                    // Always clear touch drag scrolling active flag on finger up.
-                    self.suppress_child_events = false;
-                    // The fingers are off the screen, so no stretch is being held
-                    // (mirrors the trackpad ScrollPhase::Ended clear); the Pulldown
-                    // seeds below own any remaining overscroll from here.
-                    self.stretching = false;
-
-                    if let ScrollState::Drag {
-                        samples, committed, ..
-                    } = &mut self.scroll_state
-                    {
-                        // If the drag never owned the finger (it didn't travel along
-                        // the list past the threshold), just stop — this was a tap,
-                        // not a scroll.
-                        if !*committed || !self.drag_claimed {
-                            self.was_scrolling = false;
-                            self.scroll_state = ScrollState::Stopped;
-                        } else {
-                            // Estimate the release velocity (pixels/second) like a native
-                            // VelocityTracker (see `scroll_motion`): oldest→newest of the last
-                            // ~4 finger positions. `abs` is the finger position along the scroll
-                            // axis in the same pixel units as `first_scroll`, so this is
-                            // directly a scroll velocity.
-                            // The lift is the path's last sample: a finger that
-                            // rested (or was cancelled) before it let go ages the
-                            // earlier samples out and releases at rest, as a
-                            // native velocity tracker does with the up event.
-                            push_sample(samples, fe.abs.index(vi), fe.time);
-                            // Taken away: no fling, any overscroll settles from rest.
-                            let (release_velocity, total_delta) = if fe.cancelled {
-                                (0.0, 0.0)
-                            } else {
-                                estimate_release_velocity(samples)
-                            };
-                            // Cap to a sane maximum flick speed (px/s). `flick_scroll_maximum`
-                            // is a per-frame value; ×60 converts it to per-second.
-                            // Minimum release speed (px/s) below which a lift is treated as a stop,
-                            // not a fling. `flick_scroll_minimum` is per-frame; ×60 → per-second.
-                            // On Android a touch uses the platform's own limits.
-                            let (min_velocity, max_velocity) = touch_fling_limits(
-                                self.flick_scroll_minimum * PER_FRAME_TO_PER_SECOND,
-                                self.flick_scroll_maximum * PER_FRAME_TO_PER_SECOND,
-                                fe.device.is_touch(),
-                            );
-                            let release_velocity =
-                                release_velocity.clamp(-max_velocity, max_velocity);
-                            if self.bounce_at_start
-                                && self.first_id == self.range_start
-                                && self.first_scroll > 0.0
-                            {
-                                self.scroll_state = ScrollState::Pulldown {
-                                    next_frame: cx.new_next_frame(),
-                                    x0: self.first_scroll,
-                                    v0: release_velocity,
-                                    clock: FrameClock::default(),
-                                    at_start: true,
-                                    touch: true,
-                                };
-                            } else if self.bounce_at_end && self.bounce_overshoot > 0.0 {
-                                // The lift velocity carries into the bounce here too:
-                                // positive into the overscroll, so a flick released
-                                // mid-stretch springs farther before returning.
-                                self.scroll_state = ScrollState::Pulldown {
-                                    next_frame: cx.new_next_frame(),
-                                    x0: self.bounce_overshoot,
-                                    v0: -release_velocity,
-                                    clock: FrameClock::default(),
-                                    at_start: false,
-                                    touch: true,
-                                };
-                            } else if total_delta.abs() > FLING_MIN_TOTAL_DELTA
-                                && release_velocity.abs() > min_velocity
-                            {
-                                // Fling boost: a quick same-direction re-flick adds the
-                                // speed of the fling this press caught, so repeated
-                                // flicks build up speed like native scrollers allow.
-                                let release_velocity = match caught_fling {
-                                    Some((caught_velocity, caught_at))
-                                        if caught_velocity * release_velocity > 0.0
-                                            && fe.time - caught_at
-                                                < FLING_BOOST_MAX_DWELL =>
-                                    {
-                                        (release_velocity + caught_velocity)
-                                            .clamp(-max_velocity, max_velocity)
-                                    }
-                                    _ => release_velocity,
-                                };
-                                self.scroll_state = ScrollState::Flick {
-                                    fling: Fling::new(release_velocity, self.fling_decel),
-                                    next_frame: cx.new_next_frame(),
-                                    parked: false,
-                                };
-                            } else {
-                                self.was_scrolling = false;
-                                self.scroll_state = ScrollState::Stopped;
-                            }
-                        }
-                    }
-                }
+                Hit::FingerMove(e) => self.handle_finger_move(cx, &e, scope),
+                Hit::FingerUp(fe) if fe.is_primary_hit() => self.handle_finger_up(cx, &fe),
                 Hit::FingerHoverIn(fhe) | Hit::FingerHoverOver(fhe) if self.selectable => {
                     // Only set Text cursor if not over an interactive item
                     // (interactive items like links will set their own cursor, e.g., Hand)
@@ -4643,7 +4751,7 @@ impl Widget for PortalList {
                 Hit::KeyFocus(_) => {}
                 Hit::KeyFocusLost(_) => {
                     // Clear selection when losing focus (if selectable)
-                    if self.selectable && self.has_selection() {
+                    if self.selectable && self.selection_anchor.is_some() {
                         self.clear_selection(cx);
                     }
                 }
@@ -4671,21 +4779,538 @@ impl Widget for PortalList {
         }
     }
 
-    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        if self.draw_state.begin(cx, ListDrawState::Begin) {
-            self.begin(cx, walk);
-            return DrawStep::make_step();
+    fn handle_finger_down(&mut self, cx: &mut Cx, fe: &FingerDownEvent) {
+        let uid = self.widget_uid();
+        let vi = self.vec_index;
+        // Who owns this press? A control that is dragged
+        // continuously — a slider, a fader, a scroll bar, a
+        // resizer — takes the pointer on its press, and from then
+        // until the release the interaction is locked to it:
+        // nothing else may take a gesture, a hover or a focus from
+        // that same pointer. This list is exactly the host that
+        // would break that rule, because `capture_overload` makes
+        // it co-capture every press landing inside it, child
+        // controls included — so the answer has to be asked for
+        // rather than assumed from having been handed a hit. Its
+        // own co-capture is `mine` and does not count.
+        //
+        // Only the MOUSE locks. A touch that starts on a control
+        // may still drag-scroll the list under it, the way every
+        // native list behaves, so `is_mouse_held_outside` answers
+        // `false` for touch captures and the touch paths below are
+        // left exactly as they were.
+        // The gestures below ask with `self.area` alone: this
+        // list's own scroll bar IS an outside holder to them, for
+        // the reason spelled out on `own_press_areas`.
+        let held_elsewhere = cx.fingers.is_mouse_held_outside(&[self.area]);
+        // A press a child control holds is that control's, so this
+        // list does not pull the key focus off it on the way past.
+        // The focus asks with everything the list owns, its bar
+        // included: a press on its own bar is its own press and
+        // still brings the keyboard here.
+        let held_by_another_widget =
+            cx.fingers.is_mouse_held_outside(&self.own_press_areas());
+        // A touch waits until it's a tap, so a drag that scrolls us keeps the keyboard up.
+        if self.grab_key_focus && !fe.device.is_touch() && !held_by_another_widget {
+            cx.set_key_focus_from_user(self.area);
         }
-        if self.draw_state.get().is_some() {
-            self.scan_spawned.draw(cx, scope);
-            self.end(cx);
-            self.draw_state.end();
+        self.was_scrolling = match &self.scroll_state {
+            ScrollState::Drag { samples, .. } => samples.len() > 1,
+            // A press while anything moves the list (a coast, active finger
+            // scrolling, the bounce) or whose own touch just stopped motion
+            // is a stop, not a click.
+            _ => self.motion_live(fe.time) || self.press_is_catch(fe.time),
+        };
+        // A resting press can grow a row before the next draw. Keep following
+        // until a drag or selection scroll moves away. A press that catches
+        // motion lets the next draw re-arm tailing if it stopped at the end.
+        if self.was_scrolling {
+            self.tail_range = false;
+            self.detect_tail_in_draw = true;
         }
-        DrawStep::done()
+        // Stopping us is part of scrolling, so it keeps the keyboard up like our drags do.
+        if self.was_scrolling && !self.hide_keyboard_on_scroll {
+            cx.fingers.mark_press_as_keeping_key_focus(fe.digit_id);
+        }
+        // One press consumes the catch; later presses are ordinary clicks.
+        self.touch_caught_motion_at = None;
+        self.drag_claimed = false;
+
+        // If the list was animating (flick, pulldown, etc.) when the user
+        // tapped/clicked, suppress forwarding this entire gesture to children.
+        // The tap should only stop the scroll, not activate a child widget.
+        // If the list was NOT scrolling, clear any previous suppression.
+        self.suppress_child_events = self.was_scrolling;
+
+        // A press stops an active momentum fling or pulldown bounce, the "press to
+        // catch the scroll" behavior that iOS, Android, and macOS all have. It runs
+        // before the selection and drag branches below so it works even when the
+        // list is `selectable`: on a selectable list a tap on text takes the
+        // selection branch, which would otherwise leave the fling running. `Drag`
+        // below still supersedes `Stopped` for drag-scroll, and `suppress_child_events`
+        // (set above from `was_scrolling`) keeps this press from also activating a child.
+        // A press kills the momentum stream outright, so a still-live trackpad
+        // stream (e.g. a mouse click during a trackpad coast) can't restart
+        // motion. A press that can drag holds a pulldown bounce where it is,
+        // and its lift springs it back.
+        self.momentum = MomentumStream::Idle;
+        if let ScrollState::Flick { fling, parked, .. } = &self.scroll_state {
+            // Remember the caught speed briefly: a quick same-direction
+            // re-flick adds it back, so repeated flicks build up speed
+            // the way Chrome and native scrollers allow. A hold, a tap,
+            // or an opposite-direction flick discards it.
+            self.caught_fling = (!parked).then_some((fling.velocity, fe.time));
+            self.scroll_state = ScrollState::Stopped;
+        }
+
+        // Handle selection when selectable, but not if clicking on interactive items
+        // Interactive also when something inside took this very
+        // press (a row whose root is the control): the list waits
+        // for the drag threshold before the finger is its own.
+        let on_interactive = self.point_hits_interactive_item(cx, fe.abs)
+            || cx.fingers.is_digit_captured_elsewhere(fe.digit_id, self.area);
+        // A selection drag is a gesture of this list's, so it takes
+        // a press only on bare text: not over an interactive item
+        // (`on_interactive`), and not while a control owns the
+        // mouse — a control whose own area the item walk misses
+        // still holds the pointer, and `held_elsewhere` catches it.
+        self.item_press = None;
+        if self.emit_item_actions {
+            if fe.mouse_button().is_some_and(|b| b.is_secondary()) {
+                if let Some(item_id) = self.secondary_menu_item(cx, fe.abs) {
+                    cx.widget_action(uid, PortalListAction::ItemContextMenu { item_id, abs: fe.abs });
+                }
+            } else if fe.is_primary_hit() && !on_interactive && !held_elsewhere && !self.was_scrolling {
+                self.item_press = Some((fe.digit_id, self.item_at(cx, fe.abs), fe.tap_count));
+            }
+        }
+        if self.selectable && fe.is_primary_hit() && !on_interactive && !held_elsewhere
+            && !(self.emit_item_actions && fe.is_touch()) {
+            let hit = self.hit_test_selection(cx, fe.abs);
+            if let Some((item_id, char_idx)) = hit {
+                // A mouse drag selects, so no scroller around us takes it over. A touch drag still scrolls.
+                if !fe.device.is_touch() {
+                    cx.claim_finger_drag(fe.digit_id);
+                }
+                cx.set_key_focus_from_user(self.area);
+                if fe.device.is_touch() {
+                    cx.hide_clipboard_actions();
+                }
+                // Shift extends the range; repeated clicks select a word, then a paragraph or entry.
+                let text = || self.items.get(&item_id).map(|i| i.widget.selection_get_full_text()).unwrap_or_default();
+                let unit = match fe.tap_count {
+                    2 => {
+                        let (a, b) = word_bounds(&text(), char_idx);
+                        Some(((item_id, a), (item_id, b)))
+                    }
+                    n if n >= 3 && self.triple_click_paragraph => {
+                        let text = text();
+                        let (before, after) = text.split_at(text.floor_char_boundary(char_idx));
+                        let start = before.rfind('\n').map_or(0, |i| i + 1);
+                        let end = after.find('\n').map_or(text.len(), |i| before.len() + i);
+                        Some(((item_id, start), (item_id, end)))
+                    }
+                    n if n >= 3 => Some(((item_id, 0), (item_id, text().len()))),
+                    _ => None,
+                };
+                self.select_unit = unit;
+                match unit {
+                    Some((a, b)) => {
+                        self.selection_anchor = Some(a);
+                        self.selection_cursor = Some(b);
+                    }
+                    None if fe.modifiers.shift && self.selection_anchor.is_some() => {
+                        self.selection_cursor = Some((item_id, char_idx));
+                    }
+                    None => {
+                        self.selection_anchor = Some((item_id, char_idx));
+                        self.selection_cursor = Some((item_id, char_idx));
+                    }
+                }
+                self.is_selecting = true;
+                self.select_scroll_state = Some(SelectScrollState {
+                    next_frame: cx.new_next_frame(),
+                    last_abs: fe.abs,
+                });
+                self.update_item_selections(cx);
+            }
+        } else if press_starts_drag_scroll(
+            // On a selectable list the mouse selects; only touch drags it.
+            self.drag_scrolling
+                && !(self.selectable && !fe.device.is_touch())
+                && (!fe.device.is_mouse() || cx.fingers.can_mouse_drag_scroll()),
+            fe.is_primary_hit(),
+            cx.is_scrolling_allowed_within(&self.area),
+            fe.device.is_touch(),
+            // Another drag scroller holding the press doesn't count: nested scrollers split a drag by axis.
+            // Nor does a widget inside us like a button, since we take the press from it once it's a drag.
+            self.is_mouse_held_outside_drag_scroll(cx),
+        ) {
+            // So a scroller around us can share this drag along an axis we don't take.
+            cx.hold_scroll_drag(fe.digit_id, self.area);
+            if self.is_drag_scroll_allowed(cx, fe.digit_id) {
+                // A touch enters the drag state over interactive widgets
+                // too — that is how a finger scrolls a list of buttons —
+                // and the threshold below keeps a tap from micro-scrolling;
+                // children use `was_tap()` to tell a tap from a drag on
+                // FingerUp. So does a mouse press, unless a control that
+                // claimed its drag holds it: dragging a slider's thumb must
+                // not also scroll the list the slider sits in. A nested
+                // scrollable that took the drag keeps it.
+                let initial = fe.abs.index(vi);
+                self.scroll_state = ScrollState::Drag {
+                    samples: vec![ScrollSample {
+                        abs: initial,
+                        time: fe.time,
+                    }],
+                    initial_abs: initial,
+                    // When on interactive items, require a drag threshold before
+                    // committing to scroll (for both touch and mouse).
+                    // For non-interactive areas, commit immediately since
+                    // there's no ambiguity.
+                    committed: !on_interactive,
+                    has_traveled: false,
+                };
+            }
+        }
+    }
+
+    fn handle_finger_move(&mut self, cx: &mut Cx, e: &FingerMoveEvent, scope: &mut Scope) {
+        let uid = self.widget_uid();
+        let vi = self.vec_index;
+        if self.item_press.is_some() && e.move_distance() >= TAP_COUNT_DISTANCE {
+            self.item_press = None;
+        }
+        // The other half of the rule for the selection drag, asked
+        // again on every move for the same reason the scroll drag
+        // below asks again: the press and a control's capture can
+        // land in either order inside one event, so a control can
+        // take the pointer after this selection began. The moment
+        // it does the selection stands down, keeping what it has
+        // already selected but extending it no further.
+        if self.is_selecting
+            && selection_drag_stands_down(
+                e.device.is_touch(),
+                cx.fingers.is_mouse_held_outside(&[self.area]),
+            )
+        {
+            self.is_selecting = false;
+            self.select_scroll_state = None;
+        }
+        // Handle selection when selecting
+        if self.is_selecting {
+            cx.set_cursor(MouseCursor::Text);
+
+            // Update last_abs for auto-scroll
+            if let Some(state) = &mut self.select_scroll_state {
+                state.last_abs = e.abs;
+            }
+
+            // Update cursor position
+            self.extend_selection_to(cx, e.abs);
+        } else {
+            // Only update cursor for mouse — skip the expensive
+            // interactive-widget hit test for touch events entirely.
+            if !e.device.is_touch() && !self.point_hits_interactive_item(cx, e.abs) {
+                cx.set_cursor(MouseCursor::Default);
+            }
+            // The other half of the rule, asked again on every move:
+            // a press and a child's capture can land in either order
+            // within one event, and a control may take the pointer
+            // after this drag started. The moment something else owns
+            // the mouse this drag stands down — and gives the children
+            // back the events it was swallowing.
+            if matches!(self.scroll_state, ScrollState::Drag { .. })
+                && drag_scroll_stands_down(
+                    e.device.is_touch(),
+                    self.is_mouse_held_outside_drag_scroll(cx),
+                )
+            {
+                self.scroll_state = ScrollState::Stopped;
+                self.suppress_child_events = false;
+            }
+            // A list that only rubber-bands yields its drag to a scrollable around it.
+            if matches!(self.scroll_state, ScrollState::Drag { .. })
+                && !cx.is_scroll_drag_owner(e.digit_id, vi, self.area)
+            {
+                self.scroll_state = ScrollState::Stopped;
+                self.suppress_child_events = false;
+            }
+            // A drag we share with a scroller along the other axis keeps to the way it started out,
+            // so it doesn't need to be mostly along our axis below.
+            let direction = match self.scroll_state {
+                ScrollState::Drag { .. } if !self.drag_claimed => {
+                    cx.lock_scroll_drag(e.digit_id, e.abs - e.abs_start)
+                }
+                _ => Some(ScrollDirection::Free),
+            };
+            if matches!(direction, Some(direction) if !direction.allows(vi)) {
+                self.scroll_state = ScrollState::Stopped;
+                self.suppress_child_events = false;
+            }
+            let is_shared = cx.fingers.is_scroll_drag_shared(e.digit_id);
+            // Scrolling takes the finger the moment it is committed
+            // and past the threshold, once: this list becomes the
+            // gesture's one owner and the presses its children
+            // took end at once, cancelled (whatever the finger's
+            // point, whatever gets recycled later). A finger
+            // another scroller already owns is not this list's —
+            // it stands down.
+            // Ownership needs intent: travel along this list's axis
+            // past the threshold and at least as far as across it —
+            // whether or not the press committed at once on bare
+            // content. Until then the drag only tracks the finger.
+            let travel = e.abs - e.abs_start;
+            let across_axis = if vi == Vec2Index::X { Vec2Index::Y } else { Vec2Index::X };
+            let (along, across) = (travel.index(vi).abs(), travel.index(across_axis).abs());
+            // A mouse drag takes the pointer on its first move over bare content, and over an
+            // interactive row once it goes past the threshold, mostly along us like a touch.
+            let intent = direction.is_some()
+                && match &self.scroll_state {
+                    ScrollState::Drag { committed, .. } if !e.device.is_touch() => {
+                        *committed || (along >= self.drag_scroll_threshold && (along >= across || is_shared))
+                    }
+                    ScrollState::Drag { .. } => {
+                        along >= touch_drag_slop(self.drag_scroll_threshold, true)
+                            && (along >= across || is_shared)
+                    }
+                    _ => false,
+                };
+            let takes = intent && !self.drag_claimed;
+            let mut just_claimed = false;
+            if takes {
+                if cx.claim_finger_gesture(e.digit_id, self.area) {
+                    self.drag_claimed = true;
+                    just_claimed = true;
+                    let cancel = Event::FingerCancel(FingerCancelEvent {
+                        window_id: e.window_id,
+                        digit_id: e.digit_id,
+                        device: e.device.clone(),
+                        abs: e.abs,
+                        time: e.time,
+                        modifiers: e.modifiers,
+                    });
+                    // Every entry the list holds — the live items in
+                    // order, then the recycled ones (a row recycled
+                    // while pressed still owes its press an end).
+                    let mut ids: Vec<usize> = self.items.keys().copied().collect();
+                    ids.sort_unstable();
+                    let mut owed: Vec<WidgetRef> = ids
+                        .iter()
+                        .filter_map(|id| self.items.get(id).map(|item| item.widget.clone()))
+                        .collect();
+                    let mut templates: Vec<_> = self.reusable_items.keys().copied().collect();
+                    templates.sort_unstable();
+                    for template in templates {
+                        owed.extend(self.reusable_items[&template].iter().map(|item| item.widget.clone()));
+                    }
+                    for widget in owed {
+                        let item_uid = widget.widget_uid();
+                        cx.group_widget_actions(uid, item_uid, |cx| {
+                            widget.handle_event(cx, &cancel, scope);
+                        });
+                    }
+                } else {
+                    // Another scroller owns this finger: stand down.
+                    // Its terminal cancel arrives as a cancelled
+                    // FingerUp below; nothing flings.
+                    self.scroll_state = ScrollState::Stopped;
+                    self.suppress_child_events = false;
+                }
+            }
+            if let ScrollState::Drag {
+                samples,
+                initial_abs,
+                committed,
+                has_traveled,
+            } = &mut self.scroll_state
+            {
+                let new_abs = e.abs.index(vi);
+                // It's a scroll once it goes the tap distance along our axis, in a direction we can take.
+                *has_traveled |= travel.index(vi).abs() >= TAP_COUNT_DISTANCE
+                    && ScrollDirection::from_travel(travel).is_some_and(|direction| direction.allows(vi));
+
+                // Not the list's finger yet: track samples, don't scroll.
+                if !self.drag_claimed {
+                    push_sample(samples, new_abs, e.time);
+                    return;
+                }
+                *committed = true;
+                self.suppress_child_events = true;
+                if *has_traveled && !self.hide_keyboard_on_scroll {
+                    cx.fingers.mark_press_as_keeping_key_focus(e.digit_id);
+                }
+                // The claiming move scrolls by the travel since the
+                // press (on Android less the touch slop, so the
+                // content doesn't jump and stays under the finger),
+                // or by its own step when the list does not catch up.
+                let from = if just_claimed && self.drag_catches_up {
+                    let slop = touch_drag_slop(self.drag_scroll_threshold, e.device.is_touch());
+                    drag_origin(*initial_abs, new_abs, slop, e.device.is_touch())
+                } else {
+                    samples.last().unwrap().abs
+                };
+                push_sample(samples, new_abs, e.time);
+                // Android keeps sending moves for a still finger.
+                if new_abs != from {
+                    // A draw before the drag got going may have found us still at the end, so moving away
+                    // from it stops following it, and a later draw that finds us there follows it again.
+                    if new_abs > from {
+                        self.tail_range = false;
+                    }
+                    self.detect_tail_in_draw = true;
+                    self.delta_top_scroll(cx, new_abs - from, false, false, 0.0, true, true);
+                    self.area.redraw(cx);
+                }
+            }
+        }
+    }
+
+    fn handle_finger_up(&mut self, cx: &mut Cx, fe: &FingerUpEvent) {
+        let uid = self.widget_uid();
+        let vi = self.vec_index;
+        if let Some((digit, item_id, taps)) = self.item_press.take() {
+            if digit == fe.digit_id && fe.is_over && fe.was_tap() && !self.drag_claimed
+                && !(self.selectable && !fe.is_touch() && fe.modifiers.shift)
+                && !cx.fingers.is_digit_captured_elsewhere(digit, self.area)
+                && item_id == self.item_at(cx, fe.abs) && !self.point_hits_interactive_item(cx, fe.abs) {
+                cx.widget_action(uid, PortalListAction::ItemClicked { item_id, abs: fe.abs, taps, modifiers: fe.modifiers });
+            }
+        }
+        // A tap that only stopped us is part of scrolling, so it leaves the key focus be.
+        if self.grab_key_focus && fe.device.is_touch() && fe.is_over && fe.was_tap()
+            && !self.was_scrolling
+            && !cx.fingers.is_press_keeping_key_focus(fe.digit_id)
+        {
+            cx.set_key_focus_from_user(self.area);
+        }
+        if fe.cancelled && cx.fingers.press_taken_away(fe.digit_id) {
+            self.stop_all_scroll_motion();
+            self.is_selecting = false;
+            self.select_scroll_state = None;
+            self.suppress_child_events = false;
+            self.drag_claimed = false;
+            if self.first_id == self.range_start {
+                self.first_scroll = self.first_scroll.min(0.0);
+            }
+            self.area.redraw(cx);
+            return;
+        }
+        // The press's release settles the fate of any fling it caught:
+        // only a qualifying same-direction flick below adds it back.
+        // A tap or a slow lift discards it — a catch stays a stop.
+        let caught_fling = self.caught_fling.take();
+
+        // End selection if we were selecting
+        if self.is_selecting {
+            self.is_selecting = false;
+            self.select_scroll_state = None;
+        }
+
+        // A press taken away offers no clipboard actions.
+        if self.selectable && !self.emit_item_actions && fe.device.is_touch() && !fe.cancelled {
+            let has_selection = self.has_selection();
+            if has_selection {
+                let selection_rect = self.selection_clipboard_rect(cx);
+                cx.show_clipboard_actions(true, selection_rect, cx.keyboard_shift);
+            } else {
+                cx.hide_clipboard_actions();
+            }
+        }
+
+        // Always clear touch drag scrolling active flag on finger up.
+        self.suppress_child_events = false;
+        // The fingers are off the screen, so no stretch is being held
+        // (mirrors the trackpad ScrollPhase::Ended clear); the Pulldown
+        // seeds below own any remaining overscroll from here.
+        self.stretching = false;
+
+        if let ScrollState::Drag {
+            samples, committed, ..
+        } = &mut self.scroll_state
+        {
+            // A tap at rest just stops. One that stopped us lets go like a drag
+            // released at rest, so a bounce it caught springs back.
+            let is_tap = !*committed || !self.drag_claimed;
+            if is_tap && !self.was_scrolling {
+                self.scroll_state = ScrollState::Stopped;
+            } else {
+                // Estimate the release velocity (pixels/second) like a native
+                // VelocityTracker (see `scroll_motion`): oldest→newest of the last
+                // ~4 finger positions. `abs` is the finger position along the scroll
+                // axis in the same pixel units as `first_scroll`, so this is
+                // directly a scroll velocity.
+                // The lift is the path's last sample: a finger that
+                // rested (or was cancelled) before it let go ages the
+                // earlier samples out and releases at rest, as a
+                // native velocity tracker does with the up event.
+                push_sample(samples, fe.abs.index(vi), fe.time);
+                // Taken away: no fling, any overscroll settles from rest.
+                let (release_velocity, total_delta) = if fe.cancelled || is_tap {
+                    (0.0, 0.0)
+                } else {
+                    estimate_release_velocity(samples)
+                };
+                // Cap to a sane maximum flick speed (px/s). `flick_scroll_maximum`
+                // is a per-frame value; ×60 converts it to per-second.
+                // Minimum release speed (px/s) below which a lift is treated as a stop,
+                // not a fling. `flick_scroll_minimum` is per-frame; ×60 → per-second.
+                // On Android a touch uses the platform's own limits.
+                let (min_velocity, max_velocity) = touch_fling_limits(
+                    self.flick_scroll_minimum * PER_FRAME_TO_PER_SECOND,
+                    self.flick_scroll_maximum * PER_FRAME_TO_PER_SECOND,
+                    fe.device.is_touch(),
+                );
+                let release_velocity =
+                    release_velocity.clamp(-max_velocity, max_velocity);
+                if let Some(bounce) = self.build_release_bounce(cx, release_velocity) {
+                    self.scroll_state = bounce;
+                } else if total_delta.abs() > FLING_MIN_TOTAL_DELTA
+                    && release_velocity.abs() > min_velocity
+                    && !self.is_pinned_to_top()
+                {
+                    // Fling boost: a quick same-direction re-flick adds the
+                    // speed of the fling this press caught, so repeated
+                    // flicks build up speed like native scrollers allow.
+                    let release_velocity = match caught_fling {
+                        Some((caught_velocity, caught_at))
+                            if caught_velocity * release_velocity > 0.0
+                                && fe.time - caught_at
+                                    < FLING_BOOST_MAX_DWELL =>
+                        {
+                            (release_velocity + caught_velocity)
+                                .clamp(-max_velocity, max_velocity)
+                        }
+                        _ => release_velocity,
+                    };
+                    self.scroll_state = ScrollState::Flick {
+                        fling: Fling::new(release_velocity, self.fling_decel),
+                        next_frame: cx.new_next_frame(),
+                        parked: false,
+                    };
+                } else {
+                    self.was_scrolling = false;
+                    self.scroll_state = ScrollState::Stopped;
+                }
+            }
+        } else if matches!(self.scroll_state, ScrollState::Stopped) && self.was_scrolling {
+            // A drag that stood down for something else leaves any stretch its
+            // press caught where it was, so that springs back the same way.
+            if let Some(bounce) = self.build_release_bounce(cx, 0.0) {
+                self.scroll_state = bounce;
+            }
+        }
     }
 }
 
 impl PortalListRef {
+    /// See [`PortalList::sync_item_selection()`].
+    pub fn sync_item_selection(&self, entry_id: usize) {
+        if let Some(inner) = self.borrow() {
+            inner.sync_item_selection(entry_id);
+        }
+    }
+
     /// Part of the list is selected.
     pub fn has_selection(&self) -> bool {
         self.borrow().is_some_and(|list| list.has_selection())
@@ -4696,13 +5321,15 @@ impl PortalListRef {
         self.borrow().map_or(String::new(), |list| list.selected_text_with(undrawn))
     }
 
+    /// Clicks and context-menu requests from this list, in dispatch order.
+    pub fn item_actions<'a>(&self, actions: &'a Actions) -> impl Iterator<Item = PortalListAction> + 'a {
+        actions.filter_widget_actions_cast(self.widget_uid()).filter(|a| matches!(a,
+            PortalListAction::ItemClicked { .. } | PortalListAction::ItemContextMenu { .. }))
+    }
+
     /// The entry whose drawn row is under `abs`, if any.
     pub fn item_at(&self, cx: &Cx, abs: DVec2) -> Option<usize> {
-        let list = self.borrow()?;
-        list.items
-            .iter()
-            .find(|(_, item)| item.widget.area().clipped_rect(cx).contains(abs))
-            .map(|(id, _)| *id)
+        self.borrow()?.item_at(cx, abs)
     }
 
     /// The selected entry range, first and last (inclusive).
@@ -4721,6 +5348,20 @@ impl PortalListRef {
     pub fn set_first_id_and_scroll(&self, id: usize, s: f64) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.set_first_id_and_scroll(id, s);
+        }
+    }
+
+    /// See [`PortalList::splice_items()`].
+    pub fn splice_items(&self, cx: &mut Cx, at: usize, removed: usize, added: usize) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.splice_items(cx, at, removed, added);
+        }
+    }
+
+    /// Stops any fling or smooth scroll, e.g., before jumping somewhere with `set_first_id_and_scroll()`.
+    pub fn stop_scrolling(&self) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.stop_all_scroll_motion();
         }
     }
 
@@ -4776,6 +5417,11 @@ impl PortalListRef {
             return false;
         };
         inner.is_at_end()
+    }
+
+    /// See [`PortalList::distance_to_end()`].
+    pub fn distance_to_end(&self) -> Option<f64> {
+        self.borrow()?.distance_to_end()
     }
 
     /// See [`PortalList::visible_items()`].
@@ -5046,6 +5692,7 @@ impl PortalListRef {
         if inner.range_end > 0 {
             inner.first_id = inner.range_end - 1;
             inner.first_scroll = 0.0;
+            inner.last_viewport_size = 0.0;
             inner.area.redraw(cx);
         }
     }
@@ -5078,9 +5725,10 @@ type ItemsWithActions = Vec<(usize, WidgetRef)>;
 /// continuously locks the pointer, and any other gesture that would start from
 /// the same press stands down until the release.
 ///
-/// `mouse_held_outside` is `CxFingers::is_mouse_held_outside` asked with this
-/// list's own area: true means a slider, fader, scroll bar or resizer owns the
-/// mouse right now. A mouse press it holds may not scroll the list; a TOUCH
+/// `mouse_held_outside` is `PortalList::is_mouse_held_outside_drag_scroll`:
+/// true means a slider, fader, scroll bar or resizer owns the mouse right now,
+/// not a button inside the list, whose press the list takes over once it's a
+/// drag. A mouse press it holds may not scroll the list; a TOUCH
 /// still may, because a finger that lands on a control and drags is scrolling
 /// the list in every native toolkit, and `is_mouse_held_outside` deliberately
 /// ignores touch captures so `is_touch` is the only exemption needed here.
@@ -5281,781 +5929,131 @@ impl PortalListSet {
 // list of lines, are in the rich text family beside it.
 #[cfg(test)]
 mod tests {
-    fn test_cx() -> crate::PooledCx {
-        crate::checkout_test_cx()
-    }
-    use super::*;
-    #[allow(unused_imports)]
-    use crate::{
-        animator::AnimatorImpl,
-        event::{DigitId, FingerCancelEvent, ScrollPhase, TouchState, TAP_COUNT_DISTANCE},
-        makepad_draw::*,
-        widget::*,
-    };
-    use crate::event::ScrollEvent;
-    use crate::makepad_draw::cx_draw::CxDraw;
-    use std::cell::Cell;
+    include!("portal_list_tests.rs");
 
-    // Deltas are positive toward the start: a wheel rolled up.
-    const UP: f64 = 60.0;
-    const DOWN: f64 = -60.0;
-
-    /// Between its edges a list keeps every wheel, whichever way it rolls, so
-    /// the page around it stays put.
     #[test]
-    fn a_list_between_its_edges_keeps_the_wheel_both_ways() {
+    fn portal_list_recycle_clears_key_focus_and_syncs_selection_after_rebind() {
         crate::on_test_cx(|| {
-        assert!(list_keeps_scroll_delta(UP, false, false, false));
-        assert!(list_keeps_scroll_delta(DOWN, false, false, false));
-        });
-    }
-
-    /// At the top, a wheel rolled up has nowhere to take the list and goes on
-    /// to the page; rolled down it still moves the list and stays.
-    #[test]
-    fn at_the_top_only_the_wheel_toward_the_top_passes_on() {
-        crate::on_test_cx(|| {
-        assert!(!list_keeps_scroll_delta(UP, true, false, false));
-        assert!(list_keeps_scroll_delta(DOWN, true, false, false));
-        });
-    }
-
-    /// The same at the bottom, the other way round.
-    #[test]
-    fn at_the_bottom_only_the_wheel_toward_the_bottom_passes_on() {
-        crate::on_test_cx(|| {
-        assert!(!list_keeps_scroll_delta(DOWN, false, true, false));
-        assert!(list_keeps_scroll_delta(UP, false, true, false));
-        });
-    }
-
-    /// A list whose rows all fit rests on both edges and never scrolls, so
-    /// it takes no wheel from the page it sits on.
-    #[test]
-    fn a_list_that_fits_passes_every_wheel_on() {
-        crate::on_test_cx(|| {
-        assert!(!list_keeps_scroll_delta(UP, true, true, false));
-        assert!(!list_keeps_scroll_delta(DOWN, true, true, false));
-        });
-    }
-
-    /// A rubber band past an edge is the list moving: a stretch showing keeps
-    /// the delta even at that edge.
-    #[test]
-    fn a_rubber_band_keeps_what_it_stretches_by() {
-        crate::on_test_cx(|| {
-        assert!(list_keeps_scroll_delta(UP, true, true, true));
-        assert!(list_keeps_scroll_delta(DOWN, true, true, true));
-        });
-    }
-
-    /// No delta along the list's axis is nothing to keep: the other axis of
-    /// the same event stays free for a scroll view that runs across it.
-    #[test]
-    fn no_delta_is_never_kept() {
-        crate::on_test_cx(|| {
-        assert!(!list_keeps_scroll_delta(0.0, false, false, false));
-        assert!(!list_keeps_scroll_delta(0.0, false, false, true));
-        });
-    }
-
-    // A list showing five rows from row 10, i.e. rows 10 to 14.
-    const FIRST: usize = 10;
-    const WINDOW: usize = 5;
-    /// One row of daylight between a recalled row and the edge it came over.
-    const LEAD: usize = 1;
-
-    /// [`first_id_keeping_index_visible`] for a list with nothing skipped, whose
-    /// window of `window` rows from `first` ends at row `first + window - 1`.
-    fn keep_without_skips(index: usize, first: usize, window: usize, range_start: usize, lead: usize) -> Option<usize> {
-        let last = (first + window).checked_sub(1).filter(|_| window > 0);
-        first_id_keeping_index_visible(index, first, window, last, range_start, lead, |id| id - 1)
-    }
-
-    /// Skipped items leave gaps in the ids on screen: rows 10, 11, 12, 30, 31 show
-    /// with 13..30 skipped. A row in the gap or after it is showing, and the lead
-    /// and the window are counted in drawn rows, not ids.
-    #[test]
-    fn keeping_a_row_counts_drawn_rows_past_skipped_items() {
-        crate::on_test_cx(|| {
-        let skipped = 13..30;
-        let prev = |id: usize| {
-            let prev = id - 1;
-            if skipped.contains(&prev) { skipped.start - 1 } else { prev }
-        };
-        // Showing, after the gap and inside it.
-        assert_eq!(first_id_keeping_index_visible(31, FIRST, WINDOW, Some(31), 0, LEAD, prev), None);
-        assert_eq!(first_id_keeping_index_visible(20, FIRST, WINDOW, Some(31), 0, LEAD, prev), None);
-        // Off the end, just past the window: 32 lands one row up from the bottom, after 12, 30 and 31.
-        assert_eq!(first_id_keeping_index_visible(32, FIRST, WINDOW, Some(31), 0, LEAD, prev), Some(12));
-        // Off the start, from further down: the lead above 30 is row 12, not skipped row 29.
-        assert_eq!(first_id_keeping_index_visible(30, 40, WINDOW, Some(44), 0, LEAD, prev), Some(12));
-        });
-    }
-
-    /// Asking for a row that is already showing is not a scroll request: the
-    /// list holds exactly where it is, wherever in the window the row sits.
-    #[test]
-    fn a_row_already_on_screen_holds_the_list_still() {
-        crate::on_test_cx(|| {
-        for index in FIRST..FIRST + WINDOW {
-            assert_eq!(
-                keep_without_skips(index, FIRST, WINDOW, 0, LEAD),
-                None,
-                "the list moved for row {index}, which was already showing"
-            );
-        }
-        });
-    }
-
-    /// A row that went off the top comes back with the lead above it, so it
-    /// isn't pinned to the very edge.
-    #[test]
-    fn a_row_off_the_top_comes_back_short_of_the_top() {
-        crate::on_test_cx(|| {
-        assert_eq!(
-            keep_without_skips(3, FIRST, WINDOW, 0, LEAD),
-            Some(2)
-        );
-        assert_eq!(
-            keep_without_skips(9, FIRST, WINDOW, 0, 3),
-            Some(6)
-        );
-        });
-    }
-
-    /// The same off the bottom: the row lands one row up from the end of the
-    /// window rather than half off it.
-    #[test]
-    fn a_row_off_the_bottom_comes_back_short_of_the_bottom() {
-        crate::on_test_cx(|| {
-        let first = keep_without_skips(20, FIRST, WINDOW, 0, LEAD).unwrap();
-        assert_eq!(first, 17);
-        // 17..22 shows the row with one row after it.
-        assert!(first <= 20 && 20 < first + WINDOW);
-        assert_eq!(20 - first + LEAD, WINDOW - 1);
-        });
-    }
-
-    /// The lead is daylight, not a promise: near the start of the range there
-    /// is none to be had, and the list stops at the first row it has.
-    #[test]
-    fn the_lead_never_runs_past_the_start_of_the_range() {
-        crate::on_test_cx(|| {
-        assert_eq!(
-            keep_without_skips(0, FIRST, WINDOW, 0, LEAD),
-            Some(0)
-        );
-        assert_eq!(
-            keep_without_skips(5, FIRST, WINDOW, 5, LEAD),
-            Some(5)
-        );
-        });
-    }
-
-    /// A window with no room for the lead still shows the row itself: the row
-    /// is the request, the lead is the manners.
-    #[test]
-    fn a_window_too_short_for_the_lead_still_shows_the_row() {
-        crate::on_test_cx(|| {
-        assert_eq!(
-            keep_without_skips(20, FIRST, 1, 0, LEAD),
-            Some(20)
-        );
-        assert_eq!(
-            keep_without_skips(20, FIRST, 2, 0, 4),
-            Some(20)
-        );
-        });
-    }
-
-    /// A list that drew nothing has no window to judge against, so the row is
-    /// off screen by definition and comes back at the start of one.
-    #[test]
-    fn a_list_that_drew_nothing_brings_the_row_to_its_start() {
-        crate::on_test_cx(|| {
-        assert_eq!(
-            keep_without_skips(FIRST, FIRST, 0, 0, LEAD),
-            Some(FIRST - LEAD)
-        );
-        });
-    }
-
-    /// A short list resting at its start leaves its gap after the last row,
-    /// and the ruling runs on past it.
-    #[test]
-    fn a_list_resting_at_its_start_rules_the_gap_after_its_last_row() {
-        crate::on_test_cx(|| {
-        assert_eq!(
-            filler_band(true, 0.0, 80.0, 120.0),
-            Some(FillerBand {
-                origin: 80.0,
-                gap: 40.0,
-                step: 1
-            })
-        );
-        });
-    }
-
-    /// A short list resting at its end leaves the gap at the other edge, so
-    /// the ruling runs back before the first row instead.
-    #[test]
-    fn a_list_resting_at_its_end_rules_the_gap_before_its_first_row() {
-        crate::on_test_cx(|| {
-        assert_eq!(
-            filler_band(false, 40.0, 120.0, 120.0),
-            Some(FillerBand {
-                origin: 40.0,
-                gap: 40.0,
-                step: -1
-            })
-        );
-        });
-    }
-
-    /// Rows that reach the edge leave nothing to rule, whichever edge the list
-    /// rests on — and neither does a sliver too thin to be a row.
-    #[test]
-    fn rows_that_fill_the_viewport_leave_nothing_to_rule() {
-        crate::on_test_cx(|| {
-        assert_eq!(filler_band(true, 0.0, 120.0, 120.0), None);
-        assert_eq!(filler_band(false, 0.0, 120.0, 120.0), None);
-        assert_eq!(filler_band(true, 0.0, 119.7, 120.0), None);
-        });
-    }
-
-    /// The gap takes whole rows at the pitch of the row it continues, and the
-    /// last one takes what is left over.
-    #[test]
-    fn whole_rows_fill_the_gap_and_the_last_one_takes_what_is_left() {
-        crate::on_test_cx(|| {
-        assert_eq!(
-            filler_run(45.0, 20.0, MAX_FILLER_ROWS),
-            FillerRun {
-                rows: 3,
-                last: 5.0
-            }
-        );
-        assert_eq!(
-            filler_run(40.0, 20.0, MAX_FILLER_ROWS),
-            FillerRun {
-                rows: 2,
-                last: 20.0
-            }
-        );
-        });
-    }
-
-    /// A gap shorter than one row is one clamped row: that sliver is the top
-    /// of the row the list would have drawn next, and leaving it blank is the
-    /// ragged edge the ruling is there to remove.
-    #[test]
-    fn a_gap_shorter_than_a_row_is_one_clamped_row() {
-        crate::on_test_cx(|| {
-        assert_eq!(
-            filler_run(5.0, 20.0, MAX_FILLER_ROWS),
-            FillerRun {
-                rows: 1,
-                last: 5.0
-            }
-        );
-        });
-    }
-
-    /// Nothing is ruled without a gap and a row height to rule it by, and a
-    /// number that isn't one rules nothing either.
-    #[test]
-    fn a_row_with_no_height_rules_nothing() {
-        crate::on_test_cx(|| {
-        let none = FillerRun {
-            rows: 0,
-            last: 0.0,
-        };
-        assert_eq!(filler_run(40.0, 0.0, MAX_FILLER_ROWS), none);
-        assert_eq!(filler_run(0.0, 20.0, MAX_FILLER_ROWS), none);
-        assert_eq!(filler_run(0.2, 20.0, MAX_FILLER_ROWS), none);
-        assert_eq!(filler_run(f64::NAN, 20.0, MAX_FILLER_ROWS), none);
-        assert_eq!(filler_run(40.0, f64::NAN, MAX_FILLER_ROWS), none);
-        assert_eq!(filler_run(40.0, 20.0, 0), none);
-        });
-    }
-
-    /// However thin the rows, one draw only ever puts so many of them down;
-    /// the rest would be off the far edge anyway.
-    #[test]
-    fn the_run_of_rows_is_capped() {
-        crate::on_test_cx(|| {
-        assert_eq!(
-            filler_run(1000.0, 1.0, 8),
-            FillerRun {
-                rows: 8,
-                last: 1.0
-            }
-        );
-        assert_eq!(filler_run(f64::INFINITY, 1.0, 8).rows, 8);
-        });
-    }
-
-    /// The striping carries on from the row it continues, forwards past the
-    /// last row and backwards before the first.
-    #[test]
-    fn the_striping_carries_on_from_the_row_it_continues() {
-        crate::on_test_cx(|| {
-        assert_eq!(filler_alternate(4, 1), 1.0);
-        assert_eq!(filler_alternate(4, 2), 0.0);
-        assert_eq!(filler_alternate(5, 1), 0.0);
-        assert_eq!(filler_alternate(0, -1), 1.0);
-        assert_eq!(filler_alternate(0, -2), 0.0);
-        });
-    }
-
-    /// Drag-to-scroll asks one question at the press: does a control hold the
-    /// mouse? A mouse press one holds is that control's — the operator's rule,
-    /// and the bug it was written for: dragging a slider's thumb also drag-
-    /// scrolled the rack the slider sits in.
-    #[test]
-    fn a_mouse_press_a_control_holds_starts_no_drag_scroll() {
-        crate::on_test_cx(|| {
-        assert!(!press_starts_drag_scroll(true, true, true, false, true));
-        assert!(press_starts_drag_scroll(true, true, true, false, false));
-        });
-    }
-
-    /// The one exemption: a TOUCH that lands on a control still scrolls the
-    /// list under it, the way every native list behaves. `is_mouse_held_outside`
-    /// ignores touch captures, so this is about the finger's own press.
-    #[test]
-    fn a_touch_scrolls_the_list_even_from_a_control() {
-        crate::on_test_cx(|| {
-        assert!(press_starts_drag_scroll(true, true, true, true, true));
-        });
-    }
-
-    /// The list's own three conditions still each veto a drag on their own,
-    /// whoever holds the mouse.
-    #[test]
-    fn a_drag_scroll_still_needs_the_lists_own_leave() {
-        crate::on_test_cx(|| {
-        assert!(!press_starts_drag_scroll(false, true, true, true, false));
-        assert!(!press_starts_drag_scroll(true, false, true, true, false));
-        assert!(!press_starts_drag_scroll(true, true, false, true, false));
-        });
-    }
-
-    /// Asked again on every move: a control that takes the pointer after the
-    /// drag began ends it, and a finger's drag is never ended this way.
-    #[test]
-    fn a_drag_scroll_stands_down_the_move_a_control_takes_the_mouse() {
-        crate::on_test_cx(|| {
-        assert!(drag_scroll_stands_down(false, true));
-        assert!(!drag_scroll_stands_down(false, false));
-        assert!(!drag_scroll_stands_down(true, true));
-        });
-    }
-
-    const PANE: DVec2 = dvec2(300.0, 120.0);
-
-    /// One draw of a widget over the whole pane, in a draw list of its own so
-    /// it overlaps whatever else the same pass drew: two widgets whose rects
-    /// both contain the press point, the way a slider sits inside a list row.
-    /// A separate draw list keeps its own redraw id, so neither draw
-    /// invalidates the other's area.
-    fn frame_over(
-        cx: &mut Cx,
-        widget: &mut dyn Widget,
-        pass: &DrawPass,
-        draw_list: &mut DrawList2d,
-    ) {
-        let event = DrawEvent::default();
-        let mut draw = CxDraw::new(cx, &event);
-        let mut cx2d = Cx2d::new(&mut draw);
-        cx2d.begin_pass(pass, None);
-        draw_list.begin_always(&mut cx2d);
-        cx2d.begin_root_turtle(PANE, Layout::flow_down());
-        let _ = widget.draw_walk(&mut cx2d, &mut Scope::empty(), Walk::fixed(PANE.x, PANE.y));
-        cx2d.end_pass_sized_turtle();
-        draw_list.end(&mut cx2d);
-        cx2d.end_pass(pass);
-    }
-
-
-    /// A real list of Button rows, drawn by the list itself, every event
-    /// through the list's own dispatch (its forwarding to the rows included).
-    struct ButtonRows {
-        root: WidgetRef,
-        pass: DrawPass,
-        draw_list: DrawList2d,
-        /// The platform loop's clock for the cancels a claim queues.
-        clock: Cell<f64>,
-    }
-
-    impl ButtonRows {
-        const ROW: f64 = 40.0;
-
-        fn new(cx: &mut Cx) -> Self {
-            let root = cx.with_vm(|vm| {
-                let value = crate::script_eval!(vm, {
-                    use mod.prelude.widgets.*
-                    use mod.widgets.*
-                    View{
-                        width: Fill height: Fill flow: Down
-                        list := PortalList{
-                            width: Fill height: Fill flow: Down
-                            drag_scrolling: true
-                            capture_overload: true
-                            selectable: false
-                            Row := Button{width: Fill height: 40. text: "row"}
-                        }
-                    }
-                });
-                WidgetRef::script_from_value(vm, value)
-            });
-            let mut rows = ButtonRows { root, pass: DrawPass::new(cx), draw_list: DrawList2d::new(cx), clock: Cell::new(1000.0) };
-            for _ in 0..3 {
-                rows.draw(cx);
-            }
-            rows
-        }
-
-        fn draw(&mut self, cx: &mut Cx) {
-            self.pass.set_size(cx, PANE);
-            let event = DrawEvent::default();
-            let mut draw = CxDraw::new(cx, &event);
-            let mut cx2d = Cx2d::new(&mut draw);
-            cx2d.begin_pass(&self.pass, None);
-            self.draw_list.begin_always(&mut cx2d);
-            cx2d.begin_root_turtle(PANE, Layout::flow_down());
-            let mut scope = Scope::empty();
-            while let Some(step) = self.root.draw_walk(&mut cx2d, &mut scope, Walk::fill()).step() {
-                if let Some(mut list) = step.borrow_mut::<PortalList>() {
-                    list.set_item_range(&mut cx2d, 0, 30);
-                    while let Some(row) = list.next_visible_item(&mut cx2d) {
-                        let item = list.item(&mut cx2d, row, id!(Row));
-                        item.draw_all(&mut cx2d, &mut Scope::empty());
-                    }
-                }
-            }
-            cx2d.end_pass_sized_turtle();
-            self.draw_list.end(&mut cx2d);
-            cx2d.end_pass(&self.pass);
-        }
-
-        /// Dispatch through the root, the way the platform loop does: the
-        /// event, its touch bookkeeping, then any cancellation a claim queued
-        /// during it. True when a row clicked.
-        fn send(&self, cx: &mut Cx, event: &Event) -> bool {
-            self.send_with(cx, event, &mut |_, _| false)
-        }
-
-        /// `send`, with `first` handling each event (the queued cancels
-        /// included) before the list does — a control over the list.
-        fn send_with(&self, cx: &mut Cx, event: &Event, first: &mut dyn FnMut(&mut Cx, &Event) -> bool) -> bool {
-            let mut clicked = self.dispatch(cx, event, first);
-            if let Event::TouchUpdate(e) = event {
-                cx.fingers.process_touch_update_end(&e.touches);
-            }
-            self.clock.set(self.clock.get() + 1.0);
-            for cancel in cx.fingers.take_pending_cancels(self.clock.get()) {
-                clicked |= self.dispatch(cx, &Event::FingerCancel(cancel), first);
-            }
-            clicked
-        }
-
-        fn dispatch(&self, cx: &mut Cx, event: &Event, first: &mut dyn FnMut(&mut Cx, &Event) -> bool) -> bool {
-            let mut clicked = first(cx, event);
-            let actions = cx.capture_actions(|cx| self.root.handle_event(cx, event, &mut Scope::empty()));
-            clicked |= actions.iter().any(|a| {
-                matches!(
-                    a.as_widget_action().map(|w| w.cast::<crate::button::ButtonAction>()),
-                    Some(crate::button::ButtonAction::Clicked(_))
-                )
-            });
-            clicked
-        }
-
-        fn list(&self, cx: &Cx) -> PortalListRef {
-            self.root.portal_list(cx, ids!(list))
-        }
-
-        /// Whether any row the list holds — drawn or recycled — shows pressed.
-        fn any_pressed(&self, cx: &Cx) -> bool {
-            let list = self.list(cx);
-            let list = list.borrow().expect("no list");
-            let rows: Vec<WidgetRef> = list
-                .items
-                .values()
-                .map(|item| item.widget.clone())
-                .chain(list.reusable_items.values().flatten().map(|item| item.widget.clone()))
-                .collect();
-            drop(list);
-            rows.iter().any(|row| {
-                row.borrow::<crate::button::Button>().is_some_and(|b| b.animator_in_state(cx, ids!(hover.down)))
-            })
-        }
-
-        /// Whether the row the list drew for `row` shows pressed.
-        fn pressed(&self, cx: &Cx, row: usize) -> bool {
-            let list = self.root.portal_list(cx, ids!(list));
-            let list = list.borrow().expect("no list");
-            let item = list.items.get(&row).expect("row not drawn").widget.clone();
-            let button = item.borrow::<crate::button::Button>().expect("row is not a button");
-            button.animator_in_state(cx, ids!(hover.down))
-        }
-    }
-
-    fn finger(state: TouchState, at: DVec2, time: f64) -> Event {
-        Event::TouchUpdate(crate::event::TouchUpdateEvent {
-            time,
-            window_id: WindowId(1, 1),
-            modifiers: KeyModifiers::default(),
-            touches: vec![crate::event::TouchPoint {
-                state,
-                abs: at,
-                time,
-                uid: 1,
-                rotation_angle: 0.0,
-                force: 1.0,
-                radius: dvec2(1.0, 1.0),
-                handled: Cell::new(Area::Empty),
-                sweep_lock: Cell::new(Area::Empty),
-            }],
-        })
-    }
-
-    /// A finger on a row that then scrolls the list: the list takes the
-    /// finger and the row lets go AT ONCE, through the list's own dispatch —
-    /// not pressed any more before the finger lifts, no capture of it left,
-    /// and the lift clicks nothing. The same press lifted in place clicks.
-    #[test]
-    fn a_row_the_list_scrolls_from_under_the_finger_lets_go_at_once() {
-        crate::on_test_cx(|| {
-        let mut cx = test_cx();
-        let rows = ButtonRows::new(&mut cx);
-        let at = dvec2(100.0, ButtonRows::ROW * 1.5);
-        // A tap on row 1 clicks it.
-        assert!(!rows.send(&mut cx, &finger(TouchState::Start, at, 0.0)));
-        assert!(rows.pressed(&cx, 1), "the row did not take the finger");
-        assert!(rows.send(&mut cx, &finger(TouchState::Stop, at, 0.05)), "a tap on the row no longer clicks");
-        assert!(!rows.pressed(&cx, 1));
-        // The same press, then the finger scrolls the list.
-        rows.send(&mut cx, &finger(TouchState::Start, at, 1.0));
-        assert!(rows.pressed(&cx, 1));
-        let mut clicked = false;
-        for step in 1..=4 {
-            clicked |= rows.send(&mut cx, &finger(TouchState::Move, at + dvec2(0.0, -8.0 * step as f64), 1.0 + 0.016 * step as f64));
-        }
-        assert!(!rows.pressed(&cx, 1), "the row still looks pressed while the list scrolls");
-        clicked |= rows.send(&mut cx, &finger(TouchState::Stop, at + dvec2(0.0, -32.0), 1.1));
-        assert!(!clicked, "the row the finger scrolled clicked");
-        assert!(!cx.fingers.any_areas_captured(), "the lift left a capture behind");
-        });
-    }
-
-    fn two_fingers(a: (TouchState, DVec2), b: (TouchState, DVec2), time: f64) -> Event {
-        let point = |uid: u64, (state, abs): (TouchState, DVec2)| crate::event::TouchPoint {
-            state,
-            abs,
-            time,
-            uid,
-            rotation_angle: 0.0,
-            force: 1.0,
-            radius: dvec2(1.0, 1.0),
-            handled: Cell::new(Area::Empty),
-            sweep_lock: Cell::new(Area::Empty),
-        };
-        Event::TouchUpdate(crate::event::TouchUpdateEvent {
-            time,
-            window_id: WindowId(1, 1),
-            modifiers: KeyModifiers::default(),
-            touches: vec![point(1, a), point(2, b)],
-        })
-    }
-
-    /// C: a control that handled the claiming move BEFORE the list (drawn
-    /// over it, dispatched first) is not the list's child, so the list's own
-    /// cancel walk never reaches it. The claim queues a cancellation the loop
-    /// delivers right after that event: the control lets go before any
-    /// further input, and nothing clicks.
-    #[test]
-    fn a_control_handled_before_the_claim_lets_go_before_the_next_input() {
-        crate::on_test_cx(|| {
-        let mut cx = test_cx();
-        let mut rows = ButtonRows::new(&mut cx);
-        let mut control = cx.with_vm(crate::button::Button::script_new_with_default);
-        let mut control_list = DrawList2d::new(&mut cx);
-        rows.draw(&mut cx);
-        frame_over(&mut cx, &mut control, &rows.pass, &mut control_list);
-        let at = dvec2(100.0, ButtonRows::ROW * 1.5);
-        let control = std::cell::RefCell::new(control);
-        let mut first = |cx: &mut Cx, event: &Event| {
-            let actions = cx.capture_actions(|cx| control.borrow_mut().handle_event(cx, event, &mut Scope::empty()));
-            actions.iter().any(|a| {
-                matches!(
-                    a.as_widget_action().map(|w| w.cast::<crate::button::ButtonAction>()),
-                    Some(crate::button::ButtonAction::Clicked(_))
-                )
-            })
-        };
-        let pressed = |cx: &Cx| control.borrow().animator_in_state(cx, ids!(hover.down));
-        let mut clicked = rows.send_with(&mut cx, &finger(TouchState::Start, at, 0.0), &mut first);
-        assert!(pressed(&cx), "the control did not take the finger");
-        // ONE move, past the list's threshold: the control handles it first,
-        // then the list takes the finger. No further input follows before
-        // the check.
-        clicked |= rows.send_with(&mut cx, &finger(TouchState::Move, at + dvec2(0.0, -8.0), 0.016), &mut first);
-        assert!(!pressed(&cx), "the control still looks pressed after the list took the finger");
-        clicked |= rows.send_with(&mut cx, &finger(TouchState::Stop, at + dvec2(0.0, -32.0), 0.1), &mut first);
-        assert!(!clicked, "the control clicked");
-        assert!(!cx.fingers.any_areas_captured());
-        });
-    }
-
-    /// D: a finger whose press was taken away counts as no capture and hides
-    /// no other finger: still down, in one batch with a second finger's press
-    /// on the very same row, the second press is an ordinary press.
-    #[test]
-    fn a_cancelled_finger_blocks_no_other_finger_in_the_same_batch() {
-        crate::on_test_cx(|| {
-        let mut cx = test_cx();
-        let rows = ButtonRows::new(&mut cx);
-        let at = dvec2(100.0, ButtonRows::ROW * 1.5);
-        rows.send(&mut cx, &finger(TouchState::Start, at, 0.0));
-        assert!(rows.pressed(&cx, 1));
-        let row_area = {
+            let mut cx = test_cx();
+            let mut rows = ButtonRows::new(&mut cx);
             let list = rows.list(&cx);
-            let list = list.borrow().unwrap();
-            list.items.get(&1).unwrap().widget.area()
-        };
-        // The host takes finger 1 away; it stays down.
-        let one: crate::event::DigitId = live_id_num!(touch, 1).into();
-        cx.fingers.cancel_digit(one);
-        rows.send(&mut cx, &Event::FingerCancel(FingerCancelEvent {
-            window_id: WindowId(1, 1),
-            digit_id: one,
-            device: crate::event::DigitDevice::Touch { uid: 1 },
-            abs: at,
-            time: 0.05,
-            modifiers: KeyModifiers::default(),
-        }));
-        assert!(!rows.pressed(&cx, 1));
-        assert!(!cx.fingers.is_area_captured(row_area), "the cancelled capture still counts as a live one");
-        // Finger 1 moves a little while finger 2 lands on the same row.
-        rows.send(&mut cx, &two_fingers((TouchState::Move, at + dvec2(1.0, 0.0)), (TouchState::Start, at + dvec2(10.0, 0.0)), 0.1));
-        assert!(rows.pressed(&cx, 1), "finger 2's press was hidden by finger 1's cancelled capture");
-        assert!(cx.fingers.is_area_captured(row_area), "finger 2's press is not a live capture");
-        });
-    }
+            {
+                let mut list = list.borrow_mut().unwrap();
+                list.reuse_items = true;
+                list.reset_reused_items = false;
+            }
+            rows.draw_rows(&mut cx, |_| id!(Nested));
+            let row = list.get_item(1).unwrap().1;
+            let button = row.widget(&cx, ids!(open));
+            let focus = button.area();
+            cx.set_key_focus_from_user(focus);
+            cx.action(());
+            cx.handle_actions();
+            rows.send(&mut cx, &Event::KeyFocus(KeyFocusEvent { prev: Area::Empty, focus }));
+            let in_state = |cx: &Cx, button: &WidgetRef, state| button.borrow::<crate::button::Button>().unwrap().animator_in_state(cx, state);
+            assert!(in_state(&cx, &button, ids!(focus.on)), "the nested button has keyboard focus");
+            let outside = list.area();
+            cx.set_key_focus(outside);
+            list.splice_items(&mut cx, 1, 1, 1);
+            assert_eq!(cx.next_key_focus(), outside, "recycling preserves a pending move out of the row");
+            assert!(in_state(&cx, &button, ids!(focus.off)), "the detached button received focus loss");
+            rows.draw_rows(&mut cx, |_| id!(Nested));
+            let button = list.get_item(1).unwrap().1.widget(&cx, ids!(open));
+            assert!(!cx.has_key_focus(button.area()), "even a draw before focus settles cannot migrate focus to the new row");
+            cx.action(());
+            cx.handle_actions();
+            assert_eq!(cx.key_focus(), list.area());
 
-    fn finger_of(uid: u64, state: TouchState, at: DVec2, time: f64) -> Event {
-        Event::TouchUpdate(crate::event::TouchUpdateEvent {
-            time,
-            window_id: WindowId(1, 1),
-            modifiers: KeyModifiers::default(),
-            touches: vec![crate::event::TouchPoint {
-                state,
-                abs: at,
-                time,
-                uid,
-                rotation_angle: 0.0,
-                force: 1.0,
-                radius: dvec2(1.0, 1.0),
-                handled: Cell::new(Area::Empty),
-                sweep_lock: Cell::new(Area::Empty),
-            }],
-        })
-    }
+            let focus = button.area();
+            cx.set_key_focus_from_user(focus);
+            cx.action(());
+            cx.handle_actions();
+            rows.send(&mut cx, &Event::KeyFocus(KeyFocusEvent { prev: list.area(), focus }));
+            let hovered_row = list.get_item(2).unwrap().1;
+            let hovered = hovered_row.widget(&cx, ids!(open));
+            hovered.borrow_mut::<crate::button::Button>().unwrap().animator_cut(&mut cx, ids!(hover.on));
+            list.set_first_id_and_scroll(23, -1.);
+            rows.draw_rows(&mut cx, |_| id!(Nested));
+            assert!(list.get_item(1).is_none());
+            assert_eq!(cx.next_key_focus(), Area::Empty, "scrolling a focused child out clears focus");
+            assert!(list.borrow().unwrap().reusable_items[&id!(Nested)].iter().any(|item| item.widget == hovered_row));
+            assert!(in_state(&cx, &hovered, ids!(hover.off)), "a direct eviction delivers ClearHover to pooled rows");
+            cx.action(());
+            cx.handle_actions();
+            assert_eq!(cx.key_focus(), Area::Empty);
 
-    /// A cancelled finger stays that row's cancelled finger through a redraw
-    /// (its record follows the row's new area), and a touch's moves and lift
-    /// resolve by its own finger: finger A — cancelled, still down — moving
-    /// and lifting after the redraw never releases finger B's press of the
-    /// same row. Only B's own lift clicks.
-    #[test]
-    fn a_cancelled_finger_never_releases_another_fingers_press_after_a_redraw() {
-        crate::on_test_cx(|| {
-        let mut cx = test_cx();
-        let mut rows = ButtonRows::new(&mut cx);
-        let at = dvec2(100.0, ButtonRows::ROW * 1.5);
-        let mut clicked = rows.send(&mut cx, &finger_of(1, TouchState::Start, at, 0.0));
-        let one: crate::event::DigitId = live_id_num!(touch, 1).into();
-        cx.fingers.cancel_digit(one);
-        clicked |= rows.send(&mut cx, &Event::FingerCancel(FingerCancelEvent {
-            window_id: WindowId(1, 1),
-            digit_id: one,
-            device: crate::event::DigitDevice::Touch { uid: 1 },
-            abs: at,
-            time: 0.05,
-            modifiers: KeyModifiers::default(),
-        }));
-        assert!(!rows.pressed(&cx, 1));
-        // The row is redrawn: its area changes.
-        let before = rows.list(&cx).borrow().unwrap().items.get(&1).unwrap().widget.area();
-        rows.draw(&mut cx);
-        let after = rows.list(&cx).borrow().unwrap().items.get(&1).unwrap().widget.area();
-        assert_ne!(before, after, "the redraw did not move the row's area; the test proves nothing");
-        // Finger B presses the same row.
-        clicked |= rows.send(&mut cx, &finger_of(2, TouchState::Start, at + dvec2(10.0, 0.0), 0.1));
-        assert!(rows.pressed(&cx, 1), "finger B did not press the row");
-        // Finger A moves a little and lifts, over the row, while B holds it.
-        clicked |= rows.send(&mut cx, &finger_of(1, TouchState::Move, at + dvec2(1.0, 0.0), 0.15));
-        clicked |= rows.send(&mut cx, &finger_of(1, TouchState::Stop, at + dvec2(1.0, 0.0), 0.2));
-        assert!(!clicked, "finger A's lift released finger B's press");
-        assert!(rows.pressed(&cx, 1), "finger A's lift ended finger B's press");
-        // B's own lift clicks.
-        assert!(rows.send(&mut cx, &finger_of(2, TouchState::Stop, at + dvec2(10.0, 0.0), 0.25)), "finger B's tap did not click");
-        assert!(!cx.fingers.any_areas_captured());
-        });
-    }
-
-    /// E: a pressed row that scrolls out of view (a wheel under a resting
-    /// finger — no claim) is recycled only after its press is cancelled; the
-    /// cancel reaches it in the recycled pool, and the lift clicks nothing.
-    #[test]
-    fn a_pressed_row_recycled_out_of_view_lets_go_and_never_clicks() {
-        crate::on_test_cx(|| {
-        let mut cx = test_cx();
-        let mut rows = ButtonRows::new(&mut cx);
-        rows.list(&cx).borrow_mut().unwrap().reuse_items = true;
-        rows.draw(&mut cx);
-        let at = dvec2(100.0, ButtonRows::ROW * 0.5);
-        rows.send(&mut cx, &finger(TouchState::Start, at, 0.0));
-        assert!(rows.any_pressed(&cx));
-        let pressed_row = {
+            let rows = SpliceRows::new(&mut cx, &["first", "a long old label", "last"]);
             let list = rows.list(&cx);
-            let list = list.borrow().unwrap();
-            list.items.get(&0).expect("row 0 not drawn").widget.clone()
-        };
-        // The wheel takes the list far down; the rows are redrawn and row 0 leaves.
-        let wheel = Event::Scroll(ScrollEvent {
-            window_id: WindowId(1, 1),
-            scroll: dvec2(0.0, 600.0),
-            abs: dvec2(100.0, 60.0),
-            modifiers: KeyModifiers::default(),
-            handled_x: Cell::new(false),
-            handled_y: Cell::new(false),
-            is_mouse: true,
-            time: 0.1,
-            phase: ScrollPhase::None,
+            let label = list.get_item(1).unwrap().1;
+            {
+                let mut list = list.borrow_mut().unwrap();
+                list.reuse_items = true;
+                list.reset_reused_items = false;
+                list.select_all(&mut cx);
+                list.splice_items(&mut cx, 1, 1, 1);
+            }
+            let (rebound, existed) = list.item_with_existed(&mut cx, 1, id!(Row));
+            assert!(!existed && rebound == label);
+            rebound.set_text(&mut cx, "hi");
+            list.sync_item_selection(1);
+            assert_eq!(rows.row_selection(&cx, 1), (0, 2));
+            assert_eq!(list.borrow().unwrap().get_selected_text(), "first\nhi\nlast");
         });
-        rows.send(&mut cx, &wheel);
-        rows.draw(&mut cx);
-        {
+    }
+
+    #[test]
+    fn portal_list_keep_nearby_and_reuse_without_reset_preserves_selection_and_recycles_distant() {
+        crate::on_test_cx(|| {
+            let mut cx = test_cx();
+            let mut rows = SpliceRows::new(&mut cx, &["words"; 100]);
             let list = rows.list(&cx);
-            let list = list.borrow().unwrap();
-            assert!(!list.items.contains_key(&0), "row 0 is still in view; the test proves nothing");
-        }
-        // The loop delivers what the draw queued.
-        rows.clock.set(rows.clock.get() + 1.0);
-        for cancel in cx.fingers.take_pending_cancels(rows.clock.get()) {
-            rows.send(&mut cx, &Event::FingerCancel(cancel));
-        }
-        let still_pressed = pressed_row
-            .borrow::<crate::button::Button>()
-            .is_some_and(|b| b.animator_in_state(&cx, ids!(hover.down)));
-        assert!(!still_pressed, "the recycled row still looks pressed");
-        let clicked = rows.send(&mut cx, &finger(TouchState::Stop, at, 0.3));
-        assert!(!clicked, "the recycled row clicked on the lift");
-        assert!(!rows.any_pressed(&cx));
+            {
+                let mut list = list.borrow_mut().unwrap();
+                list.keep_nearby_items = true;
+                list.reuse_items = true;
+                list.reset_reused_items = false;
+            }
+            rows.select_between(&mut cx, 0, 1, 1., true);
+            let selected = list.get_item(1).unwrap().1;
+            let nearby = list.get_item(2).unwrap().1;
+            list.set_first_id_and_scroll(4, -1.);
+            rows.draw(&mut cx);
+            assert_eq!(list.get_item(2).unwrap().1, nearby);
+            assert!(list.borrow().unwrap().is_parked(2));
+
+            list.set_first_id_and_scroll(30, -1.);
+            rows.draw(&mut cx);
+            assert!(list.get_item(2).is_none());
+            assert_eq!(list.get_item(1).unwrap().1, selected);
+            assert_eq!(list.borrow().unwrap().get_selected_text(), "words\nwords");
+
+            // Warm both a forward and a backward viewport, including the overscan rows.
+            for index in [50, 70, 50] {
+                list.set_first_id_and_scroll(index, -1.);
+                rows.draw(&mut cx);
+            }
+            let warm = {
+                let list = list.borrow().unwrap();
+                list.items.values().chain(list.reusable_items.values().flatten()).map(|item| {
+                    item.widget.borrow_mut::<crate::label::Label>().unwrap().max_lines = 2;
+                    item.widget.widget_uid()
+                }).collect::<Vec<_>>()
+            };
+            cx.with_vm(|vm| vm.heap_allocation_limit_begin(usize::MAX));
+            for index in [70, 90, 50] {
+                list.set_first_id_and_scroll(index, -1.);
+                rows.draw(&mut cx);
+                let row = list.get_item(index).unwrap().1;
+                assert!(warm.contains(&row.widget_uid()), "warmed widgets serve a distant viewport");
+                assert_eq!(row.borrow::<crate::label::Label>().unwrap().max_lines, 2, "no template reload");
+            }
+            let allocations = cx.with_vm(|vm| vm.heap_allocation_limit_end());
+            assert_eq!(allocations.allocated_bytes, 0, "warmed scrolling allocates no VM storage");
+            let visits = cx.widget_tree().synced_flush_visits();
+            list.set_first_id_and_scroll(50, -2.);
+            rows.draw(&mut cx);
+            assert_eq!(cx.widget_tree().synced_flush_visits(), visits, "pixel scroll leaves child membership intact");
+            assert_eq!(rows.row_selection(&cx, 1), (0, 5));
         });
     }
 
@@ -6113,555 +6111,20 @@ mod tests {
         assert!(row(&rows, &cx, 0).is_none(), "row 0 stays alive {far} rows out of view");
         });
     }
-
-    /// The host takes the finger away (the phone rotated): one FingerCancel
-    /// through the list ends the row's press there, and nothing clicks.
-    #[test]
-    fn a_host_cancel_through_the_list_ends_the_rows_press() {
-        crate::on_test_cx(|| {
-        let mut cx = test_cx();
-        let rows = ButtonRows::new(&mut cx);
-        let at = dvec2(100.0, ButtonRows::ROW * 1.5);
-        rows.send(&mut cx, &finger(TouchState::Start, at, 0.0));
-        assert!(rows.pressed(&cx, 1));
-        let digit: crate::event::DigitId = live_id_num!(touch, 1).into();
-        cx.fingers.cancel_digit(digit);
-        let mut clicked = rows.send(&mut cx, &Event::FingerCancel(FingerCancelEvent {
-            window_id: WindowId(1, 1),
-            digit_id: digit,
-            device: crate::event::DigitDevice::Touch { uid: 1 },
-            abs: at,
-            time: 0.02,
-            modifiers: KeyModifiers::default(),
-        }));
-        assert!(!rows.pressed(&cx, 1), "the row still looks pressed after the cancel");
-        clicked |= rows.send(&mut cx, &finger(TouchState::Stop, at, 0.03));
-        assert!(!clicked, "a cancelled press clicked");
-        assert!(!cx.fingers.any_areas_captured());
-        });
-    }
-
-    /// A selectable list of three kinds of row: a bare label, a row of two
-    /// labels, a column of two. A mouse drag from the first row into the
-    /// third selects across all of them (and never scrolls), and a copy
-    /// gives their text, rows on their own lines, a row's labels joined by a
-    /// space and a column's by a newline. Cmd+A then takes every row.
-    #[test]
-    fn a_mouse_drag_selects_across_rows_of_labels_and_copies_their_text() {
-        let mut cx = test_cx();
-        let cx: &mut Cx = &mut cx;
-        let root = cx.with_vm(|vm| {
-            let value = crate::script_eval!(vm, {
-                use mod.prelude.widgets.*
-                use mod.widgets.*
-                View{
-                    width: Fill height: Fill flow: Down
-                    list := PortalList{
-                        width: Fill height: Fill flow: Down
-                        selectable: true
-                        Plain := Label{width: Fill text: "first row"}
-                        Pair := View{width: Fill height: Fit flow: Right
-                            a := Label{text: "left"}
-                            b := Label{text: "right"}
-                        }
-                        Column := View{width: Fill height: Fit flow: Down
-                            a := Label{text: "top"}
-                            b := Label{text: "bottom"}
-                        }
-                    }
-                }
-            });
-            WidgetRef::script_from_value(vm, value)
-        });
-        let pass = DrawPass::new(cx);
-        let mut draw_list = DrawList2d::new(cx);
-        let mut draw = |cx: &mut Cx| {
-            pass.set_size(cx, PANE);
-            let event = DrawEvent::default();
-            let mut draw = CxDraw::new(cx, &event);
-            let mut cx2d = Cx2d::new(&mut draw);
-            cx2d.begin_pass(&pass, None);
-            draw_list.begin_always(&mut cx2d);
-            cx2d.begin_root_turtle(PANE, Layout::flow_down());
-            let mut scope = Scope::empty();
-            while let Some(step) = root.draw_walk(&mut cx2d, &mut scope, Walk::fill()).step() {
-                if let Some(mut list) = step.borrow_mut::<PortalList>() {
-                    list.set_item_range(&mut cx2d, 0, 3);
-                    while let Some(row) = list.next_visible_item(&mut cx2d) {
-                        let Some(&template) = [id!(Plain), id!(Pair), id!(Column)].get(row) else { continue };
-                        let item = list.item(&mut cx2d, row, template);
-                        item.draw_all(&mut cx2d, &mut Scope::empty());
-                    }
-                }
-            }
-            cx2d.end_pass_sized_turtle();
-            draw_list.end(&mut cx2d);
-            cx2d.end_pass(&pass);
-        };
-        for _ in 0..3 {
-            draw(cx);
-        }
-        let list = root.portal_list(cx, ids!(list));
-        let row_rect = |cx: &Cx, row: usize| list.borrow().unwrap().items.get(&row).expect("row drawn").widget.area().rect(cx);
-        let first = row_rect(cx, 0);
-        let last = row_rect(cx, 2);
-        assert!(first.size.y > 0.0 && last.size.y > 0.0, "rows not laid out");
-        let start = first.pos + dvec2(1.0, first.size.y * 0.5);
-        let end = last.pos + last.size - dvec2(1.0, 1.0);
-        let win = WindowId(1, 1);
-        let send = |cx: &mut Cx, e: Event| {
-            root.handle_event(cx, &e, &mut Scope::empty());
-        };
-        // The platform marks the button held for the drag, as its loop does.
-        cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, win));
-        send(cx, Event::MouseDown(MouseDownEvent { abs: start, button: MouseButton::PRIMARY, window_id: win, modifiers: KeyModifiers::default(), handled: Cell::new(Area::Empty), time: 1.0 }));
-        for k in 1..=8 {
-            let at = start + (end - start) * (k as f64 / 8.0);
-            send(cx, Event::MouseMove(MouseMoveEvent { abs: at, lock_delta: Vec2d::default(), window_id: win, modifiers: KeyModifiers::default(), time: 1.0 + k as f64 * 0.02, handled: Cell::new(Area::Empty) }));
-        }
-        cx.fingers.first_mouse_button = None;
-        send(cx, Event::MouseUp(MouseUpEvent { abs: end, button: MouseButton::PRIMARY, window_id: win, modifiers: KeyModifiers::default(), time: 1.3 }));
-        draw(cx);
-        assert!(list.has_selection(), "the drag selected nothing");
-        // What Cmd+C puts on the clipboard (the TextCopy answer).
-        assert_eq!(list.borrow().unwrap().get_selected_text(), "first row\nleft right\ntop\nbottom");
-        assert_eq!(row_rect(cx, 0).pos, first.pos, "a mouse drag must not scroll a selectable list");
-        // Cmd+A: every row; rows the list never drew come from the owner.
-        list.borrow_mut().unwrap().select_all(cx);
-        assert_eq!(list.borrow().unwrap().get_selected_text(), "first row\nleft right\ntop\nbottom");
-    }
-
 }
 
 #[cfg(test)]
-mod height_tree_tests {
-    use super::{ranges_minus, SkippedRanges, HeightTree};
-
-    /// Checks every prefix sum against a plain vector of the same heights.
-    fn assert_matches(tree: &HeightTree, heights: &[f64]) {
-        let mut sum = 0.0;
-        for (i, h) in heights.iter().enumerate() {
-            sum += h;
-            assert!((tree.prefix_sum(i) - sum).abs() < 1e-6, "prefix_sum({i}) = {} != {sum}", tree.prefix_sum(i));
-            assert!((tree.point_query(i) - h).abs() < 1e-6, "point_query({i})");
-        }
-        assert!((tree.total() - sum).abs() < 1e-6, "total {} != {sum}", tree.total());
-    }
-
-    #[test]
-    fn forgetting_a_height_goes_back_to_the_default() {
-        let mut tree = HeightTree::new(4, 20.0);
-        tree.update(1, 50.0);
-        tree.forget(1);
-        assert_matches(&tree, &[20.0; 4]);
-        // ...and from then on, item 1 changes along with the default height.
-        tree.update_default_height(30.0);
-        assert_matches(&tree, &[30.0; 4]);
-    }
-
-    #[test]
-    fn drawing_jumps_over_whole_skipped_ranges() {
-        // Ranges can touch, and empty ones don't count.
-        let skipped = SkippedRanges(vec![2..4, 4..6, 8..8, 9..12]);
-        assert_eq!([0, 1, 6, 7, 8, 12].map(|id| skipped.next_unskipped_after(id)), [1, 6, 7, 8, 12, 13]);
-        assert_eq!([1, 2, 6, 9, 12, 13].map(|id| skipped.prev_unskipped_before(id)), [0, 1, 1, 8, 8, 12]);
-        // If every item above is skipped, going up stops at the very first item.
-        let skipped = SkippedRanges(vec![0..3, 5..6]);
-        assert_eq!([3, 6].map(|id| skipped.prev_unskipped_before(id)), [0, 4]);
-    }
-
-    #[test]
-    fn skipped_items_take_up_no_space() {
-        let mut tree = HeightTree::new(8, 20.0);
-        tree.update(2, 50.0);
-        tree.update(5, 40.0);
-        let mut skipped = SkippedRanges::default();
-        skipped.set(&[1..3, 5..7], 0, Some(&mut tree));
-        assert_matches(&tree, &[20.0, 0.0, 0.0, 20.0, 20.0, 0.0, 0.0, 20.0]);
-        // When item 2 stops being skipped, it goes back to the default height, not its old 50...
-        skipped.set(&[1..2, 4..7], 0, Some(&mut tree));
-        assert_matches(&tree, &[20.0, 0.0, 20.0, 20.0, 0.0, 0.0, 0.0, 20.0]);
-        // ...and then changes along with the default height, while skipped items stay at zero.
-        tree.update_default_height(30.0);
-        assert_matches(&tree, &[30.0, 0.0, 30.0, 30.0, 0.0, 0.0, 0.0, 30.0]);
-        // The tree's first item can be a later one in the list.
-        let mut tree = HeightTree::new(4, 20.0);
-        SkippedRanges::default().set(&[1..3, 5..9], 2, Some(&mut tree));
-        assert_matches(&tree, &[0.0, 20.0, 20.0, 0.0]);
-    }
-
-    #[test]
-    fn skipped_items_stay_skipped_as_the_tree_grows_or_shrinks() {
-        // Ranges can be set before the tree has their items.
-        // Those items take up no space once the tree grows to include them.
-        let mut skipped = SkippedRanges::default();
-        skipped.set(&[1..2, 3..6], 0, None);
-        let mut tree = HeightTree::new(0, 20.0);
-        skipped.resize_tree(&mut tree, 0, 4);
-        assert_matches(&tree, &[20.0, 0.0, 20.0, 0.0]);
-        skipped.resize_tree(&mut tree, 0, 8);
-        assert_matches(&tree, &[20.0, 0.0, 20.0, 0.0, 0.0, 0.0, 20.0, 20.0]);
-        // Shrinking starts the tree over, but what's skipped stays skipped...
-        tree.update(2, 50.0);
-        skipped.resize_tree(&mut tree, 0, 5);
-        assert_matches(&tree, &[20.0, 0.0, 20.0, 0.0, 0.0]);
-        // ...and those items still go back to the default height when they stop being skipped.
-        skipped.set(&[0..1, 4..5], 0, Some(&mut tree));
-        assert_matches(&tree, &[0.0, 20.0, 20.0, 20.0, 0.0]);
-    }
-
-    #[test]
-    fn editing_heights_in_place_gives_each_one_and_sums_them_back_up() {
-        let heights: Vec<f64> = (0..37).map(|i| (i * 7 % 13) as f64 * 10.0).collect();
-        let mut tree = HeightTree::new(heights.len(), 20.0);
-        for (i, &height) in heights.iter().enumerate() {
-            tree.update(i, height);
-        }
-        tree.edit_heights(|seen, _| assert!(seen.iter().zip(&heights).all(|(a, b)| (a - b).abs() < 1e-6)));
-        assert_matches(&tree, &heights);
-        // Starting over puts every item at the default height before `edit` changes any.
-        tree.reset(5, |seen, measured| {
-            assert!(seen.iter().all(|&height| height == 20.0) && !measured.contains(&true));
-            seen[1] = 0.0;
-            measured[1] = true;
-        });
-        assert_matches(&tree, &[20.0, 0.0, 20.0, 20.0, 20.0]);
-        HeightTree::new(0, 20.0).edit_heights(|seen, measured| assert!(seen.is_empty() && measured.is_empty()));
-    }
-
-    #[test]
-    fn moving_lots_of_skipped_ranges_rebuilds_the_tree_the_same() {
-        // Like items getting added before every skipped range, which moves them all.
-        let mut heights = vec![20.0; 64];
-        let mut tree = HeightTree::new(64, 20.0);
-        for i in (0..64).step_by(5) {
-            heights[i] = 30.0 + i as f64;
-            tree.update(i, heights[i]);
-        }
-        let old_ranges: Vec<_> = (0..60).step_by(10).map(|start| start + 1..start + 4).collect();
-        let mut skipped = SkippedRanges::default();
-        skipped.set(&old_ranges, 0, Some(&mut tree));
-        for range in &old_ranges {
-            heights[range.clone()].fill(0.0);
-        }
-        assert_matches(&tree, &heights);
-        let new_ranges: Vec<_> = old_ranges.iter().map(|range| range.start + 3..range.end + 3).collect();
-        skipped.set(&new_ranges, 0, Some(&mut tree));
-        // Items that aren't skipped anymore go back to the default height, like when they change one at a time.
-        for range in ranges_minus(&old_ranges, &new_ranges) {
-            heights[range].fill(20.0);
-        }
-        for range in &new_ranges {
-            heights[range.clone()].fill(0.0);
-        }
-        assert_matches(&tree, &heights);
-        tree.update_default_height(40.0);
-        let unmeasured = |i: usize| !i.is_multiple_of(5) && !new_ranges.iter().any(|range| range.contains(&i));
-        for (_, height) in heights.iter_mut().enumerate().filter(|&(i, _)| unmeasured(i)) {
-            *height = 40.0;
-        }
-        assert_matches(&tree, &heights);
-        // A small change updates just those items, the same way.
-        skipped.set(&new_ranges[..new_ranges.len() - 1], 0, Some(&mut tree));
-        heights[new_ranges[new_ranges.len() - 1].clone()].fill(40.0);
-        assert_matches(&tree, &heights);
-    }
-
-    #[test]
-    fn ranges_minus_cuts_out_overlaps() {
-        assert_eq!(ranges_minus(&[0..10, 12..14], &[2..4, 6..7, 13..20]), vec![0..2, 4..6, 7..10, 12..13]);
-        assert_eq!(ranges_minus(&[0..3, 5..8, 10..12], &[2..6, 11..20]), vec![0..2, 6..8, 10..11]);
-        assert!(ranges_minus(&[3..5, 6..7], &[0..10, 11..12]).is_empty());
-        assert_eq!(ranges_minus(&[3..5, 6..7], &[]), vec![3..5, 6..7]);
-    }
-
-    /// Growing the tree must keep every height measured before the growth.
-    #[test]
-    fn resize_keeps_measured_heights() {
-        for (old_size, new_size) in [(50, 100), (20, 70), (100, 150), (127, 128), (5, 8), (5, 6), (9, 10), (1, 2), (3, 1000)] {
-            let mut tree = HeightTree::new(old_size, 80.0);
-            let mut heights = vec![80.0; old_size];
-            for i in (0..old_size).step_by(3) {
-                heights[i] = 20.0 + i as f64;
-                assert!(tree.update(i, heights[i]));
-            }
-            tree.resize(new_size);
-            heights.resize(new_size, 80.0);
-            assert_matches(&tree, &heights);
-
-            // Measuring after the growth still lands on the right item.
-            let i = new_size - 1;
-            heights[i] = 200.0;
-            tree.update(i, 200.0);
-            assert_matches(&tree, &heights);
-            assert_eq!(tree.find_position(heights[..i].iter().sum::<f64>() + 1.0).0, i);
-        }
-    }
-
-    #[test]
-    fn resize_shrink_rebuilds_with_the_default() {
-        let mut tree = HeightTree::new(10, 30.0);
-        tree.update(2, 100.0);
-        tree.resize(4);
-        assert_matches(&tree, &[30.0; 4]);
-    }
-}
+#[path = "portal_list_height_tree_tests.rs"]
+mod height_tree_tests;
 
 #[cfg(test)]
-mod smooth_scroll_tests {
-    use super::{smooth_scroll_step, SMOOTH_SCROLL_TOLERANCE};
-
-    /// Returns the target's top at the start and after each frame of a smooth scroll from `top` to `goal`.
-    fn tops(mut top: f64, goal: f64, speed: f64) -> Vec<f64> {
-        let mut tops = vec![top];
-        while let Some(step) = smooth_scroll_step(top, goal, speed, false, false) {
-            assert!(step.abs() <= speed);
-            top += step;
-            tops.push(top);
-            assert!(tops.len() < 1000, "never got from {} to {goal}", tops[0]);
-        }
-        tops
-    }
-
-    #[test]
-    fn a_smooth_scroll_lands_right_on_its_goal() {
-        // Targets start below their goal (scrolling down the list) or above it (scrolling up).
-        for (start, goal, speed) in [
-            (1234.5, 10.0, 50.0),
-            (60.25, 10.0, 50.0),
-            (-987.3, 10.0, 50.0),
-            (-3.0, 0.0, 90.0),
-            (77.7, 33.3, 13.0),
-        ] {
-            let tops = tops(start, goal, speed);
-            let last = *tops.last().unwrap();
-            assert!((last - goal).abs() < 1e-9, "{start} -> {goal} stopped at {last}");
-            // It never goes past the goal, so it never has to come back.
-            assert!(
-                tops.iter().all(|&top| (top - goal) * (start - goal) >= -1e-9),
-                "{start} -> {goal} went past it: {tops:?}"
-            );
-            assert_eq!(tops.len() - 1, ((start - goal).abs() / speed).ceil() as usize);
-        }
-    }
-
-    #[test]
-    fn a_target_already_there_needs_no_scrolling() {
-        assert_eq!(smooth_scroll_step(10.0, 10.0, 50.0, false, false), None);
-        let close = 10.0 - SMOOTH_SCROLL_TOLERANCE / 2.0;
-        assert_eq!(smooth_scroll_step(close, 10.0, 50.0, false, false), None);
-        // A top that's only off by float drift (from adding up heights) counts as there too.
-        assert_eq!(smooth_scroll_step(9.999999999999986, 10.0, 50.0, false, false), None);
-    }
-
-    #[test]
-    fn a_target_past_its_goal_comes_back() {
-        // E.g., the items scrolled over turned out shorter or taller than estimated.
-        assert_eq!(smooth_scroll_step(-20.0, 10.0, 50.0, false, false), Some(30.0));
-        assert_eq!(smooth_scroll_step(45.5, 10.0, 50.0, false, false), Some(-35.5));
-    }
-
-    #[test]
-    fn the_ends_of_the_list_stop_it_short() {
-        // At the end, a target near the bottom of the list can't come up any further...
-        assert_eq!(smooth_scroll_step(300.0, 10.0, 50.0, false, true), None);
-        // ...but the list can still move away from the end.
-        assert_eq!(smooth_scroll_step(-300.0, 10.0, 50.0, false, true), Some(50.0));
-        // Same at the start, for a target near the top of the list.
-        assert_eq!(smooth_scroll_step(4.0, 10.0, 50.0, true, false), None);
-        assert_eq!(smooth_scroll_step(300.0, 10.0, 50.0, true, false), Some(-50.0));
-    }
-}
+#[path = "portal_list_smooth_scroll_tests.rs"]
+mod smooth_scroll_tests;
 
 #[cfg(test)]
-mod skipped_ranges_draw_tests {
-    use super::*;
-    use crate::makepad_draw::cx_draw::CxDraw;
-    use std::ops::Range;
+#[path = "portal_list_skipped_ranges_draw_tests.rs"]
+mod skipped_ranges_draw_tests;
 
-    const PANE: DVec2 = dvec2(300.0, 120.0);
-
-    /// A real list of 20px rows, which draws any skipped row it's asked for at zero size,
-    /// like [`PortalList::set_skipped_ranges()`] says to.
-    struct Rows {
-        root: WidgetRef,
-        pass: DrawPass,
-        draw_list: DrawList2d,
-        len: usize,
-        skipped: Vec<Range<usize>>,
-        /// The rows the last draw asked for, in order.
-        drawn: Vec<usize>,
-    }
-
-    impl Rows {
-        fn new(cx: &mut Cx, len: usize, skipped: Vec<Range<usize>>) -> Self {
-            let root = cx.with_vm(|vm| {
-                let value = crate::script_eval!(vm, {
-                    use mod.prelude.widgets.*
-                    use mod.widgets.*
-                    View{
-                        width: Fill height: Fill flow: Down
-                        list := PortalList{
-                            width: Fill height: Fill flow: Down
-                            selectable: false
-                            Row := View{width: Fill height: 20. show_bg: true}
-                            Skipped := View{width: Fill height: 0.}
-                        }
-                    }
-                });
-                WidgetRef::script_from_value(vm, value)
-            });
-            let mut rows = Rows { root, pass: DrawPass::new(cx), draw_list: DrawList2d::new(cx), len, skipped, drawn: Vec::new() };
-            for _ in 0..3 {
-                rows.draw(cx);
-            }
-            rows
-        }
-
-        fn draw(&mut self, cx: &mut Cx) {
-            self.pass.set_size(cx, PANE);
-            let event = DrawEvent::default();
-            let mut draw = CxDraw::new(cx, &event);
-            let mut cx2d = Cx2d::new(&mut draw);
-            cx2d.begin_pass(&self.pass, None);
-            self.draw_list.begin_always(&mut cx2d);
-            cx2d.begin_root_turtle(PANE, Layout::flow_down());
-            let mut scope = Scope::empty();
-            self.drawn.clear();
-            while let Some(step) = self.root.draw_walk(&mut cx2d, &mut scope, Walk::fill()).step() {
-                if let Some(mut list) = step.borrow_mut::<PortalList>() {
-                    list.set_item_range(&mut cx2d, 0, self.len);
-                    list.set_skipped_ranges(&self.skipped);
-                    while let Some(id) = list.next_visible_item(&mut cx2d) {
-                        if id >= self.len {
-                            continue;
-                        }
-                        let template = if self.skipped.iter().any(|range| range.contains(&id)) { id!(Skipped) } else { id!(Row) };
-                        list.item(&mut cx2d, id, template).draw_all(&mut cx2d, &mut Scope::empty());
-                        self.drawn.push(id);
-                    }
-                }
-            }
-            cx2d.end_pass_sized_turtle();
-            self.draw_list.end(&mut cx2d);
-            cx2d.end_pass(&self.pass);
-        }
-
-        fn list(&self, cx: &Cx) -> PortalListRef {
-            self.root.portal_list(cx, ids!(list))
-        }
-
-        /// Returns the list's first item and scroll offset.
-        fn place(&self, cx: &Cx) -> (usize, f64) {
-            let list = self.list(cx);
-            let list = list.borrow().unwrap();
-            (list.first_id(), list.first_scroll())
-        }
-
-        fn show_filler_rows(&self, cx: &Cx) {
-            self.list(cx).borrow_mut().unwrap().filler_rows = true;
-        }
-
-        /// Returns whether the last draw put down any filler rows.
-        fn drew_filler(&self, cx: &Cx) -> bool {
-            self.list(cx).borrow().unwrap().filler.draw_super.draw_vars.area.is_valid(cx)
-        }
-    }
-
-    /// Asking to keep a row that's already showing holds the list still, even past skipped items,
-    /// and so does asking for a skipped item whose range starts right after a row that's showing.
-    #[test]
-    fn keeping_a_row_on_screen_past_skipped_items_holds_the_list_still() {
-        crate::on_test_cx(|| {
-            let mut cx = crate::checkout_test_cx();
-            let mut rows = Rows::new(&mut cx, 40, vec![3..20]);
-            assert_eq!(rows.drawn, [0, 1, 2, 20, 21, 22, 23]);
-            let before = rows.place(&cx);
-            for index in [21, 10] {
-                rows.list(&cx).keep_index_visible(&mut cx, index);
-                rows.draw(&mut cx);
-                rows.draw(&mut cx);
-                assert_eq!(rows.place(&cx), before, "keeping row {index} moved the list");
-            }
-        });
-    }
-
-    /// A row brought back on screen gets its lead in drawn rows, skipping over skipped items.
-    #[test]
-    fn keeping_a_row_off_screen_counts_drawn_rows_past_skipped_items() {
-        crate::on_test_cx(|| {
-            let mut cx = crate::checkout_test_cx();
-            // Over the top: the row above row 20 is row 2, since 3..20 are skipped.
-            let mut rows = Rows::new(&mut cx, 60, vec![3..20]);
-            rows.list(&cx).set_first_id_and_scroll(40, 0.0);
-            rows.draw(&mut cx);
-            rows.draw(&mut cx);
-            rows.list(&cx).keep_index_visible(&mut cx, 20);
-            rows.draw(&mut cx);
-            rows.draw(&mut cx);
-            assert_eq!(rows.place(&cx).0, 2);
-            // Over the bottom: row 50 lands near the bottom, same as it would without anything skipped.
-            let mut rows = Rows::new(&mut cx, 80, vec![30..50]);
-            rows.list(&cx).keep_index_visible(&mut cx, 50);
-            rows.draw(&mut cx);
-            rows.draw(&mut cx);
-            assert_eq!(rows.list(&cx).drawn_slot(50), Some(DrawnSlot { start: 100.0, size: 20.0 }));
-        });
-    }
-
-    /// A short list whose last item is skipped (so drawn at zero size) still gets its filler rows,
-    /// including on the draw where a group at its end collapses under its first item.
-    #[test]
-    fn filler_rows_show_under_a_skipped_last_row() {
-        crate::on_test_cx(|| {
-            let mut cx = crate::checkout_test_cx();
-            let mut rows = Rows::new(&mut cx, 4, vec![]);
-            rows.show_filler_rows(&cx);
-            rows.draw(&mut cx);
-            assert!(rows.drew_filler(&cx), "no filler without anything skipped");
-
-            let mut rows = Rows::new(&mut cx, 10, vec![4..10]);
-            rows.show_filler_rows(&cx);
-            rows.draw(&mut cx);
-            assert!(rows.drew_filler(&cx), "no filler under a skipped last row");
-
-            let mut rows = Rows::new(&mut cx, 10, vec![]);
-            rows.show_filler_rows(&cx);
-            rows.list(&cx).set_first_id_and_scroll(5, 0.0);
-            for _ in 0..3 {
-                rows.draw(&mut cx);
-            }
-            rows.skipped = vec![4..10];
-            rows.draw(&mut cx);
-            assert!(rows.drew_filler(&cx), "no filler on the draw where the group collapsed");
-        });
-    }
-
-    /// Each drawn row's slot is where the draw put it, and passing its start back to
-    /// `set_first_id_and_scroll()` keeps the row right there.
-    #[test]
-    fn drawn_slots_are_where_rows_got_drawn() {
-        crate::on_test_cx(|| {
-            let mut cx = crate::checkout_test_cx();
-            let mut rows = Rows::new(&mut cx, 40, vec![3..20]);
-            let list = rows.list(&cx);
-            assert_eq!(list.drawn_slot(2), Some(DrawnSlot { start: 40.0, size: 20.0 }));
-            assert_eq!(list.drawn_slot(10), None, "a skipped item in the middle doesn't get drawn");
-            assert_eq!(list.drawn_slot(20), Some(DrawnSlot { start: 60.0, size: 20.0 }));
-            assert_eq!(list.drawn_slot(30), None, "nothing below the viewport gets drawn");
-
-            list.set_first_id_and_scroll(21, -5.0);
-            rows.draw(&mut cx);
-            let slot = list.drawn_slot(22).unwrap();
-            assert_eq!(slot, DrawnSlot { start: 15.0, size: 20.0 });
-            list.set_first_id_and_scroll(22, slot.start);
-            rows.draw(&mut cx);
-            assert_eq!(list.drawn_slot(22), Some(slot));
-            assert_eq!(list.drawn_slot(21), Some(DrawnSlot { start: -5.0, size: 20.0 }));
-
-            // A skipped item the list still asks for (here, the last one) takes up no room.
-            let rows = Rows::new(&mut cx, 10, vec![4..10]);
-            assert_eq!(rows.list(&cx).drawn_slot(9), Some(DrawnSlot { start: 80.0, size: 0.0 }));
-        });
-    }
-}
+#[cfg(test)]
+#[path = "portal_list_tail_scroll_action_tests.rs"]
+mod tail_scroll_action_tests;

@@ -2,26 +2,140 @@ use {
     crate::{
         area::Area,
         cx::{OsType, WebParams, XrCapabilities},
+        display_context::DevicePosture,
         //midi::{MidiData},
         event::{
-            KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-            MouseUpEvent, ScrollEvent, TextInputEvent, TouchPoint, TouchState, TouchUpdateEvent,
-            WindowGeom,
+            DisplayRotation, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+            MouseUpEvent, SafeAreaInsets, ScrollEvent, TextInputEvent, TouchPoint, TouchState,
+            TouchUpdateEvent, WindowGeom,
         },
         makepad_live_id::*,
-        makepad_math::{dvec2, Vec2d},
+        makepad_math::{dvec2, Rect, Vec2d},
         makepad_wasm_bridge::*,
         window::CxWindowPool,
     },
     std::cell::Cell,
 };
 
+/// The page's GPU, as its driver (web.js `this.gpu`) reports it. web_gl.js writes it by field
+/// name (`setup_webgl_context`); web_gpu_driver.test.mjs checks it names every field here.
 #[derive(ToWasm)]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq))]
 pub struct WGpuInfo {
     pub min_uniform_vectors: u32,
     pub float_color_targets: bool,
+    pub float16_blend_targets: bool,
+    pub max_texture_size: u32,
+    pub max_renderbuffer_size: u32,
+    pub unmasked_gpu: bool,
+    pub uniform_buffer_offset_alignment: u32,
+    pub max_uniform_block_size: u32,
     pub vendor: String,
     pub renderer: String,
+    /// The API the page draws with: "webgl2" or "webgpu" (`WebGpuBackend::from_name`).
+    pub backend: String,
+    /// WebGPU `shader-f16`: WGSL may `enable f16`.
+    pub shader_f16: bool,
+    /// r32float/rgba32float textures take filtering samplers (WebGPU `float32-filterable`,
+    /// WebGL2 `OES_texture_float_linear`).
+    pub float32_filterable: bool,
+    /// Float32 colour targets blend (WebGPU `float32-blendable`, WebGL2 `EXT_float_blend`).
+    pub float32_blendable: bool,
+    pub texture_bc7: bool,
+    pub texture_astc4x4: bool,
+    pub texture_etc2: bool,
+    /// WebGPU `timestamp-query` (WebGL2 times frames with its own timer query extension).
+    pub timestamp_query: bool,
+    /// WebGPU `maxColorAttachmentBytesPerSample`; 0 where the API has no such limit.
+    pub max_color_attachment_bytes: u32,
+    /// Textures one shader stage samples (WebGPU `maxSampledTexturesPerShaderStage`, WebGL2
+    /// `MAX_TEXTURE_IMAGE_UNITS`).
+    pub max_sampled_textures_per_stage: u32,
+    /// WebGPU `maxInterStageShaderVariables`; 0 where the API has no such limit.
+    pub max_inter_stage_vars: u32,
+    /// WebGPU `maxStorageBuffersInVertexStage`; 0 without storage buffers.
+    pub max_storage_buffers_vertex: u32,
+    /// WebGPU `maxTextureDimension3D`: volume textures (`GpuInfo::volume_caps`); 0 without them.
+    pub max_texture_3d_size: u32,
+}
+
+/// The API the page draws with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WebGpuBackend {
+    #[default]
+    WebGl2,
+    WebGpu,
+}
+
+impl WebGpuBackend {
+    /// The backend a `WGpuInfo::backend` name means; None for one this build does not know.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "webgl2" => Some(Self::WebGl2),
+            "webgpu" => Some(Self::WebGpu),
+            _ => None,
+        }
+    }
+
+    /// This backend's bit in [`Self::drawable`] (web.js `MAKEPAD_GPU_BACKEND_*`).
+    pub const fn bit(self) -> u32 {
+        match self {
+            Self::WebGl2 => 1,
+            Self::WebGpu => 2,
+        }
+    }
+
+    /// The backends a build draws with, as [`Self::bit`]s (`wasm_gpu_backends`, read by the page
+    /// before it starts a GPU). With the shader compiler, both; without it
+    /// (`makepad_precompiled_shaders`), what its shader packs hold: GLSL for WebGL2, and WebGPU
+    /// too when every entry also carries WGSL (`pack_has_wgsl`, `ShaderPacks::has_wgsl`).
+    pub const fn drawable(precompiled_shaders: bool, pack_has_wgsl: bool) -> u32 {
+        if precompiled_shaders && !pack_has_wgsl {
+            Self::WebGl2.bit()
+        } else {
+            Self::WebGl2.bit() | Self::WebGpu.bit()
+        }
+    }
+}
+
+/// The page GPU's features and limits beyond `GpuInfo`, as WebGPU names them (WebGL2 reports
+/// its equivalents, false or 0 where it has none).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WebGpuCaps {
+    pub shader_f16: bool,
+    pub float32_filterable: bool,
+    pub float32_blendable: bool,
+    pub texture_bc7: bool,
+    pub texture_astc4x4: bool,
+    pub texture_etc2: bool,
+    pub timestamp_query: bool,
+    pub max_color_attachment_bytes: u32,
+    pub max_sampled_textures_per_stage: u32,
+    pub max_inter_stage_vars: u32,
+    pub max_storage_buffers_vertex: u32,
+}
+
+impl WGpuInfo {
+    /// The backend the page chose; None when it names one this build does not know.
+    pub fn backend(&self) -> Option<WebGpuBackend> {
+        WebGpuBackend::from_name(&self.backend)
+    }
+
+    pub fn caps(&self) -> WebGpuCaps {
+        WebGpuCaps {
+            shader_f16: self.shader_f16,
+            float32_filterable: self.float32_filterable,
+            float32_blendable: self.float32_blendable,
+            texture_bc7: self.texture_bc7,
+            texture_astc4x4: self.texture_astc4x4,
+            texture_etc2: self.texture_etc2,
+            timestamp_query: self.timestamp_query,
+            max_color_attachment_bytes: self.max_color_attachment_bytes,
+            max_sampled_textures_per_stage: self.max_sampled_textures_per_stage,
+            max_inter_stage_vars: self.max_inter_stage_vars,
+            max_storage_buffers_vertex: self.max_storage_buffers_vertex,
+        }
+    }
 }
 
 #[derive(ToWasm)]
@@ -34,6 +148,8 @@ pub struct WBrowserInfo {
     pub hash: String,
     pub has_thread_support: bool,
     pub is_phone: bool,
+    /// A touch-first browser: the in-app soft keyboard is the only one (`WebParams`).
+    pub use_renderstack_keyboard: bool,
 }
 
 impl Into<OsType> for WBrowserInfo {
@@ -46,6 +162,7 @@ impl Into<OsType> for WBrowserInfo {
             search: self.search,
             hash: self.hash,
             is_phone: self.is_phone,
+            use_renderstack_keyboard: self.use_renderstack_keyboard,
         })
     }
 }
@@ -60,6 +177,31 @@ pub struct WWindowInfo {
     pub dpi_factor: f64,
     pub inner_width: f64,
     pub inner_height: f64,
+    /// The page's `env(safe-area-inset-*)` in CSS pixels (a notch, a home indicator).
+    pub safe_top: f64,
+    pub safe_right: f64,
+    pub safe_bottom: f64,
+    pub safe_left: f64,
+    /// The Device Posture API's `folded` (`navigator.devicePosture`, `(device-posture: folded)`).
+    pub posture_folded: bool,
+    /// Whether the page has the Device Posture API.
+    pub posture_api_available: bool,
+    /// The Viewport Segments API's parts of the canvas (`window.viewport.segments`, CSS
+    /// `env(viewport-segment-*)`), top-left first; none while one piece covers it.
+    pub viewport_segments: Vec<WViewportSegment>,
+    /// How far the host turned the picture clockwise on the canvas, in degrees (0, 90, 180,
+    /// 270): `inner_*`, `safe_*` and `viewport_segments` are already the turned picture's;
+    /// the canvas's backing size is not.
+    pub display_rotation: u32,
+}
+
+/// A part of the canvas a fold splits off, in CSS pixels from the canvas's top-left.
+#[derive(ToWasm)]
+pub struct WViewportSegment {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 impl Into<WindowGeom> for WWindowInfo {
@@ -76,6 +218,20 @@ impl Into<WindowGeom> for WWindowInfo {
             position: Vec2d { x: 0., y: 0. },
             xr_is_presenting: self.xr_is_presenting,
             can_fullscreen: self.can_fullscreen,
+            safe_area_insets: SafeAreaInsets {
+                top: self.safe_top,
+                right: self.safe_right,
+                bottom: self.safe_bottom,
+                left: self.safe_left,
+            },
+            device_posture: if self.posture_folded { DevicePosture::Folded } else { DevicePosture::Continuous },
+            viewport_segments: self
+                .viewport_segments
+                .iter()
+                .map(|s| Rect { pos: dvec2(s.x, s.y), size: dvec2(s.width, s.height) })
+                .collect(),
+            posture_api_available: self.posture_api_available,
+            display_rotation: DisplayRotation::from_degrees(self.display_rotation as f64),
             ..Default::default()
         }
     }
@@ -118,6 +274,30 @@ pub struct ToWasmA11yAction {
     pub bytes: WasmDataU8,
 }
 
+/// Bytes the page that hosts this app sent it on `channel` (its `hostBridge`):
+/// `Event::WebHostBytes`.
+#[derive(ToWasm)]
+pub struct ToWasmHostBytes {
+    pub channel: u32,
+    pub bytes: WasmDataU8,
+}
+
+/// A resource file the page ships in hand (a peer-shipped app's fonts and icons),
+/// under its dependency path (`makepad_widgets/resources/IBMPlexSans-Text.ttf`):
+/// `Cx::provide_dependency`, so loading it never fetches.
+#[derive(ToWasm)]
+pub struct ToWasmProvideDependency {
+    pub path: String,
+    pub bytes: WasmDataU8,
+}
+
+/// `offline_only`: a resource the page did not provide fails at once instead of
+/// being fetched (a peer sandbox with `connect-src 'none'`).
+#[derive(ToWasm)]
+pub struct ToWasmPeerResourceMode {
+    pub offline_only: bool,
+}
+
 #[derive(ToWasm)]
 pub struct ToWasmResizeWindow {
     pub window_info: WWindowInfo,
@@ -126,6 +306,8 @@ pub struct ToWasmResizeWindow {
 #[derive(ToWasm)]
 pub struct ToWasmAnimationFrame {
     pub time: f64,
+    /// Whether this frame was asked for during the last one, so it comes a display frame after it.
+    pub in_a_row: bool,
 }
 
 #[derive(ToWasm)]
@@ -352,12 +534,21 @@ impl From<ToWasmMouseDown> for MouseDownEvent {
 pub struct ToWasmMouseMove {
     pub was_out: bool,
     pub mouse: WMouse,
+    /// Pointer movement summed over the coalesced moves; zero unless the pointer is locked.
+    pub dx: f64,
+    pub dy: f64,
+}
+
+/// The browser granted, refused or ended the pointer lock: `Event::MousePointerLockChanged`.
+#[derive(ToWasm)]
+pub struct ToWasmPointerLockChanged {
+    pub locked: bool,
 }
 
 impl From<ToWasmMouseMove> for MouseMoveEvent {
     fn from(v: ToWasmMouseMove) -> Self {
         Self {
-            lock_delta: Default::default(),
+            lock_delta: dvec2(v.dx, v.dy),
             abs: dvec2(v.mouse.x, v.mouse.y),
             window_id: CxWindowPool::id_zero(),
             modifiers: unpack_key_modifier(v.mouse.modifiers),
@@ -589,11 +780,31 @@ impl Into<TextInputEvent> for ToWasmTextInput {
     }
 }
 
+/// A hardware key reached the canvas while the in-app soft keyboard is the input path
+/// (`connected`), so the soft one steps aside.
+#[derive(ToWasm)]
+pub struct ToWasmPhysicalKeyboard {
+    pub connected: bool,
+}
+
 #[derive(ToWasm)]
 pub struct ToWasmTextCopy {}
 
+#[derive(ToWasm)]
+pub struct ToWasmTextCut {}
+
+/// What a paste event's clipboard holds (empty: a flavour it lacks), sent ahead
+/// of the paste's text: the page reads the clipboard only there.
+#[derive(ToWasm)]
+pub struct ToWasmPasteFlavours {
+    pub text: String,
+    pub html: String,
+    pub markdown: String,
+}
+
 /// Finished frames' GPU times (timer queries, read a few frames late):
 /// the frame's start (ms, the page clock) and its GPU time (ms).
+/// An empty batch invalidates the window's timing history.
 #[derive(ToWasm)]
 pub struct ToWasmGpuFrameTimes {
     pub starts: Vec<f64>,
@@ -808,4 +1019,92 @@ pub struct ToWasmVideoPlaybackResourcesReleased {
 #[derive(ToWasm)]
 pub struct ToWasmRetainedUploadFailed {
     pub buffer_id: usize,
+}
+
+#[derive(ToWasm)]
+pub struct ToWasmInstanceUploadFailed {
+    pub slab_slot: u32,
+    pub backing_generation: u32,
+    /// 0 = backing, 1 = region, 2 = texture mirror.
+    pub scope: u32,
+    pub region: Option<super::from_wasm::WInstanceRegion>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn webgpu_info() -> WGpuInfo {
+        WGpuInfo {
+            min_uniform_vectors: 4096,
+            float_color_targets: true,
+            float16_blend_targets: true,
+            max_texture_size: 8192,
+            max_renderbuffer_size: 8192,
+            unmasked_gpu: false,
+            uniform_buffer_offset_alignment: 256,
+            max_uniform_block_size: 65_536,
+            vendor: "vendor".into(),
+            renderer: "renderer".into(),
+            backend: "webgpu".into(),
+            shader_f16: true,
+            float32_filterable: true,
+            float32_blendable: false,
+            texture_bc7: true,
+            texture_astc4x4: false,
+            texture_etc2: true,
+            timestamp_query: true,
+            max_color_attachment_bytes: 32,
+            max_sampled_textures_per_stage: 16,
+            max_inter_stage_vars: 16,
+            max_storage_buffers_vertex: 8,
+            max_texture_3d_size: 2048,
+        }
+    }
+
+    #[test]
+    fn gpu_info_round_trips_from_the_page() {
+        let info = webgpu_info();
+        let mut no_data = |_: &[u8]| 0;
+        let mut out = ToWasmWriter::new(&mut no_data);
+        info.write_to_wasm(&mut out);
+        let written = out.u32s.len();
+        let words = out.into_words();
+        let mut inp = ToWasmMsgRef::from_words(&words, 2);
+        assert_eq!(WGpuInfo::read_to_wasm(&mut inp), info);
+        assert_eq!(inp.u32_offset, written);
+    }
+
+    #[test]
+    fn backend_and_caps_negotiate_from_gpu_info() {
+        let mut info = webgpu_info();
+        assert_eq!(info.backend(), Some(WebGpuBackend::WebGpu));
+        let caps = info.caps();
+        assert!(caps.shader_f16 && caps.float32_filterable && !caps.float32_blendable);
+        assert!(caps.texture_bc7 && !caps.texture_astc4x4 && caps.texture_etc2 && caps.timestamp_query);
+        assert_eq!(
+            (caps.max_color_attachment_bytes, caps.max_sampled_textures_per_stage, caps.max_inter_stage_vars, caps.max_storage_buffers_vertex),
+            (32, 16, 16, 8)
+        );
+        info.backend = "webgl2".into();
+        assert_eq!(info.backend(), Some(WebGpuBackend::WebGl2));
+        assert_eq!(info.caps(), caps, "a WebGL2 page's formats count as they are reported");
+        for unknown in ["", "WebGPU", "webgl"] {
+            info.backend = unknown.into();
+            assert_eq!(info.backend(), None);
+        }
+        assert_eq!(WebGpuBackend::default(), WebGpuBackend::WebGl2);
+    }
+
+    #[test]
+    fn a_build_without_the_shader_compiler_draws_webgpu_only_from_a_wgsl_pack() {
+        // web.js MAKEPAD_GPU_BACKEND_WEBGL2 / _WEBGPU.
+        assert_eq!((WebGpuBackend::WebGl2.bit(), WebGpuBackend::WebGpu.bit()), (1, 2));
+        assert_eq!(WebGpuBackend::drawable(false, false), 3);
+        assert_eq!(WebGpuBackend::drawable(false, true), 3);
+        // A GLSL-only pack (or none) and no compiler: WebGL2 alone.
+        assert_eq!(WebGpuBackend::drawable(true, false), WebGpuBackend::WebGl2.bit());
+        // Every entry with WGSL: WebGPU draws the pack too.
+        assert_eq!(WebGpuBackend::drawable(true, true), 3);
+    }
 }

@@ -1,4 +1,4 @@
-//! The web targets run on this machine (`MAKEPAD_RUN_CHECK_TARGET=wasm32-unknown-unknown` /
+//! The web targets run on this machine (`RELAX_CHECK_TARGET=wasm32-unknown-unknown` /
 //! `wasm64-unknown-unknown`, cfg.rs `web`): what Relax itself gives such a program. The page side
 //! (the JS imports, `env.*`) is the embedder's: the trace host `makepad-web-trace` names its
 //! functions through `set_embedder_symbols`.
@@ -12,6 +12,9 @@
 //!   growing above that mark; no program allocation enters the host allocator.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Whether this host supports the web runtime's linear memory.
+pub const RUNTIME: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
 /// The window's base: `u32 as *mut T` ORs it in (0 on Linux, where the window is the first 4 GB).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -65,7 +68,7 @@ extern "C" fn relax_web_print(p: usize, len: usize) {
     }
 }
 
-/// A thread blocked in `relax_web_atomic_wait32`: woken once its flag is set.
+/// A thread blocked in `relax_web_atomic_wait32` / `wait64`: woken once its flag is set.
 struct Waiter {
     woken: std::sync::Mutex<bool>,
     cv: std::sync::Condvar,
@@ -80,10 +83,22 @@ static WAITERS: std::sync::Mutex<Vec<(usize, std::sync::Arc<Waiter>)>> = std::sy
 extern "C" fn relax_web_atomic_wait32(addr: usize, expected: i32, timeout_ns: i64) -> i32 {
     let addr = program_addr(addr);
     let a = unsafe { &*(addr as *const std::sync::atomic::AtomicI32) };
+    wait_on(addr, || a.load(Ordering::SeqCst) != expected, timeout_ns)
+}
+
+/// `memory.atomic.wait64`: `relax_web_atomic_wait32` of a 64-bit value.
+extern "C" fn relax_web_atomic_wait64(addr: usize, expected: i64, timeout_ns: i64) -> i32 {
+    let addr = program_addr(addr);
+    let a = unsafe { &*(addr as *const std::sync::atomic::AtomicI64) };
+    wait_on(addr, || a.load(Ordering::SeqCst) != expected, timeout_ns)
+}
+
+/// Blocks the thread on `addr` unless `differs` (checked under the waiter table's lock).
+fn wait_on(addr: usize, differs: impl Fn() -> bool, timeout_ns: i64) -> i32 {
     let w = std::sync::Arc::new(Waiter { woken: std::sync::Mutex::new(false), cv: std::sync::Condvar::new() });
     {
         let mut table = WAITERS.lock().unwrap();
-        if a.load(Ordering::SeqCst) != expected {
+        if differs() {
             return 1;
         }
         table.push((addr, w.clone()));
@@ -157,6 +172,7 @@ pub fn symbol(name: &[u8]) -> Option<usize> {
         b"relax_web_memory_size" => Some(relax_web_memory_size as *const () as usize),
         b"relax_web_memory_grow" => Some(relax_web_memory_grow as *const () as usize),
         b"relax_web_atomic_wait32" => Some(relax_web_atomic_wait32 as *const () as usize),
+        b"relax_web_atomic_wait64" => Some(relax_web_atomic_wait64 as *const () as usize),
         b"relax_web_atomic_notify" => Some(relax_web_atomic_notify as *const () as usize),
         b"js_console_log" | b"relax_web_print" => Some(relax_web_print as *const () as usize),
         _ => None,

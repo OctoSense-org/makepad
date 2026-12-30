@@ -38,15 +38,10 @@ use crate::backend::GenerateParams;
 use crate::backend::{ArtifactData, BackendCtx, CancelToken, ContentBackend, ProgressSink};
 use crate::error::AssetAiError;
 
-/// Largest request image payload accepted, in decoded bytes. A turntable
-/// sheet is a few hundred KB; this is the "somebody posted a video file"
-/// guard, refused with a 400-class error before any decode happens.
-pub const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
-
-/// Largest decoded image accepted, in pixels. A 32 MiB PNG can expand to
-/// gigabytes; the tower only ever sees a few hundred pixels a side, so
-/// anything past this is refused rather than decoded and thrown away.
-pub const MAX_INPUT_PIXELS: usize = 32 * 1024 * 1024;
+pub use crate::control_image::{
+    check_image_dimensions, check_image_dimensions_within, image_kind, ImageKind, MAX_INPUT_BYTES,
+    MAX_INPUT_PIXELS,
+};
 
 /// Hard cap on generated answer tokens, whatever the request asks for.
 pub const MAX_NEW_TOKENS: u32 = 512;
@@ -87,19 +82,26 @@ pub const SMALL_SHEET: SheetTier = SheetTier {
     max_context: 2048,
 };
 
-/// Free VRAM at load time from which the large sheet is affordable.
-pub const LARGE_SHEET_FREE_MB: u64 = 30 * 1024;
+/// Free VRAM the large sheet needs beside the model's own weights (its gguf
+/// and tower files): the 27B's measured 24.6 GB peak, with headroom, made
+/// 30 GB free for its 17.2 GB of files. Relative to the weights, so a small
+/// model is not held to the 27B's bar: the 4B CI judge model ran its 512 px
+/// sheet on one hub and its 256 px sheet on a 24 GB one, and the same grab
+/// (a dark window with a thin toolbar) passed on the first and failed on the
+/// second (11-17).
+pub const LARGE_SHEET_WORK_MB: u64 = 13 * 1024;
 
-/// Picks the sheet tier from the box's free VRAM at load time.
+/// Picks the sheet tier from the box's free VRAM at load time, for a model
+/// whose files take `weights_mb`.
 ///
 /// `None` — no NVML on this machine — is a Metal/unified-memory box, not a
 /// small one: there is no CUDA VRAM ceiling to protect and the large sheet is
 /// the shape this tower was measured on there (24.6 GB peak). Guessing small
 /// would quietly halve the answer quality on the machine most likely to be
 /// serving a single interactive user.
-pub fn tier_for_free_vram(free_mb: Option<u64>) -> SheetTier {
+pub fn tier_for_free_vram(free_mb: Option<u64>, weights_mb: u64) -> SheetTier {
     match free_mb {
-        Some(mb) if mb < LARGE_SHEET_FREE_MB => SMALL_SHEET,
+        Some(mb) if mb < weights_mb + LARGE_SHEET_WORK_MB => SMALL_SHEET,
         _ => LARGE_SHEET,
     }
 }
@@ -139,65 +141,6 @@ pub fn validate_vision_params(params: &GenerateParams) -> Result<(), AssetAiErro
     // What CANNOT be decided here is whether a real PNG decodes — that is the
     // decoder's answer, and it needs the weights' worker anyway.
     image_kind(&params.input_bytes).map(|_| ())
-}
-
-/// The container formats the vision domain accepts, identified by magic
-/// bytes rather than by the caller's `input_content_type` (a client that
-/// mislabels its own PNG should still get an answer; one that labels a zip
-/// "image/png" must still be refused). `Clip` is an mp4/mov whose FIRST
-/// frame is the image: a client whose cache already holds hardware-encoded
-/// intra frames sends its stored bytes untouched.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ImageKind {
-    Png,
-    Jpeg,
-    Clip,
-}
-
-/// `Err` (a 400-class `Params`) for anything that is neither.
-pub fn image_kind(bytes: &[u8]) -> Result<ImageKind, AssetAiError> {
-    const PNG_MAGIC: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-    if bytes.starts_with(PNG_MAGIC) {
-        return Ok(ImageKind::Png);
-    }
-    if bytes.starts_with(&[0xff, 0xd8]) {
-        return Ok(ImageKind::Jpeg);
-    }
-    // ISO-BMFF (mp4/mov): a size-prefixed `ftyp` box leads the file.
-    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-        return Ok(ImageKind::Clip);
-    }
-    Err(AssetAiError::Params(
-        "vision: input_b64 is not a PNG or JPEG image or an mp4/mov clip".to_string(),
-    ))
-}
-
-/// Refuses a decoded image whose pixel count would be pointless to hold: the
-/// tower sees a few hundred pixels a side no matter what arrives.
-pub fn check_image_dimensions(width: usize, height: usize) -> Result<(), AssetAiError> {
-    check_image_dimensions_within(width, height, MAX_INPUT_PIXELS)
-}
-
-/// The same refusal against a caller-chosen ceiling: the ocr domain feeds
-/// pages at document resolution and admits 33 MP manuscript scans.
-pub fn check_image_dimensions_within(
-    width: usize,
-    height: usize,
-    max_pixels: usize,
-) -> Result<(), AssetAiError> {
-    if width == 0 || height == 0 {
-        return Err(AssetAiError::Params(
-            "vision: input image has a zero dimension".to_string(),
-        ));
-    }
-    let pixels = width.saturating_mul(height);
-    if pixels > max_pixels {
-        return Err(AssetAiError::Params(format!(
-            "vision: input image is {width}x{height} ({pixels} pixels), over the \
-             {max_pixels} pixel limit"
-        )));
-    }
-    Ok(())
 }
 
 /// Decodes a PNG or JPEG request payload into tightly packed RGB8.
@@ -271,7 +214,10 @@ fn decode_png(bytes: &[u8], max_pixels: usize) -> Result<(Vec<u8>, usize, usize)
     Ok((to_rgb8(&pixels, width * height, components), width, height))
 }
 
-fn decode_jpeg(bytes: &[u8], max_pixels: usize) -> Result<(Vec<u8>, usize, usize), AssetAiError> {
+fn jpeg_header(bytes: &[u8]) -> Result<(
+    makepad_zune_jpeg::JpegDecoder<makepad_zune_core::bytestream::ZCursor<&[u8]>>,
+    (usize, usize),
+), AssetAiError> {
     use makepad_zune_jpeg::makepad_zune_core::bytestream::ZCursor;
     use makepad_zune_jpeg::makepad_zune_core::colorspace::ColorSpace;
     use makepad_zune_jpeg::makepad_zune_core::options::DecoderOptions;
@@ -281,9 +227,45 @@ fn decode_jpeg(bytes: &[u8], max_pixels: usize) -> Result<(Vec<u8>, usize, usize
     decoder
         .decode_headers()
         .map_err(|e| AssetAiError::Params(format!("vision: jpeg decode: {e:?}")))?;
-    let (width, height) = decoder
+    let dimensions = decoder
         .dimensions()
         .ok_or_else(|| AssetAiError::Params("vision: jpeg decode: no dimensions".into()))?;
+    Ok((decoder, dimensions))
+}
+
+/// Dimensions used by the chat tower, before allocating pixels.
+#[cfg(feature = "llm")]
+pub(crate) fn image_dimensions(bytes: &[u8]) -> Result<(usize, usize), AssetAiError> {
+    let (width, height) = match image_kind(bytes)? {
+        ImageKind::Png => {
+            let header = crate::subproc_img::png_header(bytes)
+                .ok_or_else(|| AssetAiError::Params("vision: png decode: missing IHDR".into()))?;
+            (header.width as usize, header.height as usize)
+        }
+        ImageKind::Jpeg => jpeg_header(bytes)?.1,
+        #[cfg(all(feature = "video", target_os = "windows"))]
+        ImageKind::Clip => {
+            let decoder = makepad_video::VideoFileDecoder::open_bytes(bytes)
+                .map_err(|e| AssetAiError::Params(format!("vision: clip decode: {e}")))?;
+            (decoder.info().width as usize, decoder.info().height as usize)
+        }
+        #[cfg(all(feature = "video", not(target_os = "windows")))]
+        ImageKind::Clip => {
+            let first = makepad_video::mp4_first_frame::first_access_unit(bytes)
+                .map_err(|e| AssetAiError::Params(format!("vision: clip decode: {e}")))?;
+            (first.width as usize, first.height as usize)
+        }
+        #[cfg(not(feature = "video"))]
+        ImageKind::Clip => return Err(AssetAiError::Params(
+            "vision: clip inputs need a build with the `video` feature".into(),
+        )),
+    };
+    check_image_dimensions(width, height)?;
+    Ok((width, height))
+}
+
+fn decode_jpeg(bytes: &[u8], max_pixels: usize) -> Result<(Vec<u8>, usize, usize), AssetAiError> {
+    let (mut decoder, (width, height)) = jpeg_header(bytes)?;
     check_image_dimensions_within(width, height, max_pixels)?;
     let pixels = decoder
         .decode()
@@ -318,6 +300,8 @@ fn to_rgb8(src: &[u8], pixel_count: usize, components: usize) -> Vec<u8> {
     out
 }
 
+pub(crate) use crate::control_image::fitted_size;
+
 /// Box-average downscale so the longest edge is at most `max_edge`, aspect
 /// preserved. Images already inside the budget pass through untouched —
 /// upscaling would only spend image tokens on invented pixels.
@@ -327,12 +311,10 @@ pub fn downscale_to_fit(
     height: usize,
     max_edge: usize,
 ) -> (Vec<u8>, usize, usize) {
-    let longest = width.max(height);
-    if longest <= max_edge || max_edge == 0 || width == 0 || height == 0 {
+    let (dst_w, dst_h) = fitted_size(width, height, max_edge);
+    if (dst_w, dst_h) == (width, height) {
         return (rgb.to_vec(), width, height);
     }
-    let dst_w = ((width * max_edge) / longest).max(1);
-    let dst_h = ((height * max_edge) / longest).max(1);
     let mut out = vec![0u8; dst_w * dst_h * 3];
     for y in 0..dst_h {
         let sy0 = y * height / dst_h;
@@ -487,10 +469,12 @@ mod resident {
             // The tier is a load-time decision, taken against the VRAM the
             // box has free RIGHT NOW rather than against its card's spec: a
             // box already holding the text model has less to give.
-            let tier = tier_for_free_vram(crate::residency::fresh_free_mb());
-            let gb = std::fs::metadata(&gguf)
-                .map(|m| m.len() as f64 / 1e9)
-                .unwrap_or(0.0);
+            let bytes = |p: &PathBuf| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            let tier = tier_for_free_vram(
+                crate::residency::fresh_free_mb(),
+                (bytes(&gguf) + bytes(&mmproj)) >> 20,
+            );
+            let gb = bytes(&gguf) as f64 / 1e9;
             (ctx.progress)(
                 &format!(
                     "load vision gguf ({gb:.1}GB) + tower, {}px sheet",
@@ -757,7 +741,7 @@ mod resident {
             let stage = |name: &str, frac: f64| {
                 let _ = events.send(WorkerEvent::Stage(name.to_string(), frac));
             };
-            if cancel.is_cancelled() {
+            if cancel.yield_if_preempted().is_err() {
                 return Err(cancelled());
             }
             stage("preprocess image", 0.05);
@@ -767,7 +751,7 @@ mod resident {
             let embeddings = tower
                 .encode(&prepared)
                 .map_err(|e| format!("encode: {e:?}"))?;
-            if cancel.is_cancelled() {
+            if cancel.yield_if_preempted().is_err() {
                 return Err(cancelled());
             }
 
@@ -808,7 +792,7 @@ mod resident {
             session
                 .append_tokens(&suffix_ids)
                 .map_err(|e| format!("prefill prompt: {e:?}"))?;
-            if cancel.is_cancelled() {
+            if cancel.yield_if_preempted().is_err() {
                 return Err(cancelled());
             }
 
@@ -818,7 +802,7 @@ mod resident {
             let mut generated = 0usize;
             stage(&format!("decode 0/{max_new}"), 0.2);
             while generated < max_new {
-                if cancel.is_cancelled() {
+                if cancel.yield_if_preempted().is_err() {
                     return Err(cancelled());
                 }
                 let Some(token) = session
@@ -987,19 +971,24 @@ mod tests {
     }
 
     #[test]
-    fn tier_follows_free_vram_and_treats_no_nvml_as_unified_memory() {
-        assert_eq!(tier_for_free_vram(Some(80 * 1024)), LARGE_SHEET);
-        assert_eq!(tier_for_free_vram(Some(LARGE_SHEET_FREE_MB)), LARGE_SHEET);
+    fn tier_follows_free_vram_beside_the_weights_and_treats_no_nvml_as_unified_memory() {
+        // the 27B (17.2 GB of files): about the 30 GB free it was measured to need
+        let big = 17_199;
+        assert_eq!(tier_for_free_vram(Some(80 * 1024), big), LARGE_SHEET);
+        assert_eq!(tier_for_free_vram(Some(big + LARGE_SHEET_WORK_MB), big), LARGE_SHEET);
         assert_eq!(
-            tier_for_free_vram(Some(LARGE_SHEET_FREE_MB - 1)),
+            tier_for_free_vram(Some(big + LARGE_SHEET_WORK_MB - 1), big),
             SMALL_SHEET
         );
-        // A GPU-A with the box otherwise idle: the small sheet.
-        assert_eq!(tier_for_free_vram(Some(24_000)), SMALL_SHEET);
-        assert_eq!(tier_for_free_vram(Some(0)), SMALL_SHEET);
+        // A GPU-A with the box otherwise idle: the small sheet for the 27B ...
+        assert_eq!(tier_for_free_vram(Some(24_000), big), SMALL_SHEET);
+        assert_eq!(tier_for_free_vram(Some(0), big), SMALL_SHEET);
+        // ... and the large one for the 4B (3.6 GB of files): every hub judges
+        // the same grab at the same sheet
+        assert_eq!(tier_for_free_vram(Some(24_000), 3_637), LARGE_SHEET);
         // No nvidia-smi (mac/Metal): the large sheet, which is what that box
         // class was measured on.
-        assert_eq!(tier_for_free_vram(None), LARGE_SHEET);
+        assert_eq!(tier_for_free_vram(None, big), LARGE_SHEET);
         // The tiers themselves are the measured pair, not adjustable prose.
         assert_eq!(LARGE_SHEET.sheet_px, 512);
         assert_eq!(LARGE_SHEET.max_context, 4096);

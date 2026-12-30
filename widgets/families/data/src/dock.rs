@@ -182,6 +182,15 @@ pub struct Dock {
     tab_bar: ScriptObjectRef,
     #[live]
     splitter: ScriptObjectRef,
+    /// A panel showing no tab bar still takes drops on its edges and middle (an app whose
+    /// one-tab panels hide their bar). Off, such a panel is no drop target.
+    #[live]
+    drop_on_hidden_tab_bars: bool,
+    /// A drop near the outside of the dock splits the root, laying the newcomer across every
+    /// panel. Off, the outer edges are no drop target of their own and the tab bar or panel
+    /// under the pointer answers there.
+    #[live(true)]
+    drop_on_outer_edges: bool,
 
     #[rust]
     needs_save: bool,
@@ -192,6 +201,8 @@ pub struct Dock {
     tab_bars: ComponentMap<LiveId, TabBarWrap>,
     #[rust]
     splitters: ComponentMap<LiveId, Splitter>,
+    #[rust]
+    unclamped_splitters: std::collections::HashSet<LiveId>,
 
     #[rust]
     dock_items: HashMap<LiveId, DockItem>,
@@ -424,7 +435,8 @@ impl WidgetNode for Dock {
         // pixels. Mark the retained lists and recurse into the items so the
         // redraw contract (a widget redraws its whole subtree) holds.
         for (_, tab_bar) in self.tab_bars.iter_mut() {
-            tab_bar.contents_draw_list.redraw(cx);
+            tab_bar.tab_bar.redraw(cx);
+            tab_bar.redraw_contents(cx);
         }
         for (_, (_, item)) in self.items.iter_mut() {
             item.redraw(cx);
@@ -533,6 +545,24 @@ pub struct DropPosition {
     part: DropPart,
     rect: Rect,
     id: LiveId,
+}
+
+impl DropPosition {
+    /// Where on its target a drop would land.
+    pub fn part(&self) -> DropPart {
+        self.part
+    }
+
+    /// The target: a tab (`Tab`), a splitter (`Bar`), else a tab set, or the dock's root for its
+    /// outer band.
+    pub fn id(&self) -> LiveId {
+        self.id
+    }
+
+    /// The room the drop would take, as the dock's own preview shows it.
+    pub fn rect(&self) -> Rect {
+        self.rect
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1033,7 +1063,9 @@ impl Dock {
     /// 1. A tab. Dropping on one puts the newcomer beside it, and that
     ///    has to be possible wherever the tab happens to be.
     /// 2. The outside of the whole dock, which lays the newcomer across
-    ///    everything in it. This has to beat the tab bars, or the top
+    ///    everything in it (unless `drop_on_outer_edges` is off, which
+    ///    leaves those edges to the passes after it). This has to beat the
+    ///    tab bars, or the top
     ///    edge is unreachable: the topmost panels' bars run along it, so
     ///    a tab-bar pass in front of this one meant a drop could take
     ///    the bottom half of the dock and never the top. Nothing is
@@ -1053,8 +1085,10 @@ impl Dock {
                 return Some(DropPosition { part: DropPart::Tab, id: tab_id, rect });
             }
         }
-        if let Some((part, rect)) = outer_band(self.area.rect(cx), abs) {
-            return Some(DropPosition { part, id: id!(root), rect });
+        if self.drop_on_outer_edges {
+            if let Some((part, rect)) = outer_band(self.area.rect(cx), abs) {
+                return Some(DropPosition { part, id: id!(root), rect });
+            }
         }
         if let Some(split_id) = self.bar_under(cx, abs) {
             if let Some(rect) = self.bar_slot(cx, split_id) {
@@ -1070,10 +1104,15 @@ impl Dock {
             }
         }
         for (tab_bar_id, tab_bar) in self.tab_bars.iter() {
-            if self.hides_its_tab_bar(*tab_bar_id) {
+            let hidden = self.hides_its_tab_bar(*tab_bar_id);
+            if hidden && !self.drop_on_hidden_tab_bars {
                 continue;
             }
-            let body = panel_body(tab_bar.contents_rect, tab_bar.tab_bar.bar_rect(cx));
+            let body = if hidden {
+                tab_bar.contents_rect
+            } else {
+                panel_body(tab_bar.contents_rect, tab_bar.tab_bar.bar_rect(cx))
+            };
             if let Some((part, rect)) = drop_band(body, abs) {
                 return Some(DropPosition { part, id: *tab_bar_id, rect });
             }
@@ -1147,8 +1186,8 @@ impl Dock {
         })
     }
 
-    /// A panel with no tab bar showing is no drop target: there is nothing
-    /// to aim at and nothing to report having hit.
+    /// A panel with no tab bar showing has no tab or bar to aim at; it is
+    /// no drop target at all unless `drop_on_hidden_tab_bars` is on.
     fn hides_its_tab_bar(&self, tabs_id: LiveId) -> bool {
         matches!(
             self.dock_items.get(&tabs_id),
@@ -1550,8 +1589,26 @@ impl Dock {
     }
 
     fn redraw_item(&mut self, cx: &mut Cx, what_item_id: LiveId) {
+        let children = match self.dock_items.get(&what_item_id) {
+            Some(DockItem::Splitter { a, b, .. }) => Some((*a, *b)),
+            _ => None,
+        };
+        if let Some((a, b)) = children {
+            self.redraw_item(cx, a);
+            self.redraw_item(cx, b);
+        }
+        let selected_tab = match self.dock_items.get(&what_item_id) {
+            Some(DockItem::Tabs { tabs, selected, .. }) => tabs.get(*selected).copied(),
+            _ => None,
+        };
         if let Some(tab_bar) = self.tab_bars.get_mut(&what_item_id) {
-            tab_bar.contents_draw_list.redraw(cx);
+            tab_bar.tab_bar.redraw(cx);
+            tab_bar.redraw_contents(cx);
+        }
+        if let Some(tab_id) = selected_tab {
+            if let Some((_kind, item)) = self.items.get_mut(&tab_id) {
+                item.redraw(cx);
+            }
         }
         if let Some((_kind, item)) = self.items.get_mut(&what_item_id) {
             item.redraw(cx);
@@ -1562,6 +1619,26 @@ impl Dock {
         self.splitters
             .get(&splitter_id)
             .map(|splitter| splitter.position())
+    }
+
+    fn splitter_info(&self, splitter_id: LiveId) -> Option<(SplitterAxis, f64, f64)> {
+        self.splitters
+            .get(&splitter_id)
+            .map(|splitter| (splitter.axis(), splitter.position(), splitter.axis_span()))
+    }
+
+    fn set_splitter_unclamp(&mut self, cx: &mut Cx, splitter_id: LiveId, unclamp: bool) -> bool {
+        if unclamp {
+            self.unclamped_splitters.insert(splitter_id);
+        } else {
+            self.unclamped_splitters.remove(&splitter_id);
+        }
+        let Some(splitter) = self.splitters.get_mut(&splitter_id) else {
+            return self.dock_items.contains_key(&splitter_id);
+        };
+        splitter.set_unclamp(cx, unclamp);
+        self.area.redraw(cx);
+        true
     }
 
     fn set_splitter_align(
@@ -1584,8 +1661,15 @@ impl Dock {
         let a = *a;
         let b = *b;
         *current_align = align;
-        if let Some(splitter) = self.splitters.get_mut(&splitter_id) {
+        let pane_areas = if let Some(splitter) = self.splitters.get_mut(&splitter_id) {
             splitter.set_align(align);
+            Some((splitter.area_a(), splitter.area_b()))
+        } else {
+            None
+        };
+        if let Some((area_a, area_b)) = pane_areas {
+            cx.redraw_area_and_children(area_a);
+            cx.redraw_area_and_children(area_b);
         }
         self.redraw_item(cx, a);
         self.redraw_item(cx, b);
@@ -2620,6 +2704,7 @@ impl Widget for Dock {
                     if let Some(DockItem::Splitter { axis, align, a, .. }) =
                         self.dock_items.get(&id)
                     {
+                        splitter.set_unclamp(cx, self.unclamped_splitters.contains(&id));
                         splitter.set_axis(*axis);
                         splitter.set_align(*align);
                         splitter.begin(cx, Walk::fill());
@@ -2807,6 +2892,12 @@ impl DockRef {
         }
     }
 
+    /// Where a drop at `abs` would land, as the dock's own drop finds it, without taking the
+    /// drag: for an app that shows its own preview and applies the drop itself.
+    pub fn drop_position(&self, cx: &Cx, abs: Vec2d) -> Option<DropPosition> {
+        self.borrow().and_then(|dock| dock.find_drop_position(cx, abs))
+    }
+
     pub fn accept_drag(&self, cx: &mut Cx, dh: DragHitEvent, dr: DragResponse) {
         if let Some(mut dock) = self.borrow_mut() {
             if let Some(pos) = dock.find_drop_position(cx, dh.abs) {
@@ -2937,6 +3028,14 @@ impl DockRef {
         None
     }
 
+    /// Returns the rect of the tab bar that holds the given tab, not the tab's own rect.
+    pub fn tab_bar_rect(&self, cx: &Cx, tab_id: LiveId) -> Option<Rect> {
+        let dock = self.borrow()?;
+        dock.find_tab_bar_of_tab(tab_id)
+            .and_then(|(tabs_id, _)| dock.tab_bars.get(&tabs_id))
+            .map(|tab_bar| tab_bar.tab_bar.bar_rect(cx))
+    }
+
     pub fn drop_target_tab_id(&self, cx: &Cx, abs: Vec2d) -> Option<LiveId> {
         if let Some(dock) = self.borrow() {
             return dock.drop_target_tab_id(cx, abs);
@@ -2974,6 +3073,16 @@ impl DockRef {
     pub fn splitter_position(&self, splitter_id: LiveId) -> Option<f64> {
         self.borrow()
             .and_then(|dock| dock.splitter_position(splitter_id))
+    }
+
+    pub fn splitter_info(&self, splitter_id: LiveId) -> Option<(SplitterAxis, f64, f64)> {
+        self.borrow()
+            .and_then(|dock| dock.splitter_info(splitter_id))
+    }
+
+    pub fn set_splitter_unclamp(&self, cx: &mut Cx, splitter_id: LiveId, unclamp: bool) -> bool {
+        self.borrow_mut()
+            .is_some_and(|mut dock| dock.set_splitter_unclamp(cx, splitter_id, unclamp))
     }
 
     pub fn set_splitter_align(
@@ -3042,8 +3151,6 @@ impl DockRef {
     }
 
     /// Starts dragging a tab, showing the grabbing cursor until the drag ends.
-    ///
-    /// On Windows the OLE drag session shows its own drag cursors instead.
     pub fn tab_start_drag(&self, cx: &mut Cx, _tab_id: LiveId, item: DragItem) {
         cx.start_dragging(vec![item]);
         cx.set_cursor(MouseCursor::Grabbing);
@@ -3730,6 +3837,42 @@ mod tests {
             .collect();
         layout.sort_by_key(|(id, _)| *id);
         layout
+    }
+
+    /// A drop down the far left of a drawn dock splits the root, unless outer-edge drops are
+    /// off: then the panel under the pointer takes it on its own left edge.
+    #[test]
+    fn outer_edge_drops_split_the_root_unless_turned_off() {
+        use crate::makepad_draw::cx_draw::CxDraw;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let dock = cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            let value = initial_style_test_dock(vm);
+            Dock::script_from_value(vm, value)
+        });
+        let root = WidgetRef::new_with_inner(Box::new(dock));
+        let dock = root.as_dock();
+        let size = dvec2(800.0, 600.0);
+        let pass = DrawPass::new(&mut cx);
+        pass.set_size(&mut cx, size);
+        let mut list = DrawList2d::new(&mut cx);
+        {
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(&mut cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(size, Layout::flow_down());
+            root.draw_all(&mut cx2d, &mut Scope::empty());
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(&pass);
+        }
+        let far_left = at(4.0, 300.0);
+        let landing = |dock: &DockRef| dock.drop_position(&cx, far_left).map(|pos| (pos.part, pos.id));
+        assert_eq!(landing(&dock), Some((DropPart::Left, id!(root))));
+        dock.borrow_mut().unwrap().drop_on_outer_edges = false;
+        assert_eq!(landing(&dock), Some((DropPart::Left, id!(project_tabs))));
     }
 
     #[test]

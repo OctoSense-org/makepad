@@ -17,9 +17,10 @@ fn is_uint_pod(b: &crate::mod_pod::ScriptPodBuiltins, t: ScriptPodType) -> bool 
     t == b.pod_u32 || t == b.pod_vec2u || t == b.pod_vec3u || t == b.pod_vec4u
 }
 
-fn is_float_pod(b: &crate::mod_pod::ScriptPodBuiltins, t: ScriptPodType) -> bool {
+pub(crate) fn is_float_pod(b: &crate::mod_pod::ScriptPodBuiltins, t: ScriptPodType) -> bool {
     t == b.pod_f32
         || t == b.pod_f16
+        || t == b.pod_bf16
         || t == b.pod_vec2f
         || t == b.pod_vec3f
         || t == b.pod_vec4f
@@ -91,7 +92,7 @@ impl IrFnCompiler {
         }
     }
 
-    fn lit_of(&self, e: ExprId) -> Option<IrLit> {
+    pub(crate) fn lit_of(&self, e: ExprId) -> Option<IrLit> {
         if e == NO_EXPR {
             return None;
         }
@@ -128,8 +129,12 @@ impl IrFnCompiler {
                             x % y
                         }
                     }
-                    BinOp::Shl => x.wrapping_shl(y as u32),
-                    BinOp::Shr => x.wrapping_shr(y as u32),
+                    BinOp::Shl | BinOp::Shr if !(0..=63).contains(&y) => {
+                        let err = script_err_shader!(self.trap, "shift count {y} is outside 0..=63");
+                        return Some((ShaderType::Error(err), self.err_expr()));
+                    }
+                    BinOp::Shl => x << y,
+                    BinOp::Shr => x >> y,
                     BinOp::BitAnd => x & y,
                     BinOp::BitOr => x | y,
                     BinOp::BitXor => x ^ y,
@@ -195,6 +200,36 @@ impl IrFnCompiler {
         }
     }
 
+    /// Check the RHS before settling an abstract count narrows it to u32.
+    fn check_shift_count(&self, op: BinOp, lhs: ExprId, rhs: ExprId) {
+        if !matches!(op, BinOp::Shl | BinOp::Shr) {
+            return;
+        }
+        let count = match self.lit_of(rhs) {
+            Some(IrLit::AbstractInt(v)) => v,
+            Some(IrLit::I32(v)) => i64::from(v),
+            Some(IrLit::U32(v)) => i64::from(v),
+            Some(IrLit::I8(v)) => i64::from(v),
+            Some(IrLit::U8(v)) => i64::from(v),
+            Some(IrLit::I16(v)) => i64::from(v),
+            Some(IrLit::U16(v)) => i64::from(v),
+            Some(IrLit::I64(v)) => v,
+            Some(IrLit::U64(v)) => i64::try_from(v).unwrap_or(i64::MAX),
+            Some(IrLit::AbstractFloat(v)) => v as i64,
+            _ => return,
+        };
+        // The count stays below the left operand's width.
+        let max = match (lhs != NO_EXPR).then(|| self.f.ty_of(lhs)) {
+            Some(TY_I8 | TY_U8) => 7,
+            Some(TY_I16 | TY_U16) => 15,
+            Some(TY_I64 | TY_U64) => 63,
+            _ => 31,
+        };
+        if !(0..=max).contains(&count) {
+            script_err_shader!(self.trap, "shift count {count} is outside 0..={max}");
+        }
+    }
+
     /// Gives an abstract operand its partner's scalar.
     fn settle_operand(&mut self, vm: &ScriptVm, output: &mut ShaderOutput, e: ExprId, other: &ShaderType, op: BinOp) {
         let et = if e == NO_EXPR { TY_VOID } else { self.f.exprs[e as usize].ty };
@@ -228,7 +263,7 @@ impl IrFnCompiler {
                 let e = self.expr(ExprKind::Unary(UnOp::Not, e1), TY_BOOL);
                 self.push(ShaderType::Pod(pod_ty), e);
             }
-            Some(pod_ty) if pod_ty == pods.pod_i32 || pod_ty == pods.pod_u32 => {
+            Some(pod_ty) if [pods.pod_i8, pods.pod_u8, pods.pod_i16, pods.pod_u16, pods.pod_i32, pods.pod_u32, pods.pod_i64, pods.pod_u64].contains(&pod_ty) => {
                 let t = Self::ir_ty(vm, output, pod_ty);
                 let e = self.expr(ExprKind::Unary(UnOp::BitNot, e1), t);
                 self.push(ShaderType::Pod(pod_ty), e);
@@ -236,7 +271,7 @@ impl IrFnCompiler {
             Some(pod_ty) => {
                 script_err_shader!(
                     self.trap,
-                    "`!` in shaders only supports bool, i32, or u32; got {}",
+                    "`!` in shaders only supports bool or an integer type; got {}",
                     format_pod_type_name(&vm.bx.heap, pod_ty)
                 );
                 self.push(ShaderType::Error(NIL), NO_EXPR);
@@ -252,7 +287,7 @@ impl IrFnCompiler {
         let (t1, e1) = self.pop_resolved(vm, output);
         match self.lit_of(e1) {
             Some(IrLit::AbstractInt(v)) => {
-                let e = self.expr(ExprKind::Lit(IrLit::AbstractInt(-v)), TY_AINT);
+                let e = self.expr(ExprKind::Lit(IrLit::AbstractInt(v.wrapping_neg())), TY_AINT);
                 return self.push(ShaderType::AbstractInt, e);
             }
             Some(IrLit::AbstractFloat(v)) => {
@@ -376,11 +411,18 @@ impl IrFnCompiler {
             self.pop_resolved(vm, output)
         };
         let (t1, e1) = self.pop_resolved(vm, output);
+        let (ty, e) = self.arithmetic(vm, output, op, is_int, (t1, e1), (t2, e2));
+        self.push(ty, e);
+    }
+
+    /// `a op b`, typed and folded as the operator is.
+    pub(crate) fn arithmetic(&mut self, vm: &ScriptVm, output: &mut ShaderOutput, op: BinOp, is_int: bool, a: (ShaderType, ExprId), b: (ShaderType, ExprId)) -> (ShaderType, ExprId) {
+        let ((t1, e1), (t2, e2)) = (a, b);
         let (t1, e1) = self.adapt_lifted(vm, output, t1, e1, &t2);
         let (t2, e2) = self.adapt_lifted(vm, output, t2, e2, &t1);
         if let (Some(a), Some(b)) = (self.lit_of(e1), self.lit_of(e2)) {
-            if let Some((ty, e)) = self.fold(op, a, b) {
-                return self.push(ty, e);
+            if let Some(folded) = self.fold(op, a, b) {
+                return folded;
             }
         }
         let pods = vm.bx.code.builtins.pod.clone();
@@ -391,14 +433,17 @@ impl IrFnCompiler {
         } else {
             type_table_float_arithmetic(&a1, &a2, self.trap.pass(), &pods)
         };
+        self.check_shift_count(op, e1, e2);
         self.settle_operand(vm, output, e1, &t2, op);
         self.settle_operand(vm, output, e2, &t1, op);
         let it = match ty.make_concrete(&pods) {
             Some(p) => Self::ir_ty(vm, output, p),
             None => TY_VOID,
         };
+        // Computed shift counts use the GPU's plain shift. A negative count
+        // or one at least as large as the operand width is backend-defined.
         let e = self.expr(ExprKind::Binary(op, e1, e2), it);
-        self.push(ty, e);
+        (ty, e)
     }
 
     /// `place op= value`, checked as `place = place op value`.
@@ -423,6 +468,7 @@ impl IrFnCompiler {
                 format_pod_type_name(&vm.bx.heap, val_ty)
             );
         }
+        self.check_shift_count(op, place, e2);
         self.settle_operand(vm, output, e2, &t1, op);
         self.emit(Stmt::CompoundAssign(place, op, e2));
         let n = self.nop();
@@ -447,8 +493,11 @@ impl IrFnCompiler {
             let n = self.nop();
             return self.push(ShaderType::Pod(pods.pod_void), n);
         };
+        // As in a plain assign: no statement for a target that is no var.
         if !matches!(var, IrVar::Local(_, _, true)) {
-            script_err_immutable!(self.trap, "shader: cannot assign to let-bound variable {:?}", id);
+            script_err_immutable!(self.trap, "shader: {}", var.not_assignable(id));
+            let n = self.nop();
+            return self.push(ShaderType::Pod(pods.pod_void), n);
         }
         let place = self.var_expr(vm, output, var);
         self.compound_assign(vm, output, place, var.pod(), t2, e2, op, is_int, "variable");

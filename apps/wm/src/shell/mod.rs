@@ -34,8 +34,10 @@ pub mod menu;
 pub mod notifications;
 pub mod osd;
 pub mod panels;
+pub mod settings;
 /// The temperature tray's sensors, history and warning (read on Linux).
 pub mod temps;
+pub mod voice_hud;
 /// The Wi-Fi dropdown's iwd backend: Linux desktop only;
 /// no other platform compiles or references it.
 #[cfg(target_os = "linux")]
@@ -45,7 +47,7 @@ pub mod wifi_linux;
 #[cfg(target_os = "linux")]
 pub mod hotspot_linux;
 #[cfg(target_os = "linux")]
-pub mod qr;
+pub use makepad_qr as qr;
 #[cfg(target_os = "linux")]
 pub mod system_linux;
 /// The saved display arrangement (order, main screen, modes, render-on
@@ -65,6 +67,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
     ai_pane::script_mod(vm);
     bar::script_mod(vm);
     menu::script_mod(vm);
+    voice_hud::script_mod(vm);
     osd::script_mod(vm);
     notifications::script_mod(vm);
     panels::script_mod(vm);

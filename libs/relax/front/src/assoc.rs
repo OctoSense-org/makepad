@@ -1,6 +1,6 @@
 // ported from N:rustc_ty_utils/src/assoc.rs @8d1a764
 use crate::ast::ItemKind;
-use crate::program::{Def, DefId, DefKind, Program, path_segs};
+use crate::program::{Def, DefId, DefKind, Program, Sym, path_segs};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImplTraitInTraitData {
@@ -20,7 +20,7 @@ pub fn collect(prog: &mut Program) {
 /// that crate's dependencies, none of which changed, so its synthesized RPITIT items and
 /// trait-item links are exactly what a full pass recomputes; they are kept.
 pub fn collect_in(prog: &mut Program, visible: Option<&[bool]>) {
-    if std::env::var_os("MAKEPAD_RUN_INVALIDATION_TRACE").is_some() { eprintln!("invalidation-trace: assoc whole={} scoped={}", usize::from(visible.is_none()), usize::from(visible.is_some())); }
+    if std::env::var_os("RELAX_INVALIDATION_TRACE").is_some() { eprintln!("invalidation-trace: assoc whole={} scoped={}", usize::from(visible.is_none()), usize::from(visible.is_some())); }
     let sees = |prog: &Program, d: DefId| visible.map_or(true, |v| v.get(prog.def(d).krate as usize).copied().unwrap_or(true));
     let previous = match visible {
         None => {
@@ -45,9 +45,10 @@ pub fn collect_in(prog: &mut Program, visible: Option<&[bool]>) {
         if visible.is_some() && prog.traits[ti].first().is_none_or(|&m| !sees(prog, m)) { continue; }
         link_trait(prog, ti, &previous);
     }
+    let mut indexes = TraitIndexes::default();
     for ii in 0..prog.impls.len() {
         if !sees(prog, prog.impls[ii].def) { continue; }
-        link_impl(prog, ii, &previous);
+        link_impl(prog, ii, &previous, &mut indexes);
     }
 }
 
@@ -71,7 +72,7 @@ pub fn collect_loaded(prog: &mut Program, first_def: usize, visible: &[bool]) {
 /// prefix whose synthesized items were dropped with the definitions after the suffix start
 /// (Program::retain_collected_prefix). They come first, as the whole pass links them in order.
 pub fn collect_loaded_with(prog: &mut Program, first_def: usize, visible: &[bool], extra_traits: &[usize], extra_impls: &[usize]) {
-    if std::env::var_os("MAKEPAD_RUN_INVALIDATION_TRACE").is_some() { eprintln!("invalidation-trace: assoc added=1"); }
+    if std::env::var_os("RELAX_INVALIDATION_TRACE").is_some() { eprintln!("invalidation-trace: assoc added=1"); }
     let mut traits: Vec<usize> = extra_traits.to_vec();
     let mut impls: Vec<usize> = extra_impls.to_vec();
     for di in first_def..prog.defs.len() {
@@ -112,12 +113,36 @@ pub fn collect_loaded_with(prog: &mut Program, first_def: usize, visible: &[bool
         }
     }
     for &ti in &traits { link_trait(prog, ti, &previous); }
-    for &ii in &impls { link_impl(prog, ii, &previous); }
+    let mut indexes = TraitIndexes::default();
+    for &ii in &impls { link_impl(prog, ii, &previous, &mut indexes); }
+}
+
+/// The items of each trait with many, by (name, in the type namespace): the first one in
+/// order that is not a synthesized RPITIT type (link_impl's lookup), built at the trait's
+/// first impl of a pass. The impls a pass links add no trait items.
+#[derive(Default)]
+struct TraitIndexes(crate::fxhash::HashMap<DefId, crate::fxhash::HashMap<(Sym, bool), DefId>>);
+
+impl TraitIndexes {
+    /// The trait's index, when it has more items than a scan of them per impl item is worth.
+    fn of(&mut self, prog: &Program, trait_def: DefId, trait_items: &[DefId]) -> Option<&crate::fxhash::HashMap<(Sym, bool), DefId>> {
+        if trait_items.len() <= 8 { return None; }
+        Some(self.0.entry(trait_def).or_insert_with(|| {
+            let mut index = crate::fxhash::HashMap::default();
+            for &td in trait_items {
+                if prog.impl_trait_in_trait_data.contains_key(&td) { continue; }
+                let d = prog.def(td);
+                index.entry((d.name, d.kind == DefKind::AssocTy)).or_insert(td);
+            }
+            index
+        }))
+    }
 }
 
 fn link_trait(prog: &mut Program, ti: usize, previous: &crate::fxhash::HashMap<DefId, ImplTraitInTraitData>) {
     let mut items = Vec::new();
-    for method in prog.traits[ti].clone() {
+    // (synthesizing reads no trait's item list)
+    for method in std::mem::take(&mut prog.traits[ti]) {
         if previous.contains_key(&method) { continue; }
         items.push(method);
         if prog.def(method).kind != DefKind::AssocFn { continue; }
@@ -128,52 +153,68 @@ fn link_trait(prog: &mut Program, ti: usize, previous: &crate::fxhash::HashMap<D
             items.push(assoc);
             synthetics.push(assoc);
         }
-        prog.associated_types_for_impl_traits.insert(method, synthetics);
+        if !synthetics.is_empty() {
+            prog.associated_types_for_impl_traits.insert(method, synthetics);
+        } else {
+            prog.associated_types_for_impl_traits.remove(&method);
+        }
     }
     prog.traits[ti] = items;
 }
 
-fn link_impl(prog: &mut Program, ii: usize, previous: &crate::fxhash::HashMap<DefId, ImplTraitInTraitData>) {
+fn link_impl(prog: &mut Program, ii: usize, previous: &crate::fxhash::HashMap<DefId, ImplTraitInTraitData>, indexes: &mut TraitIndexes) {
     prog.impls[ii].items.retain(|d| !previous.contains_key(d));
     let imp = prog.impls[ii].def;
     let def = prog.def(imp);
-    let Some(path) = ({ let ast = &prog.files[def.file as usize].ast; ast.as_impl(&ast.item(def.item).kind).and_then(|i| i.trait_) }) else { return; };
+    let Some(path) = ({ let ast = &prog.files[def.file as usize].ast; ast.as_impl(&ast.item(def.item).kind).and_then(|i| i.trait_.get()) }) else { return; };
     let segs = path_segs(prog, def.file, &path);
     let Some(trait_def) = prog.resolve_mod_path(def.scope, path.global(), &segs, false, false) else { return; };
     if prog.def(trait_def).kind != DefKind::Trait { return; }
-    let trait_items = prog.traits[prog.def(trait_def).sub as usize].clone();
-    let trait_path = segs.iter().map(|s| prog.syms.str(s.1).to_string()).collect::<Vec<_>>().join("::");
+    // (linking adds impl items only: the impl's list is put back whole at the end)
+    let impl_items = std::mem::take(&mut prog.impls[ii].items);
+    // rustc_resolve late.rs:3837-3960 check_trait_item: each impl item's trait item, the item's
+    // namespace first, then the other one
+    let found: Vec<Option<DefId>> = {
+        let trait_items = &prog.traits[prog.def(trait_def).sub as usize];
+        let index = indexes.of(prog, trait_def, trait_items);
+        let type_ns = |k: DefKind| k == DefKind::AssocTy;
+        impl_items.iter().map(|&item| {
+            let def = prog.def(item);
+            let lookup = |ty: bool| match index {
+                Some(index) => index.get(&(def.name, ty)).copied(),
+                None => trait_items.iter().copied().find(|&td| {
+                    !prog.impl_trait_in_trait_data.contains_key(&td) && prog.def(td).name == def.name && type_ns(prog.def(td).kind) == ty
+                }),
+            };
+            lookup(type_ns(def.kind)).or_else(|| lookup(!type_ns(def.kind)))
+        }).collect()
+    };
+    // (named in an error only)
+    let trait_path = |prog: &Program| segs.iter().map(|s| prog.syms.str(s.1)).collect::<Vec<_>>().join("::");
     let mut seen: Vec<(DefId, DefId)> = Vec::new();
-    let mut items = Vec::new();
-    for item in prog.impls[ii].items.clone() {
+    let mut items = Vec::with_capacity(impl_items.len());
+    for (item, found) in impl_items.into_iter().zip(found) {
         items.push(item);
         let def = prog.def(item);
-        // rustc_resolve late.rs:3837-3960 check_trait_item: the item's namespace first,
-        // then the other one; missing -> E0407/E0437/E0438, a second impl item for one
-        // trait item -> E0201, another kind -> E0323/E0324/E0325.
-        let type_ns = |k: DefKind| k == DefKind::AssocTy;
-        let lookup = |ty: bool| trait_items.iter().copied().find(|&td| {
-            !prog.impl_trait_in_trait_data.contains_key(&td) && prog.def(td).name == def.name && type_ns(prog.def(td).kind) == ty
-        });
-        let found = lookup(type_ns(def.kind)).or_else(|| lookup(!type_ns(def.kind)));
-        let name = prog.syms.str(def.name).to_string();
-        let (file, pos) = (def.file, prog.files[def.file as usize].ast.item(def.item).lo);
+        // missing -> E0407/E0437/E0438, a second impl item for one trait item -> E0201, another
+        // kind -> E0323/E0324/E0325
         let error = match found {
             None => Some(match def.kind {
-                DefKind::AssocTy => format!("E0437: type `{name}` is not a member of trait `{trait_path}`"),
-                DefKind::AssocConst => format!("E0438: const `{name}` is not a member of trait `{trait_path}`"),
-                _ => format!("E0407: method `{name}` is not a member of trait `{trait_path}`"),
+                DefKind::AssocTy => format!("E0437: type `{}` is not a member of trait `{}`", prog.syms.str(def.name), trait_path(prog)),
+                DefKind::AssocConst => format!("E0438: const `{}` is not a member of trait `{}`", prog.syms.str(def.name), trait_path(prog)),
+                _ => format!("E0407: method `{}` is not a member of trait `{}`", prog.syms.str(def.name), trait_path(prog)),
             }),
-            Some(td) if seen.iter().any(|&(t, _)| t == td) => Some(format!("E0201: duplicate definitions with name `{name}`:")),
+            Some(td) if seen.iter().any(|&(t, _)| t == td) => Some(format!("E0201: duplicate definitions with name `{}`:", prog.syms.str(def.name))),
             Some(td) if prog.def(td).kind != def.kind => Some(match def.kind {
-                DefKind::AssocConst => format!("E0323: item `{name}` is an associated const, which doesn't match its trait `{trait_path}`"),
-                DefKind::AssocTy => format!("E0325: item `{name}` is an associated type, which doesn't match its trait `{trait_path}`"),
-                _ => format!("E0324: item `{name}` is an associated method, which doesn't match its trait `{trait_path}`"),
+                DefKind::AssocConst => format!("E0323: item `{}` is an associated const, which doesn't match its trait `{}`", prog.syms.str(def.name), trait_path(prog)),
+                DefKind::AssocTy => format!("E0325: item `{}` is an associated type, which doesn't match its trait `{}`", prog.syms.str(def.name), trait_path(prog)),
+                _ => format!("E0324: item `{}` is an associated method, which doesn't match its trait `{}`", prog.syms.str(def.name), trait_path(prog)),
             }),
             Some(_) => None,
         };
         if let Some(td) = found { if !seen.iter().any(|&(t, _)| t == td) { seen.push((td, item)); } }
         if let Some(message) = error {
+            let (file, pos) = (def.file, prog.files[def.file as usize].ast.item(def.item).lo);
             let e = prog.record_error(file, pos, "resolve", message);
             if !prog.errors.contains(&e) { prog.errors.push(e); }
             continue;
@@ -189,7 +230,11 @@ fn link_impl(prog: &mut Program, ii: usize, previous: &crate::fxhash::HashMap<De
             items.push(assoc);
             synthetics.push(assoc);
         }
-        prog.associated_types_for_impl_traits.insert(item, synthetics);
+        if !synthetics.is_empty() {
+            prog.associated_types_for_impl_traits.insert(item, synthetics);
+        } else {
+            prog.associated_types_for_impl_traits.remove(&item);
+        }
     }
     prog.impls[ii].items = items;
 }
@@ -204,7 +249,7 @@ impl RPITVisitor<'_> {
         let sig = ast.fn_sig(sig);
         let mut visitor = RPITVisitor { prog, file: def.file, synthetics: Vec::new() };
         if sig.asyncness { visitor.synthetics.push(prog.node_id_to_def_id[&(def.file, NodeId::AsyncReturn(def.item))]); }
-        if let Some(ty) = sig.ret { visitor.visit_ty(ty); }
+        if let Some(ty) = sig.ret.get() { visitor.visit_ty(ty); }
         visitor.synthetics
     }
     fn visit_ty(&mut self, ty: crate::ast::TyId) {
@@ -219,12 +264,12 @@ impl RPITVisitor<'_> {
             Ty::Tuple(ts) => for &t in ast.list(ts) { self.visit_ty(t); },
             Ty::Path(p) => {
                 if let Some(q) = ast.qself(&p) { self.visit_ty(q.ty); }
-                for seg in ast.segs(p.segs) { self.visit_args(seg.args()); }
+                for seg in ast.segs(p.segs) { self.visit_args(ast.seg_args(*seg)); }
             }
             Ty::Fn(sig) => {
                 let sig = ast.fn_ptr(sig);
                 for &t in ast.list(sig.params) { self.visit_ty(t); }
-                if let Some(t) = sig.ret { self.visit_ty(t); }
+                if let Some(t) = sig.ret.get() { self.visit_ty(t); }
             }
             Ty::DynTrait(bs, _) => self.visit_bounds(bs),
             _ => {}
@@ -234,25 +279,34 @@ impl RPITVisitor<'_> {
         let ast = &self.prog.files[self.file as usize].ast;
         for bound in ast.list(bounds) {
             if let crate::ast::Bound::Trait { path, .. } = bound {
-                for seg in ast.segs(path.segs) { self.visit_args(seg.args()); }
+                for seg in ast.segs(path.segs) { self.visit_args(ast.seg_args(*seg)); }
             }
         }
     }
     fn visit_args(&mut self, args: crate::ast::GenericArgsId) {
         use crate::ast::*;
         let ast = &self.prog.files[self.file as usize].ast;
-        match ast.gargs(args) {
-            Some(GenericArgs::Angle(args)) => for arg in ast.list(*args) {
-                match *arg {
-                    GenericArg::Type(t) => self.visit_ty(t),
-                    GenericArg::Binding(_, args, t) => { self.visit_args(args); self.visit_ty(t); }
-                    GenericArg::Constraint(_, args, bs) => { self.visit_args(args); self.visit_bounds(bs); },
+        match ast.gargs_kind(args) {
+            Some(GenericArgsKind::Angle(args)) => for arg in ast.list(args) {
+                match arg.kind() {
+                    GenericArgKind::Type(t) => self.visit_ty(t),
+                    GenericArgKind::Binding(row) => {
+                        let row = ast.row(row);
+                        self.visit_args(row.args);
+                        self.visit_ty(row.ty);
+                    }
+                    GenericArgKind::Constraint(row) => {
+                        let row = ast.row(row);
+                        self.visit_args(row.args);
+                        self.visit_bounds(row.bounds);
+                    }
                     _ => {}
                 }
             },
-            Some(GenericArgs::Paren(ps, ret)) => {
+            Some(GenericArgsKind::Paren(row)) => {
+                let ParenArgsRow { inputs: ps, ret } = ast.row(row);
                 for &t in ast.list(*ps) { self.visit_ty(t); }
-                if let Some(t) = ret { self.visit_ty(*t); }
+                if let Some(t) = &ret.get() { self.visit_ty(*t); }
             }
             None => {}
         }
@@ -328,7 +382,7 @@ mod tests {
         collect(&mut prog);
         assert_eq!(prog.defs.len(), count);
         for d in trait_assocs { assert!(prog.impl_trait_in_trait_data.contains_key(&d)); }
-        let files = prog.current_source_files(|_| true).into_iter().collect();
+        let files = prog.current_source_module_files(|_| true).into_iter().collect();
         prog.recollect_check_crate(0, files).unwrap();
         assert_eq!(prog.impl_trait_in_trait_data.len(), 6);
         for (&d, _) in &prog.impl_trait_in_trait_data { assert!(d.0 as usize >= count); }

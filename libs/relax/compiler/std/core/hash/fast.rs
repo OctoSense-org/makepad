@@ -3,10 +3,14 @@
 //! (bucket index) and high bits (control byte) for open addressing.
 //!
 //! RandomState's keys are real std's (random.rs: per-thread OS randomness, k0 + 1 per new), so
-//! HashMap iteration order differs between processes and maps, as in real std; DefaultHasher::new
-//! has fixed keys, as real std's (0, 0). The difference from real std: the hash function is not
-//! SipHash-1-3 (the keys are not a cryptographic secret here).
+//! HashMap iteration order differs between processes and maps, as in real std. The difference
+//! from real std: a RandomState's hash function is not SipHash-1-3 (the keys are not a
+//! cryptographic secret here; no program can rely on the values of a randomly keyed hash).
+//! DefaultHasher::new / default (fixed keys (0, 0)) hash as real std's, SipHash-1-3 over real
+//! core's byte stream (sip.rs): their values are the same every run natively, so a program sees the
+//! same ones here (a hash written to disk, compared with a native build's).
 
+use super::sip::SipHasher13;
 use super::{BuildHasher, Hasher};
 
 const MULT: u64 = 0x5851_f42d_4c95_7f2d;
@@ -46,16 +50,19 @@ pub struct FastHasher {
 }
 
 impl FastHasher {
+    #[inline]
     pub const fn with_seed(seed: u64) -> FastHasher {
         FastHasher { acc: seed, seed }
     }
     /// A RandomState's hasher: k0 starts the accumulator, k1 keys every mixing step.
+    #[inline]
     pub const fn with_keys(k0: u64, k1: u64) -> FastHasher {
         FastHasher { acc: k0, seed: k1 }
     }
 }
 
 impl Default for FastHasher {
+    #[inline]
     fn default() -> FastHasher {
         FastHasher::with_seed(DEFAULT_SEED)
     }
@@ -90,32 +97,40 @@ fn mix_bytes(acc: u64, seed: u64, bytes: &[u8]) -> u64 {
 }
 
 impl Hasher for FastHasher {
+    #[inline]
     fn finish(&self) -> u64 {
         folded_multiply(self.acc, self.seed ^ K_FINISH)
     }
+    #[inline]
     fn write(&mut self, bytes: &[u8]) {
         self.acc = mix_bytes(self.acc, self.seed, bytes);
     }
+    #[inline]
     fn write_u8(&mut self, i: u8) {
         self.write_u64(i as u64)
     }
+    #[inline]
     fn write_u16(&mut self, i: u16) {
         self.write_u64(i as u64)
     }
+    #[inline]
     fn write_u32(&mut self, i: u32) {
         self.write_u64(i as u64)
     }
+    #[inline]
     fn write_u64(&mut self, i: u64) {
         self.acc = folded_multiply(self.acc ^ i, MULT ^ self.seed);
     }
+    #[inline]
     fn write_u128(&mut self, i: u128) {
         self.write_u64(i as u64);
         self.write_u64((i >> 64) as u64);
     }
+    #[inline]
     fn write_usize(&mut self, i: usize) {
         self.write_u64(i as u64)
     }
-    #[cfg(not(relax_check))]
+    #[inline]
     fn write_str(&mut self, s: &str) {
         // the length is mixed in by mix_bytes; no 0xff terminator needed
         self.acc = mix_bytes(self.acc, self.seed, s.as_bytes());
@@ -137,10 +152,7 @@ impl RandomState {
 }
 
 // real std: `RandomState { .. }`, the keys not shown
-#[cfg(not(relax_check))]
 use crate::fmt;
-#[cfg(relax_check)]
-use std::fmt;
 impl fmt::Debug for RandomState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RandomState").finish_non_exhaustive()
@@ -155,56 +167,103 @@ impl Default for RandomState {
 
 impl BuildHasher for RandomState {
     type Hasher = DefaultHasher;
+    #[inline]
     fn build_hasher(&self) -> DefaultHasher {
-        DefaultHasher { inner: FastHasher::with_keys(self.k0, self.k1) }
+        DefaultHasher { inner: Inner::Fast(FastHasher::with_keys(self.k0, self.k1)) }
     }
 }
 
-/// `std::hash::DefaultHasher` (also at std::collections::hash_map::DefaultHasher).
+/// `std::hash::DefaultHasher` (also at std::collections::hash_map::DefaultHasher): one type, as
+/// real std's (`RandomState::Hasher`), its hash chosen where it is made.
 #[derive(Clone, Debug)]
 pub struct DefaultHasher {
-    inner: FastHasher,
+    inner: Inner,
+}
+
+#[derive(Clone, Debug)]
+enum Inner {
+    /// a RandomState's
+    Fast(FastHasher),
+    /// DefaultHasher::new's: real std's values
+    Sip(SipHasher13),
 }
 
 impl DefaultHasher {
+    #[inline]
     pub const fn new() -> DefaultHasher {
-        DefaultHasher { inner: FastHasher::with_seed(DEFAULT_SEED) }
+        DefaultHasher { inner: Inner::Sip(SipHasher13::new_with_keys(0, 0)) }
     }
 }
 
 impl Default for DefaultHasher {
+    #[inline]
     fn default() -> DefaultHasher {
         DefaultHasher::new()
     }
 }
 
 impl Hasher for DefaultHasher {
+    #[inline]
     fn finish(&self) -> u64 {
-        self.inner.finish()
+        match &self.inner {
+            Inner::Fast(h) => h.finish(),
+            Inner::Sip(h) => h.finish(),
+        }
     }
+    #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        self.inner.write(bytes)
+        match &mut self.inner {
+            Inner::Fast(h) => h.write(bytes),
+            Inner::Sip(h) => h.write(bytes),
+        }
     }
+    #[inline]
     fn write_u8(&mut self, i: u8) {
-        self.inner.write_u64(i as u64)
+        match &mut self.inner {
+            Inner::Fast(h) => h.write_u64(i as u64),
+            Inner::Sip(h) => h.write_u8(i),
+        }
     }
+    #[inline]
     fn write_u16(&mut self, i: u16) {
-        self.inner.write_u64(i as u64)
+        match &mut self.inner {
+            Inner::Fast(h) => h.write_u64(i as u64),
+            Inner::Sip(h) => h.write_u16(i),
+        }
     }
+    #[inline]
     fn write_u32(&mut self, i: u32) {
-        self.inner.write_u64(i as u64)
+        match &mut self.inner {
+            Inner::Fast(h) => h.write_u64(i as u64),
+            Inner::Sip(h) => h.write_u32(i),
+        }
     }
+    #[inline]
     fn write_u64(&mut self, i: u64) {
-        self.inner.write_u64(i)
+        match &mut self.inner {
+            Inner::Fast(h) => h.write_u64(i),
+            Inner::Sip(h) => h.write_u64(i),
+        }
     }
+    #[inline]
     fn write_u128(&mut self, i: u128) {
-        self.inner.write_u128(i)
+        match &mut self.inner {
+            Inner::Fast(h) => h.write_u128(i),
+            Inner::Sip(h) => h.write_u128(i),
+        }
     }
+    #[inline]
     fn write_usize(&mut self, i: usize) {
-        self.inner.write_u64(i as u64)
+        match &mut self.inner {
+            Inner::Fast(h) => h.write_u64(i as u64),
+            Inner::Sip(h) => h.write_usize(i),
+        }
     }
-    #[cfg(not(relax_check))]
+    #[inline]
     fn write_str(&mut self, s: &str) {
-        self.inner.write_str(s)
+        match &mut self.inner {
+            Inner::Fast(h) => h.write_str(s),
+            Inner::Sip(h) => h.write_str(s),
+        }
     }
 }

@@ -8,7 +8,7 @@
 //! carries. A `submit` completion raises the UI signal, so the handle can be
 //! polled on `Event::Signal`; makepad's own jobs use `submit_internal`, whose
 //! completion only wakes the runtime. Three FIFO classes share the process CPU
-//! budget with compiler work; cooperative checkpoints give higher classes room.
+//! budget. Cooperative checkpoints give higher classes room.
 //!
 //! [`ThreadSpawner::spawn_worker`] creates a dedicated long-lived thread — an
 //! audio, decode or network loop fed over a channel — once at start-up. It is
@@ -27,18 +27,24 @@ use {
         cx_api::CxThreadPriority,
         event::{Event, Timer},
     },
+    makepad_cpu_budget::BudgetHandle,
+    relax_attr::relax,
     std::{
         any::Any,
         collections::{HashMap, VecDeque},
         fmt,
+        future::Future,
         num::NonZeroUsize,
+        ops::Range,
         panic::{catch_unwind, AssertUnwindSafe},
+        pin::Pin,
         sync::{
             atomic::{
                 AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
             },
             Arc, Condvar, Mutex, OnceLock, Weak,
         },
+        task::{Context, Poll, Waker},
         thread::ThreadId,
         time::Duration,
     },
@@ -321,10 +327,37 @@ impl<T> TaskState<T> {
     }
 }
 
+/// A submitted job's class can rise while it is queued, running, or parked at a checkpoint.
+#[derive(Clone)]
+pub struct TaskClass {
+    raised: Arc<Raised>,
+    token: CancellationToken,
+    pool: Weak<PoolInner>,
+}
+
+impl TaskClass {
+    /// Raises the job to `class` if it is more urgent than the job's current class.
+    pub fn raise(&self, class: Class) {
+        if !self.raised.raise(class) {
+            return;
+        }
+        let Some(pool) = self.pool.upgrade() else { return };
+        let mut state = pool.state.lock().unwrap();
+        // Another raise may have overtaken this one before we took the queue lock.
+        let class = Class::of_budget(self.raised.class.load(Ordering::Relaxed));
+        if pool.raise(&mut state, &self.token, class) {
+            let wake = pool.idle_candidates(&state);
+            drop(state);
+            pool.wake_one(wake);
+        }
+    }
+}
+
 #[must_use = "dropping a task handle detaches the task; call detach() when that is intentional"]
 pub struct TaskHandle<T> {
     state: Arc<TaskState<T>>,
     token: CancellationToken,
+    class: Option<TaskClass>,
     ui_thread: ThreadId,
     priority_status: Arc<AtomicU8>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -391,6 +424,19 @@ impl<T> TaskHandle<T> {
 
     pub fn detach(self) {}
 
+    /// Returns the class control for a job submitted to a task pool. A strand raises its
+    /// own jobs, and a dedicated worker thread has no pool class.
+    pub fn class(&self) -> Option<TaskClass> {
+        self.class.clone()
+    }
+
+    /// Raises the job's class when this handle has a class control.
+    pub fn raise(&self, class: Class) {
+        if let Some(control) = &self.class {
+            control.raise(class);
+        }
+    }
+
     pub fn cancel(&self) {
         self.token.cancel();
     }
@@ -402,43 +448,55 @@ impl<T> TaskHandle<T> {
     pub fn priority_status(&self) -> PriorityStatus {
         PriorityStatus::load(&self.priority_status)
     }
+}
 
-    #[allow(dead_code)]
-    fn completed(ui_thread: ThreadId, result: Result<T, TaskError>) -> Self {
-        let state = Arc::new(TaskState::default());
-        state.complete(result);
-        Self {
-            state,
-            token: CancellationToken::new(),
-            ui_thread,
-            priority_status: priority_state(PriorityStatus::BestEffortUnsupported),
-            #[cfg(not(target_arch = "wasm32"))]
-            native_join: None,
+const FRAME_JOBS_INLINE: bool = cfg!(all(target_arch = "wasm32", not(target_feature = "atomics")));
+
+struct FrameTurns {
+    frame: u64,
+    ran: bool,
+    previous_wait: u64,
+    longest_wait: u64,
+}
+
+impl FrameTurns {
+    fn take(&mut self, last_turn: &mut Option<u64>) -> bool {
+        let last = last_turn.get_or_insert(self.frame.wrapping_sub(1));
+        let waited = self.frame.wrapping_sub(*last);
+        // Last frame's oldest refused job has now waited one more frame.
+        // A repeat poll of this frame's winner has waited zero.
+        if !self.ran && waited > self.previous_wait {
+            self.ran = true;
+            *last = self.frame;
+            true
+        } else {
+            self.longest_wait = self.longest_wait.max(waited);
+            false
         }
     }
 }
 
-// The page profile without threads (wasm32 without atomics): no worker
-// exists, so a [`FrameJob`] runs on the UI thread, one per display frame.
-#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 std::thread_local! {
-    static FRAME_JOB_RAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FRAME_TURNS: std::cell::RefCell<FrameTurns> = const {
+        std::cell::RefCell::new(FrameTurns { frame: 0, ran: false, previous_wait: 0, longest_wait: 0 })
+    };
 }
 
-/// A display frame starts: the next deferred [`FrameJob`] may run. The web
-/// platform calls this at every animation frame; with threads it does nothing.
+/// Begin a display frame for inline frame jobs on this thread. The web
+/// platform calls this at every animation frame.
 pub fn frame_jobs_new_frame() {
-    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-    FRAME_JOB_RAN.with(|ran| ran.set(false));
+    FRAME_TURNS.with_borrow_mut(|turns| {
+        turns.frame = turns.frame.wrapping_add(1);
+        turns.ran = false;
+        turns.previous_wait = std::mem::take(&mut turns.longest_wait);
+    });
 }
 
-/// A job on the pool ([`TaskPool::submit_frame_job`]), with
-/// [`TaskHandle`]'s polling. Natively and in a threaded web build it is a
-/// pool task. Without workers (a single-threaded web build) it runs on the
-/// UI thread when its result is first asked for (`try_take`,
-/// `is_finished`), one job per display frame ([`frame_jobs_new_frame`]):
-/// a page that loads many keeps drawing between them. Poll it from a
-/// frame-driven path, since a deferred job only runs when polled.
+/// A one-shot or stepped job with [`TaskHandle`]'s polling. On a page without
+/// workers or a pool configured for inline frame jobs, poll it from a
+/// frame-driven path. Across all inline jobs on that thread, the first eligible
+/// `try_take` or `is_finished` poll runs one step per display frame
+/// ([`frame_jobs_new_frame`]).
 #[must_use = "dropping a frame job cancels or detaches it"]
 pub struct FrameJob<T> {
     inner: FrameJobInner<T>,
@@ -446,12 +504,11 @@ pub struct FrameJob<T> {
 
 enum FrameJobInner<T> {
     /// A pool task (natively and in a threaded web build).
-    #[cfg_attr(all(target_arch = "wasm32", not(target_feature = "atomics")), allow(dead_code))]
-    Task(TaskHandle<T>),
-    /// Not run yet, or run and not taken (the page without threads).
-    #[cfg_attr(not(all(target_arch = "wasm32", not(target_feature = "atomics"))), allow(dead_code))]
+    Task { task: TaskHandle<T>, cancel_on_drop: bool },
+    /// Created and polled on the thread driving the inline frames.
     Later {
-        job: Option<Box<dyn FnOnce() -> T + Send>>,
+        future: Option<Pin<Box<dyn Future<Output = T>>>>,
+        last_turn: Option<u64>,
         result: Option<Result<T, TaskError>>,
         token: CancellationToken,
     },
@@ -460,38 +517,57 @@ enum FrameJobInner<T> {
 impl<T> fmt::Debug for FrameJob<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.inner {
-            FrameJobInner::Task(task) => task.fmt(f),
-            FrameJobInner::Later { job, .. } => f.debug_struct("FrameJob").field("ran", &job.is_none()).finish(),
+            FrameJobInner::Task { task, .. } => task.fmt(f),
+            FrameJobInner::Later { future, .. } => f.debug_struct("FrameJob").field("finished", &future.is_none()).finish(),
         }
     }
 }
 
 impl<T> FrameJob<T> {
-    /// Run a deferred job here when this frame's turn is free.
+    fn later<Fut>(start: impl FnOnce() -> Fut + Send + 'static) -> Self
+    where
+        Fut: Future<Output = T> + 'static,
+    {
+        Self {
+            inner: FrameJobInner::Later {
+                future: Some(Box::pin(async move { start().await })),
+                last_turn: None,
+                result: None,
+                token: CancellationToken::new(),
+            },
+        }
+    }
+
+    fn later_once(f: impl FnOnce() -> T + Send + 'static) -> Self where T: 'static {
+        Self::later(move || async move { f() })
+    }
+
+    /// Run one deferred step here when this frame's turn is free.
     fn run_due(&mut self) {
-        let FrameJobInner::Later { job, result, token } = &mut self.inner else { return };
-        if job.is_none() {
-            return;
-        }
-        if token.is_cancelled() {
-            *job = None;
-            *result = Some(Err(TaskError::Cancelled));
-            return;
-        }
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-        if FRAME_JOB_RAN.with(|ran| ran.replace(true)) {
-            return;
-        }
-        let f = job.take().unwrap();
-        *result = Some(catch_unwind(AssertUnwindSafe(f)).map_err(|payload| TaskError::Panicked(panic_report(payload))));
+        let FrameJobInner::Later { future, last_turn, result, token } = &mut self.inner else { return };
+        let Some(next) = future.as_mut() else { return };
+        let answer = if token.is_cancelled() {
+            Err(TaskError::Cancelled)
+        } else {
+            if !FRAME_TURNS.with_borrow_mut(|turns| turns.take(last_turn)) {
+                return;
+            }
+            match catch_unwind(AssertUnwindSafe(|| next.as_mut().poll(&mut Context::from_waker(Waker::noop())))) {
+                Ok(Poll::Pending) => return,
+                Ok(Poll::Ready(value)) => Ok(value),
+                Err(payload) => Err(TaskError::Panicked(panic_report(payload))),
+            }
+        };
+        *future = None;
+        *result = Some(answer);
     }
 
     /// Whether the result is there (a deferred job runs here if it may).
     pub fn is_finished(&mut self) -> bool {
         self.run_due();
         match &self.inner {
-            FrameJobInner::Task(task) => task.is_finished(),
-            FrameJobInner::Later { job, .. } => job.is_none(),
+            FrameJobInner::Task { task, .. } => task.is_finished(),
+            FrameJobInner::Later { future, .. } => future.is_none(),
         }
     }
 
@@ -499,22 +575,30 @@ impl<T> FrameJob<T> {
     pub fn try_take(&mut self) -> Option<Result<T, TaskError>> {
         self.run_due();
         match &mut self.inner {
-            FrameJobInner::Task(task) => task.try_take(),
+            FrameJobInner::Task { task, .. } => task.try_take(),
             FrameJobInner::Later { result, .. } => result.take(),
         }
     }
 
     pub fn cancel(&self) {
         match &self.inner {
-            FrameJobInner::Task(task) => task.cancel(),
+            FrameJobInner::Task { task, .. } => task.cancel(),
             FrameJobInner::Later { token, .. } => token.cancel(),
         }
     }
 
     pub fn token(&self) -> CancellationToken {
         match &self.inner {
-            FrameJobInner::Task(task) => task.token(),
+            FrameJobInner::Task { task, .. } => task.token(),
             FrameJobInner::Later { token, .. } => token.clone(),
+        }
+    }
+}
+
+impl<T> Drop for FrameJob<T> {
+    fn drop(&mut self) {
+        if let FrameJobInner::Task { task, cancel_on_drop: true } = &self.inner {
+            if !task.is_finished() { task.cancel(); }
         }
     }
 }
@@ -594,6 +678,22 @@ impl ThreadSpawner {
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
+        self.spawn_worker_or_lost(options, f, || {})
+    }
+
+    /// [`Self::spawn_worker`], and `lost` called if the thread is lost without unwinding (a
+    /// Web Worker that trapped): `f`'s captures are then never dropped. A native thread
+    /// unwinds, or takes the process with it.
+    pub(crate) fn spawn_worker_or_lost<F, T>(
+        &self,
+        options: ThreadOptions,
+        f: F,
+        lost: impl FnOnce() + Send + 'static,
+    ) -> Result<TaskHandle<T>, SpawnError>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
         if !self.runtime_open.load(Ordering::Acquire) {
             return Err(SpawnError::RuntimeClosed);
         }
@@ -622,6 +722,7 @@ impl ThreadSpawner {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
+            drop(lost);
             let mut builder = std::thread::Builder::new();
             if let Some(name) = &options.name {
                 builder = builder.name(name.to_string());
@@ -642,6 +743,7 @@ impl ThreadSpawner {
             Ok(TaskHandle {
                 state,
                 token,
+                class: None,
                 ui_thread: self.ui_thread,
                 priority_status,
                 native_join: Some(native_join),
@@ -650,13 +752,13 @@ impl ThreadSpawner {
 
         #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         {
-            let _ = (options, run, state, token);
+            let _ = (options, run, state, token, lost);
             Err(SpawnError::Unsupported)
         }
 
         #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
         {
-            spawn_web_task(self.ui_thread, options, state, token, run)
+            spawn_web_task(self.ui_thread, options, state, token, run, Box::new(lost))
         }
     }
 
@@ -721,15 +823,11 @@ fn map_spawn_io_error(error: std::io::Error) -> SpawnError {
     }
 }
 
+/// The machine's cores ([`makepad_cpu_budget::machine_cores`]: what the OS shows the process, or
+/// the machine its run was told, `MAKEPAD_MACHINE_CORES`, where a CPU quota at its start would
+/// size it for its whole life; on the web, what the page reported at `ToWasmInit`).
 pub fn available_parallelism() -> NonZeroUsize {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::thread::available_parallelism().unwrap_or(NonZeroUsize::new(1).unwrap())
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        NonZeroUsize::new(WEB_PARALLELISM.load(Ordering::Acquire).max(1)).unwrap()
-    }
+    NonZeroUsize::new(makepad_cpu_budget::machine_cores()).unwrap_or(NonZeroUsize::new(1).unwrap())
 }
 
 pub fn worker_count(reserve_for_ui: usize, cap: usize) -> NonZeroUsize {
@@ -813,7 +911,7 @@ fn detect_machine_topology(logical: usize) -> MachineTopology {
     .limited_to(logical)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_env = "ohos"))]
 fn detect_machine_topology(logical: usize) -> MachineTopology {
     use std::{
         collections::{BTreeMap, BTreeSet},
@@ -973,7 +1071,7 @@ fn detect_machine_topology(logical: usize) -> MachineTopology {
 #[cfg(not(any(
     target_vendor = "apple",
     target_os = "linux",
-    target_os = "android",
+    target_os = "android", target_env = "ohos",
     target_os = "windows"
 )))]
 fn detect_machine_topology(logical: usize) -> MachineTopology {
@@ -987,14 +1085,6 @@ fn detect_machine_topology(logical: usize) -> MachineTopology {
 fn worker_count_from(parallelism: NonZeroUsize, reserve_for_ui: usize, cap: usize) -> NonZeroUsize {
     let available = parallelism.get().saturating_sub(reserve_for_ui).max(1);
     NonZeroUsize::new(available.min(cap.max(1))).unwrap()
-}
-
-#[cfg(target_arch = "wasm32")]
-static WEB_PARALLELISM: AtomicUsize = AtomicUsize::new(1);
-
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn set_web_available_parallelism(value: usize) {
-    WEB_PARALLELISM.store(value.max(1), Ordering::Release);
 }
 
 impl Cx {
@@ -1029,10 +1119,43 @@ impl Cx {
         self.task_pool = std::cell::OnceCell::from(TaskPool::closed());
     }
 
+    /// From now on this Cx's pool is one of its own whose one worker has not started, as a
+    /// browser's Web Workers are for their first moments: it takes jobs and runs none. The
+    /// returned call fails its worker as a Web Worker fails to start, which closes the pool
+    /// and cancels what it queued (tests of callers' inline fallbacks).
+    #[doc(hidden)]
+    pub fn use_unstarted_task_pool(&mut self) -> impl FnOnce() {
+        let pool = PoolInner::unspawned(self.thread_spawner.ui_thread, 1, 0, 0, 0, BudgetHandle::of_cores(2));
+        let inner = pool.inner.clone();
+        self.task_pool = std::cell::OnceCell::from(pool);
+        move || drop(PoolWorkerExit(inner, 0))
+    }
+
+    /// Configure this Cx before taking pool handles to drive their frame jobs inline. Call
+    /// [`frame_jobs_new_frame`] at the start of each display frame.
+    pub fn use_inline_frame_jobs(&mut self) {
+        self.task_pool = std::cell::OnceCell::from(self.task_pool().with_inline_frame_jobs());
+    }
+
+    /// From now on this Cx's pool is one of its own: one worker on a CPU budget of its own, so
+    /// what it reads of its pool (`/settled`) is its own jobs alone. The process's app pool is
+    /// every Cx's, and so every test's in one process.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn use_own_task_pool(&mut self) {
+        let pool = TaskPool::create(self.thread_spawner(), 1, BudgetHandle::of_cores(2)).expect("a pool of its own");
+        self.task_pool = std::cell::OnceCell::from(pool);
+    }
+
     pub(crate) fn warm_task_pool(&self) {
         let status = Cx::set_thread_priority(CxThreadPriority::UserInteractive);
         crate::trace!("pool", "UI thread priority UserInteractive: {status:?}");
         let _ = self.task_pool();
+    }
+
+    /// The app pool's backlog once it has started (`/settled`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn task_pool_backlog(&self) -> Option<PoolBacklog> {
+        self.task_pool.get().map(TaskPool::backlog)
     }
 
     /// Shared CPU budget plus app worker and queue counts.
@@ -1108,6 +1231,13 @@ impl Class {
             Self::Background => makepad_cpu_budget::BACKGROUND,
         }
     }
+    fn of_budget(class: u8) -> Self {
+        match class {
+            makepad_cpu_budget::INTERACTIVE => Self::Interactive,
+            makepad_cpu_budget::VISIBLE => Self::Visible,
+            _ => Self::Background,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1155,47 +1285,117 @@ impl Ticket {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+
+// Web workers get their monotonic clock from the host.
+#[cfg(target_arch = "wasm32")]
+struct Instant(f64);
+#[cfg(target_arch = "wasm32")]
+impl Instant {
+    fn now() -> Self {
+        Self(Cx::monotonic_now())
+    }
+
+    fn elapsed(&self) -> Duration {
+        Duration::from_secs_f64((Cx::monotonic_now() - self.0).max(0.0))
+    }
+}
+
+const CHECKPOINT_QUANTUM: Duration = Duration::from_millis(10);
+
 struct JobContext {
+    budget: BudgetHandle,
     permit: Option<u32>,
+    checkpoint_at: Instant,
     class: Class,
     label: &'static str,
     ticket: Ticket,
     token: CancellationToken,
     parents: Vec<(Ticket, CancellationToken)>,
     helper: bool,
+    /// The group of jobs it takes its turns with ([`worker_wanted`]).
+    share: Option<Arc<Share>>,
+    /// The class requested through a task handle or by a job queued behind this one on a strand.
+    raised: Option<Arc<Raised>>,
+}
+impl JobContext {
+    fn should_yield(&self) -> bool {
+        self.permit.is_some_and(|permit| self.budget.should_yield(permit))
+    }
+
+    /// Takes on the class the job was raised to: a job whose permit is out now follows it there.
+    fn follow_raise(&mut self) {
+        let Some(raised) = &self.raised else { return };
+        let class = Class::of_budget(raised.class.load(Ordering::Relaxed));
+        if class.budget() < self.class.budget() {
+            self.class = class;
+            if let Some(permit) = self.permit {
+                self.budget.reclass(permit, class.budget());
+                makepad_cpu_budget::set_thread_class(class.budget());
+            }
+        }
+    }
+}
+/// The most urgent class requested for a job.
+struct Raised {
+    class: AtomicU8,
+    /// The thread running the job, set when it takes its worker.
+    wake: OnceLock<makepad_cpu_budget::Wake>,
+    /// The checkpoint's budget and ticket while it waits. Guards the yield, each poll and raises.
+    waits: Mutex<Option<(BudgetHandle, u64)>>,
+}
+impl Raised {
+    fn raise(&self, class: Class) -> bool {
+        let rose = self.class.fetch_min(class.budget(), Ordering::Relaxed) > class.budget();
+        if rose {
+            if let Some((budget, ticket)) = self.waits.lock().unwrap().as_ref() {
+                budget.raise_waiter(*ticket, self.class.load(Ordering::Relaxed));
+            }
+            if let Some(wake) = self.wake.get() {
+                wake.unpark();
+            }
+        }
+        rose
+    }
 }
 thread_local! {
     static JOB: std::cell::RefCell<Option<JobContext>> = const { std::cell::RefCell::new(None) };
-    /// The pool whose worker this thread is (pool_worker): its queue says whether a higher-class
-    /// job waits for a worker (worker_wanted).
-    static WORKER_POOL: std::cell::RefCell<Option<std::sync::Weak<PoolInner>>> = const { std::cell::RefCell::new(None) };
+    /// The physical worker, including while it runs a nested job on another budget.
+    static WORKER_POOL: std::cell::RefCell<Option<(Arc<PoolInner>, usize)>> = const { std::cell::RefCell::new(None) };
 }
-/// Shared dispatch policy: a gesture, not hover or ordinary pointer motion.
-pub(crate) fn ends_warmup(event: &Event) -> bool {
-    matches!(event, Event::MouseDown(_) | Event::KeyDown(_) | Event::KeyUp(_)
-        | Event::TextInput(_) | Event::Scroll(_) | Event::Pinch(_)
-        | Event::Drag(_) | Event::Drop(_) | Event::SelectionHandleDrag(_))
-        || matches!(event, Event::TouchUpdate(e) if e.touches.iter().any(|t|
-            matches!(t.state, crate::event::TouchState::Start | crate::event::TouchState::Move)))
-}
-
 pub fn current_class() -> Option<Class> {
     JOB.with(|j| j.borrow().as_ref().map(|j| j.class))
 }
 
 /// A job that takes task after task (a crew's helper) gives its worker back at its next task
-/// boundary: a job of a higher class waits in this worker's pool (every worker is busy, so none can
-/// admit it until one leaves), or for this job's CPU permit (of a higher class, or the JIT's below
-/// its floor while the machine is full: that one wait ends with the floor met). The rule fan-out helpers follow
-/// (`FanOut::work`): a checkpoint alone yields the permit, never the thread.
+/// boundary when a higher class waits in its pool or for a CPU permit, or the budget is over its
+/// cores. A scope's job also gives way if another job of its class waits while its scope holds
+/// more than its share of the workers.
+/// Fan-out helpers leave at an item boundary so the next job can use this thread.
 pub fn worker_wanted() -> bool {
-    let Some((class, permit)) = JOB.with(|j| j.borrow().as_ref().map(|j| (j.class, j.permit))) else {
+    let Some((class, should_yield)) = JOB.with(|j| j.borrow().as_ref().map(|j| (j.class, j.should_yield()))) else {
         return false;
     };
-    permit.is_some_and(makepad_cpu_budget::should_yield)
-        || WORKER_POOL.with(|p| p.borrow().as_ref().and_then(std::sync::Weak::upgrade).is_some_and(|p| p.higher_queued(class)))
+    should_yield || higher_queued_in_pool(class) || over_share_in_pool()
 }
 
+/// The pool's half of [`worker_wanted`]: a job of a higher class than `class` waits in the calling
+/// worker's pool. The permit's half answers for the job's budget.
+fn higher_queued_in_pool(class: Class) -> bool {
+    WORKER_POOL.with(|p| p.borrow().as_ref().is_some_and(|(pool, _)| pool.higher_queued(class)))
+}
+
+/// The calling job's group holds more than its part of its pool's workers while another job of
+/// its class waits ([`PoolInner::over_share`]).
+fn over_share_in_pool() -> bool {
+    let Some(share) = JOB.with(|j| j.borrow().as_ref().and_then(|j| j.share.clone())) else {
+        return false;
+    };
+    WORKER_POOL.with(|p| p.borrow().as_ref().is_some_and(|(pool, _)| pool.over_share(&share)))
+}
+
+/// A job that yields its CPU permit frees its worker's place until it is admitted again.
 pub fn checkpoint() -> Result<(), Stale> {
     JOB.with(|cell| {
         let mut context = cell.borrow_mut();
@@ -1209,8 +1409,11 @@ pub fn checkpoint() -> Result<(), Stale> {
                 .iter()
                 .any(|(ticket, token)| ticket.is_stale() || token.is_cancelled())
         {
+            // The quantum does not restart: every later poll reports the stale job too, so a
+            // caller that ignores one `Stale` (a pacing hook) never hides it from the next.
             return Err(Stale);
         }
+        job.checkpoint_at = Instant::now();
         if let Some(permit) = job.permit {
             // A helper observes should_yield at its item boundary and leaves.
             // Calling the parking operation here would race a newly arriving
@@ -1224,22 +1427,72 @@ pub fn checkpoint() -> Result<(), Stale> {
                     Option<&std::panic::Location<'static>>,
                 ) = (0, None);
                 let site = location.map(|l| format!("{}:{}", l.file(), l.line()));
-                job.permit = Some(makepad_cpu_budget::checkpoint(
-                    permit,
-                    held,
-                    site.as_deref().unwrap_or(""),
-                ));
+                let site = site.as_deref().unwrap_or("");
+                let mut admission = job.budget.admission();
+                let raised = job.raised.clone();
+                let lock_waits = || raised.as_ref().map(|r| r.waits.lock().unwrap());
+                {
+                    let waits = lock_waits();
+                    job.follow_raise();
+                    job.permit = admission.checkpoint(permit, held, site);
+                    if let (None, Some(mut waits)) = (job.permit, waits) {
+                        *waits = Some((job.budget.clone(), admission.ticket().expect("a yielded job has a ticket")));
+                    }
+                }
+                if job.permit.is_none() {
+                    let _parked = ParkedWorker::park_if(|_| true);
+                    loop {
+                        let waits = lock_waits();
+                        let class = raised.as_ref().map_or(job.class.budget(), |r| r.class.load(Ordering::Relaxed));
+                        if let Some(permit) = admission.poll(class, makepad_cpu_budget::APP, job.label) {
+                            if let Some(mut waits) = waits { *waits = None; }
+                            job.permit = Some(permit);
+                            job.class = Class::of_budget(class);
+                            break;
+                        }
+                        drop(waits);
+                        makepad_cpu_budget::park_admission(class);
+                    }
+                }
             }
         }
         Ok(())
     })
 }
 
-// A nested, caller-helped job borrows the caller's permit. Checkpoints can change
-// its index, so the returned index (not the saved one) is restored on unwind too.
+fn checkpoint_due() -> bool {
+    JOB.with(|j| {
+        j.borrow().as_ref().is_some_and(|job| job.checkpoint_at.elapsed() >= CHECKPOINT_QUANTUM)
+    })
+}
+
+/// Poll from a loop whose iterations take microseconds. A full [`checkpoint`] takes the
+/// budget lock and records the stretch since the previous checkpoint, which can cost more
+/// than the iteration. The first poll after a scheduling quantum calls that checkpoint.
+/// Outside a pool job this returns `Ok(())`.
+pub fn checkpoint_when_due() -> Result<(), Stale> {
+    if checkpoint_due() { checkpoint() } else { Ok(()) }
+}
+
+/// The calling thread is a pool's own worker, whose OS class (macOS QoS, Linux nice and scheduling
+/// policy) follows the job it runs. A thread the pool does not own (an app's long-lived thread, a
+/// tool's, a test's) that fans out or runs a claimed job keeps its own priority while it is in the
+/// job (`JobGuard`): its share runs at that priority, its helpers at the job's class. A Linux thread
+/// cannot climb back from Background, and a thread outside the pool's jobs has no class to go back
+/// to, so its first Background fan-out used to demote it for good.
+fn on_pool_worker() -> bool {
+    WORKER_POOL.with(|p| p.borrow().is_some())
+}
+
+// On the same budget a nested job borrows the caller's row, which a checkpoint can replace.
+// Across budgets the caller keeps its row and lends its token until the nested guard drops.
+// A thread `set_ui_thread` marked (the UI's, the JIT owner's) takes no row: it is outside
+// admission, and its wait for a token would stall the UI, or every thread waiting on the JIT.
 struct JobGuard {
     previous: Option<JobContext>,
     borrowed: bool,
+    /// on a thread outside the pool: whether it kept its priority before this job
+    kept: Option<bool>,
 }
 impl JobGuard {
     fn enter(
@@ -1248,17 +1501,29 @@ impl JobGuard {
         ticket: Ticket,
         token: CancellationToken,
         permit: Option<u32>,
+        raised: Option<Arc<Raised>>,
+        budget: &BudgetHandle,
     ) -> Self {
+        // before admission, which applies the job's class to the admitted thread
+        let kept = (!on_pool_worker()).then(|| makepad_cpu_budget::set_thread_keeps_priority(true));
         let mut previous = JOB.with(|j| j.borrow_mut().take());
-        debug_assert!(permit.is_none() || previous.is_none());
-        let borrowed_permit = previous.as_mut().and_then(|j| j.permit.take());
-        let borrowed = borrowed_permit.is_some();
-        let permit = permit.or(borrowed_permit).unwrap_or_else(|| {
-            makepad_cpu_budget::admit(class.budget(), makepad_cpu_budget::APP, label)
+        let borrowed_permit = previous.as_mut().and_then(|job| {
+            let row = job.permit?;
+            if job.budget.id() == budget.id() {
+                debug_assert!(permit.is_none());
+                budget.reclass(row, class.budget());
+                job.permit.take()
+            } else {
+                job.budget.lend_permit(row);
+                None
+            }
         });
-        if borrowed {
-            makepad_cpu_budget::reclass(permit, class.budget());
-        }
+        let borrowed = borrowed_permit.is_some();
+        let permit = match borrowed_permit.or(permit) {
+            Some(row) => Some(row),
+            None if makepad_cpu_budget::on_ui_thread() => None,
+            None => Some(budget.admit(class.budget(), makepad_cpu_budget::APP, label)),
+        };
         makepad_cpu_budget::set_thread_class(class.budget());
         let parents = previous
             .as_ref()
@@ -1270,16 +1535,20 @@ impl JobGuard {
             .unwrap_or_default();
         JOB.with(|j| {
             *j.borrow_mut() = Some(JobContext {
-                permit: Some(permit),
+                budget: budget.clone(),
+                permit,
+                checkpoint_at: Instant::now(),
                 class,
                 label,
                 ticket,
                 token,
                 parents,
                 helper: false,
+                share: None,
+                raised: raised.or_else(|| if borrowed { previous.as_ref().and_then(|p| p.raised.clone()) } else { None }),
             })
         });
-        Self { previous, borrowed }
+        Self { previous, borrowed, kept }
     }
 }
 impl Drop for JobGuard {
@@ -1288,42 +1557,102 @@ impl Drop for JobGuard {
         if let Some(permit) = job.permit {
             if self.borrowed {
                 let previous = self.previous.as_mut().unwrap();
-                makepad_cpu_budget::reclass(permit, previous.class.budget());
+                if let Some(raised) = &previous.raised {
+                    previous.class = Class::of_budget(raised.class.load(Ordering::Relaxed));
+                }
+                job.budget.reclass(permit, previous.class.budget());
                 previous.permit = Some(permit);
-                makepad_cpu_budget::set_thread_class(previous.class.budget());
             } else {
-                makepad_cpu_budget::release(permit);
+                job.budget.release(permit);
             }
         }
+        if let Some(JobContext { budget, permit: Some(row), class, .. }) = &self.previous {
+            if !self.borrowed {
+                budget.take_back_permit(*row);
+            }
+            makepad_cpu_budget::set_thread_class(class.budget());
+        }
         JOB.with(|j| *j.borrow_mut() = self.previous.take());
+        if let Some(kept) = self.kept {
+            makepad_cpu_budget::set_thread_keeps_priority(kept);
+        }
     }
 }
 /// Runs `f`, which waits for other jobs, without the calling job's CPU permit: waiting never
 /// retains one. The job is admitted again once `f` returns (or unwinds). Hold no lock across it
 /// that a job admitted meanwhile needs: admission may wait for one of them.
+/// The waiting job frees its place for a spare worker through its re-admission.
 pub fn without_permit<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
+    struct Restore {
+        released: bool,
+        // Fields drop after Restore::drop re-admits the job, including on unwind.
+        _parked: Option<ParkedWorker>,
+    }
     impl Drop for Restore {
         fn drop(&mut self) {
-            if self.0 {
+            if self.released {
                 JOB.with(|j| {
                     let mut context = j.borrow_mut();
                     let job = context.as_mut().unwrap();
-                    job.permit = Some(makepad_cpu_budget::admit(
-                        job.class.budget(),
-                        makepad_cpu_budget::APP,
-                        job.label,
-                    ));
+                    job.permit = Some(match &job.raised {
+                        Some(raised) => {
+                            let permit = job.budget.admit_following(raised.class.as_ptr(), makepad_cpu_budget::APP, job.label);
+                            job.class = Class::of_budget(raised.class.load(Ordering::Relaxed));
+                            permit
+                        }
+                        None => job.budget.admit(job.class.budget(), makepad_cpu_budget::APP, job.label),
+                    });
                 });
             }
         }
     }
-    let released = JOB.with(|j| j.borrow_mut().as_mut().and_then(|j| j.permit.take()));
-    if let Some(permit) = released {
-        makepad_cpu_budget::release(permit);
+    let released = JOB.with(|j| {
+        let mut context = j.borrow_mut();
+        let Some(job) = context.as_mut() else { return false };
+        let Some(permit) = job.permit.take() else { return false };
+        job.budget.release(permit);
+        true
+    });
+    let mut restore = Restore { released, _parked: None };
+    if released {
+        restore._parked = ParkedWorker::park_if(|_| true);
     }
-    let _restore = Restore(released.is_some());
-    f()
+    let result = f();
+    drop(restore);
+    result
+}
+
+/// Gives the calling job's CPU permit back and asks for it again behind every job that waits for
+/// one: a fresh FIFO ticket, where a [`checkpoint`] keeps the job's first. A long job of short
+/// steps calls it between them so that a job of its class queued meanwhile runs first. Otherwise
+/// the oldest job keeps its class's last permit to its end, which on a small budget (one Background
+/// permit at four cores) holds every other job of that class. With nothing waiting, it goes on at
+/// once. Outside a pool job it does nothing.
+pub fn yield_to_waiting() {
+    without_permit(|| ());
+}
+
+/// Waits the UI thread made through [`makepad_core_util::blocking`], for every pool: the platform
+/// test asserts it stays put.
+static UI_THREAD_WAITS: AtomicUsize = AtomicUsize::new(0);
+
+/// [`makepad_core_util::blocking`]'s hook, installed with the first pool: a pool job waiting for
+/// another thread's work (a [`makepad_core_util::once::ComputeOnce`] another job computes) holds
+/// no CPU permit while it waits ([`without_permit`]), so the job it waits for can pace. A UI
+/// thread must not wait so; one that does is counted and logged once per waited-for type, and
+/// still waits: a wait is better than a crash. Runs only on a contended wait, never per frame.
+fn blocking_wait(wait: &mut dyn FnMut(), what: &'static str) {
+    if makepad_core_util::ui_thread::is_ui_thread() {
+        UI_THREAD_WAITS.fetch_add(1, Ordering::Relaxed);
+        static LOGGED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+        let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+        if !logged.contains(&what) {
+            logged.push(what);
+            drop(logged);
+            crate::log!("the UI thread waited for another thread to compute a {what}: read it with `get` and ask a job for it");
+        }
+    }
+    without_permit(|| wait())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1353,20 +1682,29 @@ struct PoolJob {
     submitted_at: f64,
     ticket: Ticket,
     token: CancellationToken,
-    run: Option<Box<dyn FnOnce() + Send>>,
+    /// The work, then its handle's answer: it counts the job in `completed` between the two.
+    run: Option<Box<dyn FnOnce(&AtomicU64) + Send>>,
     cancel: Option<Box<dyn FnOnce() + Send>>,
+    /// Its handle's answer should its worker be lost while it runs ([`RunningJob`]); none for
+    /// a scope's job, whose answer borrows the scope.
+    lost: Option<Box<dyn FnOnce() + Send>>,
     /// Its place in the jobs of the handle it was submitted through (`JobSet`): left once it
     /// ran or was dropped, after its handle is answered.
     member: Option<SetMember>,
+    /// Shared with the submitted job's handle or with the strand running it.
+    raised: Option<Arc<Raised>>,
 }
 impl PoolJob {
-    fn run(mut self) {
+    /// Runs the job and counts it in `completed` before its handle is answered.
+    fn run(mut self, completed: &AtomicU64) {
         if self.ticket.is_stale() || self.token.is_cancelled() {
+            completed.fetch_add(1, Ordering::Relaxed);
+            // the drop answers the handle (cancelled)
             return;
         }
         self.cancel.take();
         if let Some(run) = self.run.take() {
-            run();
+            run(completed);
         }
     }
 }
@@ -1397,10 +1735,28 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
+    task_job_with_token(
+        ui_thread, class, label, ticket, CancellationToken::new(), move || Ok(f()), internal,
+    )
+}
+
+fn task_job_with_token<F, T>(
+    ui_thread: ThreadId,
+    class: Class,
+    label: &'static str,
+    ticket: Ticket,
+    token: CancellationToken,
+    f: F,
+    internal: bool,
+) -> (PoolJob, TaskHandle<T>)
+where
+    F: FnOnce() -> Result<T, TaskError> + Send + 'static,
+    T: Send + 'static,
+{
     let state = Arc::new(TaskState::default());
-    let token = CancellationToken::new();
     let run_state = state.clone();
     let cancel_state = state.clone();
+    let lost_state = state.clone();
     let priority_status = priority_state(PriorityStatus::Pending);
     let status = priority_status.clone();
     let job = PoolJob {
@@ -1409,17 +1765,20 @@ where
         submitted_at: Cx::monotonic_now(),
         ticket,
         token: token.clone(),
-        run: Some(Box::new(move || {
+        run: Some(Box::new(move |completed: &AtomicU64| {
+            // (the class it runs at: a strand's job may have been raised since it was queued)
             status.store(
-                if makepad_cpu_budget::set_thread_class(class.budget()) {
+                if on_pool_worker() && makepad_cpu_budget::set_thread_class(current_class().unwrap_or(class).budget()) {
                     PriorityStatus::Applied
                 } else {
+                    // refused, or run by a thread outside the pool, which keeps its own priority
                     PriorityStatus::BestEffortUnsupported
                 } as u8,
                 Ordering::Release,
             );
-            let result =
-                catch_unwind(AssertUnwindSafe(f)).map_err(|p| TaskError::Panicked(panic_report(p)));
+            let result = catch_unwind(AssertUnwindSafe(f))
+                .unwrap_or_else(|p| Err(TaskError::Panicked(panic_report(p))));
+            completed.fetch_add(1, Ordering::Relaxed);
             run_state.complete(result);
             signal_completion(internal);
         })),
@@ -1427,13 +1786,19 @@ where
             cancel_state.complete(Err(TaskError::Cancelled));
             signal_completion(internal);
         })),
+        lost: Some(Box::new(move || {
+            lost_state.complete(Err(TaskError::WorkerLost));
+            signal_completion(internal);
+        })),
         member: None,
+        raised: None,
     };
     (
         job,
         TaskHandle {
             state,
             token,
+            class: None,
             ui_thread,
             priority_status,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1514,71 +1879,446 @@ impl Drop for SetMember {
     }
 }
 
+/// The [`Share`]s of one class of a pool: how many have a job on a worker or queued, and all
+/// their jobs on a worker and queued.
+#[derive(Default)]
+struct ClassShares {
+    groups: AtomicUsize,
+    workers: AtomicUsize,
+    queued: AtomicUsize,
+}
+
+/// One class's jobs that work together: a fan-out's caller and helpers, or a scope's jobs. A
+/// class's workers are shared between these groups ([`PoolInner::over_share`]).
+struct Share {
+    class: usize,
+    of: Arc<ClassShares>,
+    /// Its jobs on a worker or queued.
+    jobs: AtomicUsize,
+    /// Its jobs on a worker.
+    workers: AtomicUsize,
+    /// Its jobs queued.
+    queued: AtomicUsize,
+}
+
+impl Share {
+    fn new(pool: &PoolInner, class: Class) -> Arc<Share> {
+        let index = class.budget() as usize;
+        Arc::new(Share { class: index, of: pool.shares[index].clone(), jobs: AtomicUsize::new(0), workers: AtomicUsize::new(0), queued: AtomicUsize::new(0) })
+    }
+    fn joined(&self) {
+        if self.jobs.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.of.groups.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    fn left(&self) {
+        if self.jobs.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.of.groups.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    fn add_worker(&self) {
+        self.workers.fetch_add(1, Ordering::Relaxed);
+        self.of.workers.fetch_add(1, Ordering::Relaxed);
+    }
+    fn sub_queued(&self) {
+        self.queued.fetch_sub(1, Ordering::Relaxed);
+        self.of.queued.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A job counted in its [`Share`], from its queueing or its start to its end. Dropped before it
+/// started, it left the queue unrun.
+struct ShareJob {
+    share: Arc<Share>,
+    on_worker: bool,
+}
+
+impl ShareJob {
+    /// The job calling this, already on a worker.
+    fn running(share: Arc<Share>) -> Self {
+        share.joined();
+        share.add_worker();
+        ShareJob { share, on_worker: true }
+    }
+    fn queued(share: Arc<Share>) -> Self {
+        share.joined();
+        share.queued.fetch_add(1, Ordering::Relaxed);
+        share.of.queued.fetch_add(1, Ordering::Relaxed);
+        ShareJob { share, on_worker: false }
+    }
+    fn start(&mut self) {
+        self.share.add_worker();
+        self.share.sub_queued();
+        self.on_worker = true;
+    }
+}
+
+impl Drop for ShareJob {
+    fn drop(&mut self) {
+        if self.on_worker {
+            self.share.workers.fetch_sub(1, Ordering::Relaxed);
+            self.share.of.workers.fetch_sub(1, Ordering::Relaxed);
+        } else {
+            self.share.sub_queued();
+        }
+        self.share.left();
+    }
+}
+
 #[derive(Default)]
 struct PoolState {
     queues: [VecDeque<PoolJob>; 3],
     waiting: [bool; 3],
     closed: u8,
-    running: Vec<Option<CancellationToken>>,
+    running: Vec<Option<RunningJob>>,
+    starts: HashMap<&'static str, u64>,
+    /// All-class workers reserved for or running Visible and Background jobs, excluding parked jobs.
+    active: usize,
+    parked: usize,
+    /// All-class workers with neither an admission request nor a job.
+    free: usize,
+    slots: Vec<WorkerCount>,
+    /// Episodes with no spare worker for queued work, reported per stretch, not per episode.
+    no_spare: NoSpare,
+    /// The stretch reports a worker writes outside the lock.
+    pending_log: Vec<SpareReport>,
+}
+/// A job on a worker: its token, which the pool's close cancels, and its handle's answer should
+/// the worker be lost on it (a trapped Web Worker never returns to answer it).
+struct RunningJob {
+    token: CancellationToken,
+    lost: Option<Box<dyn FnOnce() + Send>>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerCount {
+    Free,
+    Interactive,
+    Active,
+    Parked,
+    /// Exited, never started or lost: it holds no place.
+    Gone,
+}
+impl WorkerCount {
+    fn for_class(class: usize) -> Self {
+        if class == makepad_cpu_budget::INTERACTIVE as usize { Self::Interactive } else { Self::Active }
+    }
+}
+/// How far apart two no-spare episodes may be and still belong to one stretch. A stretch is
+/// reported as it begins, with the queues then, and once after this long without an episode, with
+/// its episodes counted; an app that runs out of spares many times a second logs two lines, not
+/// one per episode (13,703 of an app's 13,757 lines, 11-26).
+const NO_SPARE_QUIET_S: f64 = 1.0;
+
+/// The pool's stretch of no-spare episodes: an episode begins when queued lower-class work finds
+/// no free all-class worker and a parked one, and ends when a worker next goes idle. Times are
+/// monotonic seconds.
+#[derive(Default)]
+struct NoSpare {
+    /// When the stretch began, while one lasts.
+    since: Option<f64>,
+    /// When the running episode began.
+    episode: Option<f64>,
+    /// When the stretch's last episode ended, while none runs.
+    ended: Option<f64>,
+    episodes: u64,
+    longest: f64,
+}
+#[derive(Debug, PartialEq)]
+enum SpareReport {
+    Began { queued: [usize; 3], parked: usize },
+    Ended { lasted: f64, episodes: u64, longest: f64 },
+}
+impl SpareReport {
+    fn log(self) {
+        match self {
+            Self::Began { queued: [i, v, b], parked } => crate::log!(
+                "pool: no spare worker free, queued I{i} V{v} B{b}, {parked} parked; further waits are counted until there is a spare for {NO_SPARE_QUIET_S} s"
+            ),
+            Self::Ended { lasted, episodes, longest } => crate::log!(
+                "pool: a spare worker again after {:.0} ms with {episodes} wait(s) for one, the longest {:.0} ms",
+                lasted * 1e3, longest * 1e3
+            ),
+        }
+    }
+}
+impl NoSpare {
+    /// An episode begins at `now` unless one runs; the first of a stretch is reported.
+    fn begin(&mut self, now: impl FnOnce() -> f64, queued: [usize; 3], parked: usize, reports: &mut Vec<SpareReport>) {
+        if self.episode.is_some() {
+            return;
+        }
+        let now = now();
+        self.episode = Some(now);
+        self.ended = None;
+        self.episodes += 1;
+        if self.since.is_none() {
+            self.since = Some(now);
+            reports.push(SpareReport::Began { queued, parked });
+        }
+    }
+    /// A worker went idle: the running episode, if any, ends at `now`.
+    fn end_episode(&mut self, now: impl FnOnce() -> f64) {
+        if let Some(began) = self.episode.take() {
+            let now = now();
+            self.longest = self.longest.max(now - began);
+            self.ended = Some(now);
+        }
+    }
+    /// The stretch ends once no episode has run for [`NO_SPARE_QUIET_S`] (or, `closing`, now).
+    fn end_stretch_if_quiet(&mut self, now: impl FnOnce() -> f64, closing: bool, reports: &mut Vec<SpareReport>) {
+        let (Some(since), None) = (self.since, self.episode) else { return };
+        let Some(ended) = self.ended else { return };
+        if !closing && now() - ended < NO_SPARE_QUIET_S {
+            return;
+        }
+        reports.push(SpareReport::Ended { lasted: ended - since, episodes: self.episodes, longest: self.longest });
+        *self = Self::default();
+    }
+}
+/// Only the outermost park of the physical worker owns its return to the count.
+struct ParkedWorker {
+    pool: Arc<PoolInner>,
+    index: usize,
+}
+impl ParkedWorker {
+    fn park_if(should_park: impl FnOnce(&PoolInner) -> bool) -> Option<Self> {
+        WORKER_POOL.with(|worker| {
+            let worker = worker.borrow();
+            let (pool, index) = worker.as_ref()?;
+            if *index >= pool.all_class || !should_park(pool) {
+                return None;
+            }
+            let (guard, wake) = pool.with_worker_state(|state| {
+                if state.slots.get(*index) != Some(&WorkerCount::Active) {
+                    return None;
+                }
+                state.set_slot(*index, WorkerCount::Parked);
+                state.record_exhaustion();
+                Some((Self { pool: pool.clone(), index: *index }, pool.idle_candidates(state)))
+            })?;
+            pool.wake_one(wake);
+            Some(guard)
+        })
+    }
+}
+impl Drop for ParkedWorker {
+    fn drop(&mut self) {
+        self.pool.with_worker_state(|state| state.set_slot(self.index, WorkerCount::Active));
+    }
+}
+impl PoolState {
+    fn needs_worker(&self, class: usize) -> bool {
+        !self.waiting[class] && !self.queues[class].is_empty()
+    }
+    fn set_slot(&mut self, index: usize, next: WorkerCount) {
+        // Only the all-class workers have places to lend. The reserve is independent.
+        let Some(slot) = self.slots.get_mut(index) else { return };
+        if *slot == next {
+            return;
+        }
+        match *slot {
+            WorkerCount::Active => self.active -= 1,
+            WorkerCount::Parked => self.parked -= 1,
+            WorkerCount::Free => self.free -= 1,
+            WorkerCount::Interactive | WorkerCount::Gone => {}
+        }
+        match next {
+            WorkerCount::Active => self.active += 1,
+            WorkerCount::Parked => self.parked += 1,
+            WorkerCount::Free => self.free += 1,
+            WorkerCount::Interactive | WorkerCount::Gone => {}
+        }
+        *slot = next;
+    }
+    /// An unclaimed lower-class job with no free all-class thread begins a no-spare episode
+    /// ([`NoSpare`]). A worker writes a stretch's report outside the lock.
+    fn record_exhaustion(&mut self) {
+        if self.free == 0 && self.parked != 0 && self.no_spare.episode.is_none()
+            && (1..3).any(|i| self.queues[i].len() > usize::from(self.waiting[i]))
+        {
+            let queued = self.queues.each_ref().map(VecDeque::len);
+            self.no_spare.begin(Cx::monotonic_now, queued, self.parked, &mut self.pending_log);
+        }
+    }
 }
 struct WorkerSlot {
     thread: OnceLock<std::thread::Thread>,
     idle: AtomicBool,
+    /// The worker's native park token, and the class it waits for a permit of with it (its budget
+    /// index + 1; 0: none, [`PoolInner::admit`]): work of a higher class, or the pool closing,
+    /// wakes it to look again.
+    wake: OnceLock<makepad_cpu_budget::Wake>,
+    admitting: AtomicU8,
+    /// Number of classes it takes, from Interactive through Visible to Background.
+    takes: usize,
+    /// The worker is gone and counted in `exited` ([`PoolInner::worker_exited`]).
+    gone: AtomicBool,
 }
 struct PoolInner {
+    budget: BudgetHandle,
     state: Mutex<PoolState>,
     /// Jobs queued per class (as `state.queues`, read without the lock).
     queued: [AtomicUsize; 3],
+    /// The groups of jobs each class's workers are shared between.
+    shares: [Arc<ClassShares>; 3],
+    /// The classes a worker waits for a permit of (as `state.waiting`, one bit per class, read
+    /// without the lock): work of a class no worker waits for wakes one waiting for a lower class.
+    waiting: AtomicU8,
+    /// Workers in wake order: general, spare, Visible reserve, Interactive reserve.
     workers: Vec<WorkerSlot>,
+    /// Limit for new all-class worker reservations below Interactive, and width for work splits.
+    general: usize,
+    /// End of the general and spare workers in `workers`. Only these have counted slots.
+    all_class: usize,
+    /// End of the Visible reserve, where the Interactive-only workers begin.
+    visible_end: usize,
     started: AtomicUsize,
     exited: AtomicUsize,
+    /// Jobs the workers ran, each counted before its handle is answered: whoever has a job's
+    /// result sees it here.
     completed: AtomicU64,
+    /// Jobs the workers took off the queues with their permits, so far.
+    taken: AtomicU64,
     handles: AtomicUsize,
     shutdown_state: Arc<TaskState<()>>,
     ui_thread: ThreadId,
+}
+/// What a job's time from its submit to its start was, for the CPU budget's report.
+enum Turn {
+    /// waiting for a worker and a permit: the pool's wait
+    Pool,
+    /// a strand's job: until `at` it waited behind the strand's earlier jobs; from `at` its
+    /// strand's wrapper waited for a worker, and reported that as the pool's
+    Strand { at: f64 },
 }
 const POOL_OPEN: u8 = 0;
 const POOL_DRAINING: u8 = 1;
 const POOL_CANCELLED: u8 = 2;
 impl PoolInner {
+    /// Worker-side transitions also deliver any exhaustion report captured by a submitter.
+    fn with_worker_state<T>(&self, f: impl FnOnce(&mut PoolState) -> T) -> T {
+        let mut guard = self.state.lock().unwrap();
+        let result = f(&mut guard);
+        let state = &mut *guard;
+        state.no_spare.end_stretch_if_quiet(Cx::monotonic_now, false, &mut state.pending_log);
+        let reports = std::mem::take(&mut state.pending_log);
+        drop(guard);
+        for report in reports {
+            report.log();
+        }
+        result
+    }
     fn enqueue(&self, job: PoolJob) -> Result<(), SubmitError> {
         let mut state = self.state.lock().unwrap();
         if state.closed != POOL_OPEN {
             return Err(SubmitError::Closed);
         }
         self.push(&mut state, job);
+        let wake = self.idle_candidates(&state);
         drop(state);
-        self.wake_one();
+        self.wake_one(wake);
         Ok(())
     }
-    // Strand heads were accepted before close. Drain includes their successors.
-    fn continue_strand(&self, job: PoolJob) {
-        let mut state = self.state.lock().unwrap();
-        if state.closed == POOL_CANCELLED {
-            return;
+    /// Moves the job to `class` if it is still queued at a lower class.
+    // A worker can take the job before the first promotion reaches the queue.
+    #[relax(keep_reachable)]
+    fn raise(&self, state: &mut PoolState, token: &CancellationToken, class: Class) -> bool {
+        for from in class.budget() as usize + 1..state.queues.len() {
+            if let Some(at) = state.queues[from].iter().position(|job| Arc::ptr_eq(&job.token.inner, &token.inner)) {
+                let mut job = state.queues[from].remove(at).expect("the job is queued");
+                self.budget.queued(job.class.budget(), makepad_cpu_budget::APP, -1);
+                self.queued[from].fetch_sub(1, Ordering::Relaxed);
+                job.class = class;
+                self.push(state, job);
+                return true;
+            }
         }
-        self.push(&mut state, job);
-        drop(state);
-        self.wake_one();
+        false
     }
     fn push(&self, state: &mut PoolState, job: PoolJob) {
         let index = job.class.budget() as usize;
-        makepad_cpu_budget::queued(job.class.budget(), makepad_cpu_budget::APP, 1);
+        self.budget.queued(job.class.budget(), makepad_cpu_budget::APP, 1);
         self.queued[index].fetch_add(1, Ordering::Relaxed);
         state.queues[index].push_back(job);
+        state.record_exhaustion();
     }
-    /// A job of a higher class than `class` waits in the queue: every worker is busy, so it
-    /// starts only when one leaves.
+    /// A job of a higher class than `class` waits to start in this pool.
     fn higher_queued(&self, class: Class) -> bool {
         self.queued[..class.budget() as usize].iter().any(|q| q.load(Ordering::Relaxed) > 0)
     }
-    fn wake_one(&self) {
-        for worker in &self.workers {
+    /// The calling thread is one of this pool's workers.
+    fn on_worker(&self) -> bool {
+        WORKER_POOL.with(|p| p.borrow().as_ref().is_some_and(|(pool, _)| std::ptr::eq(Arc::as_ptr(pool), self)))
+    }
+    /// A job of `share` should give its worker back at its next boundary: another job of its class
+    /// waits (every worker is busy, or that job would have one) and `share` holds more than its
+    /// part of the general width. The groups and any waiting ungrouped work share that width.
+    /// With only grouped work waiting, the groups divide what they hold up to that width.
+    /// Its own queued jobs wait for nothing it holds. A group at its part stays, so groups
+    /// at rest do not trade workers; its queued job starts when another group's work thins out.
+    fn over_share(&self, share: &Share) -> bool {
+        let queued = self.queued[share.class].load(Ordering::Relaxed);
+        if queued <= share.queued.load(Ordering::Relaxed) {
+            return false;
+        }
+        let groups = share.of.groups.load(Ordering::Relaxed).max(1);
+        let width = self.workers_of(share.class);
+        let part = if queued > share.of.queued.load(Ordering::Relaxed) {
+            width.div_ceil(groups + 1)
+        } else {
+            share.of.workers.load(Ordering::Relaxed).min(width).div_ceil(groups)
+        };
+        share.workers.load(Ordering::Relaxed) > part
+    }
+    /// Every class splits by the general width. The reserves keep threads available for new jobs.
+    fn workers_of(&self, _class: usize) -> usize {
+        self.general
+    }
+    /// Snapshot under the queue lock, so the submitter can wake outside it. An empty range
+    /// for Visible can still mean a Background admission needs to switch its request.
+    fn idle_candidates(&self, state: &PoolState) -> Option<Range<usize>> {
+        if state.needs_worker(makepad_cpu_budget::INTERACTIVE as usize) {
+            return Some(0..self.workers.len());
+        }
+        let room = state.active < self.general;
+        if state.needs_worker(makepad_cpu_budget::VISIBLE as usize) {
+            let start = if room { 0 } else { self.all_class };
+            return Some(start..self.visible_end);
+        }
+        (room && state.needs_worker(makepad_cpu_budget::BACKGROUND as usize)).then_some(0..self.all_class)
+    }
+    fn wake_one(&self, candidates: Option<Range<usize>>) {
+        let Some(candidates) = candidates else { return };
+        for index in candidates {
+            let worker = &self.workers[index];
             if worker.idle.swap(false, Ordering::SeqCst) {
                 if let Some(t) = worker.thread.get() {
                     t.unpark();
                 }
-                return;
+                if index < self.all_class {
+                    return;
+                }
+                break;
+            }
+        }
+        self.wake_admitting(false);
+    }
+    /// Workers waiting for a permit look at the queues again ([`PoolInner::admit`]): `all`, or
+    /// those whose class is below work that queues with no worker waiting for its class.
+    // An idle worker can take the job before the submitter reaches this path.
+    #[relax(keep_reachable)]
+    fn wake_admitting(&self, all: bool) {
+        let waiting = self.waiting.load(Ordering::SeqCst);
+        let unclaimed = |h: usize| self.queued[h].load(Ordering::SeqCst) > 0 && waiting & (1 << h) == 0;
+        for worker in &self.workers {
+            let class = match worker.admitting.load(Ordering::SeqCst) {
+                0 => continue,
+                at => (at - 1) as usize,
+            };
+            if all || (0..class).any(unclaimed) {
+                if let Some(wake) = worker.wake.get() {
+                    wake.unpark();
+                }
             }
         }
     }
@@ -1588,6 +2328,70 @@ impl PoolInner {
                 t.unpark();
             }
         }
+        self.wake_admitting(true);
+    }
+    /// A worker waits for a permit of `class`, or no longer.
+    fn set_waiting(&self, state: &mut PoolState, class: usize, on: bool) {
+        state.waiting[class] = on;
+        if on {
+            self.waiting.fetch_or(1 << class, Ordering::SeqCst);
+        } else {
+            self.waiting.fetch_and(!(1 << class), Ordering::SeqCst);
+        }
+    }
+    fn eligible_classes(&self, state: &PoolState, index: usize) -> usize {
+        if index >= self.all_class || state.active < self.general || state.slots[index] == WorkerCount::Active {
+            self.workers[index].takes
+        } else {
+            1 // Interactive always has access to the worker.
+        }
+    }
+    /// A permit for worker `index`, asked for at `class` (`state.waiting` set for it, the class's
+    /// head job `label`). While it waits, a higher class whose work no worker waits for takes the
+    /// request over (it keeps its place in the budget's queue): a worker never waits in a lower
+    /// class's admission while higher-class work queues with no worker free for it. None: the
+    /// queues it takes from emptied meanwhile (the pool closed, or other workers took their jobs).
+    fn admit(&self, index: usize, class: &mut usize, label: &mut &'static str) -> Option<u32> {
+        let worker = &self.workers[index];
+        let mut admission = self.budget.admission();
+        // (before the queues are read: whoever queues higher work after that read wakes it)
+        worker.admitting.store(*class as u8 + 1, Ordering::SeqCst);
+        let permit = loop {
+            let (wake, any) = self.with_worker_state(|state| {
+                let takes = self.eligible_classes(state, index);
+                let any = state.queues[..takes].iter().any(|q| !q.is_empty());
+                let higher = (0..*class).find(|&i| state.needs_worker(i));
+                if !any || higher.is_some() {
+                    self.set_waiting(state, *class, false);
+                }
+                if !any {
+                    // With a reservation, every queue this worker takes must be empty here.
+                    state.set_slot(index, WorkerCount::Free);
+                }
+                if let Some(higher) = higher {
+                    self.set_waiting(state, higher, true);
+                    if higher == makepad_cpu_budget::INTERACTIVE as usize {
+                        state.set_slot(index, WorkerCount::Interactive);
+                    }
+                    state.record_exhaustion();
+                    *class = higher;
+                    *label = state.queues[higher].front().unwrap().label;
+                    worker.admitting.store(higher as u8 + 1, Ordering::SeqCst);
+                }
+                (higher.and_then(|_| self.idle_candidates(state)), any)
+            });
+            if !any {
+                break None;
+            }
+            // The class it left may now have work and no worker waiting for it.
+            self.wake_one(wake);
+            if let Some(permit) = admission.poll(*class as u8, makepad_cpu_budget::APP, label) {
+                break Some(permit);
+            }
+            makepad_cpu_budget::park_admission(*class as u8);
+        };
+        worker.admitting.store(0, Ordering::SeqCst);
+        permit
     }
     /// One more handle on a pool that is open and still held. The last
     /// handle's drop closes the pool, and its workers keep the inner alive
@@ -1613,7 +2417,7 @@ impl PoolInner {
             ShutdownMode::CancelPending => POOL_CANCELLED,
         });
         let (discarded, running) = if state.closed == POOL_CANCELLED {
-            (std::mem::take(&mut state.queues), state.running.iter().flatten().cloned().collect::<Vec<_>>())
+            (std::mem::take(&mut state.queues), state.running.iter().flatten().map(|job| job.token.clone()).collect::<Vec<_>>())
         } else {
             (std::array::from_fn(|_| VecDeque::new()), Vec::new())
         };
@@ -1623,7 +2427,7 @@ impl PoolInner {
         }
         for (class, queue) in discarded.into_iter().enumerate() {
             for job in queue {
-                makepad_cpu_budget::queued(class as u8, makepad_cpu_budget::APP, -1);
+                self.budget.queued(class as u8, makepad_cpu_budget::APP, -1);
                 self.queued[class].fetch_sub(1, Ordering::Relaxed);
                 drop(job);
             }
@@ -1631,105 +2435,284 @@ impl PoolInner {
         self.unpark_all();
     }
     fn summary(&self) -> String {
-        let (queued, closed) = {
+        use std::fmt::Write;
+        let (queued, closed, active, parked, mut starts) = {
             let state = self.state.lock().unwrap();
-            (state.queues.each_ref().map(VecDeque::len), state.closed != POOL_OPEN)
+            let starts: Vec<_> = state.starts.iter().map(|(&label, &count)| (std::cmp::Reverse(count), label)).collect();
+            (state.queues.each_ref().map(VecDeque::len), state.closed != POOL_OPEN, state.active, state.parked, starts)
         };
-        format!(
-            "{}pool: workers={} started={} exited={} queued={}/{}/{} completed={} closed={}\n",
-            makepad_cpu_budget::report_string(),
-            self.workers.len(),
+        starts.sort_unstable();
+        let mut summary = format!(
+            "{}pool: general={} spares={} visible_reserve={} interactive_reserve={} active={active} parked={parked} started={} exited={} queued={}/{}/{} taken={} completed={} closed={}\nstarts:",
+            self.budget.report_string(),
+            self.general,
+            self.all_class - self.general,
+            self.visible_end - self.all_class,
+            self.workers.len() - self.visible_end,
             self.started.load(Ordering::Acquire),
             self.exited.load(Ordering::Acquire),
             queued[0],
             queued[1],
             queued[2],
+            self.taken.load(Ordering::Relaxed),
             self.completed.load(Ordering::Relaxed),
             closed
-        )
+        );
+        for (std::cmp::Reverse(count), label) in starts {
+            write!(summary, " {label}={count}").unwrap();
+        }
+        summary.push('\n');
+        summary
     }
-    fn run_job(&self, job: PoolJob, permit: Option<u32>) {
+    /// One line of the pool's timeline ([`trace_timeline`]): its workers on a job (including
+    /// the parked subset), idle, or admitting one; the jobs queued per class; the budget's
+    /// running tokens and its waiters per class; who holds a permit, by class and label (`~`: lent by a thread
+    /// asleep on other work); and what is queued, by class and label. A worker on a job with no
+    /// permit waits for other jobs.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn timeline(&self) -> String {
+        let (on_jobs, parked, queued, queued_labels) = {
+            let state = self.state.lock().unwrap();
+            let mut labels: Vec<(usize, &str, usize)> = Vec::new();
+            for (c, q) in state.queues.iter().enumerate() {
+                for job in q {
+                    let label = job.label.split('<').next().unwrap_or(job.label);
+                    match labels.iter_mut().find(|e| e.0 == c && e.1 == label) {
+                        Some(e) => e.2 += 1,
+                        None => labels.push((c, label, 1)),
+                    }
+                }
+            }
+            (state.running.iter().filter(|r| r.is_some()).count(), state.parked, state.queues.each_ref().map(VecDeque::len), labels)
+        };
+        let idle = self.workers.iter().filter(|w| w.idle.load(Ordering::Relaxed)).count();
+        let tokens = self.budget.tokens();
+        let mut waiting = [0usize; 3];
+        for w in &tokens.waiting {
+            waiting[w.class as usize] += 1;
+        }
+        let mut held: Vec<(u8, bool, &str, usize)> = Vec::new();
+        for h in &tokens.holders {
+            let label = h.label.as_str();
+            match held.iter_mut().find(|e| e.0 == h.class && e.1 == h.lent && e.2 == label) {
+                Some(e) => e.3 += 1,
+                None => held.push((h.class, h.lent, label, 1)),
+            }
+        }
+        held.sort_by(|a, b| (a.0, a.1, std::cmp::Reverse(a.3)).cmp(&(b.0, b.1, std::cmp::Reverse(b.3))));
+        let class = |c: u8| ["I", "V", "B"][c as usize];
+        // on Linux, the workers the kernel has on a CPU or ready for one: a permit held by a
+        // worker that is not is held by a thread asleep (on a lock, a condition)
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+        let on_cpu = std::fs::read_dir("/proc/self/task").map_or(0, |dir| {
+            dir.filter_map(Result::ok)
+                .filter_map(|task| std::fs::read_to_string(task.path().join("stat")).ok())
+                .filter(|stat| {
+                    stat.split_once('(').and_then(|(_, rest)| rest.rsplit_once(')')).is_some_and(|(name, rest)| {
+                        name.starts_with("makepad-pool-") && rest.trim_start().starts_with('R')
+                    })
+                })
+                .count()
+        });
+        #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
+        let on_cpu = "?";
+        let mut line = format!(
+            "pool timeline t={:.3} workers {}+{}+{}+{}: {on_jobs} on jobs, {parked} parked, {idle} idle, {on_cpu} on a CPU | queued I{} V{} B{} | cpu {}/{} running, waiting I{} V{} B{} |",
+            Cx::monotonic_now(),
+            self.general,
+            self.all_class - self.general,
+            self.visible_end - self.all_class,
+            self.workers.len() - self.visible_end,
+            queued[0],
+            queued[1],
+            queued[2],
+            tokens.running,
+            tokens.limits[1],
+            waiting[0],
+            waiting[1],
+            waiting[2],
+        );
+        for (c, lent, label, n) in held {
+            line.push_str(&format!(" {}{} {label} x{n},", class(c), if lent { "~" } else { "" }));
+        }
+        if !queued_labels.is_empty() {
+            line.push_str(" queued:");
+            for (c, label, n) in queued_labels {
+                line.push_str(&format!(" {} {label} x{n},", class(c as u8)));
+            }
+        }
+        line
+    }
+    fn run_job(&self, mut job: PoolJob, permit: Option<u32>, turn: Turn) {
+        if let Some(raised) = &job.raised {
+            let _ = raised.wake.set(makepad_cpu_budget::Wake::current());
+        }
         let class = job.class;
         let label = job.label;
-        let _context = JobGuard::enter(class, label, job.ticket.clone(), job.token.clone(), permit);
-        makepad_cpu_budget::waited(
-            class.budget(),
-            makepad_cpu_budget::APP,
-            ((Cx::monotonic_now() - job.submitted_at).max(0.0) * 1e9) as u64,
-            label,
-        );
-        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+        let _context = JobGuard::enter(class, label, job.ticket.clone(), job.token.clone(), permit, job.raised.take(), &self.budget);
+        JOB.with(|j| j.borrow_mut().as_mut().unwrap().follow_raise());
+        let ns = |secs: f64| (secs.max(0.0) * 1e9) as u64;
+        match turn {
+            Turn::Pool => self.budget.waited(
+                class.budget(),
+                makepad_cpu_budget::APP,
+                ns(Cx::monotonic_now() - job.submitted_at),
+                label,
+            ),
+            Turn::Strand { at } => {
+                self.budget.strand_waited(class.budget(), ns(at - job.submitted_at), label)
+            }
+        }
+        #[cfg(any(target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"))))]
         let traced = ui_hang::relax_timeline::hooks()
             .inspect(|h| (h.begin)(label.as_ptr(), label.len()))
             .is_some();
-        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| job.run())) {
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| job.run(&self.completed))) {
             crate::error!("pool job cleanup panicked: {}", panic_report(panic).message);
         }
-        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+        #[cfg(any(target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"))))]
         if traced {
             if let Some(h) = ui_hang::relax_timeline::hooks() {
                 (h.end)(label.as_ptr(), label.len());
             }
         }
-        self.completed.fetch_add(1, Ordering::Relaxed);
     }
 }
 fn pool_worker(inner: Arc<PoolInner>, index: usize) {
+    enum Next {
+        Stop,
+        Idle(Option<Range<usize>>),
+        Admit(usize, &'static str),
+    }
     let _ = inner.workers[index].thread.set(std::thread::current());
-    WORKER_POOL.with(|p| *p.borrow_mut() = Some(Arc::downgrade(&inner)));
+    let _ = inner.workers[index].wake.set(makepad_cpu_budget::Wake::current());
+    WORKER_POOL.with(|p| *p.borrow_mut() = Some((inner.clone(), index)));
     inner.started.fetch_add(1, Ordering::AcqRel);
+    let takes = inner.workers[index].takes;
     loop {
-        inner.workers[index].idle.store(true, Ordering::SeqCst);
-        let candidate = {
-            let mut state = inner.state.lock().unwrap();
-            if state.closed != POOL_OPEN && state.queues.iter().all(VecDeque::is_empty) {
-                break;
+        let next = inner.with_worker_state(|state| {
+            if state.closed != POOL_OPEN && state.queues[..takes].iter().all(VecDeque::is_empty) {
+                // a stretch still open is reported as the pool closes
+                state.no_spare.end_episode(Cx::monotonic_now);
+                state.no_spare.end_stretch_if_quiet(Cx::monotonic_now, true, &mut state.pending_log);
+                return Next::Stop;
             }
-            let candidate = (0..3).find(|&i| !state.waiting[i] && !state.queues[i].is_empty());
-            candidate.map(|i| {
-                state.waiting[i] = true;
-                (i, state.queues[i].front().unwrap().label)
-            })
+            let eligible = inner.eligible_classes(state, index);
+            let candidate = (0..eligible).find(|&i| state.needs_worker(i));
+            if let Some(i) = candidate {
+                inner.set_waiting(state, i, true);
+                state.set_slot(index, WorkerCount::for_class(i));
+                state.record_exhaustion();
+                inner.workers[index].idle.store(false, Ordering::SeqCst);
+                Next::Admit(i, state.queues[i].front().unwrap().label)
+            } else {
+                // A parked job may have reclaimed the last place since this worker was woken.
+                // Pass unclaimed Visible work to its reserve or a lower admission.
+                let wake = if eligible < takes { inner.idle_candidates(state) } else { None };
+                state.no_spare.end_episode(Cx::monotonic_now);
+                inner.workers[index].idle.store(true, Ordering::SeqCst);
+                Next::Idle(wake)
+            }
+        });
+        let (mut waiting, mut label) = match next {
+            Next::Stop => break,
+            Next::Idle(wake) => {
+                inner.wake_one(wake);
+                std::thread::park();
+                continue;
+            }
+            Next::Admit(class, label) => (class, label),
         };
-        let Some((waiting, label)) = candidate else {
-            std::thread::park();
+        // Only one worker per class waits for a permit. Others remain available to
+        // submit a higher-class request.
+        let Some(permit) = inner.admit(index, &mut waiting, &mut label) else {
             continue;
         };
-        inner.workers[index].idle.store(false, Ordering::SeqCst);
-        // Only one worker per class enters admit. Others remain available to
-        // submit a higher-class request, including while the JIT owns all cores.
-        let permit = makepad_cpu_budget::admit(waiting as u8, makepad_cpu_budget::APP, label);
-        let job = {
-            let mut state = inner.state.lock().unwrap();
-            state.waiting[waiting] = false;
-            let job = state.queues.iter_mut().find_map(VecDeque::pop_front);
-            if let Some(job) = &job {
-                makepad_cpu_budget::queued(job.class.budget(), makepad_cpu_budget::APP, -1);
+        let (job, wake) = inner.with_worker_state(|state| {
+            inner.set_waiting(state, waiting, false);
+            let eligible = inner.eligible_classes(state, index);
+            let mut job = state.queues[..eligible].iter_mut().find_map(VecDeque::pop_front);
+            if let Some(job) = &mut job {
+                state.set_slot(index, WorkerCount::for_class(job.class.budget() as usize));
+                inner.budget.queued(job.class.budget(), makepad_cpu_budget::APP, -1);
                 inner.queued[job.class.budget() as usize].fetch_sub(1, Ordering::Relaxed);
-                state.running[index] = Some(job.token.clone());
+                inner.taken.fetch_add(1, Ordering::Relaxed);
+                *state.starts.entry(job.label).or_default() += 1;
+                state.running[index] = Some(RunningJob { token: job.token.clone(), lost: job.lost.take() });
+                state.record_exhaustion();
+            } else {
+                state.set_slot(index, WorkerCount::Free);
             }
-            job
-        };
-        inner.wake_one();
+            (job, inner.idle_candidates(state))
+        });
+        inner.wake_one(wake);
         if let Some(job) = job {
             if job.class.budget() != waiting as u8 {
-                makepad_cpu_budget::reclass(permit, job.class.budget());
+                inner.budget.reclass(permit, job.class.budget());
             }
-            inner.run_job(job, Some(permit));
-            inner.state.lock().unwrap().running[index] = None;
+            inner.run_job(job, Some(permit), Turn::Pool);
+            // (its answer goes outside the lock: it may hold the last reference to a result)
+            let (wake, _ran) = inner.with_worker_state(|state| {
+                let ran = state.running[index].take();
+                let counted = state.slots.get(index) == Some(&WorkerCount::Active);
+                state.set_slot(index, WorkerCount::Free);
+                (if counted { inner.idle_candidates(state) } else { None }, ran)
+            });
+            inner.wake_one(wake);
         } else {
-            makepad_cpu_budget::release(permit);
+            inner.budget.release(permit);
+        }
+    }
+    WORKER_POOL.with(|p| *p.borrow_mut() = None);
+}
+/// Worker `index`'s exit, held by its thread's closure: it drops as the worker returns, and
+/// also when the closure never runs (a Web Worker that failed to start).
+struct PoolWorkerExit(Arc<PoolInner>, usize);
+impl Drop for PoolWorkerExit {
+    fn drop(&mut self) {
+        self.0.worker_exited(self.1);
+    }
+}
+impl PoolInner {
+    /// Worker `index` is gone, counted once: it returned, never ran, or was lost without
+    /// unwinding (a trapped Web Worker). Workers leave an open pool only the last two ways.
+    /// With no worker that takes every class left, nothing would take its Background work:
+    /// the pool closes and cancels its queued jobs, so callers run their work themselves.
+    fn worker_exited(&self, index: usize) {
+        if self.workers[index].gone.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let exited = self.exited.fetch_add(1, Ordering::AcqRel) + 1;
+        let (lost_on, stranded) = {
+            let mut state = self.state.lock().unwrap();
+            state.set_slot(index, WorkerCount::Gone);
+            // (a pool closed first drains as it was asked: its reserves finish their jobs)
+            let stranded = state.closed == POOL_OPEN
+                && self.workers[..self.all_class].iter().all(|worker| worker.gone.load(Ordering::Acquire));
+            (state.running[index].take(), stranded)
+        };
+        // A worker lost on a job never answers it: the pool answers for it.
+        if let Some(lost) = lost_on.and_then(|job| job.lost) {
+            lost();
+        }
+        if stranded {
+            self.close(ShutdownMode::CancelPending);
+        }
+        self.unpark_all();
+        if exited == self.workers.len() {
+            self.shutdown_state.complete(Ok(()));
         }
     }
 }
-struct PoolWorkerExit(Arc<PoolInner>);
-impl Drop for PoolWorkerExit {
-    fn drop(&mut self) {
-        self.0.unpark_all();
-        if self.0.exited.fetch_add(1, Ordering::AcqRel) + 1 == self.0.workers.len() {
-            self.0.shutdown_state.complete(Ok(()));
-        }
-    }
+
+/// What a pool holds back ([`TaskPool::backlog`]): the jobs that wait for a worker and its CPU
+/// permit, per class; the jobs on its workers; and the jobs its workers have taken so far (a
+/// count that only grows: queued jobs and no new ones taken is a starved pool).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct PoolBacklog {
+    pub(crate) queued: [usize; 3],
+    pub(crate) running: usize,
+    pub(crate) taken: u64,
 }
 
 /// A handle on a pool of workers. Clones share the pool and the handle's jobs (`JobSet`):
@@ -1738,6 +2721,7 @@ impl Drop for PoolWorkerExit {
 pub struct TaskPool {
     inner: Arc<PoolInner>,
     set: Arc<JobSet>,
+    inline_frame_jobs: bool,
 }
 impl Clone for TaskPool {
     fn clone(&self) -> Self {
@@ -1745,6 +2729,7 @@ impl Clone for TaskPool {
         Self {
             inner: self.inner.clone(),
             set: self.set.clone(),
+            inline_frame_jobs: self.inline_frame_jobs,
         }
     }
 }
@@ -1762,64 +2747,119 @@ impl fmt::Debug for TaskPool {
             .finish()
     }
 }
+/// The app pool's workers that take only Interactive work. A parked job frees its place but
+/// keeps a thread for its stack. With every spare occupied, Interactive work (a view's tiles,
+/// a pick) would still have a permit and no thread. The budget gives Interactive every core
+/// and the other classes `limit` of them. The reserve covers the difference. At one core
+/// there are none between, and one worker still waits for the permit, so that the lower class's
+/// next checkpoint yields it. Parked until Interactive work queues with no other worker idle,
+/// they cost nothing per frame. (The web keeps one of each: [`TaskPool::shared`].)
+#[cfg(not(target_arch = "wasm32"))]
+fn interactive_reserve(budget: &BudgetHandle) -> usize {
+    budget.cores().saturating_sub(budget.limit()).max(1) as usize
+}
+/// Workers that take Interactive and Visible work. They give Visible a thread for each
+/// token Background leaves free, even when every general and spare worker is occupied.
+/// When the limits coincide, one worker asks for Visible so Background yields at a checkpoint.
+#[cfg(not(target_arch = "wasm32"))]
+fn visible_reserve(budget: &BudgetHandle) -> usize {
+    (budget.limit() - budget.background_limit()).max(1) as usize
+}
 fn app_pool() -> &'static Mutex<Weak<PoolInner>> {
     static POOL: OnceLock<Mutex<Weak<PoolInner>>> = OnceLock::new();
     POOL.get_or_init(|| Mutex::new(Weak::new()))
+}
+/// `MAKEPAD_TRACE=pool.timeline`: the app's pool logs a line of its state every 25 ms
+/// ([`PoolInner::timeline`]) for as long as it is up, so a window where cores sit idle while work
+/// waits shows what holds them: no work offered, work queued for a permit, or permits held by
+/// threads that do not run.
+#[cfg(not(target_arch = "wasm32"))]
+fn trace_timeline(pool: Weak<PoolInner>) {
+    let sampler = std::thread::Builder::new().name("makepad-timeline".into()).spawn(move || {
+        while let Some(inner) = pool.upgrade() {
+            let line = inner.timeline();
+            drop(inner);
+            crate::log!("{line}");
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    });
+    if let Err(error) = sampler {
+        crate::log!("pool timeline: no sampler thread: {error}");
+    }
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn cpu_summary() -> String {
     let pool = app_pool().lock().unwrap().upgrade();
     pool.map_or_else(
-        || format!("{}pool: not started\n", makepad_cpu_budget::report_string()),
+        || format!("{}pool: not started\n", BudgetHandle::process().report_string()),
         |p| p.summary(),
     )
 }
 impl TaskPool {
+    /// The pool whose worker runs the caller, when one does: work deep inside a job (a library's
+    /// bake, a loader's decode) spreads over the job's own pool ([`TaskPool::fan_out`]) without a
+    /// handle carried down to it. `None` on any other thread (the UI's, a tool's, a test's, a
+    /// thread outside the pool that runs a claimed job) and once the pool is closing: such a
+    /// caller runs its work itself.
+    pub fn of_current_worker() -> Option<TaskPool> {
+        WORKER_POOL.with(|p| {
+            let p = p.borrow();
+            let (inner, _) = p.as_ref()?;
+            inner.add_live_handle().then(|| TaskPool { inner: inner.clone(), set: Arc::default(), inline_frame_jobs: FRAME_JOBS_INLINE })
+        })
+    }
+
     fn shared(spawner: ThreadSpawner) -> Result<Self, SpawnError> {
         let mut global = app_pool().lock().unwrap();
         if let Some(inner) = global.upgrade().filter(|inner| inner.add_live_handle()) {
-            return Ok(Self { inner, set: Arc::default() });
+            return Ok(Self { inner, set: Arc::default(), inline_frame_jobs: FRAME_JOBS_INLINE });
         }
+        let budget = BudgetHandle::process();
+        // (the budget's limit at its long-lived pools' cores, [`makepad_cpu_budget::pool_cores`]:
+        // a live test session's call charge, not its box, which its JIT keeps) and one spare per
+        // general worker
         #[cfg(not(target_arch = "wasm32"))]
-        let workers = makepad_cpu_budget::limit() as usize;
+        let (general, spares, visible, interactive) = {
+            let general = (budget.pool_cores() as usize).saturating_sub(1).clamp(1, budget.limit() as usize);
+            (general, general, visible_reserve(&budget), interactive_reserve(&budget))
+        };
+        // On the web every worker is a Web Worker: a browser isolate and a 2 MiB wasm stack in
+        // the page's heap. So at most six general ones (all but the UI thread's core), two
+        // spares and one of each reserve: 10 on an 8-core desktop.
         #[cfg(target_arch = "wasm32")]
-        let workers = spawner
-            .available_parallelism()
-            .get()
-            .saturating_sub(1)
-            .clamp(3, 6);
-        let pool = Self::create(spawner, workers)?;
+        let (general, spares, visible, interactive) = {
+            let general = spawner.available_parallelism().get().saturating_sub(1).clamp(1, 6);
+            (general, general.min(2), 1, 1)
+        };
+        let pool = PoolInner::create_with(spawner, general, spares, visible, interactive, budget)?;
         *global = Arc::downgrade(&pool.inner);
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::makepad_error_log::trace_enabled("pool.timeline") {
+            trace_timeline(Arc::downgrade(&pool.inner));
+        }
         Ok(pool)
     }
-    fn create(spawner: ThreadSpawner, worker_len: usize) -> Result<Self, SpawnError> {
-        let inner = Arc::new(PoolInner {
-            state: Mutex::new(PoolState {
-                running: vec![None; worker_len],
-                ..Default::default()
-            }),
-            queued: Default::default(),
-            workers: (0..worker_len)
-                .map(|_| WorkerSlot {
-                    thread: OnceLock::new(),
-                    idle: AtomicBool::new(false),
-                })
-                .collect(),
-            started: AtomicUsize::new(0),
-            exited: AtomicUsize::new(0),
-            completed: AtomicU64::new(0),
-            handles: AtomicUsize::new(1),
-            shutdown_state: Arc::new(TaskState::default()),
-            ui_thread: spawner.ui_thread,
-        });
-        let pool = Self {
-            inner: inner.clone(),
-            set: Arc::default(),
-        };
-        spawner.register_pool(&inner)?;
+    /// A pool of `worker_len` workers that take every class, and no reserve.
+    fn create(spawner: ThreadSpawner, worker_len: usize, budget: BudgetHandle) -> Result<Self, SpawnError> {
+        PoolInner::create_with(spawner, worker_len, 0, 0, 0, budget)
+    }
+}
+impl PoolInner {
+    /// General and spare workers take every class. A spare runs queued work while a job is
+    /// parked, at the cost of a parked thread's stack and nothing per frame. The reserves
+    /// serve Visible and higher work ([`visible_reserve`]) or Interactive alone ([`interactive_reserve`]).
+    fn create_with(
+        spawner: ThreadSpawner, general: usize, spares: usize, visible_reserve: usize,
+        interactive_reserve: usize, budget: BudgetHandle,
+    ) -> Result<TaskPool, SpawnError> {
+        let pool = Self::unspawned(spawner.ui_thread, general, spares, visible_reserve, interactive_reserve, budget);
+        let inner = &pool.inner;
+        let worker_len = inner.workers.len();
+        makepad_core_util::blocking::install(blocking_wait);
+        spawner.register_pool(inner)?;
         for index in 0..worker_len {
             let worker_inner = inner.clone();
-            let exit = PoolWorkerExit(inner.clone());
+            let exit = PoolWorkerExit(inner.clone(), index);
             let run = move || {
                 let _exit = exit;
                 pool_worker(worker_inner, index);
@@ -1831,21 +2871,24 @@ impl TaskPool {
                 .map(|_| ())
                 .map_err(map_spawn_io_error);
             #[cfg(target_arch = "wasm32")]
-            let spawned = spawner
-                .spawn_worker(
-                    ThreadOptions {
-                        name: Some(format!("makepad-pool-{index}").into()),
-                        ..Default::default()
-                    },
-                    run,
-                )
-                .map(TaskHandle::detach);
+            let spawned = {
+                let lost = inner.clone();
+                spawner
+                    .spawn_worker_or_lost(
+                        ThreadOptions {
+                            name: Some(format!("makepad-pool-{index}").into()),
+                            ..Default::default()
+                        },
+                        run,
+                        move || lost.worker_exited(index),
+                    )
+                    .map(TaskHandle::detach)
+            };
             if let Err(error) = spawned {
-                let missing = worker_len - index - 1;
-                let exited = inner.exited.fetch_add(missing, Ordering::AcqRel) + missing;
-                pool.inner.close(ShutdownMode::CancelPending);
-                if exited == worker_len {
-                    inner.shutdown_state.complete(Ok(()));
+                // (the refused worker's closure is dropped: it counted itself)
+                inner.close(ShutdownMode::CancelPending);
+                for missing in index + 1..worker_len {
+                    inner.worker_exited(missing);
                 }
                 return Err(error);
             }
@@ -1855,23 +2898,99 @@ impl TaskPool {
         }
         Ok(pool)
     }
+    /// The pool's state and its first handle, before any worker is spawned.
+    fn unspawned(
+        ui_thread: ThreadId, general: usize, spares: usize, visible_reserve: usize,
+        interactive_reserve: usize, budget: BudgetHandle,
+    ) -> TaskPool {
+        let all_class = general + spares;
+        let visible_end = all_class + visible_reserve;
+        let worker_len = visible_end + interactive_reserve;
+        let inner = Arc::new(Self {
+            budget,
+            state: Mutex::new(PoolState {
+                running: (0..worker_len).map(|_| None).collect(),
+                free: all_class,
+                slots: vec![WorkerCount::Free; all_class],
+                ..Default::default()
+            }),
+            queued: Default::default(),
+            shares: Default::default(),
+            waiting: AtomicU8::new(0),
+            workers: (0..worker_len)
+                .map(|index| WorkerSlot {
+                    thread: OnceLock::new(),
+                    idle: AtomicBool::new(false),
+                    wake: OnceLock::new(),
+                    admitting: AtomicU8::new(0),
+                    takes: if index < all_class { 3 } else if index < visible_end { 2 } else { 1 },
+                    gone: AtomicBool::new(false),
+                })
+                .collect(),
+            general,
+            all_class,
+            visible_end,
+            started: AtomicUsize::new(0),
+            exited: AtomicUsize::new(0),
+            completed: AtomicU64::new(0),
+            taken: AtomicU64::new(0),
+            handles: AtomicUsize::new(1),
+            shutdown_state: Arc::new(TaskState::default()),
+            ui_thread,
+        });
+        TaskPool { inner, set: Arc::default(), inline_frame_jobs: FRAME_JOBS_INLINE }
+    }
+}
+impl TaskPool {
+    /// Drive frame jobs submitted through this handle and its future clones
+    /// inline, sharing one turn per [`frame_jobs_new_frame`] on the polling thread.
+    pub fn with_inline_frame_jobs(mut self) -> Self {
+        self.inline_frame_jobs = true;
+        self
+    }
+
     /// A pool of its own with no workers that refuses every job, as a target
     /// without threads has (wasm without atomics): callers take their
     /// synchronous path. The shared pool other users hold is not touched.
     pub fn closed() -> Self {
-        let pool = Self::create(ThreadSpawner::for_current_thread(1), 0).unwrap();
+        let pool = Self::create(ThreadSpawner::for_current_thread(1), 0, BudgetHandle::process()).unwrap();
         pool.inner.close(ShutdownMode::CancelPending);
         pool
+    }
+    pub(crate) fn budget(&self) -> &BudgetHandle {
+        &self.inner.budget
     }
     /// Whether a job submitted through this handle is taken: the pool and the handle's jobs open.
     pub(crate) fn is_open(&self) -> bool {
         self.inner.state.lock().unwrap().closed == POOL_OPEN && self.set.is_open()
     }
+    /// General-worker width used to split work. Spares and reserves serve queued jobs. Zero
+    /// once the pool or this handle is closed (its workers gone, as a Web Worker that failed to
+    /// start leaves it): a job submitted through it is refused, and callers work inline.
     pub fn worker_count(&self) -> usize {
-        self.inner.workers.len()
+        if self.is_open() { self.inner.general } else { 0 }
+    }
+    /// The jobs of `class` or a higher one that wait for a worker, besides those submitted under
+    /// the label `besides` and the helpers of work already running (a fan-out's, a scope's: they
+    /// wait on a job that has its worker). A job that could go on with the next of a stream of its
+    /// kind's jobs on its worker (each submitted under `besides`) leaves it for one of these, and
+    /// not for its kind's: those would trade workers job by job, each waiting on every other.
+    pub fn waiting(&self, class: Class, besides: &str) -> usize {
+        let at = ..=class.budget() as usize;
+        let state = self.inner.state.lock().unwrap();
+        let jobs = state.queues[at].iter().flatten().filter(|job| job.label != besides).count();
+        let helpers: usize = self.inner.shares[at].iter().map(|s| s.queued.load(Ordering::Relaxed)).sum();
+        jobs.saturating_sub(helpers)
     }
     pub fn summary(&self) -> String {
         self.inner.summary()
+    }
+    /// What the pool holds back now (`/settled`, a test's idle rule).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn backlog(&self) -> PoolBacklog {
+        let queued = self.inner.queued.each_ref().map(|q| q.load(Ordering::Relaxed));
+        let running = self.inner.state.lock().unwrap().running.iter().filter(|r| r.is_some()).count();
+        PoolBacklog { queued, running, taken: self.inner.taken.load(Ordering::Relaxed) }
     }
     pub fn submit<F, T>(&self, class: Class, f: F) -> Result<TaskHandle<T>, SubmitError>
     where
@@ -1917,38 +3036,113 @@ impl TaskPool {
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
-        let (mut job, handle) = task_job(self.inner.ui_thread, class, label, ticket, f, internal);
-        job.member = Some(self.set.join(&job.token).ok_or(SubmitError::Closed)?);
-        self.inner.enqueue(job)?;
+        let (mut job, mut handle) = task_job(self.inner.ui_thread, class, label, ticket, f, internal);
+        let raised = Arc::new(Raised {
+            class: AtomicU8::new(job.class.budget()),
+            wake: OnceLock::new(),
+            waits: Mutex::new(None),
+        });
+        job.raised = Some(raised.clone());
+        handle.class = Some(TaskClass { raised, token: job.token.clone(), pool: Arc::downgrade(&self.inner) });
+        self.enqueue_task(job)?;
         Ok(handle)
+    }
+    fn enqueue_task(&self, mut job: PoolJob) -> Result<(), SubmitError> {
+        job.member = Some(self.set.join(&job.token).ok_or(SubmitError::Closed)?);
+        self.inner.enqueue(job)
     }
     pub fn submit_internal<F, T>(&self, class: Class, f: F) -> Result<TaskHandle<T>, SubmitError>
     where
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
-        self.submit_with(class, std::any::type_name::<F>(), Ticket::none(), f, true)
+        self.submit_internal_named(class, std::any::type_name::<F>(), f)
+    }
+    /// [`Self::submit_internal`] under `label`, as [`Self::submit_named`] names a job: the name
+    /// the pool's summary, the CPU budget's holders and [`Self::waiting`] tell it by (a boxed
+    /// closure's type name is every boxed job's).
+    pub fn submit_internal_named<F, T>(
+        &self,
+        class: Class,
+        label: &'static str,
+        f: F,
+    ) -> Result<TaskHandle<T>, SubmitError>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        self.submit_with(class, label, Ticket::none(), f, true)
     }
     pub fn submit_frame_job<F, T>(&self, class: Class, f: F) -> Result<FrameJob<T>, SubmitError>
     where
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-        {
-            let _ = class;
-            Ok(FrameJob {
-                inner: FrameJobInner::Later {
-                    job: Some(Box::new(f)),
-                    result: None,
-                    token: CancellationToken::new(),
-                },
-            })
+        if self.inline_frame_jobs {
+            return Ok(FrameJob::later_once(f));
         }
-        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
-        self.submit(class, f).map(|task| FrameJob {
-            inner: FrameJobInner::Task(task),
-        })
+        self.submit_worker_frame_future(class, std::any::type_name::<F>(), move || async move { f() }, false)
+    }
+
+    /// Submit long, resumable work. Each poll does a bounded slice of the
+    /// caller's choosing. The driver polls again after [`Poll::Pending`],
+    /// without waiting for a wake or limiting the number of polls.
+    ///
+    /// A worker calls `start` once and polls the future on that thread until
+    /// ready or cancelled, so the future may hold thread-local state. Inline,
+    /// the first due frame calls `start` and polls once. Dropping the handle
+    /// stops further polls after any poll already in flight.
+    pub fn submit_stepped_frame_job<Fut, T>(
+        &self,
+        class: Class,
+        start: impl FnOnce() -> Fut + Send + 'static,
+    ) -> Result<FrameJob<T>, SubmitError>
+    where
+        Fut: Future<Output = T> + 'static,
+        T: Send + 'static,
+    {
+        if self.inline_frame_jobs {
+            return Ok(FrameJob::later(start));
+        }
+        self.submit_worker_frame_future(class, std::any::type_name::<Fut>(), start, true)
+    }
+
+    fn submit_worker_frame_future<Fut, T>(
+        &self,
+        class: Class,
+        label: &'static str,
+        start: impl FnOnce() -> Fut + Send + 'static,
+        stepped: bool,
+    ) -> Result<FrameJob<T>, SubmitError>
+    where
+        Fut: Future<Output = T> + 'static,
+        T: Send + 'static,
+    {
+        let token = CancellationToken::new();
+        let worker_token = token.clone();
+        let run = move || {
+            let mut future = std::pin::pin!(start());
+            let mut cx = Context::from_waker(Waker::noop());
+            while !worker_token.is_cancelled() {
+                if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+                    // A one-shot that has started publishes its result even if cancelled in flight.
+                    if stepped && worker_token.is_cancelled() { break; }
+                    return Ok(value);
+                }
+            }
+            Err(TaskError::Cancelled)
+        };
+        let (job, task) = task_job_with_token(
+            self.inner.ui_thread,
+            class,
+            label,
+            Ticket::none(),
+            token,
+            run,
+            false,
+        );
+        self.enqueue_task(job)?;
+        Ok(FrameJob { inner: FrameJobInner::Task { task, cancel_on_drop: stepped } })
     }
     /// Refuses this handle's (and its clones') new jobs; `CancelPending` also cancels the
     /// ones it submitted that have not finished. The pool and its other handles go on.
@@ -1961,6 +3155,7 @@ impl TaskPool {
         TaskHandle {
             state: self.set.close(mode),
             token: CancellationToken::new(),
+            class: None,
             ui_thread: self.inner.ui_thread,
             priority_status: priority_state(PriorityStatus::Applied),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1978,6 +3173,7 @@ impl TaskPool {
         TaskHandle {
             state: self.inner.shutdown_state.clone(),
             token: CancellationToken::new(),
+            class: None,
             ui_thread: self.inner.ui_thread,
             priority_status: priority_state(PriorityStatus::Applied),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1998,10 +3194,17 @@ struct FanOutShared {
     next: AtomicUsize,
     len: usize,
     stopped: AtomicBool,
+    /// Helpers inside an item, or about to claim one. The caller's `finish` waits for these
+    /// only: a helper that is queued, waiting for a permit or at a checkpoint has no borrow.
+    active: AtomicUsize,
     state: Mutex<BatchState>,
     wake: Condvar,
     pool: Weak<PoolInner>,
     class: Class,
+    parents: Vec<(Ticket, CancellationToken)>,
+    share: Arc<Share>,
+    /// The helpers it takes at most, its caller aside.
+    helpers: usize,
 }
 // Only dereferenced as &F (F: Sync), while the caller's completion guard lives.
 unsafe impl Send for FanOutShared {}
@@ -2018,7 +3221,7 @@ impl FanOutShared {
             let mut state = self.state.lock().unwrap();
             if state.closed
                 || state.queued
-                || state.running >= pool.workers.len().saturating_sub(1)
+                || state.running >= pool.workers_of(self.class.budget() as usize).saturating_sub(1).min(self.helpers)
                 || self.next.load(Ordering::Relaxed) >= self.len
             {
                 return;
@@ -2026,12 +3229,16 @@ impl FanOutShared {
             state.queued = true;
         }
         let shared = self.clone();
+        let mut member = ShareJob::queued(self.share.clone());
         let (job, handle) = task_job(
             pool.ui_thread,
             self.class,
             "fan_out",
             Ticket::none(),
-            move || shared.helper(),
+            move || {
+                member.start();
+                shared.helper()
+            },
             true,
         );
         handle.detach();
@@ -2043,13 +3250,21 @@ impl FanOutShared {
         {
             let mut state = self.state.lock().unwrap();
             state.queued = false;
-            if state.closed {
+            // Admitted after the caller closed the fan-out, or after the last index was
+            // claimed: there is nothing to help with.
+            if state.closed || self.next.load(Ordering::Relaxed) >= self.len {
                 return;
             }
             state.running += 1;
         }
         self.enqueue();
-        JOB.with(|j| j.borrow_mut().as_mut().unwrap().helper = true);
+        JOB.with(|j| {
+            let mut context = j.borrow_mut();
+            let job = context.as_mut().unwrap();
+            job.parents.extend(self.parents.iter().cloned());
+            job.helper = true;
+            job.share = Some(self.share.clone());
+        });
         let result = catch_unwind(AssertUnwindSafe(|| self.work(true)));
         {
             let mut state = self.state.lock().unwrap();
@@ -2059,7 +3274,10 @@ impl FanOutShared {
                     state.panic = Some(panic);
                 }
                 state.closed = true;
-                self.stopped.store(true, Ordering::Release);
+                self.stopped.store(true, Ordering::SeqCst);
+                // The item unwound past its own `leave_item`: the panic is stored first,
+                // so the caller that waits for this helper finds it.
+                self.active.fetch_sub(1, Ordering::SeqCst);
             }
         }
         self.wake.notify_all();
@@ -2067,48 +3285,99 @@ impl FanOutShared {
     }
     // Every index runs exactly once. A fan-out has no partial result, so a stale or
     // cancelled job still runs its remaining indices; skipping work is the closure's own
-    // decision (its caller's cancel check). The checkpoint here only yields the permit.
+    // decision (its caller's cancel check).
     // A helper leaves at an item boundary when a higher class waits for its permit, or for
     // its thread: a higher-class job queued while every worker is busy (none can admit it
-    // until one leaves).
+    // until one leaves), or a job of its own class while this fan-out holds more than its
+    // part of the workers (over_share). It queues a helper again as it leaves.
     fn work(&self, helper: bool) {
         // One upgrade per helper, not one per item (the workers share the pool's count).
         let pool = if helper { self.pool.upgrade() } else { None };
         loop {
+            // No index left (or the fan-out is closed): leave before the checkpoint, which
+            // can wait for a permit. Nothing waits for a helper that has no item.
+            if self.stopped.load(Ordering::Acquire) || self.next.load(Ordering::Relaxed) >= self.len {
+                break;
+            }
             let _ = checkpoint();
             if helper
-                && (JOB.with(|j| {
-                    j.borrow()
-                        .as_ref()
-                        .and_then(|j| j.permit)
-                        .is_some_and(makepad_cpu_budget::should_yield)
-                }) || pool.as_ref().is_some_and(|p| p.higher_queued(self.class)))
+                && (JOB.with(|j| j.borrow().as_ref().is_some_and(JobContext::should_yield))
+                    || pool.as_ref().is_some_and(|p| p.higher_queued(self.class) || p.over_share(&self.share)))
             {
                 break;
             }
-            if self.stopped.load(Ordering::Acquire) {
+            // A helper is counted before it looks: the caller, which stores `stopped` and then
+            // reads the count, either sees this helper or this helper sees `stopped`.
+            if helper {
+                self.active.fetch_add(1, Ordering::SeqCst);
+            }
+            if self.stopped.load(Ordering::SeqCst) {
+                if helper {
+                    self.leave_item();
+                }
                 break;
             }
             let index = self.next.fetch_add(1, Ordering::Relaxed);
             if index >= self.len {
+                if helper {
+                    self.leave_item();
+                }
                 break;
             }
             unsafe {
                 (self.call)(self.f, index);
             }
+            if helper {
+                self.leave_item();
+            }
         }
     }
+    /// A helper is out of its item. The caller sleeps on `wake` only once it has stored
+    /// `stopped`, so the lock is taken only then.
+    fn leave_item(&self) {
+        if self.active.fetch_sub(1, Ordering::SeqCst) == 1 && self.stopped.load(Ordering::SeqCst) {
+            // (taken and let go: the caller looked at the count under it before its sleep)
+            drop(self.state.lock().unwrap());
+            self.wake.notify_all();
+        }
+    }
+    // The fan-out ends when its items are done: the caller waits for the helpers that are
+    // inside an item (they borrow the closure), never for one that is queued, waiting for a
+    // permit or at a checkpoint. Those find the fan-out closed and leave without touching it.
     fn finish(&self) {
-        self.stopped.store(true, Ordering::Release);
+        self.stopped.store(true, Ordering::SeqCst);
         let mut state = self.state.lock().unwrap();
         state.closed = true;
-        if state.running != 0 {
-            without_permit(move || {
-                while state.running != 0 {
-                    state = self.wake.wait(state).unwrap();
-                }
-                drop(state);
+        if self.active.load(Ordering::SeqCst) != 0 {
+            // Asleep for them, the caller keeps its permit and lends its token to the budget;
+            // awake, it takes the token back at once. Given up, the permit took a new admission
+            // behind its class's waiters (95-150 ms each time). Never another thread's permit:
+            // a permit is a row of its own thread, which lends it whenever that thread sleeps
+            // (a helper's handed to the caller was lent by the helper's sleeps while the caller
+            // ran on it, and a checkpoint that yielded it then counted it twice: a box's visible
+            // tokens leaked one by one until no pool thread was admitted).
+            let permit = JOB.with(|j| {
+                let context = j.borrow();
+                let job = context.as_ref()?;
+                let permit = job.permit?;
+                job.budget.lend_permit(permit);
+                Some(permit)
             });
+            while self.active.load(Ordering::SeqCst) != 0 {
+                state = self.wake.wait(state).unwrap();
+            }
+            drop(state);
+            if let Some(permit) = permit {
+                JOB.with(|j| {
+                    let mut context = j.borrow_mut();
+                    let job = context.as_mut().unwrap();
+                    job.budget.take_back_permit(permit);
+                    if let Some(raised) = &job.raised {
+                        job.class = Class::of_budget(raised.class.load(Ordering::Relaxed));
+                        job.budget.reclass(permit, job.class.budget());
+                    }
+                });
+            }
         }
     }
 }
@@ -2119,31 +3388,57 @@ impl Drop for FanOutParent<'_> {
     }
 }
 impl TaskPool {
+    /// Spread indices over the pool while the caller helps. The caller's job takes the
+    /// enclosing job's static label, so a long item in the CPU budget's report names the work
+    /// it belongs to (the caller checkpoints before every item). Helpers stay `fan_out`: they
+    /// give their permit back by leaving at an item boundary, never through the budget's
+    /// checkpoint, so their reported span is how long they helped, not how long an item ran.
+    /// A fan-out shares its class's workers: it holds them all only while no other job of the
+    /// class waits.
     pub fn fan_out<F: Fn(usize) + Sync>(&self, len: usize, f: F) {
+        self.fan_out_on(usize::MAX, len, f);
+    }
+
+    /// [`TaskPool::fan_out`] on `most` workers at most, its caller among them. An index is where a
+    /// helper can leave: for work the caller can split, one for each piece, however few workers
+    /// it is to run on.
+    pub fn fan_out_on<F: Fn(usize) + Sync>(&self, most: usize, len: usize, f: F) {
+        self.fan_out_as(Class::Background, most, len, f);
+    }
+
+    /// [`TaskPool::fan_out_on`] from a thread outside the pool's jobs at the class it names: a
+    /// long-lived thread of the app's own (one that steps a simulation the user watches, say)
+    /// spreads at the class of what it does for the user, where `fan_out_on` from it runs at
+    /// Background. A job's spread runs at its job's class whatever it names.
+    pub fn fan_out_as<F: Fn(usize) + Sync>(&self, class: Class, most: usize, len: usize, f: F) {
         if len == 0 {
             return;
         }
         if std::thread::current().id() == self.inner.ui_thread {
-            debug_assert!(false, "TaskPool::fan_out on the UI thread would block it");
+            // a closed pool (TaskPool::closed: tests, targets without threads) runs every spread inline by design
+            debug_assert!(!self.is_open(), "TaskPool::fan_out on the UI thread would block it on an open pool's helpers (a closed pool runs inline)");
             for i in 0..len {
                 f(i);
             }
             return;
         }
-        let class = current_class().unwrap_or(Class::Background);
-        let (ticket, token) = JOB.with(|j| {
+        let class = current_class().unwrap_or(class);
+        let (label, ticket, token) = JOB.with(|j| {
             j.borrow()
                 .as_ref()
-                .map(|j| (j.ticket.clone(), j.token.clone()))
-                .unwrap_or_else(|| (Ticket::none(), CancellationToken::new()))
+                .map(|j| (Some(j.label), j.ticket.clone(), j.token.clone()))
+                .unwrap_or_else(|| (None, Ticket::none(), CancellationToken::new()))
         });
-        let _context = JobGuard::enter(class, "fan_out caller", ticket, token, None);
+        let _context = JobGuard::enter(class, label.unwrap_or("fan_out caller"), ticket, token, None, None, self.budget());
+        let share = Share::new(&self.inner, class);
+        let _member = self.inner.on_worker().then(|| ShareJob::running(share.clone()));
         let shared = Arc::new(FanOutShared {
             f: &f as *const F as *const (),
             call: fan_out_call::<F>,
             next: AtomicUsize::new(0),
             len,
             stopped: AtomicBool::new(false),
+            active: AtomicUsize::new(0),
             state: Mutex::new(BatchState {
                 running: 0,
                 queued: false,
@@ -2153,9 +3448,15 @@ impl TaskPool {
             wake: Condvar::new(),
             pool: Arc::downgrade(&self.inner),
             class,
+            parents: JOB.with(|j| j.borrow().as_ref().unwrap().parents.clone()),
+            share,
+            helpers: most.saturating_sub(1),
         });
         let parent = FanOutParent(&shared);
-        shared.enqueue();
+        // One item is the caller's own: no helper is asked for.
+        if len > 1 {
+            shared.enqueue();
+        }
         shared.work(false);
         drop(parent);
         let panic = shared.state.lock().unwrap().panic.take();
@@ -2184,7 +3485,7 @@ impl ScopedJob {
         let job = self.job.lock().unwrap().take();
         if let Some(job) = job {
             let _finished = ScopedFinished(self.finished.clone());
-            pool.run_job(job, None);
+            pool.run_job(job, None, Turn::Pool);
         }
     }
     fn cancel(&self) {
@@ -2210,6 +3511,7 @@ impl Drop for ScopedQueued {
 pub struct TaskScope<'scope, 'env: 'scope> {
     pool: &'env TaskPool,
     class: Class,
+    share: Arc<Share>,
     jobs: Mutex<Vec<Arc<ScopedJob>>>,
     scope: std::marker::PhantomData<&'scope mut &'scope ()>,
     env: std::marker::PhantomData<&'env mut &'env ()>,
@@ -2250,10 +3552,13 @@ impl<'scope, 'env> TaskScope<'scope, 'env> {
         let finished = Arc::new(TaskState::default());
         let panicked = Arc::new(AtomicBool::new(false));
         let run_panicked = panicked.clone();
-        let run: Box<dyn FnOnce() + Send + 'scope> = Box::new(move || {
+        let share = self.share.clone();
+        let run: Box<dyn FnOnce(&AtomicU64) + Send + 'scope> = Box::new(move |completed: &AtomicU64| {
+            JOB.with(|j| j.borrow_mut().as_mut().unwrap().share = Some(share));
             let result =
                 catch_unwind(AssertUnwindSafe(f)).map_err(|p| TaskError::Panicked(panic_report(p)));
             run_panicked.store(result.is_err(), Ordering::Release);
+            completed.fetch_add(1, Ordering::Relaxed);
             result_state.complete(result);
         });
         let cancel: Box<dyn FnOnce() + Send + 'scope> = Box::new(move || {
@@ -2263,9 +3568,10 @@ impl<'scope, 'env> TaskScope<'scope, 'env> {
         // can outlive it only after their borrowed job has been taken away.
         let (run, cancel) = unsafe {
             (
-                std::mem::transmute::<Box<dyn FnOnce() + Send + 'scope>, Box<dyn FnOnce() + Send>>(
-                    run,
-                ),
+                std::mem::transmute::<
+                    Box<dyn FnOnce(&AtomicU64) + Send + 'scope>,
+                    Box<dyn FnOnce(&AtomicU64) + Send>,
+                >(run),
                 std::mem::transmute::<Box<dyn FnOnce() + Send + 'scope>, Box<dyn FnOnce() + Send>>(
                     cancel,
                 ),
@@ -2280,8 +3586,10 @@ impl<'scope, 'env> TaskScope<'scope, 'env> {
                 token: token.clone(),
                 run: Some(run),
                 cancel: Some(cancel),
+                lost: None,
                 // borrowing jobs end inside their scope: its caller waits for them
                 member: None,
+                raised: None,
             })),
             finished,
             panicked,
@@ -2290,17 +3598,19 @@ impl<'scope, 'env> TaskScope<'scope, 'env> {
         self.jobs.lock().unwrap().push(job.clone());
         let queued = ScopedQueued(job.clone());
         let pool = self.pool.inner.clone();
+        let mut member = ShareJob::queued(self.share.clone());
         // If the pool is closed, dropping this closure completes the scoped job.
-        if let Ok(handle) = self
-            .pool
-            .submit_internal(self.class, move || queued.run(&pool))
-        {
+        if let Ok(handle) = self.pool.submit_internal(self.class, move || {
+            member.start();
+            queued.run(&pool)
+        }) {
             handle.detach();
         }
         ScopedTaskHandle {
             task: TaskHandle {
                 state,
                 token,
+                class: None,
                 ui_thread: self.pool.inner.ui_thread,
                 priority_status: priority_state(PriorityStatus::Pending),
                 #[cfg(not(target_arch = "wasm32"))]
@@ -2348,9 +3658,14 @@ impl TaskPool {
             self.inner.ui_thread,
             "TaskPool::scope on the UI thread would block it"
         );
+        let class = current_class().unwrap_or(Class::Background);
+        let share = Share::new(&self.inner, class);
+        // its caller waits on its worker for what it spawned, so that worker is the scope's too
+        let _member = self.inner.on_worker().then(|| ShareJob::running(share.clone()));
         let scope = TaskScope {
             pool: self,
-            class: current_class().unwrap_or(Class::Background),
+            class,
+            share,
             jobs: Mutex::new(Vec::new()),
             scope: std::marker::PhantomData,
             env: std::marker::PhantomData,
@@ -2371,6 +3686,12 @@ struct StrandState<S> {
     value: Option<S>,
     jobs: VecDeque<(Ticket, PoolJob)>,
     scheduled: bool,
+    /// The wrapper while it waits in the pool for a worker: its token and class, the most urgent
+    /// of the jobs queued. One more urgent queued behind it raises it (`submit`): the jobs before
+    /// run first, so they take its class, never leaving it to wait for what a lower class may take.
+    waiting: Option<(CancellationToken, Class)>,
+    /// The job that left the queue for a worker, until it ends.
+    running: Option<Arc<Raised>>,
 }
 struct StrandInner<S> {
     pool: TaskPool,
@@ -2397,6 +3718,8 @@ impl<S: Send + 'static> Strand<S> {
                     value: Some(value),
                     jobs: VecDeque::new(),
                     scheduled: false,
+                    waiting: None,
+                    running: None,
                 }),
             }),
         }
@@ -2431,8 +3754,8 @@ impl<S: Send + 'static> Strand<S> {
             return handle;
         };
         job.member = Some(member);
-        let schedule = {
-            let pool = self.inner.pool.inner.state.lock().unwrap();
+        let (schedule, wake) = {
+            let mut pool = self.inner.pool.inner.state.lock().unwrap();
             if pool.closed != POOL_OPEN {
                 drop(pool);
                 drop(job);
@@ -2442,10 +3765,21 @@ impl<S: Send + 'static> Strand<S> {
             state.jobs.push_back((ticket, job));
             let schedule = !state.scheduled;
             state.scheduled = true;
-            schedule
+            let raise = state.waiting.as_mut().filter(|(_, waiting)| class.budget() < waiting.budget());
+            let moved = raise.is_some_and(|(token, waiting)| {
+                *waiting = class;
+                self.inner.pool.inner.raise(&mut pool, token, class)
+            });
+            let wake = if moved { self.inner.pool.inner.idle_candidates(&pool) } else { None };
+            if let Some(running) = &state.running {
+                running.raise(class);
+            }
+            (schedule, wake)
         };
         if schedule {
             self.inner.schedule();
+        } else {
+            self.inner.pool.inner.wake_one(wake);
         }
         handle
     }
@@ -2468,33 +3802,52 @@ impl<S> Drop for StrandQueued<S> {
 }
 impl<S: Send + 'static> StrandInner<S> {
     fn schedule(self: &Arc<Self>) {
-        let class = {
-            let mut state = self.state.lock().unwrap();
-            match state.jobs.front() {
-                Some((_, job)) => job.class,
-                None => {
-                    state.scheduled = false;
-                    return;
-                }
-            }
+        // The pool's lock first, as `submit` takes them: the wrapper is in the pool's queue by
+        // the time a job submitted behind it may raise it.
+        let mut pool = self.pool.inner.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        // The front job runs first, at the class of the most urgent job queued.
+        let Some(class) = state.jobs.iter().map(|(_, job)| job.class).min_by_key(|class| class.budget()) else {
+            state.scheduled = false;
+            return;
         };
         let mut queued = StrandQueued {
             strand: self.clone(),
             armed: true,
         };
+        // The front job's turn: its wait for a worker is this wrapper's, from here.
+        let at = Cx::monotonic_now();
         let (job, handle) = task_job(
             self.pool.inner.ui_thread,
             class,
             self.label,
             Ticket::none(),
             move || {
-                let job = queued.strand.state.lock().unwrap().jobs.pop_front();
+                let job = {
+                    let mut state = queued.strand.state.lock().unwrap();
+                    // the class it was raised to, by a job behind the one it runs
+                    let class = state.waiting.take().map_or(class, |(_, class)| class);
+                    state.jobs.pop_front().map(|(ticket, mut job)| {
+                        if class.budget() < job.class.budget() {
+                            job.class = class;
+                        }
+                        let raised = Arc::new(Raised {
+                            class: AtomicU8::new(job.class.budget()),
+                            wake: OnceLock::new(),
+                            waits: Mutex::new(None),
+                        });
+                        state.running = Some(raised.clone());
+                        job.raised = Some(raised);
+                        (ticket, job)
+                    })
+                };
                 if let Some((ticket, job)) = job {
                     if ticket.is_stale() {
                         drop(job);
                     } else {
-                        queued.strand.pool.inner.run_job(job, None);
+                        queued.strand.pool.inner.run_job(job, None, Turn::Strand { at });
                     }
+                    queued.strand.state.lock().unwrap().running = None;
                 }
                 queued.armed = false;
                 queued.strand.schedule();
@@ -2502,7 +3855,20 @@ impl<S: Send + 'static> StrandInner<S> {
             false,
         );
         handle.detach();
-        self.pool.inner.continue_strand(job);
+        // Strand heads were accepted before close. Drain includes their successors.
+        if pool.closed == POOL_CANCELLED {
+            // Dropped without the locks: an armed wrapper takes the strand's lock to drop its jobs.
+            drop(state);
+            drop(pool);
+            drop(job);
+            return;
+        }
+        state.waiting = Some((job.token.clone(), class));
+        drop(state);
+        self.pool.inner.push(&mut pool, job);
+        let wake = self.pool.inner.idle_candidates(&pool);
+        drop(pool);
+        self.pool.inner.wake_one(wake);
     }
 }
 
@@ -3008,6 +4374,8 @@ struct WebRequest {
     context_ptr: u32,
     completion: Arc<dyn WebCompletion>,
     stage: WebWorkerStage,
+    /// Called if the worker traps: the closure it took is never dropped.
+    lost: Box<dyn FnOnce() + Send>,
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
@@ -3023,6 +4391,7 @@ fn spawn_web_task<T: Send + 'static>(
     state: Arc<TaskState<T>>,
     token: CancellationToken,
     run: impl FnOnce() + Send + 'static,
+    lost: Box<dyn FnOnce() + Send>,
 ) -> Result<TaskHandle<T>, SpawnError> {
     static NEXT_REQUEST: AtomicU32 = AtomicU32::new(1);
     let request_id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed).max(1);
@@ -3034,6 +4403,7 @@ fn spawn_web_task<T: Send + 'static>(
             context_ptr,
             completion: state.clone(),
             stage: WebWorkerStage::Requested,
+            lost,
         },
     );
     let stack_size = options.stack_size.unwrap_or(DEFAULT_WEB_THREAD_STACK_SIZE) as u32;
@@ -3048,7 +4418,8 @@ fn spawn_web_task<T: Send + 'static>(
         )
     };
     if accepted == 0 {
-        if let Some(request) = web_requests().lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id) {
+        let request = web_requests().lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id);
+        if let Some(request) = request {
             unsafe { drop(Box::from_raw(request.context_ptr as *mut WebClosure)) };
         }
         return Err(SpawnError::Unsupported);
@@ -3056,6 +4427,7 @@ fn spawn_web_task<T: Send + 'static>(
     Ok(TaskHandle {
         state,
         token,
+        class: None,
         ui_thread,
         priority_status: priority_state(PriorityStatus::BestEffortUnsupported),
     })
@@ -3095,7 +4467,10 @@ pub extern "C" fn wasm_thread_started(request_id: u32) {
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 #[export_name = "wasm_thread_failed_to_start"]
 pub unsafe extern "C" fn wasm_thread_failed_to_start(request_id: u32) {
-    if let Some(request) = web_requests().lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id) {
+    // The closure drops outside the lock: a pool worker's exit can close its pool and drop
+    // the jobs it queued.
+    let request = web_requests().lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id);
+    if let Some(request) = request {
         drop(Box::from_raw(request.context_ptr as *mut WebClosure));
         request
             .completion
@@ -3108,8 +4483,10 @@ pub unsafe extern "C" fn wasm_thread_failed_to_start(request_id: u32) {
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 #[export_name = "wasm_thread_worker_lost"]
 pub extern "C" fn wasm_thread_worker_lost(request_id: u32) {
-    if let Some(request) = web_requests().lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id) {
+    let request = web_requests().lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id);
+    if let Some(request) = request {
         request.completion.complete_error(TaskError::WorkerLost);
+        (request.lost)();
     }
 }
 
@@ -3134,1171 +4511,5 @@ pub unsafe extern "C" fn wasm_thread_dealloc_tls_and_stack(ptr: u32, words: u32)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::mpsc;
-    static POOL_TESTS: Mutex<()> = Mutex::new(());
-
-    fn worker_join<T: Send + 'static>(handle: TaskHandle<T>) -> Result<T, TaskError> {
-        std::thread::spawn(move || handle.join()).join().unwrap()
-    }
-
-    fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
-        let deadline = Cx::monotonic_now() + 10.0;
-        while !ready() {
-            assert!(
-                Cx::monotonic_now() < deadline,
-                "timed out waiting for {what}"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-
-    /// `wait_for` that stays awake: under the JIT a thread asleep (on a lock, a channel, the clock, a
-    /// build) lends every CPU token it holds.
-    fn spin_for(what: &str, mut ready: impl FnMut() -> bool) {
-        let deadline = Cx::monotonic_now() + 10.0;
-        while !ready() {
-            assert!(Cx::monotonic_now() < deadline, "timed out waiting for {what}");
-            std::thread::yield_now();
-        }
-    }
-
-    /// CPU tokens a test keeps out of the budget, on a thread of their own that stays awake (see
-    /// `spin_for`): a test's own thread sleeps all the time. Dropped, it gives back what it still
-    /// holds, so a test that failed leaves the budget as it found it.
-    struct HeldTokens {
-        shared: Arc<(AtomicUsize, AtomicBool)>,
-        holder: Option<std::thread::JoinHandle<()>>,
-    }
-
-    impl HeldTokens {
-        fn new(count: usize, label: &'static str) -> Self {
-            fn hold(permits: &mut Vec<u32>, keep: &AtomicUsize) -> bool {
-                while permits.len() > keep.load(Ordering::Relaxed) {
-                    makepad_cpu_budget::release(permits.pop().unwrap());
-                }
-                std::thread::yield_now();
-                !permits.is_empty()
-            }
-            let shared = Arc::new((AtomicUsize::new(count), AtomicBool::new(false)));
-            let theirs = shared.clone();
-            let holder = std::thread::spawn(move || {
-                let (keep, held) = &*theirs;
-                let mut permits = Vec::new();
-                // (built before it holds a token: a thread waiting for a build lends them)
-                hold(&mut permits, keep);
-                permits.extend((0..count).map(|_| {
-                    makepad_cpu_budget::admit(makepad_cpu_budget::INTERACTIVE, makepad_cpu_budget::APP, label)
-                }));
-                held.store(true, Ordering::Release);
-                while hold(&mut permits, keep) {}
-            });
-            wait_for("the test's tokens to be held", || shared.1.load(Ordering::Acquire));
-            Self { shared, holder: Some(holder) }
-        }
-        fn give_back_one(&self) {
-            self.shared.0.fetch_sub(1, Ordering::Relaxed);
-        }
-    }
-
-    impl Drop for HeldTokens {
-        fn drop(&mut self) {
-            self.shared.0.store(0, Ordering::Relaxed);
-            let _ = self.holder.take().unwrap().join();
-        }
-    }
-
-    fn test_pool(workers: usize) -> TaskPool {
-        makepad_cpu_budget::end_warmup();
-        TaskPool::create(ThreadSpawner::for_current_thread(workers + 1), workers).unwrap()
-    }
-
-    /// A job that reports it started and then waits for a release.
-    fn gate_job(
-        started: mpsc::Sender<()>,
-        release: mpsc::Receiver<u32>,
-    ) -> impl FnOnce() -> u32 + Send + 'static {
-        move || {
-            started.send(()).unwrap();
-            release.recv().unwrap_or(0)
-        }
-    }
-
-    #[test]
-    fn worker_completion_is_taken_once_and_ui_join_is_refused() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let spawner = ThreadSpawner::for_current_thread(2);
-        let mut handle = spawner
-            .spawn_worker(ThreadOptions::default(), || 42)
-            .unwrap();
-        while !handle.is_finished() {
-            std::thread::yield_now();
-        }
-        assert_eq!(handle.try_take().unwrap().unwrap(), 42);
-        assert!(handle.try_take().is_none());
-
-        let handle = spawner
-            .spawn_worker(ThreadOptions::default(), || 7)
-            .unwrap();
-        assert_eq!(handle.join(), Err(TaskError::WouldBlockUi));
-    }
-
-    #[test]
-    fn task_poll_retries_instead_of_waiting_for_the_result_mutex() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let state = Arc::new(TaskState::default());
-        let mut handle = TaskHandle {
-            state: state.clone(),
-            token: CancellationToken::new(),
-            ui_thread: std::thread::current().id(),
-            priority_status: priority_state(PriorityStatus::Applied),
-            native_join: None,
-        };
-        let mut slot = state.result.lock().unwrap();
-        *slot = Some(Ok(42));
-        state.finished.store(true, Ordering::Release);
-
-        assert!(handle.try_take().is_none());
-        drop(slot);
-        assert_eq!(handle.try_take().unwrap().unwrap(), 42);
-    }
-
-    #[test]
-    fn worker_name_stack_and_panic_are_reported() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let spawner = ThreadSpawner::for_current_thread(2);
-        let named = spawner
-            .spawn_worker(
-                ThreadOptions {
-                    name: Some("runtime-test-name".into()),
-                    stack_size: Some(MIN_THREAD_STACK_SIZE),
-                    ..Default::default()
-                },
-                || std::thread::current().name().map(str::to_owned),
-            )
-            .unwrap();
-        assert_eq!(
-            worker_join(named).unwrap().as_deref(),
-            Some("runtime-test-name")
-        );
-        assert!(matches!(
-            spawner.spawn_worker(
-                ThreadOptions {
-                    stack_size: Some(MIN_THREAD_STACK_SIZE - 1),
-                    ..Default::default()
-                },
-                || (),
-            ),
-            Err(SpawnError::InvalidStackSize { requested })
-                if requested == MIN_THREAD_STACK_SIZE - 1
-        ));
-        let prioritized = spawner
-            .spawn_worker(
-                ThreadOptions {
-                    priority: CxThreadPriority::Utility,
-                    ..Default::default()
-                },
-                || (),
-            )
-            .unwrap();
-        wait_for("priority application", || {
-            prioritized.priority_status() != PriorityStatus::Pending
-        });
-        assert_eq!(prioritized.priority_status(), PriorityStatus::Applied);
-        worker_join(prioritized).unwrap();
-        let panicked = spawner
-            .spawn_worker(ThreadOptions::default(), || panic!("completion panic"))
-            .unwrap();
-        assert!(matches!(worker_join(panicked), Err(TaskError::Panicked(_))));
-    }
-
-    #[test]
-    fn cancellation_wakes_waiter() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let spawner = ThreadSpawner::for_current_thread(2);
-        let token = CancellationToken::new();
-        let waiter_token = token.clone();
-        let handle = spawner
-            .spawn_worker(ThreadOptions::default(), move || {
-                waiter_token.wait_until(Cx::monotonic_now() + 30.0)
-            })
-            .unwrap();
-        token.cancel();
-        assert_eq!(worker_join(handle).unwrap(), WaitOutcome::Cancelled);
-    }
-
-    #[test]
-    fn closed_runtime_refuses_new_work() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let spawner = ThreadSpawner::for_current_thread(2);
-        spawner.close_runtime();
-        assert!(matches!(
-            spawner.spawn_worker(ThreadOptions::default(), || ()),
-            Err(SpawnError::RuntimeClosed)
-        ));
-        assert!(matches!(
-            spawner.scheduler(),
-            Err(SpawnError::RuntimeClosed)
-        ));
-        assert!(matches!(
-            TaskPool::create(spawner, 1),
-            Err(SpawnError::RuntimeClosed)
-        ));
-    }
-
-    #[test]
-    fn cancellation_registration_race_wakes_every_waiter_and_reuses_nodes() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let token = CancellationToken::new();
-        let waiters: Vec<_> = (0..8)
-            .map(|_| {
-                let token = token.clone();
-                std::thread::spawn(move || {
-                    // Multiple waits on one thread reuse one registry node.
-                    let _ = token.wait_until(Cx::monotonic_now() - 1.0);
-                    token.wait_until(Cx::monotonic_now() + 10.0)
-                })
-            })
-            .collect();
-        // Some registrations may still be in flight.
-        token.cancel();
-        for waiter in waiters {
-            assert_eq!(waiter.join().unwrap(), WaitOutcome::Cancelled);
-        }
-    }
-
-    #[test]
-    fn task_poll_does_not_join_a_published_but_live_thread() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let state = Arc::new(TaskState::default());
-        let worker_state = state.clone();
-        let (release_tx, release_rx) = mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            worker_state.complete(Ok(42));
-            release_rx.recv().unwrap();
-        });
-        let mut handle = TaskHandle {
-            state,
-            token: CancellationToken::new(),
-            ui_thread: std::thread::current().id(),
-            priority_status: priority_state(PriorityStatus::Applied),
-            native_join: Some(thread),
-        };
-        wait_for("payload publication", || handle.is_finished());
-        // This must return before the thread is allowed to exit.
-        assert_eq!(handle.try_take(), Some(Ok(42)));
-        release_tx.send(()).unwrap();
-    }
-
-    #[test]
-    fn pool_workers_are_warm_before_the_first_job() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let pool = test_pool(3);
-        wait_for("workers to start", || {
-            pool.inner.started.load(Ordering::Acquire) == 3
-        });
-        assert_eq!(pool.inner.started.load(Ordering::Acquire), 3);
-        assert_eq!(pool.inner.completed.load(Ordering::Relaxed), 0);
-        assert_eq!(pool.worker_count(), 3);
-
-        let first = pool.submit(Class::Visible, || 5).unwrap();
-        assert_eq!(worker_join(first).unwrap(), 5);
-        assert_eq!(pool.inner.completed.load(Ordering::Relaxed), 1);
-
-        worker_join(pool.shutdown_pool(ShutdownMode::Drain)).unwrap();
-        assert_eq!(pool.inner.exited.load(Ordering::Acquire), 3);
-        assert!(!pool.is_open());
-        assert!(matches!(
-            pool.submit(Class::Visible, || ()),
-            Err(SubmitError::Closed)
-        ));
-    }
-
-    #[test]
-    fn pool_jobs_complete_in_order_of_availability() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let pool = test_pool(2);
-        let order = Arc::new(Mutex::new(Vec::new()));
-        let (started_tx, started_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let blocking_order = order.clone();
-        let blocking = pool
-            .submit(Class::Visible, {
-                let gate = gate_job(started_tx, release_rx);
-                move || {
-                    let value = gate();
-                    blocking_order.lock().unwrap().push("A");
-                    value
-                }
-            })
-            .unwrap();
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-
-        let mut handles = Vec::new();
-        for tag in ["B", "C", "D"] {
-            let order = order.clone();
-            handles.push(
-                pool.submit(Class::Visible, move || {
-                    order.lock().unwrap().push(tag);
-                })
-                .unwrap(),
-            );
-        }
-        for handle in handles {
-            worker_join(handle).unwrap();
-        }
-        assert_eq!(*order.lock().unwrap(), vec!["B", "C", "D"]);
-
-        release_tx.send(9).unwrap();
-        assert_eq!(worker_join(blocking).unwrap(), 9);
-        assert_eq!(*order.lock().unwrap(), vec!["B", "C", "D", "A"]);
-        worker_join(pool.shutdown_pool(ShutdownMode::Drain)).unwrap();
-    }
-
-    #[test]
-    fn pool_cancel_pending_shutdown_cancels_queued_and_joins() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let pool = test_pool(1);
-        let (started_tx, started_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let running = pool
-            .submit(Class::Visible, gate_job(started_tx, release_rx))
-            .unwrap();
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let queued_light = pool.submit(Class::Visible, || 1).unwrap();
-        let queued_heavy = pool.submit(Class::Background, || 2).unwrap();
-
-        let shutdown = pool.shutdown_pool(ShutdownMode::CancelPending);
-        assert!(!pool.is_open());
-        assert!(running.token().is_cancelled());
-        release_tx.send(3).unwrap();
-        assert_eq!(worker_join(running).unwrap(), 3);
-        assert_eq!(worker_join(queued_light), Err(TaskError::Cancelled));
-        assert_eq!(worker_join(queued_heavy), Err(TaskError::Cancelled));
-        worker_join(shutdown).unwrap();
-        assert_eq!(pool.inner.exited.load(Ordering::Acquire), 1);
-        assert_eq!(pool.inner.state.lock().unwrap().queues[1].len(), 0);
-        assert_eq!(pool.inner.state.lock().unwrap().queues[2].len(), 0);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn stop_workers_closes_static_pools_and_cancels_dedicated_workers() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        static POOLS: OnceLock<(TaskPool, TaskPool)> = OnceLock::new();
-        let spawner = ThreadSpawner::for_current_thread(4);
-        let (idle, busy) = POOLS.get_or_init(|| {
-            (
-                TaskPool::create(spawner.clone(), 2).unwrap(),
-                TaskPool::create(spawner.clone(), 1).unwrap(),
-            )
-        });
-        wait_for("idle static workers", || {
-            idle.inner.started.load(Ordering::Acquire) == 2
-        });
-        let (token_tx, token_rx) = mpsc::channel::<CancellationToken>();
-        let (started_tx, started_rx) = mpsc::channel();
-        let running = busy
-            .submit(Class::Background, move || {
-                let token = token_rx.recv().unwrap();
-                started_tx.send(()).unwrap();
-                while !token.is_cancelled() {
-                    std::thread::park();
-                }
-                7
-            })
-            .unwrap();
-        // Closing the pool cancels the token and unparks its running worker.
-        let worker = running.token();
-        token_tx.send(worker.clone()).unwrap();
-        started_rx.recv().unwrap();
-        let queued = busy
-            .submit(Class::Background, || -> () {
-                panic!("queued work ran after stop")
-            })
-            .unwrap();
-        let (token_tx, token_rx) = mpsc::channel::<CancellationToken>();
-        let (began_tx, began_rx) = mpsc::channel();
-        let dedicated = spawner
-            .spawn_worker(ThreadOptions::default(), move || {
-                let token = token_rx.recv().unwrap();
-                began_tx.send(()).unwrap();
-                while !token.is_cancelled() {
-                    std::thread::yield_now();
-                }
-            })
-            .unwrap();
-        token_tx.send(dedicated.token()).unwrap();
-        // running when the runtime closes (a worker cancelled before it starts never runs)
-        began_rx.recv().unwrap();
-
-        crate::restart::stop_workers(&spawner);
-        assert!(!idle.is_open() && !busy.is_open());
-        assert!(worker.is_cancelled());
-        assert_eq!(worker_join(queued), Err(TaskError::Cancelled));
-        assert_eq!(worker_join(running), Ok(7));
-        assert_eq!(worker_join(dedicated), Ok(()));
-        worker_join(idle.shutdown_handle()).unwrap();
-        worker_join(busy.shutdown_handle()).unwrap();
-        assert_eq!(idle.inner.exited.load(Ordering::Acquire), 2);
-        assert_eq!(busy.inner.exited.load(Ordering::Acquire), 1);
-        assert_eq!(
-            spawner
-                .spawn_worker(ThreadOptions::default(), || ())
-                .unwrap_err(),
-            SpawnError::RuntimeClosed
-        );
-    }
-
-    #[test]
-    fn pool_reports_panic_and_keeps_worker_alive() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let pool = test_pool(1);
-        let failed = pool
-            .submit(Class::Visible, || panic!("pool task panic"))
-            .unwrap();
-        let Err(TaskError::Panicked(report)) = worker_join(failed) else {
-            panic!("panicking job did not report TaskError::Panicked");
-        };
-        assert_eq!(&*report.message, "pool task panic");
-        let next = pool.submit(Class::Visible, || 31).unwrap();
-        assert_eq!(worker_join(next).unwrap(), 31);
-        assert_eq!(pool.inner.state.lock().unwrap().queues[1].len(), 0);
-        worker_join(pool.shutdown_pool(ShutdownMode::Drain)).unwrap();
-    }
-
-    #[test]
-    fn task_queue_orders_replaces_and_prunes_without_locking() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let pool = test_pool(1);
-        let mut queue: TaskQueue<u32> = TaskQueue::new(Class::Visible, 1, 16);
-        let order = Arc::new(Mutex::new(Vec::new()));
-        let (started_tx, started_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel::<u32>();
-        let first_order = order.clone();
-        queue
-            .push(&pool, 1, true, QueueOrder::Lifo, move || {
-                started_tx.send(()).unwrap();
-                let _ = release_rx.recv();
-                first_order.lock().unwrap().push(1);
-            })
-            .unwrap();
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(queue.in_flight(), 1);
-
-        for key in [2, 3] {
-            let order = order.clone();
-            queue
-                .push(&pool, key, true, QueueOrder::Lifo, move || {
-                    order.lock().unwrap().push(key)
-                })
-                .unwrap();
-        }
-        assert_eq!(queue.staged_len(), 2);
-        assert_eq!(queue.retain(|key| *key != 2), vec![2]);
-        assert!(queue.contains(&3));
-        let replaced_order = order.clone();
-        queue
-            .push(&pool, 3, true, QueueOrder::Lifo, move || {
-                replaced_order.lock().unwrap().push(30)
-            })
-            .unwrap();
-        assert_eq!(queue.staged_len(), 1, "replace keeps one job per key");
-
-        release_tx.send(0).unwrap();
-        wait_for("first job to finish", || queue.in_flight() == 0);
-        queue.pump(&pool);
-        wait_for("replacement to run", || {
-            queue.is_idle() && order.lock().unwrap().len() == 2
-        });
-        assert_eq!(*order.lock().unwrap(), vec![1, 30]);
-        worker_join(pool.shutdown_pool(ShutdownMode::Drain)).unwrap();
-    }
-
-    #[test]
-    fn fan_out_runs_every_index_after_its_job_goes_stale() {
-        // A non-cancellable map inside a job a newer version made stale still gets every
-        // result: fan_out never drops indices (an app's par::map panicked on one).
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let pool = test_pool(3);
-        let version = Version::new();
-        let (inner_pool, inner_version) = (pool.clone(), version.clone());
-        let job = pool
-            .submit_at(Class::Visible, "stale fan_out", version.next(), move || {
-                inner_version.bump();
-                assert!(checkpoint().is_err(), "the job is stale before its fan-out");
-                let runs: Vec<AtomicUsize> = (0..256).map(|_| AtomicUsize::new(0)).collect();
-                inner_pool.fan_out(runs.len(), |i| {
-                    runs[i].fetch_add(1, Ordering::Relaxed);
-                });
-                runs.iter().map(|r| r.load(Ordering::Relaxed)).collect::<Vec<_>>()
-            })
-            .unwrap();
-        assert_eq!(worker_join(job).unwrap(), vec![1; 256], "every index exactly once");
-        worker_join(pool.shutdown_pool(ShutdownMode::Drain)).unwrap();
-    }
-
-    #[test]
-    fn fan_out_completes_with_a_saturated_pool_and_from_a_worker() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let pool = test_pool(2);
-        wait_for("workers to start", || {
-            pool.inner.started.load(Ordering::Acquire) == 2
-        });
-        let sum = Arc::new(AtomicU64::new(0));
-        let worker_pool = pool.clone();
-        let worker_sum = sum.clone();
-        let spawner = ThreadSpawner::for_current_thread(3);
-        let batch = spawner
-            .spawn_worker(ThreadOptions::default(), move || {
-                let seen = Mutex::new(Vec::new());
-                worker_pool.fan_out(1000, |index| {
-                    worker_sum.fetch_add(index as u64, Ordering::Relaxed);
-                    seen.lock().unwrap().push(index);
-                });
-                let mut seen = seen.into_inner().unwrap();
-                seen.sort_unstable();
-                seen
-            })
-            .unwrap();
-        let seen = worker_join(batch).unwrap();
-        assert_eq!(seen, (0..1000).collect::<Vec<_>>());
-        assert_eq!(sum.load(Ordering::Relaxed), 499_500);
-
-        // Every worker blocked: the caller still finishes the whole batch.
-        let mut releases = Vec::new();
-        let mut blockers = Vec::new();
-        let (started_tx, started_rx) = mpsc::channel();
-        for _ in 0..2 {
-            let (release_tx, release_rx) = mpsc::channel();
-            releases.push(release_tx);
-            blockers.push(
-                pool.submit(Class::Visible, gate_job(started_tx.clone(), release_rx))
-                    .unwrap(),
-            );
-        }
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let saturated_pool = pool.clone();
-        let saturated = spawner
-            .spawn_worker(ThreadOptions::default(), move || {
-                let count = AtomicUsize::new(0);
-                let _context = JobGuard::enter(
-                    Class::Interactive,
-                    "saturated caller",
-                    Ticket::none(),
-                    CancellationToken::new(),
-                    None,
-                );
-                saturated_pool.fan_out(64, |_| {
-                    count.fetch_add(1, Ordering::Relaxed);
-                });
-                count.into_inner()
-            })
-            .unwrap();
-        assert_eq!(worker_join(saturated).unwrap(), 64);
-        for release in releases {
-            release.send(1).unwrap();
-        }
-        for blocker in blockers {
-            worker_join(blocker).unwrap();
-        }
-        // The cancelled helpers drained cleanly; the pool is still usable.
-        assert_eq!(
-            worker_join(pool.submit(Class::Visible, || 8).unwrap()).unwrap(),
-            8
-        );
-        worker_join(pool.shutdown_pool(ShutdownMode::Drain)).unwrap();
-    }
-
-    #[test]
-    fn a_cx_that_ends_leaves_the_process_pool_to_the_others() {
-        let mut ending = crate::Cx::new(Box::new(|_, _| {}));
-        let going_on = crate::Cx::new(Box::new(|_, _| {}));
-        let (ended, pool) = (ending.task_pool(), going_on.task_pool());
-        ending.call_event_handler(&crate::event::Event::Shutdown);
-        assert!(!ended.is_open(), "its own jobs are over");
-        assert!(pool.is_open(), "the other Cx's are not");
-        assert_eq!(worker_join(pool.submit(Class::Visible, || 5).unwrap()).unwrap(), 5);
-    }
-
-    #[test]
-    fn dropping_the_last_handle_closes_the_pool() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let pool = test_pool(2);
-        wait_for("workers to start", || {
-            pool.inner.started.load(Ordering::Acquire) == 2
-        });
-        let shutdown = pool.shutdown_handle();
-        let clone = pool.clone();
-        drop(pool);
-        assert!(clone.is_open(), "a live handle keeps the pool open");
-        drop(clone);
-        worker_join(shutdown).unwrap();
-    }
-
-    #[test]
-    fn scheduler_at_interval_and_cancel() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let spawner = ThreadSpawner::for_current_thread(2);
-        let scheduler = Scheduler::new(spawner).unwrap();
-        let (at_tx, at_rx) = mpsc::channel();
-        let at_deadline = Cx::monotonic_now() + 0.01;
-        let _at = scheduler
-            .at(at_deadline, CancellationToken::new(), move || {
-                at_tx.send(()).unwrap();
-            })
-            .unwrap();
-        run_scheduler_due(&scheduler.state, at_deadline + 0.001);
-        at_rx.try_recv().unwrap();
-
-        let (tick_tx, tick_rx) = mpsc::channel();
-        let interval = scheduler
-            .interval(
-                Duration::from_millis(5),
-                MissedTick::CoalesceOne,
-                CancellationToken::new(),
-                move || {
-                    let _ = tick_tx.send(());
-                },
-            )
-            .unwrap();
-        run_scheduler_due(&scheduler.state, Cx::monotonic_now() + 1.0);
-        tick_rx.try_recv().unwrap();
-        interval.cancel();
-        run_scheduler_due(&scheduler.state, Cx::monotonic_now() + 2.0);
-        assert!(tick_rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn web_worker_bookkeeping_terminal_events_prune() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let mut state = WebWorkerBookkeeping::default();
-        assert!(state.request(7));
-        assert!(!state.request(7));
-        assert!(state.started(7));
-        assert!(!state.started(7));
-        assert!(!state.terminal(7, WebWorkerTerminal::FailedToStart));
-        assert!(state.terminal(7, WebWorkerTerminal::Finished));
-        assert!(!state.terminal(7, WebWorkerTerminal::Finished));
-        assert!(state.request(8));
-        assert!(state.terminal(8, WebWorkerTerminal::FailedToStart));
-        assert!(state.request(9));
-        assert!(state.started(9));
-        assert!(state.terminal(9, WebWorkerTerminal::Trapped));
-        assert_eq!(state.len(), 0);
-    }
-
-    #[test]
-    fn to_ui_oneshot_completes_once() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let (sender, receiver) = to_ui_oneshot();
-        sender.send(23).unwrap();
-        assert_eq!(receiver.try_recv().unwrap(), 23);
-        assert!(receiver.try_recv().is_err());
-    }
-    #[test]
-    fn classes_are_prioritized_and_fifo_within_each_class() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        assert!(Class::Interactive > Class::Visible && Class::Visible > Class::Background);
-        let pool = test_pool(1);
-        let (began, started) = mpsc::channel();
-        let (release, released) = mpsc::channel();
-        let running = pool
-            .submit(Class::Interactive, gate_job(began, released))
-            .unwrap();
-        started.recv().unwrap();
-        let order = Arc::new(Mutex::new(Vec::new()));
-        let mut jobs = Vec::new();
-        for class in [Class::Background, Class::Visible, Class::Interactive] {
-            for i in 0..3 {
-                let order = order.clone();
-                jobs.push(
-                    pool.submit(class, move || {
-                        assert_eq!(current_class(), Some(class));
-                        order.lock().unwrap().push((class, i));
-                    })
-                    .unwrap(),
-                );
-            }
-        }
-        release.send(0).unwrap();
-        worker_join(running).unwrap();
-        for job in jobs {
-            worker_join(job).unwrap();
-        }
-        let expected: Vec<_> = [Class::Interactive, Class::Visible, Class::Background]
-            .into_iter()
-            .flat_map(|c| (0..3).map(move |i| (c, i)))
-            .collect();
-        assert_eq!(*order.lock().unwrap(), expected);
-        worker_join(pool.shutdown_pool(ShutdownMode::Drain)).unwrap();
-    }
-
-    #[test]
-    fn stale_ticket_is_cancelled_without_running() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let pool = test_pool(1);
-        let version = Version::new();
-        let stale = version.next();
-        let latest = version.next();
-        assert!(stale.is_stale());
-        assert!(!latest.is_stale());
-        let job = pool
-            .submit_at(Class::Visible, "stale", stale, || panic!("stale job ran"))
-            .unwrap();
-        assert_eq!(worker_join(job), Err(TaskError::Cancelled));
-        version.bump();
-        assert!(latest.is_stale());
-        assert!(!Ticket::none().is_stale());
-        worker_join(pool.shutdown_pool(ShutdownMode::Drain)).unwrap();
-    }
-
-    #[test]
-    fn cancellation_and_version_changes_reach_running_checkpoints() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        assert!(checkpoint().is_ok());
-        assert_eq!(current_class(), None);
-        let pool = test_pool(1);
-        for supersede in [false, true] {
-            let version = Version::new();
-            let (started, began) = mpsc::channel();
-            let (go, wait) = mpsc::channel();
-            let job = pool
-                .submit_at(Class::Visible, "checkpoint", version.next(), move || {
-                    started.send(()).unwrap();
-                    wait.recv().unwrap();
-                    checkpoint().is_err()
-                })
-                .unwrap();
-            began.recv().unwrap();
-            if supersede {
-                version.bump();
-            } else {
-                job.cancel();
-            }
-            go.send(()).unwrap();
-            assert!(worker_join(job).unwrap());
-        }
-        worker_join(pool.shutdown_pool(ShutdownMode::Drain)).unwrap();
-    }
-
-    #[test]
-    fn strand_preserves_submit_order_across_classes_and_stale_jobs() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let pool = test_pool(3);
-        let strand = Strand::with_state(&pool, "ordered", Vec::<usize>::new());
-        let (started, began) = mpsc::channel();
-        let (go, wait) = mpsc::channel();
-        let first = strand.submit(Class::Visible, Ticket::none(), move |_| {
-            started.send(()).unwrap();
-            wait.recv().unwrap();
-        });
-        began.recv().unwrap();
-        let order = Arc::new(Mutex::new(Vec::new()));
-        let mut jobs = Vec::new();
-        let version = Version::new();
-        let ticket = version.next();
-        version.bump();
-        let stale = strand.submit(Class::Interactive, ticket, |_| {
-            panic!("stale strand job ran")
-        });
-        for (i, class) in [Class::Background, Class::Interactive, Class::Visible]
-            .into_iter()
-            .enumerate()
-        {
-            let order = order.clone();
-            jobs.push(strand.submit(class, Ticket::none(), move |state| {
-                assert_eq!(current_class(), Some(class));
-                assert!(checkpoint().is_ok());
-                state.push(i);
-                order.lock().unwrap().push(i);
-            }));
-        }
-        go.send(()).unwrap();
-        worker_join(first).unwrap();
-        assert_eq!(worker_join(stale), Err(TaskError::Cancelled));
-        for job in jobs {
-            worker_join(job).unwrap();
-        }
-        assert_eq!(*order.lock().unwrap(), [0, 1, 2]);
-        let panicked = strand.submit(Class::Visible, Ticket::none(), |state| {
-            assert_eq!(*state, [0, 1, 2]);
-            state.push(3);
-            panic!("owner state survives unwind");
-        });
-        assert!(matches!(worker_join(panicked), Err(TaskError::Panicked(_))));
-        let after = strand.submit(Class::Visible, Ticket::none(), |state| state.clone());
-        assert_eq!(worker_join(after).unwrap(), [0, 1, 2, 3]);
-        drop(strand);
-        worker_join(pool.shutdown_pool(ShutdownMode::Drain)).unwrap();
-    }
-
-    #[test]
-    fn scope_borrows_and_helps_when_the_only_worker_is_its_caller() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let pool = test_pool(1);
-        let child_pool = pool.clone();
-        let job = pool
-            .submit(Class::Visible, move || {
-                let mut a = 0;
-                let mut b = 0;
-                child_pool.scope(|s| {
-                    s.spawn(|| {
-                        a = 7;
-                        assert_eq!(current_class(), Some(Class::Visible));
-                    });
-                    let child = s.spawn(|| {
-                        b = 11;
-                        13
-                    });
-                    assert_eq!(child.join().unwrap(), 13);
-                    s.spawn(|| {
-                        s.spawn(|| assert!(checkpoint().is_ok()));
-                    });
-                });
-                (a, b)
-            })
-            .unwrap();
-        assert_eq!(worker_join(job).unwrap(), (7, 11));
-        worker_join(pool.shutdown_pool(ShutdownMode::Drain)).unwrap();
-    }
-
-    #[test]
-    fn scope_and_fan_out_wait_for_borrows_on_panic() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let pool = test_pool(2);
-        let child_pool = pool.clone();
-        let job = pool
-            .submit(Class::Visible, move || {
-                let count = AtomicUsize::new(0);
-                assert!(catch_unwind(AssertUnwindSafe(|| child_pool.scope(|s| {
-                    s.spawn(|| {
-                        count.fetch_add(1, Ordering::Relaxed);
-                    });
-                    panic!("scope body");
-                })))
-                .is_err());
-                assert_eq!(count.load(Ordering::Relaxed), 1);
-                assert!(
-                    catch_unwind(AssertUnwindSafe(|| child_pool.fan_out(100, |i| {
-                        if i == 3 {
-                            panic!("batch item");
-                        }
-                        count.fetch_add(1, Ordering::Relaxed);
-                    })))
-                    .is_err()
-                );
-            })
-            .unwrap();
-        worker_join(job).unwrap();
-        worker_join(pool.shutdown_pool(ShutdownMode::Drain)).unwrap();
-    }
-
-    /// A higher-class job queued while every worker runs a lower class's fan-out starts at a
-    /// helper's next item boundary, not once the fan-out ends: with no worker free, nothing
-    /// admits it, so the helpers cannot learn of it from the budget.
-    #[test]
-    fn fan_out_helpers_leave_for_a_queued_higher_class_job() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        // Two Visible permits besides any other test's.
-        if makepad_cpu_budget::limit() < 3 {
-            return;
-        }
-        const N: usize = 2000;
-        let pool = test_pool(2);
-        let (inner_pool, threads, next) = (pool.clone(), Arc::new(Mutex::new(std::collections::HashSet::new())), Arc::new(AtomicUsize::new(0)));
-        let (seen, claimed) = (threads.clone(), next.clone());
-        let batch = pool
-            .submit(Class::Visible, move || {
-                inner_pool.fan_out(N, |_| {
-                    seen.lock().unwrap().insert(std::thread::current().id());
-                    claimed.fetch_add(1, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(1));
-                });
-            })
-            .unwrap();
-        wait_for("the fan-out on both workers", || threads.lock().unwrap().len() == 2);
-        let claimed = next.clone();
-        let interactive = pool
-            .submit(Class::Interactive, move || N - claimed.load(Ordering::SeqCst))
-            .unwrap();
-        let left = worker_join(interactive).unwrap();
-        worker_join(batch).unwrap();
-        assert!(left > N / 2, "the Interactive job waited for the Visible fan-out: {left} of {N} items were left when it started");
-        worker_join(pool.shutdown_pool(ShutdownMode::Drain)).unwrap();
-    }
-
-    /// A crew helper (a job taking task after task on a worker) learns at its task boundary that a
-    /// higher-class job waits for a worker, though no permit waits: every worker is busy. Before
-    /// it, an Interactive job waited 8 s behind 14 Visible helpers that checkpointed
-    /// every few ms.
-    #[test]
-    fn a_long_job_learns_a_higher_class_job_waits_for_its_worker() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        if makepad_cpu_budget::limit() < 2 {
-            return;
-        }
-        let pool = test_pool(1);
-        let started = Arc::new(AtomicBool::new(false));
-        let seen = started.clone();
-        let helper = pool
-            .submit(Class::Visible, move || {
-                let before = worker_wanted();
-                seen.store(true, Ordering::SeqCst);
-                // its task boundaries: it leaves once it learns of the queued job
-                wait_for("the helper to learn a higher-class job waits for its worker", worker_wanted);
-                before
-            })
-            .unwrap();
-        wait_for("the helper on the only worker", || started.load(Ordering::SeqCst));
-        let interactive = pool.submit(Class::Interactive, worker_wanted).unwrap();
-        assert!(!worker_join(helper).unwrap(), "nothing waited when the helper started");
-        assert!(!worker_join(interactive).unwrap(), "the Interactive job itself is not asked to leave");
-        assert!(!worker_wanted(), "off a pool worker, with no job, nothing is wanted");
-        worker_join(pool.shutdown_pool(ShutdownMode::Drain)).unwrap();
-    }
-
-    #[test]
-    fn fan_out_finishes_when_all_helpers_yield_to_visible_work() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        // Smaller budgets cannot admit even one Background helper alongside its caller.
-        let helpers = (makepad_cpu_budget::limit() as usize)
-            .saturating_sub(3)
-            .min(2);
-        if helpers == 0 {
-            return;
-        }
-        let pool = test_pool(helpers + 1);
-        let child_pool = pool.clone();
-        let job = pool
-            .submit(Class::Background, move || {
-                let caller = std::thread::current().id();
-                let arrived = AtomicUsize::new(0);
-                let caller_started = AtomicBool::new(false);
-                let pressure_ready = AtomicBool::new(false);
-                let seen = Mutex::new(Vec::new());
-                let barrier = std::sync::Barrier::new(helpers + 1);
-                child_pool.fan_out(256, |i| {
-                    seen.lock().unwrap().push(i);
-                    if std::thread::current().id() == caller
-                        && !caller_started.swap(true, Ordering::Relaxed)
-                    {
-                        barrier.wait();
-                        let held = HeldTokens::new((makepad_cpu_budget::cores() as usize).saturating_sub(helpers + 1), "batch occupant");
-                        let (release, released) = mpsc::channel();
-                        let waiter = std::thread::spawn(move || {
-                            let permit = makepad_cpu_budget::admit(makepad_cpu_budget::VISIBLE, makepad_cpu_budget::APP, "batch waiter");
-                            let _ = released.recv();
-                            makepad_cpu_budget::release(permit);
-                        });
-                        let permit = JOB.with(|j| j.borrow().as_ref().unwrap().permit.unwrap());
-                        wait_for("higher class waiting for the batch", || makepad_cpu_budget::should_yield(permit));
-                        pressure_ready.store(true, Ordering::Release);
-                        // Keep the caller in its first item so both helpers must
-                        // relinquish their permits before the caller checkpoints.
-                        wait_for("all batch helpers to leave", || {
-                            child_pool
-                                .inner
-                                .state
-                                .lock()
-                                .unwrap()
-                                .running
-                                .iter()
-                                .flatten()
-                                .count()
-                                == 1
-                        });
-                        drop(held);
-                        release.send(()).unwrap();
-                        waiter.join().unwrap();
-                    } else if std::thread::current().id() != caller
-                        && arrived.fetch_add(1, Ordering::SeqCst) < helpers
-                    {
-                        barrier.wait();
-                        spin_for("the pressure on the batch", || pressure_ready.load(Ordering::Acquire));
-                    }
-                });
-                // The contract: every index ran exactly once and the caller returned (here). The
-                // helpers that left come back once the pressure is gone (the helper chain
-                // re-enqueues itself: the fan-out widens again), so how many items they ran
-                // besides their first is timing, not part of it.
-                let mut seen = seen.into_inner().unwrap();
-                seen.sort_unstable();
-                assert_eq!(seen, (0..256).collect::<Vec<_>>());
-            })
-            .unwrap();
-        worker_join(job).unwrap();
-        worker_join(pool.shutdown_pool(ShutdownMode::Drain)).unwrap();
-    }
-
-    #[test]
-    fn input_dispatch_ends_warmup_before_app_work_and_does_not_restart_it() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        use crate::event::{Event, MouseButton, MouseDownEvent, MouseMoveEvent};
-        makepad_cpu_budget::begin_warmup();
-        let before = makepad_cpu_budget::warming();
-        let mut cx = crate::Cx::new(Box::new(|_, event| {
-            if matches!(event, Event::MouseDown(_)) {
-                assert!(!makepad_cpu_budget::warming(), "input restores width before app dispatch");
-            }
-        }));
-        let motion = Event::MouseMove(MouseMoveEvent {
-            abs: Default::default(), lock_delta: Default::default(),
-            window_id: crate::window::WindowId(0, 0), modifiers: Default::default(),
-            time: 0.0, handled: Default::default(),
-        });
-        assert!(!ends_warmup(&motion), "plain motion leaves warm-up alone");
-        assert!(!ends_warmup(&Event::Signal), "worker completion is not interaction");
-        cx.call_event_handler(&motion);
-        assert_eq!(makepad_cpu_budget::warming(), before, "hover is not interaction");
-        let press = Event::MouseDown(MouseDownEvent {
-            abs: Default::default(), button: MouseButton::PRIMARY,
-            window_id: crate::window::WindowId(0, 0), modifiers: Default::default(),
-            time: 1.0, handled: Default::default(),
-        });
-        assert!(ends_warmup(&press), "a press ends warm-up even if another test ended it already");
-        cx.call_event_handler(&press);
-        makepad_cpu_budget::begin_warmup();
-        assert!(!makepad_cpu_budget::warming(), "later compilation cannot restart warm-up");
-        let width = makepad_cpu_budget::background_limit().clamp(1, 3) as usize;
-        let pool = test_pool(width);
-        let (started, began) = mpsc::channel();
-        let mut jobs = Vec::new();
-        let mut releases = Vec::new();
-        for _ in 0..width {
-            let (release, wait) = mpsc::channel();
-            jobs.push(pool.submit(Class::Background, gate_job(started.clone(), wait)).unwrap());
-            releases.push(release);
-        }
-        for _ in 0..width { began.recv_timeout(Duration::from_secs(5)).unwrap(); }
-        for release in releases { release.send(0).unwrap(); }
-        for job in jobs { worker_join(job).unwrap(); }
-        worker_join(pool.shutdown_pool(ShutdownMode::Drain)).unwrap();
-    }
-    #[test]
-    fn admission_waiters_leave_a_worker_for_higher_classes() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let held = HeldTokens::new(makepad_cpu_budget::cores() as usize, "admission gate");
-        let pool = test_pool(3);
-        let (began, started) = mpsc::channel();
-        let bg = pool.submit(Class::Background, || ()).unwrap();
-        wait_for("Background admission waiter", || {
-            pool.inner.state.lock().unwrap().waiting[2]
-        });
-        let visible = pool.submit(Class::Visible, || ()).unwrap();
-        wait_for("Visible admission waiter", || {
-            pool.inner.state.lock().unwrap().waiting[1]
-        });
-        let interactive = pool
-            .submit(Class::Interactive, move || began.send(()).unwrap())
-            .unwrap();
-        wait_for("Interactive admission waiter", || {
-            pool.inner.state.lock().unwrap().waiting[0]
-        });
-        held.give_back_one();
-        started.recv_timeout(Duration::from_secs(5)).unwrap();
-        worker_join(interactive).unwrap();
-        drop(held);
-        worker_join(visible).unwrap();
-        worker_join(bg).unwrap();
-        worker_join(pool.shutdown_pool(ShutdownMode::Drain)).unwrap();
-    }
-
-    #[test]
-    fn scope_wait_releases_its_permit_for_work_that_unblocks_a_child() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        // Two permits let the caller and its child start together.
-        if makepad_cpu_budget::cores() < 2 {
-            return;
-        }
-        let held = HeldTokens::new(makepad_cpu_budget::cores() as usize - 2, "scope gate");
-        let pool = test_pool(3);
-        let child_pool = pool.clone();
-        let job = pool
-            .submit(Class::Interactive, move || {
-                let (started, began) = mpsc::channel();
-                let (go, wait) = mpsc::channel();
-                let value = AtomicUsize::new(0);
-                child_pool.scope(|s| {
-                    let value = &value;
-                    s.spawn(move || {
-                        started.send(()).unwrap();
-                        wait.recv().unwrap();
-                        value.store(42, Ordering::Release);
-                    });
-                    began.recv().unwrap();
-                    child_pool
-                        .submit(Class::Interactive, move || go.send(()).unwrap())
-                        .unwrap()
-                        .detach();
-                });
-                assert_eq!(value.load(Ordering::Acquire), 42);
-            })
-            .unwrap();
-        worker_join(job).unwrap();
-        drop(held);
-        worker_join(pool.shutdown_pool(ShutdownMode::Drain)).unwrap();
-    }
-
-    #[test]
-    fn scoped_cancellation_drops_borrowed_captures_before_returning() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let pool = test_pool(1);
-        let child_pool = pool.clone();
-        let job = pool
-            .submit(Class::Visible, move || {
-                struct Borrowed<'a>(&'a AtomicUsize);
-                impl Drop for Borrowed<'_> {
-                    fn drop(&mut self) {
-                        self.0.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                let dropped = AtomicUsize::new(0);
-                child_pool.scope(|s| {
-                    let borrowed = Borrowed(&dropped);
-                    s.spawn(move || {
-                        drop(borrowed);
-                        panic!("cancelled child ran");
-                    })
-                    .cancel();
-                });
-                assert_eq!(dropped.load(Ordering::Relaxed), 1);
-                child_pool.scope(|s| {
-                    assert!(matches!(
-                        s.spawn(|| panic!("joined panic")).join(),
-                        Err(TaskError::Panicked(_))
-                    ));
-                });
-            })
-            .unwrap();
-        worker_join(job).unwrap();
-        worker_join(pool.shutdown_pool(ShutdownMode::Drain)).unwrap();
-    }
-
-    #[test]
-    fn draining_a_strand_runs_accepted_successors_and_refuses_new_submits() {
-        let _serial = POOL_TESTS.lock().unwrap_or_else(|p| p.into_inner());
-        let pool = test_pool(2);
-        let strand = Strand::new(&pool, "draining");
-        let (started, began) = mpsc::channel();
-        let (go, wait) = mpsc::channel();
-        let first = strand.submit(Class::Visible, Ticket::none(), move |_| {
-            started.send(()).unwrap();
-            wait.recv().unwrap();
-        });
-        began.recv().unwrap();
-        let next = strand.submit(Class::Interactive, Ticket::none(), |_| 42);
-        let shutdown = pool.shutdown(ShutdownMode::Drain);
-        let late = strand.submit(Class::Interactive, Ticket::none(), |_| {
-            panic!("late strand job ran")
-        });
-        assert_eq!(worker_join(late), Err(TaskError::Cancelled));
-        go.send(()).unwrap();
-        worker_join(first).unwrap();
-        assert_eq!(worker_join(next).unwrap(), 42);
-        worker_join(shutdown).unwrap();
-        worker_join(pool.shutdown_pool(ShutdownMode::Drain)).unwrap();
-    }
-}
+#[path = "thread_tests.rs"]
+mod tests;

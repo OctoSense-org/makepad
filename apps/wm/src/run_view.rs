@@ -16,6 +16,48 @@ use makepad_app_host::{ClientId, HostedApp};
 use makepad_studio_protocol::MouseButton;
 use makepad_widgets::*;
 
+#[derive(Default)]
+struct PointerLockOwner(Option<CapturedTile>);
+
+#[derive(Clone, Copy)]
+struct CapturedTile {
+    peer: ClientId,
+    tile: ClientId,
+    widget: WidgetUid,
+}
+
+/// The desktop's pointer was captured (a hosted app locked it) or let go: Desk Link tells its
+/// viewers (`DeskLink::pointer_lock_changed`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointerCaptured(pub bool);
+
+/// The one place the capture changes: the hardware lock follows it, and every change between
+/// captured and free is announced (`PointerCaptured`).
+fn set_capture(cx: &mut Cx, capture: Option<CapturedTile>) {
+    let owner = cx.global::<PointerLockOwner>();
+    let was = owner.0.map(|capture| capture.widget);
+    owner.0 = capture;
+    if was != capture.map(|capture| capture.widget) {
+        cx.lock_mouse_pointer(capture.is_some());
+    }
+    if was.is_some() != capture.is_some() {
+        cx.action(PointerCaptured(capture.is_some()));
+    }
+}
+
+/// The tile (its desk client) holding the pointer captured, if any.
+pub fn captured_tile(cx: &mut Cx) -> Option<ClientId> {
+    cx.global::<PointerLockOwner>().0.map(|capture| capture.tile)
+}
+
+/// Losing the connection releases all its windows' capture, including a later window's.
+pub fn release_client_pointer(cx: &mut Cx, client: ClientId) {
+    if cx.global::<PointerLockOwner>().0.is_some_and(|capture| capture.peer == client || capture.tile == client) {
+        set_capture(cx, None);
+        cx.set_cursor(MouseCursor::Default);
+    }
+}
+
 script_mod! {
     use mod.prelude.widgets_internal.*
     use mod.widgets.*
@@ -39,8 +81,6 @@ script_mod! {
             tex: texture_2d(float)
             tex_scale: instance(vec2(0.0, 0.0))
             tex_size: instance(vec2(1.0, 1.0))
-            host_dpi_factor: instance(1.0)
-            packed_header: instance(1.0)
             // The size the app was last told, in pixels (0: unknown). A frame drawn at
             // another size (an older one, while a resize waits for the app) is shown at
             // its own size from the top-left, not stretched; past its edge the edge
@@ -58,37 +98,13 @@ script_mod! {
             // Premultiplied output, so one multiply fades everything.
             fade: instance(1.0)
             pixel: fn() {
-                let cpos = self.crop_origin + self.pos * self.crop_span
-                let uv = cpos
-                if self.packed_header < 0.5 {
-                    if self.expect_px.x <= 0.0 || self.expect_px.y <= 0.0 {
-                        return self.tex.sample(uv * self.tex_scale) * self.fade
-                    }
-                    let drawn = self.tex_scale * self.tex_size
-                    let px = min(uv * self.expect_px, max(drawn - vec2(0.5), vec2(0.5)))
-                    return self.tex.sample(px / self.tex_size) * self.fade
+                let uv = self.crop_origin + self.pos * self.crop_span
+                if self.expect_px.x <= 0.0 || self.expect_px.y <= 0.0 {
+                    return self.tex.sample(uv * self.tex_scale) * self.fade
                 }
-                let tp1 = self.tex.sample(vec2(0.5 / self.tex_size.x, 0.5 / self.tex_size.y))
-                let tp2 = self.tex.sample(vec2(1.5 / self.tex_size.x, 0.5 / self.tex_size.y))
-                let tp = vec2(tp1.r * 65280.0 + tp1.b * 255.0, tp2.r * 65280.0 + tp2.b * 255.0)
-                if tp.x <= 0.0 || tp.y <= 0.0 {
-                    return #0000
-                }
-                // The mapping uses the ORIGINAL rect size (quad / span),
-                // so texels remain screen-fixed while the quad shrinks.
-                let counter = ((self.rect_size / self.crop_span) * self.host_dpi_factor) / tp
-                let tex_scale = tp / self.tex_size
-                // Row zero carries the child's size tracking pixels. Never
-                // blend that transport metadata (or unused swapchain space)
-                // into the visible window edge.
-                let sample_uv = clamp(uv * tex_scale * counter,
-                    vec2(0.5, 1.5) / self.tex_size,
-                    max(tp - vec2(0.5), vec2(0.5, 1.5)) / self.tex_size)
-                let fb = self.tex.sample(sample_uv)
-                if fb.r == 1.0 && fb.g == 0.0 && fb.b == 1.0 {
-                    return #2 * self.fade
-                }
-                return fb * self.fade
+                let drawn = self.tex_scale * self.tex_size
+                let px = min(uv * self.expect_px, max(drawn - vec2(0.5), vec2(0.5)))
+                return self.tex.sample(px / self.tex_size) * self.fade
             }
         }
         no_fb_view: Splash {
@@ -107,7 +123,7 @@ pub(crate) const ARRIVAL_FADE_SECS: f32 = 0.28;
 pub enum MpRunViewAction {
     ForwardToApp {
         client: ClientId,
-        msg_bin: Vec<u8>,
+        messages: Vec<makepad_studio_protocol::StudioToApp>,
     },
     /// The user clicked this tile (the WM moves focus to it).
     Clicked {
@@ -199,6 +215,8 @@ pub struct MpRunView {
     #[rust]
     remote_cursor: MouseCursor,
     #[rust]
+    pointer_locked: bool,
+    #[rust]
     is_hovered: bool,
     #[rust]
     ime_pos: Option<Vec2d>,
@@ -210,9 +228,10 @@ pub struct MpRunView {
     /// it landed.
     #[rust]
     chrome_press: ChromePresses,
-    /// Whether the window is fullscreen, and what the app was last told (`HostedFullscreen`).
+    /// Whether the window is fullscreen.
     #[rust]
     fullscreen: bool,
+    /// What the target has been told since it first drew (`HostedFullscreen`).
     #[rust]
     told_fullscreen: Option<bool>,
 }
@@ -222,9 +241,6 @@ impl ScriptHook for MpRunView {
         vm.with_cx_mut(|cx| {
             self.draw_app.set_texture(0, &cx.null_texture());
             self.hosted.start(cx);
-            self.draw_app
-                .draw_vars
-                .set_dyn_instance(cx, id!(packed_header), &[1.0f32]);
         });
     }
 }
@@ -234,8 +250,8 @@ impl MpRunView {
     /// its socket. Called after every call into `hosted`.
     fn flush(&mut self, cx: &mut Cx) {
         self.hosted.ensure_beat(cx);
-        for (client, msg_bin) in self.hosted.take_outgoing() {
-            cx.widget_action(self.uid, MpRunViewAction::ForwardToApp { client, msg_bin });
+        for (client, messages) in self.hosted.take_outgoing_messages() {
+            cx.widget_action(self.uid, MpRunViewAction::ForwardToApp { client, messages });
         }
     }
 
@@ -261,36 +277,12 @@ impl MpRunView {
         Some(press)
     }
 
-    /// Send the child a compact-forms message (`HostedParked`, see
-    /// `spacewarp/compact.rs`) on the existing custom channel.
-    pub fn send_parked(&mut self, cx: &mut Cx, msg: &makepad_widgets::makepad_platform::ime::HostedParked) -> bool {
-        if self.hosted.client().is_none() { return false; }
-        self.hosted.send(vec![makepad_studio_protocol::StudioToApp::Custom(msg.to_json())]);
-        self.flush(cx);
-        true
-    }
-
-    /// Did the child present a frame of `size` (points, at `dpi`)? Within two
-    /// pixels: the child's area is snapped to the device grid.
-    pub fn frame_matches(&self, size: Vec2d, dpi: f64) -> bool {
-        self.hosted.presented_px().is_some_and(|[w, h]| {
-            (w as f64 - size.x * dpi).abs() <= 2.0 && (h as f64 - size.y * dpi).abs() <= 2.0
-        })
-    }
-
     /// For `frametrace`: (the size the child was last told, the settled
     /// size requested, the presented frame's pixels, the present serial,
     /// whether it has a frame).
     pub fn trace_sizes(&self) -> (Vec2d, Option<Vec2d>, Option<[u32; 2]>, u64, bool) {
         let (cfg, tsz) = self.hosted.trace_config();
         (cfg, tsz, self.hosted.presented_px(), self.hosted.present_serial(), self.hosted.has_frame())
-    }
-
-    /// Give the child frames of `size` now (a frozen window keeps its child
-    /// configured without drawing it).
-    pub fn configure(&mut self, cx: &mut Cx, size: Vec2d, dpi: f64) {
-        self.hosted.prepare_size(cx, size, dpi);
-        self.flush(cx);
     }
 
     /// The child asked for a frame.
@@ -320,8 +312,10 @@ impl MpRunView {
     /// What a changed target resets in the tile (the protocol state reset
     /// itself in `HostedApp::set_target`).
     fn target_changed(&mut self, cx: &mut Cx, had_target: bool) {
+        self.release_pointer(cx);
         self.app_drawn = false;
         self.sent_focus = None;
+        self.told_fullscreen = None;
         self.remote_cursor = MouseCursor::Default;
         self.is_hovered = false;
         self.ime_pos = None;
@@ -345,9 +339,49 @@ impl MpRunView {
         self.no_fb_view.redraw(cx);
     }
 
+    pub fn request_pointer_lock(&mut self, cx: &mut Cx, peer: ClientId, window_id: usize, locked: bool) {
+        let Some(target) = self.hosted.target().filter(|target| target.window_id == window_id) else { return };
+        if !locked {
+            self.release_pointer(cx);
+        } else if self.host_focused && self.takes_key_focus && self.area.is_valid(cx) && cx.has_key_focus(self.area) {
+            if cx.global::<PointerLockOwner>().0.is_none_or(|capture| capture.widget != self.uid) {
+                log!("wm: client {peer} window {window_id} captured the pointer");
+                set_capture(cx, Some(CapturedTile { peer, tile: target.client, widget: self.uid }));
+                cx.set_cursor(MouseCursor::Hidden);
+            }
+            self.pointer_locked = true;
+        } else {
+            log!("wm: client {peer} window {window_id} asked for the pointer without the keyboard: not captured");
+        }
+    }
+
+    fn release_pointer(&mut self, cx: &mut Cx) {
+        if !std::mem::take(&mut self.pointer_locked) { return; }
+        if let Some(capture) = cx.global::<PointerLockOwner>().0.filter(|capture| capture.widget == self.uid) {
+            log!("wm: client {} released the pointer", capture.peer);
+            set_capture(cx, None);
+            cx.set_cursor(if self.is_hovered { self.remote_cursor } else { MouseCursor::Default });
+        }
+    }
+
+    /// The Desk Link viewer driving the captured pointer let go of it (its window lost the
+    /// focus, it changed tab, it left): the capture ends, and the app is told its window lost
+    /// the focus, as a desktop app is when its OS ends a pointer lock, so it lets go of its own
+    /// and captures again on its next click. The next focus sync tells it focused again.
+    pub fn pointer_lock_lost(&mut self, cx: &mut Cx) {
+        let Some(window_id) = self.hosted.target().map(|target| target.window_id) else { return };
+        if !self.pointer_locked {
+            return;
+        }
+        self.release_pointer(cx);
+        self.hosted.send(vec![makepad_studio_protocol::StudioToApp::WindowFocus { window_id, focused: false }]);
+        self.sent_focus = None;
+        self.flush(cx);
+    }
+
     pub fn set_remote_cursor(&mut self, cx: &mut Cx, cursor: MouseCursor) {
         self.remote_cursor = cursor;
-        if self.is_hovered {
+        if self.is_hovered && !self.pointer_locked {
             cx.set_cursor(self.remote_cursor);
         }
     }
@@ -363,13 +397,11 @@ impl MpRunView {
                 self.draw_app.set_texture(0, &presented.texture);
                 self.draw_app.draw_vars.set_dyn_instance(cx, id!(tex_scale), &presented.tex_scale);
                 self.draw_app.draw_vars.set_dyn_instance(cx, id!(tex_size), &presented.tex_size);
-                self.draw_app.draw_vars.set_dyn_instance(cx, id!(packed_header), &[presented.packed_header]);
             }
             None => {
                 self.draw_app.set_texture(0, &cx.null_texture());
                 self.draw_app.draw_vars.set_dyn_instance(cx, id!(tex_scale), &[0.0f32, 0.0f32]);
                 self.draw_app.draw_vars.set_dyn_instance(cx, id!(tex_size), &[1.0f32, 1.0f32]);
-                self.draw_app.draw_vars.set_dyn_instance(cx, id!(packed_header), &[1.0f32]);
             }
         }
     }
@@ -462,11 +494,15 @@ impl MpRunView {
         true
     }
 
-    fn sync_focus(&mut self, cx: &Cx) {
+    fn sync_focus(&mut self, cx: &mut Cx) {
         let Some(target) = self.hosted.target() else { return; };
         let focused = self.host_focused && self.takes_key_focus && self.area.is_valid(cx) && cx.has_key_focus(self.area);
+        if !focused { self.release_pointer(cx); }
         if self.sent_focus != Some(focused) {
             self.sent_focus = Some(focused);
+            let why = if focused { "" } else if !self.host_focused { ": the WM's own window is not focused" } else if !self.takes_key_focus { ": it takes no keyboard" }
+                else if !self.area.is_valid(cx) { ": its tile has not drawn" } else { ": its tile does not hold the keyboard" };
+            log!("wm: client {} window {} told focused={focused}{why}", self.hosted.client().map_or("?".to_string(), |c| c.to_string()), target.window_id);
             self.hosted.send(vec![makepad_studio_protocol::StudioToApp::WindowFocus {
                 window_id: target.window_id, focused,
             }]);
@@ -476,6 +512,7 @@ impl MpRunView {
     /// Give the keyboard back if this tile holds it -- the AI pane hiding
     /// must not leave its child as the invisible key target.
     pub fn release_keyboard(&mut self, cx: &mut Cx) {
+        self.release_pointer(cx);
         if self.area != Area::Empty && cx.has_key_focus(self.area) {
             cx.set_key_focus(Area::Empty);
         }
@@ -543,7 +580,11 @@ impl MpRunView {
         self.hosted.has_frame()
     }
 
-    pub fn set_app_drawn(&mut self, drawn: bool) {
+    /// The first frame from a new target redraws the tile, so what waits for it (the fullscreen word) goes out.
+    pub fn set_app_drawn(&mut self, cx: &mut Cx, drawn: bool) {
+        if drawn && !self.app_drawn {
+            self.redraw(cx);
+        }
         self.app_drawn = drawn;
     }
 
@@ -586,10 +627,12 @@ impl Widget for MpRunView {
         let target = self.hosted.target();
         // The app draws no caption while its window is fullscreen (`HostedFullscreen`).
         if target.is_some() && self.told_fullscreen != Some(self.fullscreen) {
-            self.told_fullscreen = Some(self.fullscreen);
             self.hosted.send(vec![makepad_studio_protocol::StudioToApp::Custom(
                 makepad_widgets::makepad_platform::ime::HostedFullscreen { window_id: target.map_or(0, |t| t.window_id), on: self.fullscreen }.to_json())]);
             self.flush(cx);
+            if self.app_drawn {
+                self.told_fullscreen = Some(self.fullscreen);
+            }
         }
         if target.is_some() {
             self.hosted.set_geometry(cx, rect, dpi_factor);
@@ -611,9 +654,6 @@ impl Widget for MpRunView {
         let origin = cx.get_current_window_id().map(|w| cx.windows[w].window_geom.position + rect.pos);
         self.hosted.set_screen_origin(origin);
         self.hosted.painted();
-        self.draw_app
-            .draw_vars
-            .set_dyn_instance(cx, id!(host_dpi_factor), &[dpi_factor as f32]);
         let told = self.hosted.trace_config().0 * dpi_factor;
         // the pixels the app draws for the size it was told: rounded, as the hosted shell sizes its frames
         let told = [told.x.round() as u32, told.y.round() as u32];
@@ -733,6 +773,14 @@ impl MpRunView {
             return;
         };
 
+        if let Event::MouseMove(e) = event {
+            if self.pointer_locked && cx.get_global_ref::<PointerLockOwner>().is_some_and(|owner| owner.0.is_some_and(|capture| capture.widget == self.uid)) {
+                if let Some(local) = self.local_from_area(cx, e.abs) {
+                    self.hosted.relative_move(local, e.lock_delta, e.time, &e.modifiers);
+                }
+                return;
+            }
+        }
         match event.hits(cx, self.area) {
             Hit::KeyFocus(_) => {
                 self.redraw(cx);
@@ -840,6 +888,10 @@ impl crate::tile::TileHost for MpRunView {
 
     fn app_drawn(&self) -> bool {
         self.app_drawn
+    }
+
+    fn presents(&self) -> u64 {
+        self.present_serial
     }
 
     fn arrival_fade(&self) -> f32 {

@@ -182,7 +182,8 @@ pub fn prepare(work: &Path, lane: &str, lease: &str, pin: &Pin) -> Result<Vec<(S
     let root = work.join("dev/src");
     if std::fs::symlink_metadata(&root).is_ok() { return Err(format!("overlay: virtual root {} must not exist on disk", root.display())); }
     let mut mounts = String::new();
-    for (repo, sha, at) in std::iter::once(("makepad", pin.makepad.as_str(), root.clone())).chain(pin.commercial.as_deref().map(|sha| ("commercial", sha, root.join("apps/commercial")))) {
+    for (repo, sha, prefix) in pin.repos() {
+        let at = if prefix.is_empty() { root.clone() } else { root.join(crate::nested::dir(repo)) };
         feed(work, repo, sha, lane)?;
         mounts.push_str(&format!("{}\t{}\t{sha}\n", at.display(), path(work, repo).display()));
     }
@@ -191,26 +192,21 @@ pub fn prepare(work: &Path, lane: &str, lease: &str, pin: &Pin) -> Result<Vec<(S
     let state = work.join("dev/lane").join(lane);
     std::fs::create_dir_all(state.join("run")).map_err(|e| layer("makepad", &pin.makepad, "run directory", e))?;
     std::fs::write(state.join("overlay-pin"), pin.key()).map_err(|e| layer("makepad", &pin.makepad, "pin record", e))?;
-    Ok(vec![("MAKEPAD_RUN_HOME".into(), work.join("dev/run-home").to_string_lossy().into_owned()), ("MAKEPAD_RUN_CACHE_MAX".into(), DEV_STORE_MB.to_string()), ("MAKEPAD_RUN_VFS".into(), mounts), ("MAKEPAD_RUN_WORKSPACE".into(), root.to_string_lossy().into_owned()), ("MAKEPAD_RUN_EDITS".into(), edits.to_string_lossy().into_owned())])
+    Ok(vec![("RELAX_HOME".into(), work.join("dev/run-home").to_string_lossy().into_owned()), ("RELAX_VFS".into(), mounts), ("RELAX_WORKSPACE".into(), root.to_string_lossy().into_owned()), ("RELAX_EDITS".into(), edits.to_string_lossy().into_owned())])
 }
-
-/// What the dev store may hold (MB). Every overlay lease of a box shares it, across the JIT builds
-/// the box keeps and each with its own stores (one build's whole set: up to 6.5 GB), so the single
-/// app's default cap evicted what the session before had just stored: the next one started cold
-/// (Fab 12 s against 2 s, 11-04). A low disk takes it back first (disk.rs).
-pub const DEV_STORE_MB: u64 = super::jitstore::KEEP as u64 * 8 * 1024;
 
 pub fn pin(work: &Path, lane: &str) -> Result<Pin, String> {
     let text = std::fs::read_to_string(work.join("dev/lane").join(lane).join("overlay-pin")).map_err(io)?;
     Pin::parse(text.trim()).ok_or_else(|| format!("overlay {lane}: no pinned commits"))
 }
 
-/// Release a stopped lane's retained refs; other readers and pins keep their objects.
+/// Release a stopped lane's retained refs in each repository's dev store; other readers and pins
+/// keep their objects.
 pub fn forget(work: &Path, lane: &str) -> Result<(), String> {
     let key = format!("devhub:{lane}");
-    for repo in ["makepad", "commercial"] {
-        let dst = path(work, repo);
-        if !dst.exists() { continue; }
+    let stores = std::fs::read_dir(work.join("dev/git")).into_iter().flatten().flatten();
+    for repo in stores.filter_map(|e| e.file_name().to_str()?.strip_suffix(".relaxgit").filter(|r| git::valid_repo(r)).map(str::to_string)) {
+        let dst = path(work, &repo);
         let _lock = super::jitstore::lock(&dst.with_extension("feed-lock"))?;
         let Some(held) = open_counted(&dst, &|_| false).map_err(io)? else { continue };
         let Some(reference) = held.index.refs.iter().find(|r| r.key == key).cloned() else { continue };
@@ -219,30 +215,23 @@ pub fn forget(work: &Path, lane: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn repo_path<'a>(pin: &'a Pin, path: &'a str) -> (&'static str, &'a str, &'a str) {
-    match (pin.commercial.as_deref(), path.strip_prefix("apps/commercial/")) {
-        (Some(sha), Some(rel)) => ("commercial", sha, rel),
-        _ => ("makepad", &pin.makepad, path),
-    }
-}
-
 /// The store with the pin's path table only.
 fn open(work: &Path, repo: &str, sha: &str) -> Result<Store, String> {
     let oid = store::from_hex(sha).ok_or("invalid pin")?;
     open_counted(&path(work, repo), &|c| *c == oid).map_err(|e| layer(repo, sha, "RELAXGIT open", e))?.ok_or_else(|| layer(repo, sha, "RELAXGIT open", "missing store"))
 }
 
-/// The pin's blob of each tree path `keep` takes (the commercial store's under `apps/commercial/`).
+/// The pin's blob of each tree path `keep` takes (a nested repository's store's under `apps/<name>/`).
 /// A ship-done asks about the paths it ships: building every path's entry (~20k) each time was
 /// most of a live edit's ship-done on the node (11-04).
 pub fn bases(work: &Path, pin: &Pin, keep: &dyn Fn(&str) -> bool) -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
-    for (repo, sha, prefix) in std::iter::once(("makepad", pin.makepad.as_str(), "")).chain(pin.commercial.as_deref().map(|s| ("commercial", s, "apps/commercial/"))) {
+    for (repo, sha, prefix) in pin.repos() {
         let s = open(work, repo, sha)?;
         let oid = store::from_hex(sha).ok_or("invalid pin")?;
         let table = s.index.table(&oid).ok_or_else(|| layer(repo, sha, "RELAXGIT table", "commit not kept"))?;
-        let mut full = prefix.to_string();
-        for e in table.iter().filter(|e| e.mode != 0o160000 && !(repo == "makepad" && pin.commercial.is_some() && e.path.starts_with("apps/commercial/"))) {
+        let mut full = prefix.clone();
+        for e in table.iter().filter(|e| e.mode != 0o160000 && !(repo == "makepad" && pin.repo_of(&e.path).0 != "makepad")) {
             full.truncate(prefix.len());
             full.push_str(&e.path);
             if keep(&full) { out.insert(full.clone(), store::hex(&e.oid)); }
@@ -254,18 +243,19 @@ pub fn bases(work: &Path, pin: &Pin, keep: &dyn Fn(&str) -> bool) -> Result<BTre
 /// Keep each store index open while reading the pin's manifests.
 pub struct Blobs {
     pin: Pin,
-    makepad: Store,
-    commercial: Option<Store>,
+    /// each repository of the pin's store, by name
+    stores: BTreeMap<String, Store>,
 }
 
 impl Blobs {
     pub fn open(work: &Path, pin: &Pin) -> Result<Self, String> {
-        Ok(Self { pin: pin.clone(), makepad: open(work, "makepad", &pin.makepad)?, commercial: pin.commercial.as_deref().map(|sha| open(work, "commercial", sha)).transpose()? })
+        let stores = pin.repos().into_iter().map(|(repo, sha, _)| -> Result<(String, Store), String> { Ok((repo.to_string(), open(work, repo, sha)?)) }).collect::<Result<BTreeMap<_, _>, String>>()?;
+        Ok(Self { pin: pin.clone(), stores })
     }
 
     pub fn read(&self, path: &str, oid: &str) -> Result<Vec<u8>, String> {
-        let (repo, sha, _) = repo_path(&self.pin, path);
-        let s = if repo == "commercial" { self.commercial.as_ref().ok_or("missing commercial store")? } else { &self.makepad };
+        let (repo, sha, _) = self.pin.repo_of(path);
+        let s = self.stores.get(repo).ok_or_else(|| format!("missing {repo} store"))?;
         let oid = store::from_hex(oid).ok_or("invalid blob")?;
         s.object(&oid).map_err(io)?.map(|(_, b)| b).ok_or_else(|| layer(repo, sha, "RELAXGIT blob", path))
     }
@@ -281,6 +271,18 @@ fn files(dir: &Path, rel: &str, out: &mut Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// Removes the folders above `rel` in `dir` that its removal left empty, up to `dir`.
+fn prune_up(dir: &Path, rel: &str) -> Result<(), String> {
+    let mut at = Path::new(rel).parent();
+    while let Some(p) = at.filter(|p| !p.as_os_str().is_empty()) {
+        let full = dir.join(p);
+        if std::fs::read_dir(&full).map_err(io)?.next().is_some() { break; }
+        std::fs::remove_dir(&full).map_err(io)?;
+        at = p.parent();
+    }
+    Ok(())
+}
+
 fn prune_empty(dir: &Path) -> Result<bool, String> {
     let mut empty = true;
     for e in std::fs::read_dir(dir).map_err(io)? {
@@ -291,8 +293,20 @@ fn prune_empty(dir: &Path) -> Result<bool, String> {
     Ok(empty)
 }
 
+/// The paths the lease's last ship shipped or deleted, kept in its overlay beside the ledger
+/// ([`finish`]): what the next ship may take back. The VFS hides `.makepad-run-*` from the program.
+const SHIPPED: &str = ".makepad-run-shipped";
+
 /// A ship is the entire uncommitted set, including whiteouts and each path's pinned base blob.
 /// `dir`: the lease's overlay. Returns which source that makes ([`super::ship::source_id`]).
+///
+/// The overlay also holds what the program wrote into its virtual folders (the VFS puts those
+/// writes there, each with its record or whiteout in the ledger: an app's asset store, a game's
+/// session files). A ship takes back only what the lease's last ship put there ([`SHIPPED`]) and
+/// this one does not ship, and what it deletes; the program's own files, records and whiteouts
+/// stay. A live session that took every file but the ship's away lost its asset store and its
+/// game's session at its next save: "not found: server object", and every game edit after it
+/// "could not save ...: entity not found" until a relaunch (11-22).
 pub fn finish(work: &Path, dir: &Path, pin: &Pin, staged: &Path, shipped: &[String], deleted: &[String], sent_bases: &makepad_strict_json::Value) -> Result<String, String> {
     let dir = dir.to_path_buf();
     let asked: HashSet<&str> = shipped.iter().chain(deleted).map(String::as_str).collect();
@@ -307,12 +321,22 @@ pub fn finish(work: &Path, dir: &Path, pin: &Pin, staged: &Path, shipped: &[Stri
     let keep: HashSet<_> = shipped.iter().map(String::as_str).collect();
     if let Some(p) = deleted.iter().find(|p| keep.contains(p.as_str())) { return Err(format!("overlay: {p} is both shipped and deleted")); }
     for p in shipped { if !std::fs::symlink_metadata(staged.join(p)).is_ok_and(|m| !m.is_dir()) { return Err(format!("overlay: {p} was not shipped")); } }
-    let mut held = Vec::new();
-    files(&dir, "", &mut held)?;
-    for p in held.iter().filter(|p| !keep.contains(p.as_str()) && !matches!(p.as_str(), ".makepad-run-edits" | ".makepad-run-deleted")) {
-        std::fs::remove_file(dir.join(p)).map_err(io)?;
+    let theirs = |name: &str| {
+        let path = dir.join(name);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(format!("edits ledger {}: {}", path.display(), io(e))),
+        }
+    };
+    let before: BTreeSet<String> = theirs(SHIPPED)?.lines().map(str::to_string).collect();
+    for p in before.iter().map(String::as_str).chain(deleted.iter().map(String::as_str)).filter(|p| !keep.contains(p)) {
+        let at = dir.join(p);
+        if std::fs::symlink_metadata(&at).is_ok_and(|m| !m.is_dir()) {
+            std::fs::remove_file(&at).map_err(io)?;
+            prune_up(&dir, p)?;
+        }
     }
-    prune_empty(&dir)?;
     for p in shipped {
         let (src, dst) = (staged.join(p), dir.join(p));
         std::fs::create_dir_all(dst.parent().unwrap()).map_err(io)?;
@@ -330,11 +354,20 @@ pub fn finish(work: &Path, dir: &Path, pin: &Pin, staged: &Path, shipped: &[Stri
             std::fs::rename(&tmp, &dst).map_err(io)?;
         }
     }
-    // the edits ledger last: its rename commits the ship (a live JIT that sees it moved takes
-    // every file and the deleted list as whole, without waiting for them to settle)
-    for (name, text) in [(".makepad-run-deleted", deleted.iter().map(|p| format!("{p}\n")).collect()), (".makepad-run-edits", records)] {
-        let tmp = dir.join(format!("{name}.tmp"));
-        std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, dir.join(name))).map_err(io)?;
+    // the program's own records and whiteouts (none a ship's, now or before) stay beside the ship's
+    let ours = |p: &str| !before.contains(p) && !asked.contains(p);
+    let mut now: Vec<&str> = asked.iter().copied().collect();
+    now.sort_unstable();
+    let shipped_text = now.iter().map(|p| format!("{p}\n")).collect::<String>();
+    {
+        let held = relax_base::vfs::LedgerLock::take(&dir).map_err(io)?;
+        let records: String = theirs(".makepad-run-edits")?.lines().filter(|l| l.split_once('\t').is_some_and(|(p, _)| ours(p))).map(|l| format!("{l}\n")).chain(std::iter::once(records)).collect();
+        let gone: String = theirs(".makepad-run-deleted")?.lines().filter(|p| ours(p)).map(|p| format!("{p}\n")).chain(deleted.iter().map(|p| format!("{p}\n"))).collect();
+        // the edits ledger last: its rename commits the ship (a live JIT that sees it moved takes
+        // every file and the deleted list as whole, without waiting for them to settle)
+        for (name, text) in [(SHIPPED, shipped_text), (".makepad-run-deleted", gone), (".makepad-run-edits", records)] {
+            held.replace(name, &text).map_err(io)?;
+        }
     }
     if staged.is_dir() {
         let mut old = Vec::new();
@@ -342,7 +375,7 @@ pub fn finish(work: &Path, dir: &Path, pin: &Pin, staged: &Path, shipped: &[Stri
         for p in old.iter().filter(|p| !keep.contains(p.as_str())) { std::fs::remove_file(staged.join(p)).map_err(io)?; }
         prune_empty(staged)?;
     }
-    Ok(super::ship::source_in(&dir, &pin.key(), shipped, deleted))
+    Ok(super::ship::source_from_stage(&dir, staged, &pin.key(), shipped, deleted))
 }
 
 fn hash(bytes: &[u8]) -> String { makepad_network::digest::sha256_hash(bytes)[..8].iter().map(|b| format!("{b:02x}")).collect() }
@@ -374,7 +407,7 @@ pub fn why(work: &Path, lane: &str, rel: &str) -> Result<Vec<String>, String> {
 
 fn why_at_pin(work: &Path, lane: &str, rel: &str) -> Result<String, String> {
     let pin = pin(work, lane)?;
-    let (repo, sha, path) = repo_path(&pin, rel);
+    let (repo, sha, path) = pin.repo_of(rel);
     let s = open(work, repo, sha)?;
     let oid = store::from_hex(sha).ok_or("invalid pin")?;
     let table = s.index.table(&oid).ok_or_else(|| layer(repo, sha, "RELAXGIT table", "commit not kept"))?;
@@ -385,7 +418,7 @@ fn why_at_pin(work: &Path, lane: &str, rel: &str) -> Result<String, String> {
 
 pub fn status(work: &Path, lane: &str) -> Result<Vec<String>, String> {
     let pin = pin(work, lane)?;
-    let mut out = vec![format!("{lane}: makepad {}{}", pin.makepad, pin.commercial.as_ref().map_or(String::new(), |s| format!(", commercial {s}")))];
+    let mut out = vec![format!("{lane}: {}", pin.repos().iter().map(|(repo, sha, _)| format!("{repo} {sha}")).collect::<Vec<_>>().join(", "))];
     let held = super::jitstore::Store::new(work).snapshot().ids;
     let (selected, _) = super::loaders::overlay_id(work, &pin)?;
     out.push(format!("dev JIT keys: {}", if held.is_empty() { "none".into() } else { held.join(", ") }));
@@ -405,7 +438,7 @@ fn status_of(pin: &Pin, dir: &Path, out: &mut Vec<String>) -> Result<(), String>
     for p in &paths { out.push(format!("overlay {p} sha256 {}", hash(&content(&dir.join(p))?))); }
     let deleted = whiteouts(dir);
     for p in &deleted { out.push(format!("whiteout {p}")); }
-    for (repo, sha, prefix) in std::iter::once(("makepad", pin.makepad.as_str(), "")).chain(pin.commercial.as_deref().map(|s| ("commercial", s, "apps/commercial/"))) {
+    for (repo, sha, prefix) in pin.repos() {
         let work_tip = run(repo, &["rev-parse", "--verify", git::SYNCED_REF])?;
         out.push(format!("diff vs work {repo} {}", work_tip.trim()));
         let diff = run(repo, &["diff", "--name-status", "--no-renames", "-z", work_tip.trim(), sha])?;
@@ -413,7 +446,7 @@ fn status_of(pin: &Pin, dir: &Path, out: &mut Vec<String>) -> Result<(), String>
         let words: Vec<_> = diff.split('\0').filter(|s| !s.is_empty()).collect();
         for pair in words.chunks_exact(2) {
             let p = format!("{prefix}{}", pair[1]);
-            if repo_path(pin, &p).0 == repo { effective.insert(p, pair[0].into()); }
+            if pin.repo_of(&p).0 == repo { effective.insert(p, pair[0].into()); }
         }
         let work_blobs = run(repo, &["ls-tree", "-r", "-z", work_tip.trim()])?;
         let index: BTreeMap<_, _> = work_blobs.split('\0').filter_map(|s| {
@@ -422,7 +455,7 @@ fn status_of(pin: &Pin, dir: &Path, out: &mut Vec<String>) -> Result<(), String>
             let mode = u32::from_str_radix(words.next()?, 8).ok()?;
             Some((format!("{prefix}{p}"), (mode, words.nth(1)?.to_string())))
         }).collect();
-        for p in paths.iter().chain(&deleted).filter(|p| repo_path(pin, p).0 == repo) {
+        for p in paths.iter().chain(&deleted).filter(|p| pin.repo_of(p).0 == repo) {
             let old = index.get(p);
             let code = if deleted.contains(p) { old.map(|_| "D") } else {
                 let bytes = content(&dir.join(p))?;
@@ -430,7 +463,7 @@ fn status_of(pin: &Pin, dir: &Path, out: &mut Vec<String>) -> Result<(), String>
                 blob.extend_from_slice(&bytes);
                 let meta = std::fs::symlink_metadata(dir.join(p)).map_err(io)?;
                 #[cfg(unix)]
-                let executable = { use std::os::unix::fs::PermissionsExt; meta.permissions().mode() & 0o111 != 0 };
+                let executable = super::ship::is_exec(&meta);
                 #[cfg(not(unix))]
                 let executable = old.is_some_and(|(mode, _)| *mode == 0o100755);
                 let mode = if meta.file_type().is_symlink() { 0o120000 } else if executable { 0o100755 } else { 0o100644 };

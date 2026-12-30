@@ -10,8 +10,10 @@
 mod builders;
 mod float;
 mod num;
+mod num_buffer;
 
 pub use builders::{DebugList, DebugMap, DebugSet, DebugStruct, DebugTuple};
+pub use num_buffer::{NumBuffer, NumBufferTrait};
 
 use crate::cell::{Cell, Ref, RefCell, RefMut, UnsafeCell};
 use crate::marker::PhantomData;
@@ -108,7 +110,7 @@ pub mod rt {
 
     /// A type-erased argument: a pointer to the value and its formatting function.
     #[derive(Copy, Clone)]
-    #[cfg_attr(not(relax_check), lang = "format_argument")]
+    #[lang = "format_argument"]
     pub struct Argument<'a> {
         value: *const u8,
         formatter: fn(*const u8, &mut Formatter<'_>) -> Result,
@@ -166,13 +168,15 @@ pub mod rt {
     }
 }
 
+// Only a format string with explicit options needs to link the spec decoder.
+type FormatSpec = fn(&mut Formatter<'_>, &rt::Placeholder, &[rt::Argument<'_>]) -> Result;
+
 /// A precompiled format string and its arguments.
 #[derive(Copy, Clone)]
-#[cfg_attr(not(relax_check), lang = "format_arguments")]
+#[lang = "format_arguments"]
 pub struct Arguments<'a> {
     pieces: &'a [&'static str],
-    /// None = every argument formatted with the default spec, in order
-    fmt: Option<&'a [rt::Placeholder]>,
+    fmt: Option<(&'a [rt::Placeholder], FormatSpec)>,
     args: &'a [rt::Argument<'a>],
 }
 
@@ -192,7 +196,7 @@ impl<'a> Arguments<'a> {
         args: &'a [rt::Argument<'a>],
         placeholders: &'a [rt::Placeholder],
     ) -> Arguments<'a> {
-        Arguments { pieces, fmt: Some(placeholders), args }
+        Arguments { pieces, fmt: Some((placeholders, run)), args }
     }
     /// The text if there are no arguments.
     pub const fn as_str(&self) -> Option<&'static str> {
@@ -231,54 +235,37 @@ impl<'a> Display for Arguments<'a> {
 
 /// Writes formatted arguments into `output`.
 pub fn write(output: &mut dyn Write, args: Arguments<'_>) -> Result {
-    let mut fmt = Formatter::new(output);
-    let mut idx = 0;
-    match args.fmt {
-        None => {
-            let mut i = 0;
-            while i < args.args.len() {
-                let piece = if i < args.pieces.len() { args.pieces[i] } else { "" };
-                if !piece.is_empty() {
-                    fmt.buf.write_str(piece)?;
-                }
-                args.args[i].fmt(&mut fmt)?;
-                idx += 1;
-                i += 1;
+    let len = match args.fmt {
+        Some((specs, _)) => specs.len(),
+        None => args.args.len(),
+    };
+    if len != 0 {
+        let mut fmt = Formatter::new(output);
+        let mut i = 0;
+        while i < len {
+            if i < args.pieces.len() && !args.pieces[i].is_empty() {
+                fmt.buf.write_str(args.pieces[i])?;
             }
-        }
-        Some(specs) => {
-            let mut i = 0;
-            while i < specs.len() {
-                let piece = if i < args.pieces.len() { args.pieces[i] } else { "" };
-                if !piece.is_empty() {
-                    fmt.buf.write_str(piece)?;
-                }
-                run(&mut fmt, &specs[i], args.args)?;
-                idx += 1;
-                i += 1;
+            match args.fmt {
+                Some((specs, run)) => run(&mut fmt, &specs[i], args.args)?,
+                None => args.args[i].fmt(&mut fmt)?,
             }
+            i += 1;
         }
     }
-    if idx < args.pieces.len() {
-        fmt.buf.write_str(args.pieces[idx])?;
+    if len < args.pieces.len() {
+        output.write_str(args.pieces[len])?;
     }
     Ok(())
 }
 
-fn run(fmt: &mut Formatter<'_>, arg: &rt::Placeholder, args: &[rt::Argument<'_>]) -> Result {
-    fmt.fill = arg.fill;
-    fmt.align = arg.align;
-    fmt.flags = arg.flags;
-    fmt.width = getcount(args, &arg.width);
-    fmt.precision = getcount(args, &arg.precision);
-    let value = &args[arg.position];
-    let r = value.fmt(fmt);
-    fmt.fill = ' ';
-    fmt.align = rt::ALIGN_UNKNOWN;
-    fmt.flags = 0;
-    fmt.width = None;
-    fmt.precision = None;
-    r
+fn run(fmt: &mut Formatter<'_>, spec: &rt::Placeholder, args: &[rt::Argument<'_>]) -> Result {
+    fmt.fill = spec.fill;
+    fmt.align = spec.align;
+    fmt.flags = spec.flags;
+    fmt.width = getcount(args, &spec.width);
+    fmt.precision = getcount(args, &spec.precision);
+    args[spec.position].fmt(fmt)
 }
 
 fn getcount(args: &[rt::Argument<'_>], cnt: &rt::Count) -> Option<usize> {
@@ -323,13 +310,13 @@ pub struct Formatter<'a> {
     buf: &'a mut (dyn Write + 'a),
 }
 
-/// Padding written after the value by `Formatter::padding`.
-pub(crate) struct PostPadding {
+/// A run of fill characters before or after a value.
+pub(crate) struct Padding {
     fill: char,
     padding: usize,
 }
 
-impl PostPadding {
+impl Padding {
     pub(crate) fn write(self, f: &mut Formatter<'_>) -> Result {
         let mut i = 0;
         while i < self.padding {
@@ -387,32 +374,25 @@ impl<'a> Formatter<'a> {
             }
         }
 
-        match self.width {
-            None => {
-                write_prefix(self, sign, prefix)?;
-                self.buf.write_str(buf)
-            }
-            Some(min) if width >= min => {
-                write_prefix(self, sign, prefix)?;
-                self.buf.write_str(buf)
-            }
-            Some(min) if self.sign_aware_zero_pad() => {
-                let old_fill = crate::mem::replace(&mut self.fill, '0');
-                let old_align = crate::mem::replace(&mut self.align, rt::ALIGN_RIGHT);
-                write_prefix(self, sign, prefix)?;
-                let post = self.padding(min - width, Alignment::Right)?;
-                self.buf.write_str(buf)?;
-                post.write(self)?;
-                self.fill = old_fill;
-                self.align = old_align;
-                Ok(())
-            }
-            Some(min) => {
-                let post = self.padding(min - width, Alignment::Right)?;
-                write_prefix(self, sign, prefix)?;
-                self.buf.write_str(buf)?;
-                post.write(self)
-            }
+        let padding = self.width.unwrap_or(0).saturating_sub(width);
+        if padding == 0 {
+            write_prefix(self, sign, prefix)?;
+            return self.buf.write_str(buf);
+        }
+        if self.sign_aware_zero_pad() {
+            let old_fill = crate::mem::replace(&mut self.fill, '0');
+            let old_align = crate::mem::replace(&mut self.align, rt::ALIGN_RIGHT);
+            write_prefix(self, sign, prefix)?;
+            Padding { fill: '0', padding }.write(self)?;
+            self.buf.write_str(buf)?;
+            self.fill = old_fill;
+            self.align = old_align;
+            Ok(())
+        } else {
+            let post = self.padding(padding, Alignment::Right)?;
+            write_prefix(self, sign, prefix)?;
+            self.buf.write_str(buf)?;
+            post.write(self)
         }
     }
 
@@ -448,7 +428,7 @@ impl<'a> Formatter<'a> {
     }
 
     /// Writes the pre-padding and returns the post-padding.
-    pub(crate) fn padding(&mut self, padding: usize, default: Alignment) -> crate::result::Result<PostPadding, Error> {
+    pub(crate) fn padding(&mut self, padding: usize, default: Alignment) -> crate::result::Result<Padding, Error> {
         let align = match self.align {
             rt::ALIGN_LEFT => Alignment::Left,
             rt::ALIGN_RIGHT => Alignment::Right,
@@ -460,12 +440,8 @@ impl<'a> Formatter<'a> {
             Alignment::Right => (padding, 0),
             Alignment::Center => (padding / 2, (padding + 1) / 2),
         };
-        let mut i = 0;
-        while i < pre_pad {
-            self.buf.write_char(self.fill)?;
-            i += 1;
-        }
-        Ok(PostPadding { fill: self.fill, padding: post_pad })
+        Padding { fill: self.fill, padding: pre_pad }.write(self)?;
+        Ok(Padding { fill: self.fill, padding: post_pad })
     }
 
     /// Writes already-formatted number parts (sign + body) with width/zero padding.
@@ -649,6 +625,26 @@ pub trait UpperExp: crate::marker::PointeeSized {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result;
 }
 
+/// A value whose Debug and Display call `f` with the formatter (real core's `fmt::from_fn`).
+pub fn from_fn<F: Fn(&mut Formatter<'_>) -> Result>(f: F) -> FromFn<F> {
+    FromFn(f)
+}
+
+/// What `from_fn` returns. As in real core: no bound on the struct, Debug and Display only.
+pub struct FromFn<F>(F);
+
+impl<F: Fn(&mut Formatter<'_>) -> Result> Debug for FromFn<F> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        (self.0)(f)
+    }
+}
+
+impl<F: Fn(&mut Formatter<'_>) -> Result> Display for FromFn<F> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        (self.0)(f)
+    }
+}
+
 // References forward to the referent.
 impl<'a, T: crate::marker::PointeeSized + Debug> Debug for &'a T {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
@@ -783,13 +779,11 @@ impl Debug for () {
     }
 }
 
-#[cfg(not(relax_check))]
 impl Debug for ! {
     fn fmt(&self, _f: &mut Formatter<'_>) -> Result {
         *self
     }
 }
-#[cfg(not(relax_check))]
 impl Display for ! {
     fn fmt(&self, _f: &mut Formatter<'_>) -> Result {
         *self

@@ -1,5 +1,5 @@
 //! pair256: V128 halves fused into 256-bit AVX instructions compute bit-for-bit what the halves
-//! compute. Each function runs with the pass and without it (`MAKEPAD_RUN_OPT=-pair256`) on the
+//! compute. Each function runs with the pass and without it (`RELAX_OPT=-pair256`) on the
 //! host; the pass must fire (a V256 vreg appears) where the halves pair up.
 #![cfg(all(target_arch = "x86_64", unix))]
 use relax_backend::{exec::Code, rir::*};
@@ -17,7 +17,7 @@ fn options(pair: bool) -> relax_session::Options {
 }
 
 fn compile(options: &relax_session::Options, f: &Func) -> Code {
-    let env = relax_backend::x64::Env { slots: SlotsPtr::NONE, tls_key: 0, tls_slow: 0, resume: 0, opt_regs: true, syms: 0, sym_class: 0, near: false };
+    let env = relax_backend::x64::Env::standalone(true);
     let c = relax_backend::x64::compile(options, f, &env).unwrap();
     assert!(c.relocs.is_empty());
     Code::new(&c.code).unwrap()

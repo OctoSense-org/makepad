@@ -720,6 +720,9 @@ pub struct SegmentedControl {
     /// The answers, in order.
     #[live]
     pub options: Vec<String>,
+    /// The options behind the last draw's accessible segment keys.
+    #[rust]
+    drawn_options: Vec<String>,
     /// Optional accessible names parallel to the visible options.
     #[live]
     pub option_names: Vec<String>,
@@ -907,12 +910,31 @@ impl Widget for SegmentedControl {
     fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
         use a11y_tree::{ActionResult, Actions};
         if self.disabled { return ActionResult::Disabled; }
-        if request.action != Actions::PRESS && request.action != Actions::SELECT { return ActionResult::Unhandled; }
-        let Some(index) = cx.a11y.action_part_key(request.node).and_then(|k| k.checked_sub(1)) else {
+        if request.node == a11y_tree::NodeId::widget(self.uid.0)
+            || !matches!(request.action, Actions::PRESS | Actions::SELECT | Actions::TOGGLE)
+        {
             return ActionResult::Unhandled;
+        }
+        if self.options != self.drawn_options {
+            log!("SegmentedControl: accessible segment options changed since the last draw");
+            return ActionResult::Unsupported;
+        }
+        let index = cx.a11y.action_part_key(request.node)
+            .and_then(|key| usize::try_from(key.checked_sub(1)?).ok())
+            .filter(|&i| i < self.options.len());
+        let Some(index) = index else {
+            log!("SegmentedControl: no option for accessible segment {:?}", request.node);
+            return ActionResult::Unsupported;
         };
-        if index as usize >= self.options.len() { return ActionResult::Unsupported; }
-        self.press(cx, index as usize);
+        if request.action == Actions::TOGGLE { return ActionResult::Unsupported; }
+        if request.action == Actions::SELECT && self.selection == ChipSelection::Multi {
+            if !self.is_on(index) {
+                self.press(cx, index);
+                self.mixed = false;
+            }
+        } else {
+            self.press(cx, index);
+        }
         ActionResult::Handled
     }
 
@@ -936,6 +958,10 @@ impl Widget for SegmentedControl {
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
         if !self.visible {
             return DrawStep::done();
+        }
+        if self.options != self.drawn_options {
+            cx.a11y.retire_parts(self.uid.0);
+            self.drawn_options.clone_from(&self.options);
         }
         let mut widths = self.segment_widths(cx);
         let gap = self.inset;
@@ -1125,7 +1151,7 @@ impl Widget for SegmentedControl {
                 }
             }
             Hit::FingerDown(fe) if fe.is_primary_hit() => {
-                cx.set_key_focus(self.draw_bg.area());
+                cx.set_key_focus_from_user(self.draw_bg.area());
                 // The segments were placed where the row was first laid
                 // out; a parent that aligns its children (centred, or after
                 // a Fill sibling) moves the row afterwards. Place the press
@@ -1455,6 +1481,103 @@ impl MenuButtonRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn button_group_stale_option_press_is_refused() {
+        use a11y_tree::{mirror::Tree, ActionArg, ActionRequest, ActionResult, Actions as A, Node, NodeId, Role};
+        use makepad_platform::a11y::{semantic_rect, snapshot_rect};
+
+        let mut cx = Cx::new(Box::new(|cx, event| {
+            if let Event::Actions(actions) = event {
+                for action in actions.iter().filter_map(|a| a.as_widget_action()) {
+                    if let Some(SegmentedControlAction::Selected(i)) = action.action.downcast_ref() {
+                        cx.global::<Vec<usize>>().push(*i);
+                    }
+                }
+            }
+            if let Some(root) = cx.get_global_ref::<WidgetRef>().cloned() {
+                root.handle_event(cx, event, &mut Scope::empty());
+            }
+        }));
+        cx.init_cx_os();
+        cx.with_vm(crate::script_mod);
+        let root = cx.with_vm(|vm| {
+            let value = crate::script_eval!(vm, {
+                use mod.widgets.*
+                SegmentedControl{options: ["First" "Old"]}
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        cx.set_global(root.clone());
+        let group = root.as_segmented_control();
+        let owner = NodeId::widget(root.widget_uid().0);
+        let window = WindowHandle::new(&mut cx);
+        let window_id = window.window_id();
+        let window_uid = WidgetUid::new();
+        let mut target = crate::ui_checks::UiCheckTarget::new(&mut cx);
+        let mut tree = Tree::new();
+        cx.a11y.set_consumers(a11y_tree::consumer::TEST);
+        let mut draw = |cx: &mut Cx, malformed_key: bool| {
+            cx.a11y.begin_frame();
+            let token = cx.a11y.begin_node(window_uid.0, None);
+            cx.a11y.begin_window(window_id);
+            if malformed_key {
+                // Publish a hittable segment whose key cannot name an option.
+                let group_token = cx.a11y.begin_node(owner.uid(), None);
+                let bounds = semantic_rect(root.area().rect(cx));
+                assert!(!bounds.is_empty(), "a pointer fallback would have a target");
+                let part = Node { role: Role::Tab, bounds, ..Default::default() };
+                cx.a11y.set_part(group_token, 0, None, part, Area::Empty, || WidgetUid::new().0);
+                cx.a11y.end_node(group_token, Node { role: Role::TabList, ..Default::default() }, root.area());
+            } else {
+                target.draw(cx, &root, dvec2(160.0, 40.0));
+            }
+            cx.a11y.end_window();
+            cx.a11y.end_node(token, Node { role: Role::Window, ..Default::default() }, Area::Empty);
+            let mut a11y = std::mem::take(&mut cx.a11y);
+            a11y.finish_frame(Area::Empty, |_| None, |area| snapshot_rect(&area, cx).map(semantic_rect),
+                |_| None, |_, bytes| { tree.apply(a11y_tree::wire::decode_update(&bytes).unwrap()); });
+            cx.a11y = a11y;
+            tree.children(owner).map(|node| node.id).collect::<Vec<_>>()
+        };
+        let act = |cx: &mut Cx, node, action| {
+            cx.dispatch_a11y_action(window_id, ActionRequest { req: 1, node, action, arg: ActionArg::None });
+            let result = cx.take_platform_ops().into_iter().find_map(|op| match op {
+                CxOsOp::A11yActionDone { req: 1, result, .. } => Some(ActionResult::from_u8(result)),
+                _ => None,
+            }).expect("the segment request completed");
+            (result, std::mem::take(cx.global::<Vec<usize>>()))
+        };
+
+        let old = draw(&mut cx, false);
+        assert_eq!(old.len(), 2, "both original options are published");
+        group.borrow_mut().unwrap().options = vec!["First".into(), "New".into()];
+        for action in [A::PRESS, A::SELECT, A::TOGGLE] {
+            assert_eq!(act(&mut cx, old[1], action), (ActionResult::Unsupported, vec![]),
+                "a direct options assignment refuses {action:?} before drawing");
+        }
+        let fresh = draw(&mut cx, false);
+        for id in old {
+            assert_eq!(act(&mut cx, id, A::PRESS), (ActionResult::NoSuchNode, vec![]), "every old segment was retired");
+        }
+        assert_eq!(act(&mut cx, fresh[1], A::PRESS), (ActionResult::Handled, vec![1]), "PRESS chooses the new option");
+        assert_eq!(group.selected_text(), "New", "the new label is selected");
+        assert_eq!(draw(&mut cx, false), fresh, "selection alone preserves every segment id");
+        assert_eq!(act(&mut cx, fresh[0], A::SELECT), (ActionResult::Handled, vec![0]), "single SELECT chooses");
+        assert_eq!(act(&mut cx, fresh[0], A::SELECT), (ActionResult::Handled, vec![]), "single SELECT is idempotent");
+        assert_eq!(act(&mut cx, fresh[1], A::TOGGLE), (ActionResult::Unsupported, vec![]), "TOGGLE cannot click a segment");
+
+        group.borrow_mut().unwrap().selection = ChipSelection::Multi;
+        assert_eq!(act(&mut cx, fresh[1], A::SELECT), (ActionResult::Handled, vec![1]), "multi SELECT turns an option on once");
+        assert_eq!(act(&mut cx, fresh[1], A::SELECT), (ActionResult::Handled, vec![]), "repeated multi SELECT emits nothing");
+        assert!(group.borrow().unwrap().is_on(1), "multi SELECT leaves the option on");
+        assert_eq!(act(&mut cx, fresh[1], A::PRESS), (ActionResult::Handled, vec![1]), "multi PRESS reports the toggle");
+        assert!(!group.borrow().unwrap().is_on(1), "multi PRESS turns the selected option off");
+
+        let malformed = draw(&mut cx, true);
+        assert_eq!(malformed.len(), 1, "the malformed part is published for dispatch");
+        assert_eq!(act(&mut cx, malformed[0], A::PRESS), (ActionResult::Unsupported, vec![]), "an unresolved key cannot click");
+    }
 
     /// The indicator takes its first target instantly — there is nowhere to
     /// slide from — and glides to every later one.

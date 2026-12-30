@@ -12,28 +12,32 @@ use {
         cx_2d::Cx2d,
         cx_draw::CxDraw,
         draw_list_2d::ManyInstances,
+        glyph_capture::CapturedGlyph,
         makepad_platform::*,
+        makepad_platform::font_policy::needs_emoji_presentation,
         makepad_platform::recording_buffer::RecordingBuffer,
         text::{
             color::Color,
             font::FontId,
+            font_face::FontFace,
             font_family::{FontDiagnostics, FontFamilyId},
             fonts::Fonts,
             geom::{Point, Rect as TextRect, Size, Transform},
             layouter::{
                 get_hyphen, BorrowedLayoutParams, LaidoutGlyph, LaidoutRow, LaidoutText,
-                LayoutOptions, Style,
+                LayoutOptions, Style, UncachedLayoutParams,
             },
             line_break::{FollowingContext, PrecedingContext},
             loader::{FontDefinition, FontFamilyDefinition},
-            rasterizer::{AtlasKind, RasterizedGlyph},
-            shaper::ShapedText,
+            rasterizer::{AtlasKind, OutlineSdf, RasterizedGlyph},
+            shaper::{Direction, ShapedText},
             slug_atlas::SlugGlyphCacheResult,
             system_faces::{self, SystemFaceKey, SystemFaceState},
         },
         turtle::*,
         turtle::{Align, Walk},
     },
+    unicode_segmentation::UnicodeSegmentation,
     std::{
         cell::{Cell, RefCell},
         collections::hash_map::DefaultHasher,
@@ -41,6 +45,35 @@ use {
         rc::Rc,
     },
 };
+
+#[derive(Default)]
+struct StockTextShader {
+    generation: Option<u64>,
+    shader: Option<DrawShaderId>,
+}
+
+/// The shader compiled by the registered `DrawText` type default. Objects that
+/// only set values share it; objects with their own shader functions have another
+/// shader and stay in the pixels during capture, since a writer cannot paint them
+/// as flat text. Cached until a reload; made again after one. Where the script VM is
+/// held (a caller inside a script call) it answers what it had, or `None`: then no
+/// glyph is left out of the pixels, and the text is still captured.
+pub fn stock_text_shader(cx: &mut Cx) -> Option<DrawShaderId> {
+    let generation = cx.reload_generation;
+    let cached = cx.global::<StockTextShader>();
+    if cached.generation == Some(generation) {
+        return cached.shader;
+    }
+    let previous = cached.shader;
+    let Some(mut made) = cx.try_with_vm(|vm| DrawText::script_new_with_default(vm)) else {
+        log!("stock_text_shader: the script VM is held, answering the shader made before ({previous:?})");
+        return previous;
+    };
+    made.draw_vars.ensure_compiled(cx);
+    let shader = made.draw_vars.draw_shader_id;
+    *cx.global::<StockTextShader>() = StockTextShader { generation: Some(generation), shader };
+    shader
+}
 
 script_mod! {
     use mod.pod.*
@@ -87,6 +120,8 @@ script_mod! {
 
         pos: varying(vec2f)
         t: varying(vec2f)
+        t_min: varying(vec2f)
+        t_max: varying(vec2f)
         world: varying(vec4f)
 
         radius: uniform(float)
@@ -101,130 +136,66 @@ script_mod! {
         curve_texture: texture_2d(float)
         band_texture: texture_2d(float)
 
-
-
-        vertex: fn() {
-            let use_slug = if self.texture_index > 2.5 {1.0} else {0.0}
-
-            // The baseline on a device pixel, where it lands after layout and scrolling: the
-            // glyph moves by less than half a device pixel, and a row's glyphs all alike.
-            let dpi = max(self.draw_pass.dpi_factor, 0.0001)
-            let baseline = self.rect_pos.y + self.baseline_y + self.draw_list.view_shift.y
-            let quad_pos = vec2(self.rect_pos.x, self.rect_pos.y + floor(baseline * dpi + 0.5) / dpi - baseline)
-
-            let p_raster = mix(quad_pos, quad_pos + self.rect_size, self.geom.pos)
-            let p_clipped_raster = clamp(
-                clamp(p_raster, self.draw_clip.xy, self.draw_clip.zw) + self.draw_list.view_shift,
-                self.draw_list.view_clip.xy,
-                self.draw_list.view_clip.zw
-            )
-            let p_normalized_raster = (p_clipped_raster - self.draw_list.view_shift - quad_pos) / self.rect_size
-
-            let pad_lpx = self.aa_pad_px / dpi
-            let content_rect_pos = quad_pos + vec2(pad_lpx, pad_lpx)
-            let content_rect_size = vec2(
-                max(self.rect_size.x - 2.0 * pad_lpx, 0.0001),
-                max(self.rect_size.y - 2.0 * pad_lpx, 0.0001)
-            )
-            let p_slug = mix(content_rect_pos, content_rect_pos + content_rect_size, self.geom.pos)
-            let jac = vec4(1.0 / content_rect_size.x, 0.0, 0.0, 1.0 / content_rect_size.y)
-            let corner = self.geom.pos * 2.0 - 1.0
-            let normal = if dot(corner, corner) > 0.000001 {
-                corner
-            } else {
-                vec2(1.0, 0.0)
-            }
-            let dilated = self.slug_dilate(p_slug, self.geom.pos, jac, normal)
-            let p_clipped_slug = clamp(
-                clamp(dilated.zw, self.draw_clip.xy, self.draw_clip.zw) + self.draw_list.view_shift,
-                self.draw_list.view_clip.xy,
-                self.draw_list.view_clip.zw
-            )
-            let p_sample_slug = p_clipped_slug - self.draw_list.view_shift
-            let pos_slug = vec2(
-                dilated.x + (p_sample_slug.x - dilated.z) * jac.x,
-                dilated.y + (p_sample_slug.y - dilated.w) * jac.w
-            )
-
-            self.pos = mix(p_normalized_raster, pos_slug, use_slug)
-            self.t = mix(self.t_min, self.t_max, p_normalized_raster.xy)
-            let final_pos = mix(p_clipped_raster, p_clipped_slug, use_slug)
-            self.world = self.draw_list.view_transform * vec4(
-                final_pos.x,
-                final_pos.y,
-                self.glyph_depth + self.draw_call.zbias,
-                1.
-            )
-            self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * self.world)
+        // The glyph's atlas texels as UVs of the atlas as it is now, so a draw recorded before
+        // the atlas grew still samples its glyph. `t`, `t_min` and `t_max` are UVs.
+        set_atlas_uvs: fn(p: vec2) {
+            self.set_phase_uvs(p, 0.0)
         }
 
+        set_phase_uvs: fn(p: vec2, phase: float) {
+            let atlas_size = self.color_texture.size()
+            let offset = vec2(phase * (self.atlas_max.x - self.atlas_min.x), 0.0)
+            self.t_min = (self.atlas_min + offset) / atlas_size
+            self.t_max = (self.atlas_max + offset) / atlas_size
+            self.t = mix(self.t_min, self.t_max, p)
+        }
 
-
-
-
+        // Snap after layout, scrolling and translation. A scaled stand-in or
+        // transformed bitmap needs interpolation and keeps its original position.
+        glyph_position: fn(dpi: float) -> vec3 {
+            let baseline = self.rect_pos.y + self.baseline_y + self.draw_list.view_shift.y
+            if self.texture_index < -1.5 {
+                let m = self.draw_list.view_transform
+                let ex = m * vec4(1.0, 0.0, 0.0, 0.0) - vec4(1.0, 0.0, 0.0, 0.0)
+                let ey = m * vec4(0.0, 1.0, 0.0, 0.0) - vec4(0.0, 1.0, 0.0, 0.0)
+                let delta = self.rect_size * dpi - (self.atlas_max - self.atlas_min)
+                if dot(ex, ex) + dot(ey, ey) + dot(delta, delta) < 0.000001 {
+                    // Align both the pen baseline and the bitmap grid, including
+                    // the fractional bearing between the two.
+                    let shift = self.draw_list.view_shift + (m * vec4(0.0, 0.0, 0.0, 1.0)).xy
+                    let pen = self.rect_pos + vec2(0.0, self.baseline_y) + shift
+                    let phases = -self.texture_index - 1.0
+                    // Scaling and accumulating advances can put the same pen
+                    // a few ulps either side of an exact phase tie.
+                    let device = pen * dpi * vec2(phases, 1.0)
+                    let cell = floor(device + vec2(0.5 + abs(device.x) * #(f32::EPSILON * 4.0), 0.5))
+                    let x = floor((cell.x + 0.5) / phases)
+                    let snapped = vec2(x, cell.y - floor(self.baseline_y * dpi + 0.5)) / dpi
+                    return vec3(snapped - shift, cell.x - x * phases)
+                }
+                return vec3(self.rect_pos, 0.0)
+            }
+            return vec3(self.rect_pos.x, self.rect_pos.y + floor(baseline * dpi + 0.5) / dpi - baseline, 0.0)
+        }
 
         slug_curve_offset: fn() -> float {
-            return self.t_min.x
+            return self.atlas_min.x
         }
 
         slug_curve_count: fn() -> float {
-            return self.t_min.y
+            return self.atlas_min.y
         }
 
         slug_band_offset: fn() -> float {
-            return self.t_max.x
+            return self.atlas_max.x
         }
 
         slug_band_count: fn() -> float {
-            return self.t_max.y
+            return self.atlas_max.y
         }
 
         slug_fill_flags: fn() -> float {
             return self.atlas_plane
-        }
-
-
-
-
-
-
-
-
-
-
-        sample_slug_pixel: fn() {
-            if self.slug_curve_count() < 0.5 {
-                return vec4(0.0, 0.0, 0.0, 0.0)
-            }
-
-            let sample = self.pos
-            let px_x = max(abs(dFdx(sample.x)) + abs(dFdy(sample.x)), 0.00001)
-            let px_y = max(abs(dFdx(sample.y)) + abs(dFdy(sample.y)), 0.00001)
-            // One loop over the supersample grid (4x4, 2x2, or the pixel centre),
-            // so alpha_at and its four curve-scan loops are inlined once. Unrolled
-            // into 21 calls they made Adreno 630's compiler spend ~3.5 s on each
-            // text program. Offsets match the unrolled ones: (i + 0.5) / grid - 0.5 px.
-            let grid = if self.aa_4x4 > 0.5 {4.0} else if self.aa_2x2 > 0.5 {2.0} else {1.0}
-            // 1/grid is exact (1, 1/2, 1/4): offsets and the average round
-            // exactly as the unrolled sums did, and the row index is exact
-            // (no division, which some GPUs approximate).
-            let inv_grid = if self.aa_4x4 > 0.5 {0.25} else if self.aa_2x2 > 0.5 {0.5} else {1.0}
-            var alpha_sum = 0.0
-            var sample_index = 0.0
-            loop {
-                if sample_index >= grid * grid { break }
-                let row = floor(sample_index * inv_grid)
-                let col = sample_index - row * grid
-                let offset = (vec2(col, row) + 0.5 - grid * 0.5) * inv_grid * vec2(px_x, px_y)
-                alpha_sum = alpha_sum + self.alpha_at(sample + offset, px_x, px_y)
-                sample_index = sample_index + 1.0
-            }
-            let alpha_base = clamp(alpha_sum * inv_grid * inv_grid, 0.0, 1.0)
-            let darken = clamp(max(px_x, px_y) * self.stem_darken, 0.0, self.stem_darken_max)
-            let edge_weight = clamp(1.0 - abs(alpha_base * 2.0 - 1.0), 0.0, 1.0)
-            let alpha = clamp(alpha_base + darken * edge_weight, 0.0, 1.0)
-            let color = self.get_color()
-            return vec4(color.rgb * color.a * alpha, color.a * alpha)
         }
 
         get_color: fn() {
@@ -232,6 +203,9 @@ script_mod! {
         }
 
         alpha_at: fn(sample: vec2, px_x: float, px_y: float) -> float {
+            if self.slug_band_count() > 0.5 {
+                return self.alpha_at_bands(sample, px_x, px_y)
+            }
             return self.alpha_at_scan(sample, px_x, px_y)
         }
 
@@ -239,43 +213,224 @@ script_mod! {
             self.fb0 = depth_clip(self.world, self.pixel(), self.depth_clip);
         }
 
+        // A mild S curve for partially covered pixels. Compensate for encoded
+        // blending in opposite directions on light and dark strokes. Both
+        // endpoints stay fixed so the border is clear and solids keep their color.
+        native_coverage: fn(p, color) {
+            let half_texel = vec2(0.5) / self.grayscale_texture.size()
+            let uv = clamp(p, self.t_min + half_texel, self.t_max - half_texel)
+            let a = self.gray_sample(uv, self.atlas_plane)
+            let luma = dot(color.rgb, vec3(0.299, 0.587, 0.114))
+            let bias = (luma - 0.5) * self.sdf_luma_bias * 12.0
+            return clamp(a + a * (1.0 - a) * ((a - 0.5) * 1.25 + bias), 0.0, 1.0)
+        }
+
+        // Theme shaders can also call these with their own sampling offsets.
+        sdf: fn(scale, p, color) {
+            if self.texture_index < -1.5 {
+                return self.native_coverage(p, color)
+            }
+            let half_texel = vec2(0.5) / self.grayscale_texture.size()
+            return self.field_coverage(scale, p, color, self.atlas_plane, self.t_min + half_texel, self.t_max - half_texel)
+        }
+
+        msdf: fn(scale, p, color) {
+            let half_texel = vec2(0.5) / self.msdf_texture.size()
+            return self.field_coverage(scale, p, color, 3.0, self.t_min + half_texel, self.t_max - half_texel)
+        }
+
         sample_text_pixel: fn() {
+            if self.texture_index < -1.5 {
+                let c = self.get_color()
+                return self.native_coverage(self.t.xy, c) * vec4(c.rgb * c.a, c.a)
+            }
             if self.texture_index < -0.5 {
                 return self.color_texture.sample(vec2(0.5, 0.5) / self.color_texture.size())
             }
-            if self.texture_index < 0.5 {
-                let dxt = length(dFdx(self.t))
-                let dyt = length(dFdy(self.t))
-                let c = self.get_color()
-                let scale = (dxt + dyt) * self.grayscale_texture.size().x * 0.5
-                let tex_size = self.grayscale_texture.size()
-                let half_texel = vec2(0.5 / tex_size.x, 0.5 / tex_size.y)
-                let p = clamp(self.t.xy, self.t_min + half_texel, self.t_max - half_texel)
-                let s = self.sdf(scale, p, c)
-                return s * vec4(c.rgb * c.a, c.a)
-            } else if self.texture_index < 1.5 {
+            if self.texture_index > 2.5 {
+                return self.sample_slug_pixel()
+            }
+            if self.texture_index > 0.5 && self.texture_index < 1.5 {
                 let tex_size = self.color_texture.size()
                 let half_texel = vec2(0.5 / tex_size.x, 0.5 / tex_size.y)
                 let p = clamp(self.t.xy, self.t_min + half_texel, self.t_max - half_texel)
                 let c = self.color_texture.sample(p)
                 return vec4(c.rgb * c.a, c.a)
-            } else if self.texture_index < 2.5 {
-                let dxt = length(dFdx(self.t))
-                let dyt = length(dFdy(self.t))
-                let c = self.get_color()
-                let scale = (dxt + dyt) * self.msdf_texture.size().x * 0.5
-                let tex_size = self.msdf_texture.size()
-                let half_texel = vec2(0.5 / tex_size.x, 0.5 / tex_size.y)
-                let p = clamp(self.t.xy, self.t_min + half_texel, self.t_max - half_texel)
-                let s = self.msdf(scale, p, c)
-                return s * vec4(c.rgb * c.a, c.a)
-            } else {
-                return self.sample_slug_pixel()
             }
+            let size = self.grayscale_texture.size()
+            let scale = (length(dFdx(self.t) * size) + length(dFdy(self.t) * size)) * 0.5
+            let half_texel = vec2(0.5) / size
+            let plane = if self.texture_index < 0.5 {self.atlas_plane} else {3.0}
+            let c = self.get_color()
+            let s = self.field_coverage(scale, self.t, c, plane, self.t_min + half_texel, self.t_max - half_texel)
+            return s * vec4(c.rgb * c.a, c.a)
         }
 
         pixel: fn() {
             return self.sample_text_pixel()
+        }
+
+        ..mod.draw._DrawTextOverride
+    }
+}
+
+pub(crate) mod platform_text_override {
+    use crate::makepad_platform::*;
+
+    mod sdf_only {
+        use crate::makepad_platform::*;
+        script_mod! {
+            use mod.pod.*
+            use mod.math.*
+            use mod.shader.*
+            use mod.draw
+
+            mod.draw._DrawTextOverride = {
+                vertex: fn() {
+                    let dpi = max(self.draw_pass.dpi_factor, 0.0001)
+                    let glyph = self.glyph_position(dpi)
+                    let quad_pos = glyph.xy
+
+                    let p_raster = mix(quad_pos, quad_pos + self.rect_size, self.geom.pos)
+                    let p_clipped_raster = clamp(
+                        clamp(p_raster, self.draw_clip.xy, self.draw_clip.zw) + self.draw_list.view_shift,
+                        self.draw_list.view_clip.xy,
+                        self.draw_list.view_clip.zw
+                    )
+                    let p_normalized_raster = (p_clipped_raster - self.draw_list.view_shift - quad_pos) / self.rect_size
+
+                    self.pos = p_normalized_raster
+                    self.set_phase_uvs(p_normalized_raster.xy, glyph.z)
+                    self.world = self.draw_list.view_transform * vec4(
+                        p_clipped_raster.x,
+                        p_clipped_raster.y,
+                        self.glyph_depth + self.draw_call.zbias,
+                        1.
+                    )
+                    self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * self.world)
+                }
+
+                sample_slug_pixel: fn() {
+                    return vec4(0.0, 0.0, 0.0, 0.0)
+                }
+            }
+        }
+    }
+
+    mod slug_enabled {
+        use crate::makepad_platform::*;
+        script_mod! {
+            use mod.pod.*
+            use mod.math.*
+            use mod.shader.*
+            use mod.draw
+
+            mod.draw._DrawTextOverride = {
+                vertex: fn() {
+                    let use_slug = if self.texture_index > 2.5 {1.0} else {0.0}
+
+                    let dpi = max(self.draw_pass.dpi_factor, 0.0001)
+                    let glyph = self.glyph_position(dpi)
+                    let quad_pos = glyph.xy
+
+                    let p_raster = mix(quad_pos, quad_pos + self.rect_size, self.geom.pos)
+                    let p_clipped_raster = clamp(
+                        clamp(p_raster, self.draw_clip.xy, self.draw_clip.zw) + self.draw_list.view_shift,
+                        self.draw_list.view_clip.xy,
+                        self.draw_list.view_clip.zw
+                    )
+                    let p_normalized_raster = (p_clipped_raster - self.draw_list.view_shift - quad_pos) / self.rect_size
+
+                    let pad_lpx = self.aa_pad_px / dpi
+                    let content_rect_pos = quad_pos + vec2(pad_lpx, pad_lpx)
+                    let content_rect_size = vec2(
+                        max(self.rect_size.x - 2.0 * pad_lpx, 0.0001),
+                        max(self.rect_size.y - 2.0 * pad_lpx, 0.0001)
+                    )
+                    let p_slug = mix(content_rect_pos, content_rect_pos + content_rect_size, self.geom.pos)
+                    let jac = vec4(1.0 / content_rect_size.x, 0.0, 0.0, 1.0 / content_rect_size.y)
+                    let corner = self.geom.pos * 2.0 - 1.0
+                    let normal = if dot(corner, corner) > 0.000001 {
+                        corner
+                    } else {
+                        vec2(1.0, 0.0)
+                    }
+                    let dilated = self.slug_dilate(p_slug, self.geom.pos, jac, normal)
+                    let p_clipped_slug = clamp(
+                        clamp(dilated.zw, self.draw_clip.xy, self.draw_clip.zw) + self.draw_list.view_shift,
+                        self.draw_list.view_clip.xy,
+                        self.draw_list.view_clip.zw
+                    )
+                    let p_sample_slug = p_clipped_slug - self.draw_list.view_shift
+                    let pos_slug = vec2(
+                        dilated.x + (p_sample_slug.x - dilated.z) * jac.x,
+                        dilated.y + (p_sample_slug.y - dilated.w) * jac.w
+                    )
+
+                    self.pos = mix(p_normalized_raster, pos_slug, use_slug)
+                    self.set_phase_uvs(p_normalized_raster.xy, glyph.z)
+                    let final_pos = mix(p_clipped_raster, p_clipped_slug, use_slug)
+                    self.world = self.draw_list.view_transform * vec4(
+                        final_pos.x,
+                        final_pos.y,
+                        self.glyph_depth + self.draw_call.zbias,
+                        1.
+                    )
+                    self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * self.world)
+                }
+
+                sample_slug_pixel: fn() {
+                    if self.slug_curve_count() < 0.5 {
+                        return vec4(0.0, 0.0, 0.0, 0.0)
+                    }
+
+                    let sample = self.pos
+                    // The pixel's footprint in glyph space, from both screen axes (Euclidean, so a
+                    // rotated glyph is not blurred), and its sub-pixel taps stepped along the screen axes.
+                    let dsdx = dFdx(sample)
+                    let dsdy = dFdy(sample)
+                    let px_x = max(length(vec2(dsdx.x, dsdy.x)), 0.00001)
+                    let px_y = max(length(vec2(dsdx.y, dsdy.y)), 0.00001)
+                    // One loop over the supersample grid (4x4, 2x2, or the pixel centre),
+                    // so alpha_at and its four curve-scan loops are inlined once. Unrolled
+                    // into 21 calls they made Adreno 630's compiler spend ~3.5 s on each
+                    // text program. Offsets match the unrolled ones: (i + 0.5) / grid - 0.5 px.
+                    let grid = if self.aa_4x4 > 0.5 {4.0} else if self.aa_2x2 > 0.5 {2.0} else {1.0}
+                    // 1/grid is exact (1, 1/2, 1/4): offsets and the average round
+                    // exactly as the unrolled sums did, and the row index is exact
+                    // (no division, which some GPUs approximate).
+                    let inv_grid = if self.aa_4x4 > 0.5 {0.25} else if self.aa_2x2 > 0.5 {0.5} else {1.0}
+                    // Each tap integrates its own 1/grid of the pixel, so the taps tile the pixel box.
+                    let sub_px_x = max(px_x * inv_grid, 0.00001)
+                    let sub_px_y = max(px_y * inv_grid, 0.00001)
+                    var alpha_sum = 0.0
+                    var sample_index = 0.0
+                    loop {
+                        if sample_index >= grid * grid { break }
+                        let row = floor(sample_index * inv_grid)
+                        let col = sample_index - row * grid
+                        let u_off = (col + 0.5) * inv_grid - 0.5
+                        let v_off = (row + 0.5) * inv_grid - 0.5
+                        let offset = dsdx * u_off + dsdy * v_off
+                        alpha_sum = alpha_sum + self.alpha_at(sample + offset, sub_px_x, sub_px_y)
+                        sample_index = sample_index + 1.0
+                    }
+                    let alpha_base = clamp(alpha_sum * inv_grid * inv_grid, 0.0, 1.0)
+                    let darken = clamp(max(px_x, px_y) * self.stem_darken, 0.0, self.stem_darken_max)
+                    let edge_weight = clamp(1.0 - abs(alpha_base * 2.0 - 1.0), 0.0, 1.0)
+                    let alpha = clamp(alpha_base + darken * edge_weight, 0.0, 1.0)
+                    let color = self.get_color()
+                    return vec4(color.rgb * color.a * alpha, color.a * alpha)
+                }
+            }
+        }
+    }
+
+    pub fn script_mod(vm: &mut ScriptVm) -> ScriptValue {
+        if vm.cx().prefers_sdf_text() {
+            sdf_only::script_mod(vm)
+        } else {
+            slug_enabled::script_mod(vm)
         }
     }
 }
@@ -388,6 +543,15 @@ pub struct DrawText {
     #[live]
     pub extend_area: bool,
 
+    /// When true, outline glyphs always draw as slug curves whatever the global
+    /// `GlyphRendering` policy (colour/bitmap glyphs still use the colour atlas).
+    #[live(false)]
+    pub force_slug: bool,
+
+    /// `aa_pad_px` as of the last `update_draw_vars`, read once per row, not per uniform lookup.
+    #[rust]
+    cached_aa_pad_px: f32,
+
     // Align the instance payload, not just the whole struct. Otherwise
     // DrawText can have trailing padding that derived shaders read as their
     // first instance fields (for example a dropdown's focus and hover).
@@ -419,10 +583,12 @@ pub struct DrawText {
     pub sdf_sharpness: f32,
     #[live(0.03)]
     pub sdf_luma_bias: f32,
+    /// The glyph's atlas rectangle in texels (a slug glyph's curve and band offset and count),
+    /// so a recorded draw stays right when the atlas grows.
     #[live]
-    pub t_min: Vec2f,
+    pub atlas_min: Vec2f,
     #[live]
-    pub t_max: Vec2f,
+    pub atlas_max: Vec2f,
     #[live]
     pub atlas_plane: f32,
     /// The glyph's baseline below `rect_pos.y`: the vertex shader puts the baseline on a
@@ -439,8 +605,8 @@ pub struct DrawText {
     pub stem_darken_max: f32,
 }
 
-/// A glyph as it draws: slug curves (outline text) or an atlas image (colour/bitmap glyphs,
-/// and outline text when the SDF/MSDF atlas is selected for its size).
+/// A glyph as it draws, either Slug curves or an atlas image (native
+/// coverage, a distance field or a colour bitmap).
 #[derive(Clone, Copy, Debug)]
 pub enum PreparedGlyph {
     Raster(RasterizedGlyph),
@@ -474,19 +640,59 @@ fn note_glyph_uses(cx: &mut Cx2d) {
     let fonts = cx.fonts.clone();
     let fonts = fonts.borrow();
     let mut rasterizer = fonts.rasterizer().borrow_mut();
-    rasterizer.take_glyph_uses(&mut cx.cx.draw_lists[list].glyph_uses);
+    let before = cx.cx.draw_lists[list].glyph_uses.len();
+    let awaited = rasterizer.take_glyph_uses(&mut cx.cx.draw_lists[list].glyph_uses);
+    if cx.cx.draw_lists[list].glyph_uses.len() != before {
+        cx.cx.draw_lists[list].glyph_uses_deduped = false;
+    }
+    if awaited {
+        #[cfg(not(target_arch = "wasm32"))]
+        cx.cx.hal_redraw_list_on_glyph_answer(list);
+    }
 }
 
-/// How a laid-out glyph draws at `dpxs_per_em`: slug curves for outline glyphs (unless the
-/// SDF/MSDF atlas is selected for this size), the atlas for colour/bitmap glyphs and outlines slug
-/// cannot hold. A glyph without an outline or image (a space) is nothing: it never asks the host
-/// for an atlas image. Also answers the slug generation a draw must upload (web), or 0.
-fn prepare_glyph(cx: &mut Cx2d, glyph: &LaidoutGlyph, dpxs_per_em: f32) -> (Option<PreparedGlyph>, u64) {
+/// Choose native coverage, Slug or a distance field for the final device size.
+/// Embedded bitmaps keep their own strike. The second result is the Slug
+/// generation the draw must upload on the web, or zero.
+fn prepare_glyph(
+    cx: &mut Cx2d,
+    glyph: &LaidoutGlyph,
+    dpxs_per_em: f32,
+    force_slug: bool,
+) -> (Option<PreparedGlyph>, u64) {
+    #[cfg(any(target_arch = "wasm32", test))]
+    if glyph.is_web_fallback() {
+        return (glyph.rasterize(dpxs_per_em).map(PreparedGlyph::Raster), 0);
+    }
     let raster_image = glyph.font.has_glyph_raster_image(glyph.id, dpxs_per_em);
-    if !raster_image && cx.fonts.borrow().should_use_slug_glyph(dpxs_per_em) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if !force_slug && !raster_image {
+        let fonts = cx.fonts.borrow();
+        if let Some(size) = fonts.coverage_size(cx.current_dpi_factor(), dpxs_per_em) {
+            let raster = fonts.rasterizer().borrow_mut().rasterize_coverage(&glyph.font, glyph.id, size);
+            return (raster.map(PreparedGlyph::Raster), 0);
+        }
+    }
+    // `GlyphRendering::Hybrid`: a missing SDF doesn't hold the frame, its slug curves draw meanwhile
+    let sdf = if !force_slug && !raster_image && cx.fonts.borrow().should_use_hybrid_glyph(dpxs_per_em) {
+        Some(cx.fonts.borrow().rasterizer().borrow_mut().get_or_queue_glyph_outline_sdf(&glyph.font, glyph.id, dpxs_per_em))
+    } else {
+        None
+    };
+    if let Some(OutlineSdf::Ready(sdf_glyph)) = sdf {
+        return (Some(PreparedGlyph::Raster(sdf_glyph)), 0);
+    }
+    if !raster_image && (force_slug || sdf.is_some() || cx.fonts.borrow().should_use_slug_glyph(dpxs_per_em)) {
         let lookup = cx.fonts.borrow_mut().get_or_cache_slug_glyph(glyph.font.as_ref(), glyph.id);
         match lookup {
-            SlugGlyphCacheResult::Ready(info) => return (Some(PreparedGlyph::Slug(info)), 0),
+            SlugGlyphCacheResult::Ready(info) => {
+                // this list redraws with the SDFs once they're all in
+                #[cfg(not(target_arch = "wasm32"))]
+                if let (Some(OutlineSdf::Pending), Some(list)) = (sdf, cx.draw_list_stack.last().copied()) {
+                    cx.hal_redraw_list_after_background_glyphs(list);
+                }
+                return (Some(PreparedGlyph::Slug(info)), 0);
+            }
             SlugGlyphCacheResult::NeedsUpload { generation, glyph: info } => return (Some(PreparedGlyph::Slug(info)), generation),
             SlugGlyphCacheResult::Empty => return (None, 0),
             SlugGlyphCacheResult::Unavailable => {
@@ -651,13 +857,32 @@ impl DrawText {
         glyph: PreparedGlyph,
         color: Vec4f,
     ) {
-        let slug = match glyph {
+        let glyph = match glyph {
+            // under `Hybrid` a kept SDF draws like laid-out text: its slug curves stand in while it's not held
+            #[cfg(not(target_arch = "wasm32"))]
+            PreparedGlyph::Raster(raster) if raster.atlas_kind == AtlasKind::Grayscale
+                && cx.fonts.borrow().should_use_hybrid_glyph(f32::from_bits(raster.source.dpxs_bits)) =>
+            {
+                let rasterizer = cx.fonts.borrow().rasterizer().clone();
+                let mut rasterizer = rasterizer.borrow_mut();
+                let sdf = rasterizer.client_mut().refresh_outline_sdf(raster);
+                if let OutlineSdf::Ready(sdf_glyph) = sdf {
+                    PreparedGlyph::Raster(sdf_glyph)
+                } else {
+                    let slug = rasterizer.client_mut().slug_stand_in(raster.source);
+                    if let (OutlineSdf::Pending, Some(list)) = (sdf, cx.draw_list_stack.last().copied()) {
+                        cx.hal_redraw_list_after_background_glyphs(list);
+                    }
+                    // curves on their way hold this frame, so it draws again with them
+                    slug.map_or(PreparedGlyph::Raster(RasterizedGlyph { atlas_kind: AtlasKind::Unresolved, ..raster }), PreparedGlyph::Slug)
+                }
+            }
             PreparedGlyph::Raster(raster) => {
                 return self.draw_rasterized_glyph_abs(cx, origin_in_lpxs, font_size_in_lpxs, raster, color);
             }
             // a kept glyph is looked up again (curves upgraded, taken back, or still on their
             // way when it was prepared), which also keeps it in use
-            PreparedGlyph::Slug(slug) => cx.fonts.borrow().rasterizer().borrow_mut().refresh_slug_glyph(slug),
+            PreparedGlyph::Slug(slug) => PreparedGlyph::Slug(cx.fonts.borrow().rasterizer().borrow_mut().refresh_slug_glyph(slug)),
         };
         let open = self.many_instances.take();
         let batch_was_open = open.is_some();
@@ -672,8 +897,13 @@ impl DrawText {
             }
         };
         self.color = color;
-        let aa_pad_in_lpxs = (self.get_aa_pad_px(cx.cx) / cx.current_dpi_factor() as f32).max(0.0);
-        self.draw_slug_glyph(origin_in_lpxs, font_size_in_lpxs, None, slug, aa_pad_in_lpxs, &mut instances.instances);
+        match glyph {
+            PreparedGlyph::Slug(slug) => {
+                let aa_pad_in_lpxs = (self.get_aa_pad_px(cx.cx) / cx.current_dpi_factor() as f32).max(0.0);
+                self.draw_slug_glyph(origin_in_lpxs, font_size_in_lpxs, None, slug, aa_pad_in_lpxs, &mut instances.instances);
+            }
+            PreparedGlyph::Raster(raster) => self.draw_rasterized_glyph(origin_in_lpxs, font_size_in_lpxs, None, raster, &mut instances.instances),
+        }
         if batch_was_open {
             self.many_instances = Some(instances);
         } else {
@@ -697,10 +927,11 @@ impl DrawText {
         );
     }
 
-    /// A drawable first line of `text` (its glyphs as they draw: slug curves, or atlas images
-    /// for colour glyphs), and its metrics.
+    /// The first line of `text` with its metrics and the same glyphs as a direct draw.
     pub fn prepare_single_line_run(&self, cx: &mut Cx2d, text: &str) -> Option<PreparedTextRun> {
-        self.prepare_single_line_with(cx, text, |cx, glyph, dpx_per_em| prepare_glyph(cx, glyph, dpx_per_em).0)
+        self.prepare_single_line_with(cx, text, |cx, glyph, dpx_per_em| {
+            prepare_glyph(cx, glyph, dpx_per_em, self.force_slug).0
+        })
     }
 
     /// The first line of `text` as atlas images, for shaders that sample the glyph atlas
@@ -727,7 +958,7 @@ impl DrawText {
             // font_scale must scale the drawn glyph size together with the pen
             // advances below, or scaled runs render letter-spaced/overlapped;
             // rasterize at the scaled size so scaled-up text stays crisp
-            let dpx_per_em = glyph.font_size_in_lpxs * dpx_factor * self.font_scale;
+            let dpx_per_em = glyph.font_size_in_lpxs * self.font_scale * dpx_factor;
             let Some(prepared) = prepare(cx, glyph, dpx_per_em) else {
                 continue;
             };
@@ -757,6 +988,11 @@ impl DrawText {
         self.draw_walk_keep(cx, walk, align, text).0
     }
 
+    /// Like [`Self::draw_walk`], but `wrap` decides whether the text wraps instead of the turtle's flow.
+    pub fn draw_walk_with_wrap(&mut self, cx: &mut Cx2d, walk: Walk, align: Align, wrap: bool, text: &str) -> Rect {
+        self.draw_walk_inner(cx, walk, align, wrap, text, None).0
+    }
+
     /// `draw_walk`, also handing back the laid-out text, for a widget that
     /// maps points to text and back (selection).
     pub fn draw_walk_keep(&mut self, cx: &mut Cx2d, walk: Walk, align: Align, text: &str) -> (Rect, Rc<LaidoutText>) {
@@ -774,6 +1010,19 @@ impl DrawText {
         text: &str,
         restyle: Option<&dyn Fn(&LaidoutText) -> Option<LaidoutText>>,
     ) -> (Rect, Rc<LaidoutText>) {
+        let wrap = matches!(cx.turtle().layout().flow, Flow::Right { wrap: true, .. });
+        self.draw_walk_inner(cx, walk, align, wrap, text, restyle)
+    }
+
+    fn draw_walk_inner(
+        &mut self,
+        cx: &mut Cx2d,
+        walk: Walk,
+        align: Align,
+        wrap: bool,
+        text: &str,
+        restyle: Option<&dyn Fn(&LaidoutText) -> Option<LaidoutText>>,
+    ) -> (Rect, Rc<LaidoutText>) {
         let walk = cx.resolve_walk(walk, ResolveAt::BeforeBegin);
         let mut max_width_in_lpxs = self.max_layout_width_for_walk(cx, walk);
         if max_width_in_lpxs.is_none()
@@ -787,7 +1036,6 @@ impl DrawText {
             max_width_in_lpxs =
                 self.fit_layout_width_for_walk(cx, walk, ellipsis_width_in_lpxs);
         }
-        let wrap = matches!(cx.turtle().layout().flow, Flow::Right { wrap: true, .. });
         let laid = self.layout(cx, 0.0, 0.0, max_width_in_lpxs, wrap, align, text);
         let laid = match restyle {
             Some(restyle) => restyle(&laid).map(Rc::new).unwrap_or(laid),
@@ -1444,23 +1692,46 @@ impl DrawText {
         align: Align,
         text: &str,
     ) -> Rc<LaidoutText> {
-        self.text_style.font_family.ensure_fonts_loaded(cx);
-        let laidout = self.layout_loaded(
-            cx,
-            first_row_indent_in_lpxs,
-            first_row_min_line_spacing_below_in_lpxs,
-            max_width_in_lpxs,
-            wrap,
-            align,
-            text,
-        );
-        let has_missing_glyph = |laidout: &LaidoutText| laidout.has_missing_glyph;
-        if !has_missing_glyph(&laidout) {
-            return laidout;
-        }
+        let (indent, spacing) = (first_row_indent_in_lpxs, first_row_min_line_spacing_below_in_lpxs);
+        self.layout_with(cx, true, indent, spacing, max_width_in_lpxs, wrap, align, text)
+    }
+
+    /// Like [`Self::layout`], but the font system keeps neither the layout nor the shapes of its
+    /// text: for a text that changes on every draw (a live readout), which would only fill the
+    /// caches. Missing-glyph font discovery (system fallback or lazy font load) can still
+    /// invalidate existing caches so glyphs stay accurate. Keep the result to draw it again.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_uncached(
+        &self,
+        cx: &mut Cx,
+        first_row_indent_in_lpxs: f32,
+        first_row_min_line_spacing_below_in_lpxs: f32,
+        max_width_in_lpxs: Option<f32>,
+        wrap: bool,
+        align: Align,
+        text: &str,
+    ) -> Rc<LaidoutText> {
+        let (indent, spacing) = (first_row_indent_in_lpxs, first_row_min_line_spacing_below_in_lpxs);
+        self.layout_with(cx, false, indent, spacing, max_width_in_lpxs, wrap, align, text)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_with(
+        &self,
+        cx: &mut Cx,
+        cached: bool,
+        first_row_indent_in_lpxs: f32,
+        first_row_min_line_spacing_below_in_lpxs: f32,
+        max_width_in_lpxs: Option<f32>,
+        wrap: bool,
+        align: Align,
+        text: &str,
+    ) -> Rc<LaidoutText> {
+        let (fonts, pending_emoji) = self.text_style.font_family.ensure_fonts_for_text(cx, text);
         let relayout = |cx: &mut Cx| {
             self.layout_loaded(
                 cx,
+                cached,
                 first_row_indent_in_lpxs,
                 first_row_min_line_spacing_below_in_lpxs,
                 max_width_in_lpxs,
@@ -1469,7 +1740,11 @@ impl DrawText {
                 text,
             )
         };
-        let mut laidout = laidout;
+        let mut laidout = relayout(cx);
+        let family_id = self.text_style.font_family_id();
+        if !laidout.has_missing_glyph && !fonts.borrow_mut().bundled_drew_unasked(family_id, &laidout) {
+            return laidout;
+        }
         // A glyph the family's own faces miss comes from, in the order the
         // font set says: the family's lazy bundled CJK or emoji face (read
         // here, a memory map), and the OS's own font for that script
@@ -1480,30 +1755,27 @@ impl DrawText {
         // Under a `System` set the OS is asked first: while its font index is
         // still being built (Linux, started with the fonts, some ms) the
         // glyph waits for it instead of opening a bundled face it may not need.
-        if system_first && !crate::text::system_fonts::index_ready() {
+        if system_first && !fonts.borrow_mut().system_fallback.index_ready() {
             return laidout;
         }
         for system in [system_first, !system_first] {
             let started = Cx::time_now();
             let found = if system {
-                let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
-                let found = fonts
-                    .borrow_mut()
-                    .request_system_fallback(self.text_style.font_family.to_font_family_id(), text);
-                found
+                // An asynchronous emoji resource will redraw when it arrives. Other
+                // scripts in the same layout can use the OS immediately.
+                let other;
+                let system_text = if pending_emoji {
+                    other = text.graphemes(true).filter(|g| !needs_emoji_presentation(g)).collect::<String>();
+                    &other
+                } else {
+                    text
+                };
+                fonts.borrow_mut().request_system_fallback(family_id, system_text)
             } else {
                 // Only what is still missing: an emoji the OS already drew
-                // does not bring in the bundled emoji face.
-                let missing: String = laidout
-                    .rows
-                    .iter()
-                    .flat_map(|row| {
-                        row.glyphs
-                            .iter()
-                            .filter(|glyph| glyph.id == 0)
-                            .filter_map(|glyph| row.text.get(glyph.cluster..).and_then(|rest| rest.chars().next()))
-                    })
-                    .collect();
+                // does not bring in the bundled emoji face. Each missing grapheme
+                // goes whole, once: a keycap's mark is asked for with its `#`.
+                let missing: String = laidout.rows.iter().flat_map(|row| row.graphemes_of(|glyph| glyph.is_missing())).collect();
                 self.text_style.font_family.request_lazy_fonts_for_glyph_miss(cx, &missing)
             };
             if !found {
@@ -1517,7 +1789,7 @@ impl DrawText {
                 );
             }
             cx.redraw_all();
-            if !has_missing_glyph(&laidout) {
+            if !laidout.has_missing_glyph {
                 break;
             }
         }
@@ -1528,6 +1800,7 @@ impl DrawText {
     fn layout_loaded(
         &self,
         cx: &mut Cx,
+        cached: bool,
         first_row_indent_in_lpxs: f32,
         first_row_min_line_spacing_below_in_lpxs: f32,
         max_width_in_lpxs: Option<f32>,
@@ -1538,7 +1811,7 @@ impl DrawText {
         let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
         let mut fonts = fonts.borrow_mut();
 
-        let laidout = fonts.get_or_layout(BorrowedLayoutParams {
+        let params = BorrowedLayoutParams {
             text,
             style: Style {
                 font_family_id: self.text_style.font_family.to_font_family_id(),
@@ -1565,7 +1838,12 @@ impl DrawText {
                 is_start_reserved: self.is_start_reserved,
                 following_room_in_lpxs: self.following_room_in_lpxs,
             },
-        });
+        };
+        let laidout = if cached {
+            fonts.get_or_layout(params)
+        } else {
+            fonts.get_or_layout(UncachedLayoutParams(params))
+        };
         drop(fonts);
         laidout
     }
@@ -1575,7 +1853,7 @@ impl DrawText {
             self.note_text_run(cx, origin_in_lpxs, text);
         }
         {
-            self.update_draw_vars(cx);
+            // An open batch ran update_draw_vars when it began, as for rasterized glyphs.
             if let Some(mut instances) = self.many_instances.take() {
                 self.glyph_depth = self.draw_depth;
                 for row in &text.rows {
@@ -1590,6 +1868,7 @@ impl DrawText {
                 note_glyph_uses(cx);
                 return;
             }
+            self.update_draw_vars(cx);
             let Some(mut instances) = cx.begin_many_aligned_instances(&mut self.draw_vars) else {
                 return;
             };
@@ -1668,6 +1947,9 @@ impl DrawText {
             self.draw_vars
                 .set_uniform(cx.cx, live_id!(slug_viewport_px), &viewport_px);
         }
+        drop(rasterizer);
+        drop(fonts);
+        self.cached_aa_pad_px = self.get_aa_pad_px(cx.cx);
     }
 
     fn draw_debug_row_guides(
@@ -1723,7 +2005,11 @@ impl DrawText {
         row: &LaidoutRow,
         out_instances: &mut RecordingBuffer,
     ) {
-        let aa_pad_in_lpxs = (self.get_aa_pad_px(cx.cx) / cx.current_dpi_factor() as f32).max(0.0);
+        if cx.glyph_capture.is_some() {
+            self.draw_captured_row(cx, origin_in_lpxs, row, out_instances);
+            return;
+        }
+        let aa_pad_in_lpxs = (self.cached_aa_pad_px / cx.current_dpi_factor() as f32).max(0.0);
         for glyph in &row.glyphs {
             self.draw_glyph(
                 cx,
@@ -1736,9 +2022,74 @@ impl DrawText {
         self.draw_debug_row_guides(cx, origin_in_lpxs, row);
     }
 
+    // Out of line, so `draw_row` stays the same small loop when no capture is on.
+    #[cold]
+    #[inline(never)]
+    fn draw_captured_row(
+        &mut self,
+        cx: &mut Cx2d,
+        origin_in_lpxs: Point<f32>,
+        row: &LaidoutRow,
+        out_instances: &mut RecordingBuffer,
+    ) {
+        let Some(mut capture) = cx.glyph_capture.take() else {
+            return;
+        };
+        let plain = capture.is_plain(self.draw_vars.draw_shader_id);
+        let recorded = capture.begin_row(
+            cx,
+            rect(
+                origin_in_lpxs.x as f64,
+                (origin_in_lpxs.y - row.ascender_in_lpxs * self.font_scale) as f64,
+                (row.width_in_lpxs * self.font_scale) as f64,
+                // The descender is negative: below the baseline.
+                ((row.ascender_in_lpxs - row.descender_in_lpxs) * self.font_scale) as f64,
+            ),
+            &row.text,
+            plain,
+        );
+        let aa_pad_in_lpxs = (self.cached_aa_pad_px / cx.current_dpi_factor() as f32).max(0.0);
+        for (group, text, _) in row.glyph_clusters() {
+            for glyph in group {
+                let origin = origin_in_lpxs + Size::from(glyph.origin_in_lpxs) * self.font_scale;
+                let (face, embeddable) = capture.face(&glyph.font);
+                let embeddable = embeddable && !glyph.is_web_fallback();
+                let skipped = plain && embeddable;
+                let color = glyph.color.map_or(self.color, |color| {
+                    vec4(color.r as f32, color.g as f32, color.b as f32, color.a as f32) / 255.0
+                });
+                if let Some(row) = recorded {
+                    capture.push_glyph(row, CapturedGlyph {
+                        face,
+                        id: glyph.id,
+                        x: origin.x + glyph.offset_in_lpxs() * self.font_scale,
+                        baseline: origin.y + self.temp_y_shift * glyph.font_size_in_lpxs,
+                        size: glyph.font_size_in_lpxs * self.font_scale,
+                        color: [color.x, color.y, color.z, color.w],
+                        text: text.clone(),
+                        rtl: glyph.direction == Direction::Rtl,
+                        in_pixels: !skipped,
+                    });
+                }
+                if skipped {
+                    // A glyph's colour remains the draw's colour for subsequent glyphs.
+                    self.color = color;
+                } else {
+                    self.draw_glyph(cx, origin, glyph, aa_pad_in_lpxs, out_instances);
+                }
+            }
+        }
+        self.draw_debug_row_guides(cx, origin_in_lpxs, row);
+        cx.glyph_capture = Some(capture);
+    }
+
     fn resolve_glyph(&mut self, cx: &mut Cx2d, glyph: &LaidoutGlyph) -> Option<PreparedGlyph> {
-        let font_size_in_dpxs = glyph.font_size_in_lpxs * cx.current_dpi_factor() as f32;
-        let (prepared, upload_generation) = prepare_glyph(cx, glyph, font_size_in_dpxs);
+        // Scale in layout space first, as in prepared runs and async labels.
+        // Reordering this product can change the strike at a size boundary.
+        let font_size_in_dpxs =
+            glyph.font_size_in_lpxs * self.font_scale.max(0.01) * cx.current_dpi_factor() as f32;
+        let (prepared, upload_generation) =
+            prepare_glyph(cx, glyph, font_size_in_dpxs, self.force_slug);
         self.pending_slug_flush_generation = self.pending_slug_flush_generation.max(upload_generation);
         prepared
     }
@@ -1821,8 +2172,8 @@ impl DrawText {
         }
         self.texture_index = 3.0;
         self.atlas_plane = glyph.fill_flags as f32;
-        self.t_min = vec2(glyph.curve_offset as f32, glyph.curve_count as f32);
-        self.t_max = vec2(glyph.band_offset as f32, glyph.band_count as f32);
+        self.atlas_min = vec2(glyph.curve_offset as f32, glyph.curve_count as f32);
+        self.atlas_max = vec2(glyph.band_offset as f32, glyph.band_count as f32);
         let slice = self.draw_vars.as_slice();
 
         output.extend_from_slice(slice);
@@ -1838,31 +2189,22 @@ impl DrawText {
         glyph: RasterizedGlyph,
         output: &mut RecordingBuffer,
     ) {
-        fn tex_coord(point: Point<usize>, size: Size<usize>) -> Point<f32> {
-            Point::new(
-                point.x as f32 / size.width as f32,
-                point.y as f32 / size.height as f32,
-            )
-        }
-
         let texture_index = match glyph.atlas_kind {
             AtlasKind::Grayscale => 0.0,
+            // Below -1 (unresolved), the distance to -1 is the phase count.
+            AtlasKind::Coverage { phases } => -1.0 - phases as f32,
             AtlasKind::Color => 1.0,
             AtlasKind::Msdf => 2.0,
             AtlasKind::Unresolved => -1.0,
         };
 
         let atlas_image_bounds = glyph.atlas_image_bounds;
-        let atlas_size = glyph.atlas_size;
-        let (t_min, t_max) = if glyph.atlas_kind == AtlasKind::Unresolved {
+        let (atlas_min, atlas_max) = if glyph.atlas_kind == AtlasKind::Unresolved {
             // The image bounds below still describe the full glyph; the shader samples only
             // the reserved transparent texel, even before we know the host atlas dimensions.
-            (Point::new(0.0, 0.0), Point::new(0.0, 0.0))
+            (Point::new(0, 0), Point::new(0, 0))
         } else {
-            (
-                tex_coord(atlas_image_bounds.min(), atlas_size),
-                tex_coord(atlas_image_bounds.max(), atlas_size),
-            )
+            (atlas_image_bounds.min(), atlas_image_bounds.max())
         };
 
         let atlas_image_padding = glyph.atlas_image_padding;
@@ -1897,8 +2239,8 @@ impl DrawText {
         }
         self.texture_index = texture_index;
         self.atlas_plane = glyph.atlas_plane as f32;
-        self.t_min = vec2(t_min.x, t_min.y);
-        self.t_max = vec2(t_max.x, t_max.y);
+        self.atlas_min = vec2(atlas_min.x as f32, atlas_min.y as f32);
+        self.atlas_max = vec2(atlas_max.x as f32, atlas_max.y as f32);
         let slice = self.draw_vars.as_slice();
 
         output.extend_from_slice(slice);
@@ -1983,8 +2325,8 @@ pub struct FontMember {
     /// (four-letter tag, value; axes the font lacks are ignored).
     #[live]
     pub axes: String,
-    /// `1` = CJK and `2` = emoji. These members are requested only after a
-    /// real glyph miss; zero keeps the ordinary eager behavior.
+    /// `1` = CJK and `2` = emoji. A glyph miss or explicit/default emoji
+    /// presentation requests a lazy face. Zero keeps the ordinary eager behavior.
     #[live(0.0)]
     pub lazy: f32,
     /// An installed font by family name instead of a packaged `res`:
@@ -2026,6 +2368,7 @@ impl PartialEq for FontFamily {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FontMemberDef {
+    preloaded: Option<FontId>,
     // The family can outlive the script object it was read from. Keep its
     // resource rooted until deferred loading and every later draw are done.
     handle: Option<ScriptHandleRef>,
@@ -2064,6 +2407,19 @@ pub fn parse_font_axes(text: &str) -> Vec<(u32, f32)> {
 }
 
 impl FontFamily {
+    pub fn with_prepended_fonts(&self, ids: &[FontId]) -> FontFamily {
+        if ids.is_empty() { return self.clone(); }
+        let mut members: Vec<_> = ids.iter().map(|&id| FontMemberDef {
+            preloaded: Some(id), id: format!("web:{id:?}"), ..Default::default()
+        }).collect();
+        members.extend_from_slice(&self.members);
+        let mut out = self.clone();
+        out.id = family_id_of(&members);
+        out.members = members.into();
+        out.loaded_fonts_generation = Default::default();
+        out
+    }
+
     fn to_font_family_id(&self) -> FontFamilyId {
         (self.id.0).into()
     }
@@ -2115,7 +2471,7 @@ impl FontFamily {
     }
 
     fn update_font_definitions(&self, cx: &mut Cx, fonts: &mut Fonts) {
-        let mut font_ids = Vec::new();
+        let (mut font_ids, mut lazy_ids, system_first) = (Vec::new(), Vec::new(), cx.font_set().prefers_system_fonts());
         let mut expected_member_count = 0;
         let family_id = self.to_font_family_id();
 
@@ -2136,6 +2492,13 @@ impl FontFamily {
                 continue;
             }
 
+            if let Some(id) = member.preloaded {
+                if fonts.is_font_known(id) {
+                    expected_member_count += 1;
+                    font_ids.push(id);
+                }
+                continue;
+            }
             if let Some(key) = &member.system {
                 if !fonts.is_font_known(font_id) {
                     match system_faces::lookup(cx, key) {
@@ -2189,8 +2552,28 @@ impl FontFamily {
                     if std::env::var_os("MAKEPAD_TRACE_FONT_LOAD").is_some() {
                         log!("font load: member={} path={} id={:?} bytes={}", member.id, member.resource_path, font_id, data.len());
                     }
+                    // A damaged or foreign file leaves the family like a missing
+                    // one: said once and never opened again, instead of a panic
+                    // where shaping first opens the face.
+                    if FontFace::from_data_and_index(data.clone(), 0).is_none() {
+                        if fonts.note_font_unavailable(font_id) && fonts.note_missing_font(&member.resource_path) {
+                            error!(
+                                "font {:?} (member {}) is not a readable font file; its text falls back to the family's other faces",
+                                member.resource_path, member.id
+                            );
+                        }
+                        continue;
+                    }
+                    // Text drawn away from the layout (model text materials,
+                    // CAD lettering) reads the same file by its logical path.
+                    if let Some(logical_path) = cx.script_data.resources.resources.borrow().iter()
+                        .find(|res| res.abs_path == member.resource_path)
+                        .and_then(|res| res.dependency_path.as_deref())
+                    {
+                        makepad_font_core::font_files::provide(logical_path, data.clone());
+                    }
                     if let Some(family) = member.lazy {
-                        log!("lazy font family loaded: {:?} ({})", family, member.id);
+                        log!("lazy font family loaded: {:?} ({}, {} bytes)", family, member.id, data.len());
                     }
                     fonts.define_font(
                         font_id,
@@ -2207,9 +2590,10 @@ impl FontFamily {
                     // Not packaged with this app: the family renders without
                     // it (dropped, not asked for again every frame), and it
                     // is said once, loudly, with the fix. A bundled CJK or
-                    // emoji face a `System` font set leaves out is no fault:
-                    // the OS draws those.
-                    let expected_absent = member.lazy.is_some() && cx.font_set().prefers_system_fonts();
+                    // emoji face a `Latin` or `System` font set leaves out is
+                    // no fault: the OS draws those, or they stay missing.
+                    let expected_absent = member.lazy.is_some()
+                        && (cfg!(target_arch = "wasm32") || !cx.font_set().packages_lazy_fonts());
                     if fonts.note_font_unavailable(font_id)
                         && !expected_absent
                         && fonts.note_missing_font(&member.resource_path)
@@ -2230,9 +2614,12 @@ impl FontFamily {
             expected_member_count += 1;
 
             if fonts.is_font_known(font_id) {
-                font_ids.push(font_id);
+                // Under a `System` set the OS faces go ahead of the lazy bundled ones.
+                if member.lazy.is_some() && system_first { lazy_ids.push(font_id) } else { font_ids.push(font_id) }
             }
         }
+        let after_system_fallbacks = lazy_ids.len();
+        font_ids.append(&mut lazy_ids);
 
         crate::trace!(
             "font",
@@ -2260,6 +2647,7 @@ impl FontFamily {
                         .map(|member| member.id.clone())
                         .collect(),
                 },
+                after_system_fallbacks,
             },
         );
     }
@@ -2287,6 +2675,7 @@ impl FontFamily {
                         .lazy
                         .map_or(true, |lazy| fonts_ref.lazy_font_is_requested(family_id, lazy))
                         && !fonts_ref.is_font_unavailable(font_member_font_id(member))
+                        && !member.preloaded.is_some_and(|id| !fonts_ref.is_font_known(id))
                 })
                 .count()
         };
@@ -2301,7 +2690,7 @@ impl FontFamily {
             self.members
                 .iter()
                 .filter(|member| {
-                    member.system.is_none()
+                    member.preloaded.is_none() && member.system.is_none()
                         && member
                             .lazy
                             .map_or(true, |lazy| fonts_ref.lazy_font_is_requested(family_id, lazy))
@@ -2318,6 +2707,37 @@ impl FontFamily {
 
         self.update_font_definitions(cx, &mut fonts.borrow_mut());
         fonts
+    }
+
+    /// Request emoji presentation before shaping, including when a text face already covers
+    /// the base. The flag says this text awaits the OS's answer (a `System` set) or the emoji resource.
+    pub(crate) fn ensure_fonts_for_text(&self, cx: &mut Cx, text: &str) -> (Rc<RefCell<Fonts>>, bool) {
+        let fonts = self.ensure_fonts_loaded(cx);
+        let id = self.to_font_family_id();
+        let requested = fonts.borrow().lazy_font_is_requested(id, LazyFontFamily::Emoji);
+        // Every emoji-presentation range and U+FE0F sit at U+231A or above, the keycap mark U+20E3
+        // aside: other text (Latin with accents, say) skips the grapheme scan, which runs on each
+        // layout until the emoji face has been asked for; under a `System` set on each, the OS asked first.
+        let settled = requested && !cx.font_set().prefers_system_fonts() && !fonts.borrow().is_font_family_loading(id);
+        if settled || !text.chars().any(|c| c >= '\u{231A}' || c == '\u{20E3}') {
+            return (fonts, false);
+        }
+        // The first emoji cluster; under a `System` set the first the OS has no colour face for.
+        let (cluster, os_pending) = fonts.borrow_mut().request_system_emoji(id, text);
+        let member = self.members.iter().find(|m| m.lazy == Some(LazyFontFamily::Emoji));
+        let (Some(cluster), Some(member)) = (cluster, member) else {
+            return (fonts, os_pending);
+        };
+        if !requested {
+            // Not asked for: under a `System` set only what the OS has no colour face for.
+            if !fonts.borrow_mut().take_lazy_font_request(id, LazyFontFamily::Emoji, cluster) {
+                return (fonts, os_pending);
+            }
+            self.ensure_fonts_loaded(cx);
+        }
+        let font_id = font_member_font_id(member);
+        let pending = os_pending || (!fonts.borrow().is_font_known(font_id) && !fonts.borrow().is_font_unavailable(font_id));
+        (fonts, pending)
     }
 
     /// Whether a lazy face was asked for (and, where the bytes are at hand,
@@ -2361,9 +2781,9 @@ impl FontFamily {
 /// itself: a family picked for its Latin face (a code font, a terminal's)
 /// draws Chinese and emoji like the rest of the UI instead of empty boxes.
 /// They are lazy members: nothing is opened until a CJK or emoji glyph misses
-/// in the family's own faces, so a family that never meets one costs nothing,
-/// and one whose own faces cover it (the International UI chain) never loads
-/// them.
+/// in the family's own faces, so a family that never meets one costs nothing.
+/// The theme's text chains carry their own lazy tails (bold CJK for the bold
+/// roles) and keep them.
 fn append_lazy_fallbacks(vm: &mut ScriptVm, members: &mut Vec<FontMemberDef>) {
     if members.is_empty() {
         return;
@@ -2377,14 +2797,21 @@ fn append_lazy_fallbacks(vm: &mut ScriptVm, members: &mut Vec<FontMemberDef>) {
             .iter()
             .filter(|face| face.family == fallback.family)
             .filter_map(|face| crate_resource_abs_path(vm, face.asset.resource_path))
-            .any(|path| members.iter().any(|member| member.resource_path == path));
-        if named {
+            .find_map(|path| members.iter().position(|member| member.resource_path == path));
+        if let Some(index) = named {
+            // A custom chain can pick its own fallback weight. When the
+            // package omits the fallback faces, defer it just like the
+            // default tail. A primary face is always an explicit request.
+            if index != 0 && !vm.cx().font_set().packages_lazy_fonts() {
+                members[index].lazy = Some(fallback.family);
+            }
             continue;
         }
         let Some(resource_path) = crate_resource_abs_path(vm, fallback.asset.resource_path) else {
             continue;
         };
         members.push(FontMemberDef {
+            preloaded: None,
             handle: None,
             resource_path,
             id: fallback.asset.id.to_string(),
@@ -2419,6 +2846,7 @@ fn family_id_of(members: &[FontMemberDef]) -> LiveId {
 }
 
 fn font_member_font_id(member: &FontMemberDef) -> FontId {
+    if let Some(id) = member.preloaded { return id; }
     let mut hasher = DefaultHasher::new();
     member.resource_path.hash(&mut hasher);
     member.asc.to_bits().hash(&mut hasher);
@@ -2469,7 +2897,7 @@ impl TextStyle {
 
     /// Shapes `text` like the layouter does, sharing its cache, without laying it out.
     pub fn get_or_shape(&self, cx: &mut Cx, text: &str) -> Rc<ShapedText> {
-        let fonts = self.font_family.ensure_fonts_loaded(cx);
+        let (fonts, _) = self.font_family.ensure_fonts_for_text(cx, text);
         let font_family = fonts.borrow_mut().get_or_load_font_family(self.font_family_id());
         font_family.get_or_shape(text.into())
     }
@@ -2513,6 +2941,7 @@ impl ScriptHook for FontFamily {
                     continue;
                 };
                 members.push(FontMemberDef {
+                    preloaded: None,
                     handle: Some(handle_ref.clone()),
                     resource_path,
                     id: kv
@@ -2538,9 +2967,10 @@ impl ScriptHook for FontFamily {
             } else if !member.system.trim().is_empty() {
                 let key = SystemFaceKey::new(&member.system, member.weight, member.italic);
                 // Looked up from now on, in the background: by the first
-                // frame the answer is usually in.
-                system_faces::lookup(vm.cx_mut(), &key);
+                // frame the answer is usually in (and taken in there).
+                system_faces::start_lookup(vm.cx_mut(), &key);
                 members.push(FontMemberDef {
+                    preloaded: None,
                     handle: None,
                     resource_path: format!("system:{}", key.name),
                     id: kv
@@ -2619,6 +3049,83 @@ mod tests {
         assert_eq!(std::mem::size_of::<DrawText>() % 16, 0);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn small_native_outlines_use_coverage_on_both_backends() {
+        use super::{prepare_glyph, PreparedGlyph};
+        use crate::makepad_platform::{hal_font_wire::kind, makepad_hal::{info_flags, HalInfo}, DrawPass};
+        for flags in [0, info_flags::PREFER_SDF_TEXT] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            cx.hal_attach_session(HalInfo { flags, ..Default::default() });
+            let mut draw = cx.with_vm(|vm| DrawText::script_new(vm));
+            let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../widgets/resources");
+            let members = ["IBMPlexSans-Text.ttf", "NotoColorEmoji.ttf"].map(|file| FontMemberDef {
+                resource_path: resources.join(file).to_string_lossy().into_owned(), id: file.into(), ..Default::default()
+            });
+            draw.text_style.font_family = FontFamily {
+                id: LiveId(0xE002), members: Rc::from(members), diagnostic_role: "regular".into(),
+                diagnostic_set: "test".into(), loaded_fonts_generation: Default::default(),
+            };
+            let text = draw.layout(&mut cx, 0.0, 0.0, None, false, Default::default(), "e😀");
+            let glyphs = &text.rows[0].glyphs;
+            let pass = DrawPass::new(&mut cx);
+            let event = DrawEvent::default();
+            let mut frame = CxDraw::new(&mut cx, &event);
+            let mut cx = Cx2d::new(&mut frame);
+            cx.begin_pass(&pass, Some(1.0));
+            for (px, size) in [(12.0, 12.0), (20.0, 20.0), (20.000002, 20.0), (21.0, 21.0), (32.0, 32.0)] {
+                let Some(PreparedGlyph::Raster(g)) = prepare_glyph(&mut cx, &glyphs[0], px, false).0 else { panic!("expected coverage") };
+                assert_eq!((g.source.kind, g.dpxs_per_em), (kind::COVERAGE, size));
+                assert_eq!(g.source.dpxs_bits, size.to_bits());
+            }
+            assert!(matches!(prepare_glyph(&mut cx, &glyphs[0], 12.0, true).0, Some(PreparedGlyph::Slug(_))));
+            let Some(PreparedGlyph::Raster(g)) = prepare_glyph(&mut cx, &glyphs[1], 12.0, false).0 else { panic!("expected a bitmap") };
+            assert_ne!(g.source.kind, kind::COVERAGE);
+            assert_eq!(g.atlas_image_padding, makepad_font_core::raster::COLOR_PADDING);
+            cx.end_pass(&pass);
+            cx.begin_pass(&pass, Some(1.5));
+            draw.text_style.font_size = 12.8;
+            draw.font_scale = 1.25;
+            let run = draw.prepare_single_line_run(&mut cx, "T").unwrap();
+            let scaled = draw.layout(&mut cx, 0.0, 0.0, None, false, Default::default(), "T");
+            let direct = draw.resolve_glyph(&mut cx, &scaled.rows[0].glyphs[0]).unwrap();
+            for glyph in [direct, run.glyphs[0].glyph] {
+                let PreparedGlyph::Raster(g) = glyph else { panic!("expected scaled coverage") };
+                assert_eq!((g.source.kind, g.dpxs_per_em), (kind::COVERAGE, 32.0));
+            }
+            cx.end_pass(&pass);
+            cx.begin_pass(&pass, Some(2.0));
+            if flags == 0 {
+                assert!(matches!(prepare_glyph(&mut cx, &glyphs[0], 12.0, false).0, Some(PreparedGlyph::Slug(_))));
+            } else {
+                let Some(PreparedGlyph::Raster(g)) = prepare_glyph(&mut cx, &glyphs[0], 21.0, false).0 else { panic!("expected a field") };
+                assert_eq!(g.dpxs_per_em, 32.0);
+            }
+            cx.end_pass(&pass);
+        }
+    }
+
+    #[test]
+    fn a_named_fallback_obeys_the_font_set_without_deferring_a_primary_face() {
+        use crate::makepad_platform::{script::res::crate_resource_abs_path, FontSet};
+        for set in [FontSet::Latin, FontSet::System, FontSet::International] {
+            let mut cx = Cx::new(Box::new(|_, _| {}));
+            assert!(cx.set_font_set(set));
+            cx.with_vm(|vm| {
+                vm.register_crate_manifest("makepad_widgets", concat!(env!("CARGO_MANIFEST_DIR"), "/../widgets"));
+                let path = crate_resource_abs_path(vm, "makepad_widgets/resources/LXGWWenKaiBold.ttf").unwrap();
+                let bold = FontMemberDef { resource_path: path, ..Default::default() };
+                let mut family = vec![FontMemberDef::default(), bold.clone()];
+                super::append_lazy_fallbacks(vm, &mut family);
+                assert_eq!(family[1].lazy, (!set.packages_lazy_fonts()).then_some(LazyFontFamily::Cjk));
+                assert_eq!(family.len(), 3, "only the emoji tail is missing");
+                let mut primary = vec![bold];
+                super::append_lazy_fallbacks(vm, &mut primary);
+                assert_eq!(primary[0].lazy, None);
+            });
+        }
+    }
+
     #[test]
     fn lazy_fonts_load_once_something_asks_for_them() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
@@ -2651,6 +3158,61 @@ mod tests {
         assert!(is_new_request);
         family.ensure_fonts_loaded(&mut cx);
         assert_eq!(fonts.borrow_mut().get_or_load_font_family(family_id).fonts().len(), 2);
+    }
+
+    #[test]
+    fn emoji_presentation_prefers_color_in_a_lazy_family() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut draw = cx.with_vm(|vm| DrawText::script_new(vm));
+        let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../widgets/resources");
+        let member = |file: &str, lazy| FontMemberDef {
+            resource_path: resources.join(file).to_string_lossy().into_owned(),
+            id: file.into(),
+            lazy,
+            ..Default::default()
+        };
+        let plex = member("IBMPlexSans-Text.ttf", None);
+        let wenkai = member("LXGWWenKaiRegular.ttf", None);
+        let noto = member("NotoColorEmoji.ttf", Some(LazyFontFamily::Emoji));
+        let [ui, cjk, emoji] = [&plex, &wenkai, &noto].map(super::font_member_font_id);
+        draw.text_style.font_family = FontFamily {
+            id: LiveId(0xE001),
+            members: Rc::from([plex, wenkai, noto]),
+            diagnostic_role: "regular".into(),
+            diagnostic_set: "test".into(),
+            loaded_fonts_generation: Default::default(),
+        };
+        let layout = |cx: &mut Cx, text: &str| {
+            draw.layout(cx, 0.0, 0.0, None, false, Default::default(), text)
+        };
+        let plain = layout(&mut cx, "☝→");
+        let plain_faces: Vec<_> = plain.rows[0].glyphs.iter().map(|g| g.font.id()).collect();
+        assert_eq!(plain_faces, [cjk, ui], "plain symbols follow the text chain");
+        let fonts = draw.text_style.font_family.ensure_fonts_loaded(&mut cx);
+        assert!(!fonts.borrow().is_font_known(emoji), "plain symbols keep the emoji face cold");
+        let cold = fonts.borrow_mut().get_or_load_font_family(draw.text_style.font_family_id());
+        assert_eq!(cold.get_or_shape("❌".into()).glyphs[0].font.id(), ui,
+            "without the colour face the existing text glyph wins");
+
+        // The first cluster needs its selector to request Noto: '#' alone is outside
+        // the lazy emoji ranges. The rest exercise overlapping glyphs in both text faces.
+        let cases = [("#️⃣", emoji), ("☝️", emoji), ("❌", emoji), ("⚾", emoji), ("☝", cjk), ("→", ui)];
+        let text: String = cases.iter().map(|(cluster, _)| *cluster).collect();
+        let shaped = layout(&mut cx, &text);
+        assert!(fonts.borrow().is_font_known(emoji), "layout loads the lazy colour face");
+        let mut glyphs = shaped.rows[0].glyphs.iter().peekable();
+        let mut offset = 0;
+        for (cluster, expected) in cases {
+            let first = glyphs.next().expect("a glyph for every cluster");
+            assert_eq!((first.cluster, first.font.id()), (offset, expected), "{cluster}");
+            assert_ne!(first.id, 0, "{cluster} must be covered");
+            while let Some(g) = glyphs.next_if(|g| g.cluster == offset) {
+                assert_eq!(g.font.id(), expected, "{cluster}");
+                assert_ne!(g.id, 0, "{cluster} must be covered");
+            }
+            offset += cluster.len();
+        }
+        assert!(glyphs.next().is_none());
     }
 
     #[test]
@@ -2723,6 +3285,72 @@ mod tests {
     }
 
     #[test]
+    fn many_instances_batches_without_redundant_update_draw_vars() {
+        use crate::{draw_list_2d::{DrawList2d, DrawListExt}, makepad_platform::{Area, DrawPass}};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut draw = cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            DrawText::script_new_with_default(vm)
+        });
+        let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../widgets/resources");
+        draw.text_style.font_family = FontFamily {
+            id: LiveId(0xD7A1),
+            members: Rc::from([FontMemberDef {
+                resource_path: resources.join("IBMPlexSans-Text.ttf").to_string_lossy().into_owned(),
+                id: "IBMPlexSans-Text.ttf".into(),
+                ..Default::default()
+            }]),
+            diagnostic_role: "regular".into(),
+            diagnostic_set: "test".into(),
+            loaded_fonts_generation: Default::default(),
+        };
+        draw.text_style.font_size = 12.0;
+        let size = dvec2(200.0, 100.0);
+        let pass = DrawPass::new(&mut cx);
+        pass.set_size(&mut cx, size);
+        let mut list = DrawList2d::new(&mut cx);
+        // Three runs in one batch. `per_run_update` replays the update every run used to do.
+        let mut batch = |cx: &mut Cx, per_run_update: bool| {
+            let event = DrawEvent::default();
+            let mut cx_draw = CxDraw::new(cx, &event);
+            let mut cx = Cx2d::new(&mut cx_draw);
+            cx.begin_pass(&pass, None);
+            list.begin_always(&mut cx);
+            cx.begin_root_turtle(size, Layout::flow_down());
+            draw.begin_many_instances(&mut cx);
+            // A batch numbers its glyphs on from the last; start both batches at zero.
+            draw.char_index = 0.0;
+            let pad = draw.get_aa_pad_px(cx.cx);
+            assert_eq!(draw.cached_aa_pad_px, pad, "the batch caches aa_pad_px");
+            // update_draw_vars rewrites this slot; a run inside the batch must leave it.
+            draw.draw_vars.dyn_uniforms[0] = -7.0;
+            for (i, text) in ["Hello", "web", "text"].into_iter().enumerate() {
+                if per_run_update {
+                    draw.update_draw_vars(&mut cx);
+                }
+                draw.draw_abs(&mut cx, dvec2(10.0, 20.0 + 20.0 * i as f64), text);
+            }
+            let skipped = draw.draw_vars.dyn_uniforms[0] == -7.0;
+            draw.end_many_instances(&mut cx);
+            let Area::Instance(area) = draw.draw_vars.area else { panic!("the batch drew nothing") };
+            let item = &cx.draw_lists[area.draw_list_id].draw_items[area.draw_item_id];
+            let slots = item.kind.draw_call().unwrap().total_instance_slots;
+            let start = area.instance_offset;
+            let instances = item.instances.as_ref().unwrap()[start..start + area.instance_count * slots].to_vec();
+            cx.end_pass_sized_turtle();
+            list.end(&mut cx);
+            cx.end_pass(&pass);
+            (instances, pad, skipped)
+        };
+        let (before, before_pad, _) = batch(&mut cx, true);
+        let (after, after_pad, skipped) = batch(&mut cx, false);
+        assert!(skipped, "draw_text inside a batch ran update_draw_vars again");
+        assert!(!after.is_empty(), "the runs drew glyph instances");
+        assert_eq!(after, before, "the batch's instances changed without the per-run update");
+        assert_eq!((after_pad, before_pad), (1.0, 1.0), "the default aa_pad_px pads both");
+    }
+
+    #[test]
     fn draw_text_color_is_visible_through_instance_slice() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.with_vm(|vm| {
@@ -2739,6 +3367,301 @@ mod tests {
 
 }
 
+/// The International set opens its CJK and emoji faces lazily (`FontPolicy::lazy_chain`).
+/// These pin that the lazy tails draw what the eager chain drew, from the bundled fonts.
+#[cfg(test)]
+mod lazy_policy_tests {
+    use super::{font_member_font_id, family_id_of, DrawText, FontFamily, FontMemberDef};
+    use crate::{
+        makepad_platform::{Cx, FontAsset, FontRole, FontSet, HostBuf, LazyFontFamily, ScriptNew},
+        text::{font_face::FontFace, fonts::Fonts, layouter::LaidoutText, system_fallback::reports_miss},
+    };
+    use std::{cell::RefCell, collections::BTreeSet, path::PathBuf, rc::Rc};
+
+    fn resource(file: &str) -> String {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../widgets/resources").join(file).to_string_lossy().into_owned()
+    }
+
+    fn member(asset: &FontAsset, lazy: Option<LazyFontFamily>) -> FontMemberDef {
+        FontMemberDef {
+            resource_path: resource(asset.resource_path.rsplit('/').next().unwrap()),
+            id: asset.id.into(),
+            asc: asset.ascender,
+            desc: asset.descender,
+            weight: asset.weight,
+            lazy,
+            ..Default::default()
+        }
+    }
+
+    fn family(members: Vec<FontMemberDef>) -> FontFamily {
+        FontFamily {
+            id: family_id_of(&members),
+            members: members.into(),
+            diagnostic_role: "test".into(),
+            diagnostic_set: "International".into(),
+            loaded_fonts_generation: Default::default(),
+        }
+    }
+
+    /// A text role of the International theme as the widgets build it: the eager chain, then
+    /// its lazy tail; `eager_tail` loads the tail with the chain, as before the tails were lazy.
+    fn international(role: FontRole, eager_tail: bool) -> FontFamily {
+        let policy = FontSet::International.policy();
+        family(
+            policy.chain(role).members.iter().map(|asset| member(asset, None))
+                .chain(policy.lazy_chain(role).iter().map(|lazy| member(&lazy.asset, (!eager_tail).then_some(lazy.family))))
+                .collect(),
+        )
+    }
+
+    fn layout(cx: &mut Cx, draw: &DrawText, text: &str) -> Rc<LaidoutText> {
+        draw.layout(cx, 0.0, 0.0, None, false, Default::default(), text)
+    }
+
+    fn fonts(cx: &mut Cx) -> Rc<RefCell<Fonts>> {
+        cx.get_global::<Rc<RefCell<Fonts>>>().clone()
+    }
+
+    /// Codepoints a face maps to a real glyph.
+    fn coverage(file: &str) -> BTreeSet<u32> {
+        let data = HostBuf::from_file_mmap_or_read(resource(file)).unwrap();
+        let face = FontFace::from_data_and_index(data, 0).unwrap();
+        face.with_ttf_parser_face(|face| {
+            let mut out = BTreeSet::new();
+            for subtable in face.tables().cmap.unwrap().subtables {
+                if subtable.is_unicode() {
+                    subtable.codepoints(|code| {
+                        if subtable.glyph_index(code).is_some_and(|glyph| glyph.0 != 0) {
+                            out.insert(code);
+                        }
+                    });
+                }
+            }
+            out
+        })
+    }
+
+    /// Whether a miss of each character asks for the face that drew it in the eager
+    /// International chain (IBM Plex, then LXGW WenKai, then Noto Color Emoji), and
+    /// whether a pictograph only the colour face draws leaves the CJK face closed.
+    #[test]
+    fn lazy_family_ranges_follow_the_bundled_faces() {
+        let union = |files: &[&str]| files.iter().flat_map(|file| coverage(file)).collect::<BTreeSet<_>>();
+        let plex = union(&["IBMPlexSans-Text.ttf", "IBMPlexSans-SemiBold.ttf", "IBMPlexSans-Italic.ttf", "IBMPlexSans-BoldItalic.ttf"]);
+        let lxgw = union(&["LXGWWenKaiRegular.ttf", "LXGWWenKaiBold.ttf"]);
+        let emoji = coverage("NotoColorEmoji.ttf");
+        assert!(lxgw.len() > 30_000 && emoji.len() > 1_000 && plex.len() > 500);
+        // Private-use code points mean something else in every face.
+        let drawn = |code: &u32| {
+            char::from_u32(*code).filter(|&ch| reports_miss(ch) && !matches!(code, 0xE000..=0xF8FF | 0xF0000..))
+        };
+        let unclaimed: Vec<String> = lxgw.difference(&plex).filter_map(drawn)
+            .filter(|&ch| !LazyFontFamily::Cjk.contains(ch)).map(|ch| format!("U+{:04X}", ch as u32)).collect();
+        assert!(unclaimed.is_empty(), "LXGW WenKai draws these, but a miss does not open it: {unclaimed:?}");
+        let colour_only: Vec<_> = emoji.difference(&plex).filter(|code| !lxgw.contains(code)).filter_map(drawn).collect();
+        let wrong: Vec<String> = colour_only.iter()
+            .filter(|&&ch| !LazyFontFamily::Emoji.contains(ch) || LazyFontFamily::Cjk.contains(ch))
+            .map(|&ch| format!("U+{:04X}", ch as u32)).collect();
+        assert!(wrong.is_empty(), "only the colour face draws these, but a miss opens the wrong family: {wrong:?}");
+    }
+
+    /// Latin text draws with IBM Plex alone, laid out exactly as with the old eager chain,
+    /// and opens neither large face.
+    #[test]
+    fn latin_text_lays_out_alike_and_opens_no_lazy_face() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut draw = cx.with_vm(|vm| DrawText::script_new(vm));
+        let texts = ["Hello, world 0123", "Ça déjà vu — naïve façade, Ærøskøbing «€»"];
+        draw.text_style.font_family = international(FontRole::Regular, false);
+        let lazy: Vec<_> = texts.iter().map(|text| layout(&mut cx, &draw, text)).collect();
+        let lazy_id = draw.text_style.font_family_id();
+        let fonts = fonts(&mut cx);
+        for family in [LazyFontFamily::Cjk, LazyFontFamily::Emoji] {
+            assert!(!fonts.borrow().lazy_font_is_requested(lazy_id, family), "{family:?}");
+        }
+        let tail: Vec<_> = draw.text_style.font_family.members[1..].iter().map(font_member_font_id).collect();
+        assert!(tail.iter().all(|&id| !fonts.borrow().is_font_known(id)), "no CJK or emoji face opened");
+        // Laid out again: still nothing to open.
+        assert!(!layout(&mut cx, &draw, texts[1]).has_missing_glyph);
+        assert!(tail.iter().all(|&id| !fonts.borrow().is_font_known(id)));
+
+        draw.text_style.font_family = international(FontRole::Regular, true);
+        for (lazy, text) in lazy.iter().zip(texts) {
+            let eager = layout(&mut cx, &draw, text);
+            assert!(!lazy.has_missing_glyph && !eager.has_missing_glyph, "{text}");
+            assert_eq!(lazy.size_in_lpxs, eager.size_in_lpxs, "{text}");
+            assert_eq!(lazy.rows.len(), eager.rows.len());
+            for (a, b) in lazy.rows.iter().zip(&eager.rows) {
+                let metrics = |row: &crate::text::layouter::LaidoutRow| {
+                    (row.width_in_lpxs, row.ascender_in_lpxs, row.descender_in_lpxs, row.line_gap_in_lpxs, row.cap_height_in_lpxs)
+                };
+                assert_eq!(metrics(a), metrics(b), "{text}");
+                let glyphs = |row: &crate::text::layouter::LaidoutRow| {
+                    row.glyphs.iter().map(|g| (g.font.id(), g.id, g.cluster, g.origin_in_lpxs.x, g.advance_in_ems)).collect::<Vec<_>>()
+                };
+                assert_eq!(glyphs(a), glyphs(b), "{text}");
+            }
+        }
+    }
+
+    /// Mixed CJK weights, fullwidth punctuation, text and emoji presentation, keycaps and
+    /// ZWJ sequences each draw from the face the eager chain used, on the first layout and
+    /// on the second, which asks for nothing more.
+    #[test]
+    fn cjk_and_emoji_draw_from_the_eager_faces_on_first_and_second_layout() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut draw = cx.with_vm(|vm| DrawText::script_new(vm));
+        let regular = international(FontRole::Regular, false);
+        let bold = international(FontRole::Bold, false);
+        let [plex, lxgw, emoji] = [0, 1, 2].map(|i| font_member_font_id(&regular.members[i]));
+        let lxgw_bold = font_member_font_id(&bold.members[1]);
+        assert_ne!(lxgw, lxgw_bold, "bold CJK is LXGW WenKai Bold");
+        let cases: [(&FontFamily, &str, _); 9] = [
+            (&regular, "Text 中文", vec![plex, plex, plex, plex, lxgw, lxgw]),
+            (&bold, "中文", vec![lxgw_bold, lxgw_bold]),
+            (&regular, "\u{FF01}\u{FF0C}\u{3001}\u{3002}", vec![lxgw; 4]),
+            (&regular, "\u{261D}", vec![lxgw]),
+            (&regular, "\u{261D}\u{FE0F}", vec![emoji]),
+            (&regular, "\u{26A1}\u{FE0E}", vec![emoji]),
+            (&regular, "1\u{FE0F}\u{20E3}", vec![emoji]),
+            (&regular, "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", vec![emoji]),
+            (&bold, "\u{2B06}\u{2605}", vec![lxgw_bold, lxgw_bold]),
+        ];
+        for (family, text, expected) in cases {
+            draw.text_style.font_family = family.clone();
+            let id = draw.text_style.font_family_id();
+            let faces = |laidout: &LaidoutText| {
+                let mut clusters: Vec<_> = Vec::new();
+                for glyph in &laidout.rows[0].glyphs {
+                    assert_ne!(glyph.id, 0, "{text:?} is covered");
+                    if clusters.last().map_or(true, |&(cluster, _)| cluster != glyph.cluster) {
+                        clusters.push((glyph.cluster, glyph.font.id()));
+                    } else {
+                        assert_eq!(clusters.last().unwrap().1, glyph.font.id(), "{text:?}: one face per cluster");
+                    }
+                }
+                clusters.into_iter().filter(|&(cluster, _)| !text[cluster..].starts_with(' ')).map(|(_, font)| font).collect::<Vec<_>>()
+            };
+            let first = layout(&mut cx, &draw, text);
+            assert!(!first.has_missing_glyph, "{text:?}");
+            assert_eq!(faces(&first), expected, "{text:?}");
+            let fonts = fonts(&mut cx);
+            let state = |fonts: &Fonts| {
+                let requested = [LazyFontFamily::Cjk, LazyFontFamily::Emoji].map(|lazy| fonts.lazy_font_is_requested(id, lazy));
+                (fonts.font_family_generation(), requested)
+            };
+            let after_first = state(&fonts.borrow());
+            let second = layout(&mut cx, &draw, text);
+            assert_eq!(faces(&second), expected, "{text:?}");
+            assert_eq!(state(&fonts.borrow()), after_first, "{text:?}: the second layout asks for nothing more");
+        }
+    }
+
+    /// A symbol no face draws asks for the face its range names once; later layouts find the
+    /// family complete and ask for nothing (no load on every frame).
+    #[test]
+    fn an_uncovered_symbol_opens_its_lazy_face_once() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut draw = cx.with_vm(|vm| DrawText::script_new(vm));
+        draw.text_style.font_family = international(FontRole::Regular, false);
+        let id = draw.text_style.font_family_id();
+        let lxgw = font_member_font_id(&draw.text_style.font_family.members[1]);
+        // Unassigned, in the fullwidth block the CJK face claims.
+        let text = "a\u{FFEF}";
+        assert!(layout(&mut cx, &draw, text).has_missing_glyph);
+        let fonts = fonts(&mut cx);
+        assert!(fonts.borrow().lazy_font_is_requested(id, LazyFontFamily::Cjk));
+        assert!(!fonts.borrow().lazy_font_is_requested(id, LazyFontFamily::Emoji));
+        assert!(fonts.borrow().is_font_known(lxgw));
+        for _ in 0..2 {
+            assert!(layout(&mut cx, &draw, text).has_missing_glyph);
+            let generation = fonts.borrow().font_family_generation();
+            assert_eq!(
+                draw.text_style.font_family.loaded_fonts_generation.get(),
+                Some((id, generation, cx.script_resource_generation())),
+                "the family is complete: nothing is read again"
+            );
+            for lazy in [LazyFontFamily::Cjk, LazyFontFamily::Emoji] {
+                assert!(!fonts.borrow_mut().take_lazy_font_request(id, lazy, text));
+            }
+        }
+    }
+
+    /// A lazy face whose file is missing or is not a font leaves the family without a panic,
+    /// once: the family completes without it and later layouts read nothing again.
+    #[test]
+    fn a_missing_or_damaged_lazy_face_degrades_once() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut draw = cx.with_vm(|vm| DrawText::script_new(vm));
+        let plex = &FontSet::International.policy().regular.members[0];
+        let missing = FontMemberDef { resource_path: resource("NoSuchFace.ttf"), id: "missing".into(), lazy: Some(LazyFontFamily::Cjk), ..Default::default() };
+        let damaged = FontMemberDef {
+            resource_path: concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into(),
+            id: "damaged".into(),
+            lazy: Some(LazyFontFamily::Emoji),
+            ..Default::default()
+        };
+        let [missing_id, damaged_id] = [&missing, &damaged].map(font_member_font_id);
+        draw.text_style.font_family = family(vec![member(plex, None), missing, damaged]);
+        let id = draw.text_style.font_family_id();
+        let text = "a\u{4E2D}\u{1F600}";
+        let mut settled = None;
+        for round in 0..3 {
+            let laidout = layout(&mut cx, &draw, text);
+            assert!(laidout.has_missing_glyph);
+            assert_ne!(laidout.rows[0].glyphs[0].id, 0, "the Latin face still draws");
+            let fonts = fonts(&mut cx);
+            for (lazy, font) in [(LazyFontFamily::Cjk, missing_id), (LazyFontFamily::Emoji, damaged_id)] {
+                assert!(fonts.borrow().lazy_font_is_requested(id, lazy));
+                assert!(fonts.borrow().is_font_unavailable(font) && !fonts.borrow().is_font_known(font));
+                assert!(!fonts.borrow_mut().take_lazy_font_request(id, lazy, text));
+            }
+            let generation = fonts.borrow().font_family_generation();
+            if round > 0 {
+                assert_eq!(settled, Some(generation), "nothing asked for or defined again");
+                assert_eq!(
+                    draw.text_style.font_family.loaded_fonts_generation.get(),
+                    Some((id, generation, cx.script_resource_generation())),
+                    "the family is complete without them"
+                );
+            }
+            settled = Some(generation);
+        }
+    }
+}
+
+pub fn register_font_bytes(cx: &mut Cx, id: FontId, bytes: Vec<u8>) -> bool {
+    register_font_bytes_with_variations(cx, id, HostBuf::from_vec(bytes), None, Vec::new())
+}
+
+/// [`register_font_bytes`] for an instance of a variable font: `weight` sets its `wght` axis
+/// (`None` keeps the default) and `variations` its other axes, as `(tag, value)`; axes the font
+/// lacks are ignored. `data` is shared, so several instances of one font hold one copy.
+pub fn register_font_bytes_with_variations(
+    cx: &mut Cx,
+    id: FontId,
+    data: HostBuf,
+    weight: Option<f32>,
+    variations: Vec<(u32, f32)>,
+) -> bool {
+    CxDraw::lazy_construct_fonts(cx);
+    let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
+    let def = FontDefinition {
+        data,
+        index: 0,
+        ascender_fudge_in_ems: 0.0,
+        descender_fudge_in_ems: 0.0,
+        weight,
+        variations,
+    };
+    let registered = fonts.borrow_mut().try_define_font(id, def);
+    registered
+}
+pub fn unregister_font(cx: &mut Cx, id: FontId) -> bool {
+    cx.get_global_ref::<Rc<RefCell<Fonts>>>().cloned().is_some_and(|fonts| fonts.borrow_mut().undefine_font(id))
+}
+
 /// Reads a font member's resource unless `get_resource_font_bytes_by_path` can map it.
 /// Local files and stored Android assets bypass the resource table's duplicate heap copy.
 fn load_font_resource(cx: &mut Cx, path: &str) {
@@ -2746,7 +3669,7 @@ fn load_font_resource(cx: &mut Cx, path: &str) {
     if std::path::Path::new(path).is_file() {
         return;
     }
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     if cx.get_resource_font_asset_bytes_by_path(path).is_some() {
         return;
     }

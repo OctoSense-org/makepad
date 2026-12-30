@@ -2,19 +2,21 @@
 # diff_fast.sh: the Relax-vs-rustc differential net (fast tier, for the landing gate).
 # Each program in tools/run/fixture/diff/*.rs (floats/trig, TLS + jump tables, struct copies, closures and
 # iterators, async, panics/unwinding, integer overflow) is built once natively with `rustc -O --test` (cached by
-# source hash + rustc version) and run under `makepad test` at O1 (MAKEPAD_RUN_O1=always: the baseline code and its quick register allocator, no O3), at the default
+# source hash + rustc version) and run under `makepad test` at O1 (RELAX_O1=always: the baseline code and its quick register allocator, no O3), at the default
 # O3=0 tier (O2 pipeline) and at O3
-# (MAKEPAD_RUN_O3=1, call threshold 1, rounds with sleeps so the async O3 code is installed for later rounds).
+# (RELAX_O3=1, call threshold 1, rounds with sleeps so the async O3 code is installed for later rounds).
 # stdout lines `D ...`, the exit status and a checksum of them must equal the native run's.
 # Prints `diff: N/N equal`, or per failing program a minimal diff, and exits 1.
 # Usage (workspace root, (the JIT runs through `cargo run --profile host`)): tools/run/fixture/diff_fast.sh
 # Env: the JIT runs through `cargo run --profile host`, DIFF_CACHE (native binaries; default $TMPDIR/diff_fast_cache),
-# DIFF_PROGRAMS ("floats tls": only those), DIFF_SLEEP_MS (O3 round gap, default 250), DIFF_JOBS (default 4).
+# DIFF_PROGRAMS ("floats tls": only those), DIFF_SLEEP_MS (O3 round gap, default 250), DIFF_JOBS (default the
+# lease's RELAX_JOBS, else 4), DIFF_CARGO_JOBS (default the lease's CARGO_BUILD_JOBS, else 6).
 # Each makepad run gets a fresh home/cache dir, hidden and muted, and deleted afterwards.
 # Package programs (library-backed, e.g. box3d): every package dir in DIFF_PKG_DIRS (default
 # tools/run/fixture/diffpkg, plus apps/commercial/relax_tests when the commercial checkout is there) is
 # built once with cargo --release (its default bin is named like the package); `<bin> --list` names its
-# programs, each runs natively and as `makepad run <package> -- <program>` at the same three tiers, and
+# programs, each runs natively and as `makepad run --unattended <package> -- <program>` at the same three
+# tiers (unattended: a panic the program catches unwinds at once instead of parking for a decision), and
 # its D lines and exit status must match. They show as `<package>~<program>`. DIFF_PKG_DIRS=none skips them.
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
@@ -23,25 +25,70 @@ J="cargo run --profile host -q --manifest-path $root/Cargo.toml -p makepad-run -
 M=$J
 # the std tree of the checkout being tested: a makepad binary whose target dir is outside its tree otherwise
 # looks for <target>/../src/libs/relax/compiler/std and every run exits 1 with no output
-export MAKEPAD_RUN_STD=${MAKEPAD_RUN_STD:-$root/libs/relax/compiler/std}
+export RELAX_STD=${RELAX_STD:-$root/libs/relax/compiler/std}
 cache=${DIFF_CACHE:-${TMPDIR:-/tmp}/diff_fast_cache}
-jobs=${DIFF_JOBS:-4}
+jobs=${DIFF_JOBS:-${RELAX_JOBS:-4}}
 # DIFF_TIERS: the JIT tiers (default "o1 base o3"; `counted`: O3 on at call threshold 1 with every counted
-# build kept installed, MAKEPAD_RUN_PGO_HOLD=1 -- the PGO counted code itself; `nocodegen`: MAKEPAD_RUN_NO_CODEGEN=1,
+# build kept installed, RELAX_PGO_HOLD=1 -- the PGO counted code itself; `nocodegen`: RELAX_NO_CODEGEN=1,
 # no machine code, every function in the threaded interpreter, arm64 Macs only: nocodegen_leg.sh)
 difftiers=${DIFF_TIERS:-o1 base o3}
 sleepms=${DIFF_SLEEP_MS:-250}
 # DIFF_VERIFY (default 1): every tier run verifies the RIR after each pass and after the rewrites
 # past the pipeline (instrument, web32, backend rewrites, split_loops); a broken function is an
 # ICE naming the pass, so the program's output differs (JITSAFE 19). DIFF_VERIFY=0: off.
-verify=; [ "${DIFF_VERIFY:-1}" = 0 ] || verify=MAKEPAD_RUN_VERIFY_PASSES=1
+verify=; [ "${DIFF_VERIFY:-1}" = 0 ] || verify=RELAX_VERIFY_PASSES=1
+# DIFF_VERIFY_SEM=1 (or RELAX_VERIFY_SEM=1 in the environment; default off, a scheduled leg): every
+# tier run also proves that the checked passes keep what each function computes (relax-backend
+# verify_sem.rs; no clock in its budget, so a loaded box gives the same verdicts). The runs' counts
+# are summed into one `verify_sem:` line per pass and the leg fails on any counterexample (an idle O3
+# build that hits one is only parked, so the program's output need not differ) and on a run that
+# printed no counts (but at o1, whose baseline code may run no checked pass at all).
+# DIFF_VERIFY_SEM=0 turns it off whatever the environment says.
+sem=${DIFF_VERIFY_SEM:-${RELAX_VERIFY_SEM:-0}}
+unset RELAX_VERIFY_SEM
+export DIFF_VERIFY_SEM=$sem
+[ "$sem" = 0 ] || verify="$verify RELAX_VERIFY_SEM=$sem"
 # (a --job run gets the parent's work dir: no dir of its own, which every job left behind empty)
 [ "${1:-}" = "--job" ] || { work=$(mktemp -d "${TMPDIR:-/tmp}/diff_fast.XXXXXX") || exit 2; }
 mkdir -p "$cache"
 progs=${DIFF_PROGRAMS:-$(cd "$here/diff" && ls *.rs | sed 's/\.rs$//')}
 known=${DIFF_KNOWN:-$(ls "$here/known" 2>/dev/null | sed -n 's/\.rs$//p')}
 rv=$(rustc -V)
-export M here root cache work sleepms rv verify
+# the JIT binary `cargo run` starts, where the runs' evidence looks: an arm64 leg's two package runs
+# could not start it, their restart parent's spawn of its path said ENOENT (11-22), and nothing said
+# what had removed or replaced it. `diff bin <phase>:` lines give its identity at each phase: a
+# remove and re-link, or another file in its place, changes its folder's mtime (a package run's own
+# hard link of it in its run dir changes only its ctime), and a run that could not start it keeps
+# what held its target dir right then (`diff enoent`)
+jitbin=${CARGO_TARGET_DIR:-$root/target}
+case $jitbin in /*) ;; *) jitbin=$root/$jitbin ;; esac
+jitbin=$jitbin/host/makepad
+[ -e "$jitbin" ] || [ ! -e "$jitbin.exe" ] || jitbin=$jitbin.exe
+# a file's inode, links, size, mtime and ctime (GNU stat, else BSD's)
+binid() {
+    stat -c 'inode %i links %h size %s mtime %Y ctime %Z' "$1" 2>/dev/null \
+        || stat -f 'inode %i links %l size %z mtime %m ctime %c' "$1" 2>/dev/null || echo missing
+}
+binline() {
+    echo "diff bin $1: at $(date -u +%s) $(binid "$jitbin"), folder mtime $(stat -c %Y "${jitbin%/*}" 2>/dev/null || stat -f %m "${jitbin%/*}" 2>/dev/null)"
+}
+# after a run ($1: its output's path) that could not start the JIT binary (cargo's exec or a restart
+# parent's spawn: no such file): the binary, its folder, the processes of cargo, rustc and a linker
+# and those naming the target dir, the folder's open files, and the disk (a box's reclaim runs when
+# it is low: the master's disk records say when), in $1.held
+enoent() {
+    grep -aq 'cannot start\|could not execute process' "$1.err" 2>/dev/null && grep -aq 'No such file or directory' "$1.err" || return 0
+    t=${jitbin%/host/*}
+    {
+        echo "at $(date -u +%s) the binary: $(binid "$jitbin")"
+        ls -lia "${jitbin%/*}" 2>&1 | head -24
+        echo "processes of cargo, rustc and a linker, and those naming $t:"
+        ps axww -o pid,ppid,etime,command 2>/dev/null | grep -E "cargo|rustc|/ld |ld64|$t" | grep -v ' grep ' | cut -c1-240 | head -40
+        if command -v lsof > /dev/null; then echo "open in ${jitbin%/*}:"; lsof -n +d "${jitbin%/*}" 2>/dev/null | cut -c1-200 | head -20; fi
+        echo "disk: $(df -k "$t" 2>/dev/null | tail -1)"
+    } > "$1.held" 2>&1
+}
+export M here root cache work sleepms rv verify jitbin
 # one job: native build (cached) + native run, or a tier run. $1 = program, $2 = native|base|o3
 job() {
     p=$1; k=$2; src=$here/diff/$p.rs; [ -f "$src" ] || src=$here/known/$p.rs; out=$work/$p.$k
@@ -62,17 +109,18 @@ job() {
     *)
         d=$work/$p.$k.home; mkdir -p "$d/home" "$d/tmp"
         case $k in
-        o1) tier="MAKEPAD_RUN_O1=always MAKEPAD_RUN_O3=0"; ms=0 ;;
-        base) tier="MAKEPAD_RUN_O3=0"; ms=0 ;;
-        counted) tier="MAKEPAD_RUN_O3=1 MAKEPAD_RUN_PGO_HOLD=1"; ms=$sleepms ;;
-        nocodegen) tier="MAKEPAD_RUN_NO_CODEGEN=1"; ms=0 ;;
-        *) tier="MAKEPAD_RUN_O3=1"; ms=$sleepms ;;
+        o1) tier="RELAX_O1=always RELAX_O3=0"; ms=0 ;;
+        base) tier="RELAX_O3=0"; ms=0 ;;
+        counted) tier="RELAX_O3=1 RELAX_PGO_HOLD=1"; ms=$sleepms ;;
+        nocodegen) tier="RELAX_NO_CODEGEN=1"; ms=0 ;;
+        *) tier="RELAX_O3=1"; ms=$sleepms ;;
         esac
-        env $tier MAKEPAD_RUN_O3_CALLS=1 DIFF_SLEEP_MS=$ms $verify \
-            MAKEPAD_HIDE_WINDOWS=1 MAKEPAD_MUTE=1 SANDBOX_MUTE=1 MUSIC_MUTE=1 MAKEPAD_HOME="$d/home" TMPDIR="$d/tmp" \
-            MAKEPAD_RUN_HOME="$d/runhome" MAKEPAD_RUN_CACHE_DIR="$d/cache" \
+        env $tier RELAX_O3_CALLS=1 DIFF_SLEEP_MS=$ms $verify \
+            MAKEPAD_HIDE_WINDOWS=1 MAKEPAD_MUTE=1 MAKEPAD_HOME="$d/home" TMPDIR="$d/tmp" \
+            RELAX_HOME="$d/runhome" RELAX_CACHE_DIR="$d/cache" \
             nice -n 10 $M test "$src" > "$out.raw" 2> "$out.err"
         echo $? > "$out.rc"
+        enoent "$out"
         rm -r "$d" ;;
     esac
 }
@@ -86,17 +134,18 @@ pkgjob() {
     *)
         d=$work/$pkg~$prog.$k.home; mkdir -p "$d/home" "$d/tmp"
         case $k in
-        o1) tier="MAKEPAD_RUN_O1=always MAKEPAD_RUN_O3=0"; ms=0 ;;
-        base) tier="MAKEPAD_RUN_O3=0"; ms=0 ;;
-        counted) tier="MAKEPAD_RUN_O3=1 MAKEPAD_RUN_PGO_HOLD=1"; ms=$sleepms ;;
-        nocodegen) tier="MAKEPAD_RUN_NO_CODEGEN=1"; ms=0 ;;
-        *) tier="MAKEPAD_RUN_O3=1"; ms=$sleepms ;;
+        o1) tier="RELAX_O1=always RELAX_O3=0"; ms=0 ;;
+        base) tier="RELAX_O3=0"; ms=0 ;;
+        counted) tier="RELAX_O3=1 RELAX_PGO_HOLD=1"; ms=$sleepms ;;
+        nocodegen) tier="RELAX_NO_CODEGEN=1"; ms=0 ;;
+        *) tier="RELAX_O3=1"; ms=$sleepms ;;
         esac
-        (cd "$root" && env $tier MAKEPAD_RUN_O3_CALLS=1 DIFF_SLEEP_MS=$ms $verify MAKEPAD_HAL_BACKEND=headless \
-            MAKEPAD_HIDE_WINDOWS=1 MAKEPAD_MUTE=1 SANDBOX_MUTE=1 MUSIC_MUTE=1 MAKEPAD_HOME="$d/home" TMPDIR="$d/tmp" \
-            MAKEPAD_RUN_HOME="$d/runhome" MAKEPAD_RUN_CACHE_DIR="$d/cache" \
-            nice -n 10 $M run --quiet "$pkg" -- "$prog") > "$out.raw" 2> "$out.err"
+        (cd "$root" && env $tier RELAX_O3_CALLS=1 DIFF_SLEEP_MS=$ms $verify MAKEPAD_HAL_BACKEND=headless \
+            MAKEPAD_HIDE_WINDOWS=1 MAKEPAD_MUTE=1 MAKEPAD_HOME="$d/home" TMPDIR="$d/tmp" \
+            RELAX_HOME="$d/runhome" RELAX_CACHE_DIR="$d/cache" \
+            nice -n 10 $M run --quiet --unattended "$pkg" -- "$prog") > "$out.raw" 2> "$out.err"
         echo $? > "$out.rc"
+        enoent "$out"
         rm -r "$d" ;;
     esac
 }
@@ -107,11 +156,12 @@ if [ "$1" = "--job" ]; then work=$2; job "$3" "$4"; exit 0; fi
 # package programs: build each package (one cargo run per package, the workspace target dir), list its programs
 pkgdirs=${DIFF_PKG_DIRS:-$here/diffpkg $root/apps/commercial/relax_tests}
 [ "$pkgdirs" = none ] && pkgdirs=
+binline start
 pkgprogs=; pkgfail=
 for dir in $pkgdirs; do
     [ -f "$dir/Cargo.toml" ] || continue
     pkg=$(sed -n 's/^name = "\(.*\)"$/\1/p' "$dir/Cargo.toml" | head -1)
-    if ! (cd "$root" && CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$pkgtarget nice -n 10 cargo build --release -q -p "$pkg" --bin "$pkg" -j "${DIFF_CARGO_JOBS:-6}") > "$work/$pkg.build" 2>&1; then
+    if ! (cd "$root" && CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$pkgtarget nice -n 10 cargo build --release -q -p "$pkg" --bin "$pkg" -j "${DIFF_CARGO_JOBS:-${CARGO_BUILD_JOBS:-6}}") > "$work/$pkg.build" 2>&1; then
         # loud, never a smaller count: a package that does not build drops all its programs (the 10-30 "48/51" gates
         # on a node were relax-commercial-tests failing to build against a skewed makepad/commercial pair, its 3 error
         # lines counted as programs and the reason cut off by the gate's tail -1)
@@ -121,7 +171,20 @@ $(grep -E -m8 -A3 '^error' "$work/$pkg.build" | cut -c1-240)
     fi
     for prog in $("$pkgtarget/release/$pkg" --list); do pkgprogs="$pkgprogs $pkg~$prog"; done
 done
-for p in $progs $known $pkgprogs; do for k in native $difftiers; do echo "$p $k"; done; done | xargs -P "$jobs" -n 2 "$0" --job "$work"
+binline "after the package build"
+# the programs $2 of phase $1, each natively and at each tier, then the binary: the file programs,
+# then the package programs, whose `makepad run` starts the binary again by its path from its
+# restart parent (GNU xargs runs its command once on no input: an empty list starts nothing)
+phase() {
+    [ -z "$(echo $2)" ] || for p in $2; do for k in native $difftiers; do echo "$p $k"; done; done | xargs -P "$jobs" -n 2 "$0" --job "$work"
+    binline "after the $1"
+}
+phase "file programs" "$progs $known"
+phase "package programs" "$pkgprogs"
+for f in "$work"/*.held; do
+    [ -f "$f" ] || continue
+    r=${f##*/}; echo "diff enoent ${r%.held}:"; sed 's/^/diff enoent   /' "$f"
+done
 # how a run ended: its exit status, or the signal that killed it (the JIT runs through cargo run,
 # which execs it: a signal N shows as 128+N, N at most 64)
 how() {
@@ -184,10 +247,41 @@ for k in $difftiers; do
     done
     tiers="$tiers $k $t/$tn"
 done
+# the runs' verify_sem counts, summed per pass; a counterexample with the start of its message
+sembad=
+if [ "$sem" != 0 ]; then
+    semruns=0
+    for p in $progs $pkgprogs $known; do for k in $difftiers; do
+        semruns=$((semruns + 1)); e=$work/$p.$k.err
+        [ "$k" = o1 ] || grep -aq '^verify_sem: total ' "$e" || sembad="${sembad}verify_sem: $p at tier $k printed no counts ($(how "$(cat "$work/$p.$k.rc" 2>/dev/null)"))
+"
+        # (by its message too: the run may end before it prints its counts)
+        grep -aqE '^verify_sem: total .* counterexample=[1-9]|RELAX_VERIFY_SEM: pass .* changed what' "$e" "$work/$p.$k.raw" && sembad="${sembad}verify_sem: COUNTEREXAMPLE in $p at tier $k: $(grep -a -h -m1 'changed what' "$e" "$work/$p.$k.raw" | cut -c1-600)
+"
+    done; done
+    cat "$work"/*.err | awk -v runs=$semruns '
+        /^verify_sem: (pass=[^ ]+|total) proved=/ {
+            if (!($2 in seen)) { seen[$2] = 1; order[++n] = $2 }
+            for (i = 3; i <= NF; i++) { split($i, kv, "="); if (!(($2, kv[1]) in sum)) keys[$2] = keys[$2] " " kv[1]; sum[$2, kv[1]] += kv[2] }
+        }
+        END {
+            for (i = 1; i <= n; i++) if (order[i] != "total") line(order[i])
+            line("total")
+        }
+        function line(p,   k, m, j) {
+            printf "verify_sem: %s", p; m = split(keys[p], k, " ")
+            for (j = 1; j <= m; j++) printf " %s=%d", k[j], sum[p, k[j]]
+            if (p == "total") printf " runs=%d", runs
+            print ""
+        }'
+    skipped=$(cat "$work"/*.err | grep -ac '^\[o3-baseline\] skipped')
+    [ "$skipped" = 0 ] || echo "verify_sem: $skipped O3 builds stopped by their time or memory limit (their later passes are not counted)"
+fi
 echo "diff tiers:$tiers"
 echo "diff programs: $(echo $progs | wc -w | tr -d ' ') files, $(echo $pkgprogs | wc -w | tr -d ' ') package ($(for dir in $pkgdirs; do [ -f "$dir/Cargo.toml" ] && printf '%s ' "${dir#$root/}"; done))"
 rm -r "$work"
-[ -n "$harness" ] && { printf '%s' "$bad"; echo "diff: HARNESS ERROR (makepad runs failed without output; see above)"; exit 2; }
+[ -n "$harness" ] && { printf '%s' "$bad$sembad"; echo "diff: HARNESS ERROR (makepad runs failed without output; see above)"; exit 2; }
+[ -n "$sembad" ] && { printf '%s' "$bad$sembad"; echo "diff: $ok/$n equal, verify_sem FAILED"; exit 1; }
 if [ $ok = $n ]; then echo "diff: $ok/$n equal (known failing: $kfail)"; exit 0; fi
 printf '%s' "$bad"
 echo "diff: $ok/$n equal (known failing: $kfail)"

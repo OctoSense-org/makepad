@@ -18,7 +18,9 @@ use crate::engine::ToolDefinition;
 use makepad_platform::thread::SignalToUI;
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 /// Instances one host will register at once.
 pub const MAX_INSTANCES: usize = 32;
@@ -30,6 +32,15 @@ struct Entry {
     link: ServiceLink,
     /// The port's nonce, once its `Register` has been seen.
     port_tag: Option<u32>,
+}
+
+#[derive(PartialEq)]
+enum RemotePhase { Awaiting, Allowed, Running }
+
+struct RemoteCall {
+    endpoint: EndpointId,
+    replies: Sender<RegistryUp>,
+    phase: RemotePhase,
 }
 
 #[derive(Default)]
@@ -46,15 +57,18 @@ struct Inner {
     risk_floors: HashMap<String, Risk>,
     /// Calls made through [`ServiceRegistry::call_remote`] (the process's `app` service): their
     /// progress and result go to the waiting caller, whoever drains the links.
-    remote: HashMap<String, (EndpointId, Sender<RegistryUp>)>,
+    remote: HashMap<String, RemoteCall>,
     /// Up-frames for the conversation (the core's calls, publications) drained by a remote
     /// caller's pump, kept for the core's next [`ServiceRegistry::pump`].
     queued: Vec<RegistryUp>,
+    /// Registrations promised and not made yet ([`ServiceRegistry::expect`]).
+    expecting: usize,
 }
 
 /// One frame from a service, as the core receives it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RegistryUp {
+    ConfirmAnswer { endpoint: EndpointId, call_id: String, allow: bool },
     Result(EndpointId, ToolResult),
     Progress { endpoint: EndpointId, call_id: String, note: String, permille: u16, task: Option<TaskCard> },
     Message { endpoint: EndpointId, sub_id: String, message: Message },
@@ -63,6 +77,8 @@ pub enum RegistryUp {
 #[derive(Clone, Default)]
 pub struct ServiceRegistry {
     inner: Arc<Mutex<Inner>>,
+    /// Wakes the callers waiting for promised registrations ([`ServiceRegistry::wait_expected`]).
+    expected: Arc<Condvar>,
 }
 
 impl ServiceRegistry {
@@ -70,18 +86,15 @@ impl ServiceRegistry {
         Self::default()
     }
 
-    /// The process's registry: every in-process service of this process, whichever chat panel
-    /// shows them, and what the process's `app` service lists and calls. Created on first use,
-    /// which also serves `app` on the process's endpoint, except in a process the window
-    /// manager hosts: its services are the WM's to serve.
+    /// The registry of this process's AI services, shared by its in-process chat panels.
+    /// On native platforms with an `app` service, the first use also serves this registry
+    /// on the process's own endpoint, including when a window manager hosts the app.
     pub fn process() -> ServiceRegistry {
         static PROCESS: OnceLock<ServiceRegistry> = OnceLock::new();
         PROCESS
             .get_or_init(|| {
                 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-                if !makepad_platform::should_run_stdin_loop_from_env() {
-                    crate::app_service::serve();
-                }
+                crate::app_service::serve();
                 ServiceRegistry::new()
             })
             .clone()
@@ -91,15 +104,47 @@ impl ServiceRegistry {
     /// progress and result arrive on the returned channel, whoever drains the links; drive them
     /// with [`pump_remote`](Self::pump_remote). `None` when the endpoint is gone.
     pub fn call_remote(&self, endpoint: &EndpointId, call: ServiceCall) -> Option<Receiver<RegistryUp>> {
+        self.begin_remote(endpoint, call.call_id.clone(), ServiceDown::Call(call))
+    }
+
+    // Only the `app` service (native, outside Android) holds a remote call for the person's confirm.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    pub(crate) fn confirm_remote(&self, endpoint: &EndpointId, call: &ServiceCall) -> Option<Receiver<RegistryUp>> {
+        self.begin_remote(endpoint, call.call_id.clone(), ServiceDown::Confirm {
+            call_id: call.call_id.clone(), tool: call.tool.clone(), args: call.args.clone(),
+        })
+    }
+
+    fn begin_remote(&self, endpoint: &EndpointId, call_id: String, msg: ServiceDown) -> Option<Receiver<RegistryUp>> {
         let (tx, rx) = channel();
-        let call_id = call.call_id.clone();
-        self.inner.lock().unwrap().remote.insert(call_id.clone(), (endpoint.clone(), tx));
-        if self.send(endpoint, ServiceDown::Call(call)) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.remote.insert(call_id.clone(), RemoteCall {
+            endpoint: endpoint.clone(), replies: tx,
+            phase: if matches!(msg, ServiceDown::Confirm { .. }) { RemotePhase::Awaiting } else { RemotePhase::Running },
+        });
+        if Self::send_locked(&inner, endpoint, msg) {
             Some(rx)
         } else {
-            self.inner.lock().unwrap().remote.remove(&call_id);
+            inner.remote.remove(&call_id);
             None
         }
+    }
+
+    /// Consume this endpoint's approval once. Removing and re-registering an endpoint
+    /// between the answer and dispatch cannot transfer its outstanding approvals.
+    // Only the `app` service (native, outside Android) holds a remote call for the person's confirm.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    pub(crate) fn dispatch_allowed(&self, endpoint: &EndpointId, call: ServiceCall) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(pending) = inner.remote.get_mut(&call.call_id) else { return false };
+        if &pending.endpoint != endpoint || pending.phase != RemotePhase::Allowed { return false }
+        pending.phase = RemotePhase::Running;
+        Self::send_locked(&inner, endpoint, ServiceDown::Call(call))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn confirm_pending(&self, endpoint: &EndpointId, id: &str) -> bool {
+        self.inner.lock().unwrap().remote.get(id).is_some_and(|r| &r.endpoint == endpoint && r.phase == RemotePhase::Awaiting)
     }
 
     /// The remote caller stopped waiting (answered, cancelled, or gave up): later frames of the
@@ -234,11 +279,11 @@ impl ServiceRegistry {
             return;
         }
         // a remote caller waiting on the instance hears that it went away
-        inner.remote.retain(|call_id, (to, tx)| {
-            if to != endpoint {
+        inner.remote.retain(|call_id, remote| {
+            if &remote.endpoint != endpoint {
                 return true;
             }
-            let _ = tx.send(RegistryUp::Result(to.clone(), ToolResult::unavailable(call_id.as_str(), "the app went away")));
+            let _ = remote.replies.send(RegistryUp::Result(endpoint.clone(), ToolResult::unavailable(call_id.as_str(), "the app went away")));
             false
         });
         inner.order.retain(|e| e != endpoint);
@@ -261,6 +306,15 @@ impl ServiceRegistry {
         let epoch = inner.next_focus;
         if let Some(e) = inner.entries.get_mut(endpoint) {
             e.meta.focus_epoch = epoch;
+        }
+    }
+
+    /// The volatile context of an instance whose frames this host makes
+    /// itself (the desktop's own service): a port sends its own.
+    pub fn set_context(&self, endpoint: &EndpointId, text: &str) {
+        if let Some(e) = self.inner.lock().unwrap().entries.get_mut(endpoint) {
+            e.context = text.to_string();
+            truncate_to_char_boundary(&mut e.context, MAX_CONTEXT_BYTES);
         }
     }
 
@@ -317,6 +371,34 @@ impl ServiceRegistry {
     pub fn instances_of(&self, app_id: &str) -> Vec<EndpointId> {
         let inner = self.inner.lock().unwrap();
         inner.order.iter().filter(|e| inner.entries[*e].manifest.id == app_id).cloned().collect()
+    }
+
+    /// This process will register services soon (a window registers its product's once its
+    /// first frame is on screen): until the matching [`Self::expected`], a caller that finds no
+    /// instance of a service waits for them ([`Self::wait_expected`]) instead of being told none
+    /// runs. Each `expect` takes one `expected`.
+    pub fn expect(&self) {
+        self.inner.lock().unwrap().expecting += 1;
+    }
+
+    /// What one [`Self::expect`] promised is registered (or will not be): the waiting callers
+    /// look again.
+    pub fn expected(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.expecting = inner.expecting.saturating_sub(1);
+        drop(inner);
+        self.expected.notify_all();
+    }
+
+    /// Waits while registrations are promised, until they are made or `cancelled` is set.
+    /// Blocks the calling thread: a caller's own thread (the `app` service answers each request
+    /// on one), never the UI's. The wake-ups to read `cancelled` cost nothing while nothing is
+    /// promised, which is the usual case: then it returns at once.
+    pub fn wait_expected(&self, cancelled: &AtomicBool) {
+        let mut inner = self.inner.lock().unwrap();
+        while inner.expecting > 0 && !cancelled.load(Ordering::Relaxed) {
+            inner = self.expected.wait_timeout(inner, Duration::from_millis(250)).unwrap().0;
+        }
     }
 
     /// The endpoint the model most likely means for an app: the one it
@@ -497,6 +579,16 @@ impl ServiceRegistry {
     pub fn dynamic_context(&self) -> String {
         let inner = self.inner.lock().unwrap();
         let mut out = String::new();
+        // The instance of the latest focus, so "this file" and "close this"
+        // resolve. Focus on a window with no service leaves no such entry.
+        if let Some((endpoint, entry)) = inner
+            .order
+            .iter()
+            .map(|e| (e, &inner.entries[e]))
+            .find(|(_, entry)| inner.next_focus != 0 && entry.meta.focus_epoch == inner.next_focus)
+        {
+            out.push_str(&format!("Focused now: {} ({}, app={})\n", entry.meta.display_name, endpoint.as_str(), entry.manifest.id));
+        }
         // What can be called right now, at a glance: each running app with
         // its tool names, then the apps that need an os.launch first — so
         // the model never launches what is already up.
@@ -536,7 +628,10 @@ impl ServiceRegistry {
     /// in-process port drains its link on the app's events, so the UI is
     /// woken: a call must not wait for the next mouse move.
     pub fn send(&self, endpoint: &EndpointId, msg: ServiceDown) -> bool {
-        let inner = self.inner.lock().unwrap();
+        Self::send_locked(&self.inner.lock().unwrap(), endpoint, msg)
+    }
+
+    fn send_locked(inner: &Inner, endpoint: &EndpointId, msg: ServiceDown) -> bool {
         let sent = match inner.entries.get(endpoint) {
             Some(e) => e.link.down.send(HostedDown { to: Some(endpoint.clone()), msg }).is_ok(),
             None => false,
@@ -566,13 +661,24 @@ impl ServiceRegistry {
 
     /// A result or progress frame: to its remote caller, or kept for the conversation.
     fn deliver(inner: &mut Inner, up: RegistryUp) {
-        let (call_id, done) = match &up {
-            RegistryUp::Result(_, r) => (r.call_id.as_str(), true),
-            RegistryUp::Progress { call_id, .. } => (call_id.as_str(), false),
+        let (endpoint, call_id, done) = match &up {
+            RegistryUp::ConfirmAnswer { endpoint, call_id, allow } => {
+                if let Some(remote) = inner.remote.get_mut(call_id) {
+                    if remote.phase == RemotePhase::Awaiting && &remote.endpoint == endpoint {
+                        remote.phase = RemotePhase::Allowed;
+                        let _ = remote.replies.send(up.clone());
+                        if !allow { inner.remote.remove(call_id); }
+                    }
+                }
+                return;
+            }
+            RegistryUp::Result(endpoint, r) => (endpoint, r.call_id.as_str(), true),
+            RegistryUp::Progress { endpoint, call_id, .. } => (endpoint, call_id.as_str(), false),
             RegistryUp::Message { .. } => return inner.queued.push(up),
         };
-        if let Some((_, tx)) = inner.remote.get(call_id) {
-            let _ = tx.send(up.clone());
+        if let Some(remote) = inner.remote.get(call_id) {
+            if &remote.endpoint != endpoint || remote.phase != RemotePhase::Running { return }
+            let _ = remote.replies.send(up.clone());
             if done {
                 let call_id = call_id.to_string();
                 inner.remote.remove(&call_id);
@@ -600,7 +706,14 @@ impl ServiceRegistry {
                     }
                 };
                 // A frame's own `from` is never trusted: the link IS the sender.
-                if frame.msg.validate().is_err() {
+                if let Err(err) = frame.msg.validate() {
+                    if let ServiceUp::Result(r) = frame.msg {
+                        if is_opaque_id(&r.call_id) {
+                            let mut failed = ToolResult::failed(r.call_id, format!("tool reply rejected: {err}"));
+                            failed.bound();
+                            out.push(RegistryUp::Result(endpoint.clone(), failed));
+                        }
+                    }
                     continue;
                 }
                 match frame.msg {
@@ -617,6 +730,9 @@ impl ServiceRegistry {
                             inner.generation += 1;
                         }
                     }
+                    ServiceUp::ConfirmAnswer { call_id, allow } => out.push(RegistryUp::ConfirmAnswer {
+                        endpoint: endpoint.clone(), call_id, allow,
+                    }),
                     ServiceUp::Result(r) => out.push(RegistryUp::Result(endpoint.clone(), r)),
                     ServiceUp::Progress { call_id, note, permille, task } => {
                         out.push(RegistryUp::Progress { endpoint: endpoint.clone(), call_id, note, permille, task })
@@ -635,6 +751,8 @@ impl ServiceRegistry {
                         dead.push(endpoint.clone());
                         break;
                     }
+                    // Focus is the host's word ([`ServiceRegistry::focus`]), never a service's.
+                    ServiceUp::Focused => {}
                 }
             }
         }
@@ -723,7 +841,7 @@ mod tests {
         let e = reg.register(link, "", None).unwrap();
         reg.pump();
         port.test_drain();
-        assert!(reg.send(&e, ServiceDown::Call(ServiceCall { call_id: "c1".into(), tool: "stat".into(), args: "{}".into(), caller: None })));
+        assert!(reg.send(&e, ServiceDown::Call(ServiceCall { call_id: "c1".into(), tool: "stat".into(), args: "{}".into(), caller: None, origin: CallOrigin::Conversation })));
         let ev = port.test_drain();
         assert!(matches!(&ev[0], crate::port::PortEvent::Call(c) if c.call_id == "c1"));
         port.set_context("cwd=~");
@@ -735,6 +853,43 @@ mod tests {
         assert!(matches!(&ups[1], RegistryUp::Result(ep, r) if ep == &e && r.call_id == "c1"));
         assert_eq!(reg.dynamic_context(), "Running now — call their tools directly: Files (files.stat)\n[Files] cwd=~\n");
         assert!(!reg.send(&EndpointId("nope".into()), ServiceDown::ChatOpen { open: true }));
+    }
+
+    #[test]
+    fn focus_is_named_first_and_only_the_host_can_set_it() {
+        let reg = ServiceRegistry::new();
+        let (files, files_host) = ServiceLink::pair(app("files", "Files", &["stat"]));
+        let (notes, notes_host) = ServiceLink::pair(app("notes", "Notes", &["open"]));
+        let files = reg.register(files, "", None).unwrap();
+        let notes = reg.register(notes, "", None).unwrap();
+        assert!(!reg.dynamic_context().contains("Focused now:"), "nothing has had focus");
+        reg.focus(&files);
+        assert!(reg.dynamic_context().starts_with(&format!("Focused now: Files ({}, app=files)\n", files.as_str())));
+        // A service cannot claim the focus for itself.
+        notes_host.up.send(HostedUp { from: Some(notes.clone()), msg: ServiceUp::Focused }).unwrap();
+        reg.pump();
+        assert!(reg.dynamic_context().starts_with("Focused now: Files ("));
+        reg.focus(&notes);
+        assert!(reg.dynamic_context().starts_with("Focused now: Notes ("));
+        reg.set_context(&notes, "view=editor");
+        assert!(reg.dynamic_context().contains("[Notes] view=editor\n"));
+        drop(files_host);
+    }
+
+    #[test]
+    fn invalid_result_on_link_surfaces_as_failed_instead_of_dropping() {
+        let reg = ServiceRegistry::new();
+        let (link, host) = ServiceLink::pair(app("files", "Files", &["stat"]));
+        let endpoint = reg.register(link, "", None).expect("the link registers");
+        let result = ToolResult::ok("c1", "x".repeat(MAX_RESULT_WIRE_BYTES + 1), "");
+        host.up.send(HostedUp { from: None, msg: ServiceUp::Result(result) }).unwrap();
+        assert!(matches!(reg.pump().as_slice(), [RegistryUp::Result(from, r)]
+            if from == &endpoint && r.call_id == "c1" && r.outcome == ToolOutcome::Failed && r.text.contains("result: payload over wire cap")),
+            "the registry delivers an oversized reply as a failure for its caller");
+
+        let result = ToolResult::ok("bad id", "", "");
+        host.up.send(HostedUp { from: None, msg: ServiceUp::Result(result) }).unwrap();
+        assert!(reg.pump().is_empty(), "an invalid call id cannot receive a synthetic failure");
     }
 
     #[test]

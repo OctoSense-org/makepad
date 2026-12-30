@@ -55,12 +55,26 @@ impl Discovery {
     pub fn nodes(&self) -> Vec<DiscoveredNode> {
         Vec::new()
     }
+
+    pub fn node_urls(&self, _node_id: u64) -> Vec<String> {
+        Vec::new()
+    }
+
+    pub fn promote_url(&self, _node_id: u64, _url: &str) {}
 }
 
 pub fn start_listener() -> Discovery {
     Discovery::Unavailable {
         reason: "UDP LAN discovery is unavailable on portable targets",
     }
+}
+
+/// How long ago the beacons stop counting as heard; nothing is heard here.
+pub const BEACON_EXPIRY: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// No listener runs here.
+pub fn listener_age() -> Option<std::time::Duration> {
+    None
 }
 
 /// Nothing listens here: nothing to stop.
@@ -91,6 +105,16 @@ impl Beacon {
 }
 
 pub fn start_fleet_beacon(_node_id: u64, _tls_port: u16, _fleet: String, _node_key: String) -> Option<Beacon> {
+    None
+}
+
+pub fn start_fleet_beacon_bound(
+    _bind: Option<std::net::Ipv4Addr>,
+    _node_id: u64,
+    _tls_port: u16,
+    _fleet: String,
+    _node_key: String,
+) -> Option<Beacon> {
     None
 }
 

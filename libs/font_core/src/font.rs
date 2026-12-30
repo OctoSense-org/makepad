@@ -2,14 +2,11 @@ use {
     super::{
         font_face::{FontData, FontFace},
         geom::Rect,
-        glyph_outline,
         glyph_outline::GlyphOutline,
         glyph_raster_image::GlyphRasterImage,
         intern::Intern,
     },
     fxhash::FxHashMap,
-    rustybuzz,
-    rustybuzz::ttf_parser,
     std::{
         cell::RefCell,
         hash::{Hash, Hasher},
@@ -45,6 +42,7 @@ pub struct Font {
     descender_in_ems: f32,
     line_gap_in_ems: f32,
     cap_height_in_ems: f32,
+    x_height_in_ems: f32,
     has_raster_image_tables: bool,
     cached_glyph_outlines: RefCell<FxHashMap<GlyphId, Option<Rc<GlyphOutline>>>>,
 }
@@ -56,7 +54,7 @@ impl Font {
         ascender_fudge_in_ems: f32,
         descender_fudge_in_ems: f32,
     ) -> Self {
-        let (units_per_em, ascender_in_ems, descender_in_ems, line_gap_in_ems, cap_height_in_ems) =
+        let (units_per_em, ascender_in_ems, descender_in_ems, line_gap_in_ems, cap_height_in_ems, x_height_in_ems) =
             face.with_ttf_parser_face(|face| {
                 let units_per_em = face.units_per_em() as f32;
                 (
@@ -64,7 +62,8 @@ impl Font {
                     face.ascender() as f32 / units_per_em + ascender_fudge_in_ems,
                     face.descender() as f32 / units_per_em + descender_fudge_in_ems,
                     face.line_gap() as f32 / units_per_em,
-                    cap_height_in_units(face) / units_per_em,
+                    height_in_units(face, face.capital_height(), 'H') / units_per_em,
+                    height_in_units(face, face.x_height(), 'x') / units_per_em,
                 )
             });
         // These are the tables `glyph_raster_image` looks in.
@@ -80,6 +79,7 @@ impl Font {
             descender_in_ems,
             line_gap_in_ems,
             cap_height_in_ems,
+            x_height_in_ems,
             has_raster_image_tables,
             cached_glyph_outlines: RefCell::new(FxHashMap::default()),
         }
@@ -106,16 +106,13 @@ impl Font {
         self.face.with_ttf_parser_face(f)
     }
 
-    pub fn with_rustybuzz_face<R>(&self, f: impl FnOnce(&rustybuzz::Face<'_>) -> R) -> R {
-        self.face.with_rustybuzz_face(f)
-    }
-
-    /// Same output as `rustybuzz::shape`, with each distinct shape plan compiled once per face.
+    /// Shapes `buffer` at this font's variations ([`FontFace::shape`]): each distinct shape plan
+    /// is compiled once per face.
     pub fn shape(
         &self,
-        features: &[rustybuzz::Feature],
-        buffer: rustybuzz::UnicodeBuffer,
-    ) -> rustybuzz::GlyphBuffer {
+        features: &[harfrust::Feature],
+        buffer: harfrust::UnicodeBuffer,
+    ) -> harfrust::GlyphBuffer {
         self.face.shape(features, buffer)
     }
 
@@ -145,6 +142,10 @@ impl Font {
         self.cap_height_in_ems
     }
 
+    pub(crate) fn x_height_in_ems(&self) -> f32 {
+        self.x_height_in_ems
+    }
+
     pub fn glyph_outline(&self, glyph_id: GlyphId) -> Option<GlyphOutline> {
         self.glyph_outline_rc(glyph_id)
             .map(|outline| (*outline).clone())
@@ -157,20 +158,7 @@ impl Font {
             return outline.clone();
         }
 
-        let units_per_em = self.units_per_em;
-        let outline = self.with_ttf_parser_face(|face| {
-            let glyph_id = ttf_parser::GlyphId(glyph_id);
-            let mut builder = glyph_outline::Builder::new();
-            face.outline_glyph(glyph_id, &mut builder)?;
-            builder.finish(units_per_em).map(Rc::new)
-        });
-
-        // Fonts whose outlines live in Apple's proprietary `hvgl` table
-        // (PingFang on macOS 26+) parse fine but yield no outlines through
-        // ttf_parser; ask CoreText — which decodes hvgl in-OS — instead.
-        #[cfg(target_os = "macos")]
-        let outline = outline
-            .or_else(|| self.face.coretext_glyph_outline(glyph_id, units_per_em).map(Rc::new));
+        let outline = self.face.glyph_outline(glyph_id, self.units_per_em).map(Rc::new);
 
         {
             let mut cache = self.cached_glyph_outlines.borrow_mut();
@@ -252,19 +240,13 @@ impl PartialEq for Font {
 
 pub type GlyphId = u16;
 
-/// Cap height in font units, or `0.0` when the face has none to give.
-///
-/// `OS/2` carries `sCapHeight` from version 2 on, and that is the metric the
-/// designer intended. Older or sloppier faces leave it out or zero it, so fall
-/// back to the ink of a capital `H` — flat-topped in every Latin design, which
-/// is exactly what the metric means. Anything without either (icon fonts,
-/// symbol fonts, some CJK faces) reports `0.0`, and callers keep their hands
-/// off the layout rather than guessing.
-fn cap_height_in_units(face: &ttf_parser::Face<'_>) -> f32 {
-    if let Some(cap_height) = face.capital_height().filter(|value| *value > 0) {
-        return cap_height as f32;
+/// Prefer the designer's OS/2 metric. Older faces may omit it or report
+/// zero, so fall back to a flat-topped letter. A missing metric stays zero.
+fn height_in_units(face: &ttf_parser::Face<'_>, metric: Option<i16>, letter: char) -> f32 {
+    if let Some(height) = metric.filter(|value| *value > 0) {
+        return height as f32;
     }
-    face.glyph_index('H')
+    face.glyph_index(letter)
         .and_then(|glyph_id| face.glyph_bounding_box(glyph_id))
         .map_or(0.0, |bbox| bbox.y_max.max(0) as f32)
 }

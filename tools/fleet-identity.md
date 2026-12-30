@@ -11,6 +11,23 @@ Code: `makepad_network::fleet` (`platform/network/src/fleet/`): `id.rs`
 the fleet extension). The tool is `fleet-id`
 (`cargo build --release -p makepad-network --bin fleet-id`).
 
+## Provision a MakepadOS target
+
+For a self-install, `apple-img stage-fleet-keys --into-store <image>` uses the
+supplied credential's signed name for DeskLink and the system hostname.
+
+For a separate machine, issue its identity once on the fleet administrator's
+machine and keep the resulting directory private for future installations.
+
+```sh
+fleet-id issue <target> node --out <new-directory>
+apple-img stage-fleet-keys --fleet-dir <new-directory> --hostname <target> --into-store <image>
+```
+
+Staging checks that the requested name matches the credential before writing
+the identity. Only the target's leaf identity and public fleet material belong
+in its store.
+
 ## The model
 
 - **Every machine has its own key**: `~/.makepad/fleet/id.key` (P-256,
@@ -73,7 +90,11 @@ fleet-id revoke n5                             # then ship `revoked` and restart
 fleet-id show                                    # this machine's credential, valid or not
 ```
 
-`local/agent_state/relax-campaign/fleetid-data/issue-credentials.sh` issues
+A reissued credential takes effect only after each long-running fleet
+process on that machine restarts (its AI hub, Desk Link, devhub): a process
+reads `id.key` and `id.cred` once and serves under them until it exits.
+
+The issuing script, kept with the fleet's private data, issues
 and installs every machine's credential through the ssh path, ships
 `revoked` (`--revoked`) and deletes the retired symmetric secrets
 (`--retire-old`). It prints no secrets.

@@ -9,7 +9,7 @@
 //! instructions: statements, comments, labels (named and numeric `1:` / `1b` / `1f`), the
 //! directives programs use (`.text` / `.data` / `.bss` / `.section`, `.p2align` / `.balign` /
 //! `.align`, `.globl` / `.hidden`, `.set` / `.equ`, `.rept` / `.endr`, `.macro` / `.endm`, data
-//! directives, `.cfi_*` ignored), expressions, and fixups. The instructions themselves are
+//! directives, `.cfi_*` and `.seh_*`), expressions, and fixups. The instructions themselves are
 //! encoded by [`x64`] (Intel syntax, the default; `att_syntax`) and [`arm64`].
 //!
 //! Output: bytes per section plus the fixups that refer to what the bytes cannot hold (symbols,
@@ -17,15 +17,18 @@
 //! left is linked by the caller (an inline block's symbol fixups become the function's
 //! relocations, a global block is linked where it is placed).
 
-// each host builds only its own architecture's assembler and disassembler
-#[cfg(target_arch = "aarch64")]
+// Disassembly is for the host. A cross-backends build can assemble both targets.
+#[cfg(any(target_arch = "aarch64", feature = "cross-backends"))]
 pub mod arm64;
+pub mod cfi;
+pub use cfi::{CfiOp, CfiPointer, CfiProc, CfiSections};
 pub mod dis;
 #[cfg(target_arch = "aarch64")]
 pub mod dis_arm64;
 #[cfg(not(target_arch = "aarch64"))]
 pub mod dis_x64;
-#[cfg(not(target_arch = "aarch64"))]
+pub mod policy;
+#[cfg(any(not(target_arch = "aarch64"), feature = "cross-backends"))]
 pub mod x64;
 
 use std::collections::HashMap;
@@ -45,6 +48,39 @@ impl Arch {
         return Arch::Arm64;
         #[cfg(not(target_arch = "aarch64"))]
         return Arch::X64;
+    }
+}
+
+/// Instruction set named by an assembly request or a cache record. A native-only
+/// build can validate either record format but only assemble for the host.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum TargetArch {
+    X64,
+    Arm64,
+}
+
+impl TargetArch {
+    pub fn is_arm64(self) -> bool {
+        self == Self::Arm64
+    }
+
+    fn encoder(self) -> Result<Box<dyn Encoder>, AsmError> {
+        #[cfg(any(not(target_arch = "aarch64"), feature = "cross-backends"))]
+        if self == Self::X64 { return Ok(Box::new(x64::X64::default())); }
+        #[cfg(any(target_arch = "aarch64", feature = "cross-backends"))]
+        if self == Self::Arm64 { return Ok(Box::new(arm64::Arm64::default())); }
+        Err(err(0, format!("no assembler for {self:?} in this build")))
+    }
+}
+
+impl From<Arch> for TargetArch {
+    fn from(arch: Arch) -> Self {
+        match arch {
+            #[cfg(target_arch = "aarch64")]
+            Arch::Arm64 => Self::Arm64,
+            #[cfg(not(target_arch = "aarch64"))]
+            Arch::X64 => Self::X64,
+        }
     }
 }
 
@@ -252,7 +288,7 @@ pub struct Line {
 }
 
 struct Lexer<'a> {
-    arch: Arch,
+    arch: TargetArch,
     format: Format,
     args: &'a [Arg],
 }
@@ -269,18 +305,14 @@ impl Lexer<'_> {
     /// `//` / `/* */` comments AsmLexer takes everywhere) and its statement separator.
     fn line_comment(&self) -> &'static [u8] {
         match (self.arch, self.format) {
-            #[cfg(not(target_arch = "aarch64"))]
-            (Arch::X64, _) => b"#",
-            #[cfg(target_arch = "aarch64")]
-            (Arch::Arm64, Format::MachO) => b";",
-            #[cfg(target_arch = "aarch64")]
-            (Arch::Arm64, _) => b"//",
+            (TargetArch::X64, _) => b"#",
+            (TargetArch::Arm64, Format::MachO) => b";",
+            (TargetArch::Arm64, _) => b"//",
         }
     }
     fn separator(&self) -> &'static [u8] {
         match (self.arch, self.format) {
-            #[cfg(target_arch = "aarch64")]
-            (Arch::Arm64, Format::MachO) => b"%%",
+            (TargetArch::Arm64, Format::MachO) => b"%%",
             _ => b";",
         }
     }
@@ -352,9 +384,10 @@ impl Lexer<'_> {
                     i += 2;
                     continue;
                 }
-                // (LLVM AsmLexer: a `#` that starts a statement is a line comment on every target,
-                // the C preprocessor's line markers; elsewhere on Arm it is an immediate's prefix)
-                if text[i..].starts_with(comment) || text[i..].starts_with(b"//") || c == b'#' && cur.is_empty() {
+                // LLVM AsmLexer::LexToken: on every target a `#` that starts a statement starts a line
+                // comment (or a `# 1 "file"` line marker, which emits nothing either); zeroize's
+                // `asm!("# {}", in(reg) ptr)` is written that way for aarch64 too
+                if text[i..].starts_with(comment) || text[i..].starts_with(b"//") || (c == b'#' && cur.is_empty()) {
                     in_line_comment = true;
                     continue;
                 }
@@ -583,6 +616,98 @@ pub struct Output {
     /// targets, and labels of other sections / absolute label addresses (global blocks)
     pub fixups: Vec<Fixup>,
     pub defs: Vec<Def>,
+    /// the Windows x64 unwind descriptions of its functions (`.seh_proc` .. `.seh_endproc`)
+    pub seh: Vec<SehProc>,
+}
+
+/// Full assembly result for linkers that emit DWARF unwind information. Keep `Output`
+/// constructible by existing callers that build synthetic objects with struct literals.
+#[derive(Clone, Debug)]
+pub struct Assembled {
+    pub output: Output,
+    pub cfi_sections: CfiSections,
+    pub cfi: Vec<CfiProc>,
+    /// Inline blocks run inside a caller-owned procedure. Apply these (byte
+    /// offset, delta) pairs to the enclosing function's CFA at block placement.
+    pub inline_cfa_adjustments: Vec<(u32, i64)>,
+}
+
+/// A function's Windows x64 unwind description, from its `.seh_*` directives: what its
+/// RUNTIME_FUNCTION and UNWIND_INFO say (the placer writes them, `unwind_info`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SehProc {
+    pub section: u32,
+    /// its first byte (`.seh_proc`) and the byte past its last (`.seh_endproc`), in `section`
+    pub start: u32,
+    pub end: u32,
+    /// the prologue's length (`.seh_endprologue`)
+    pub prologue: u8,
+    /// `.seh_setframe`: the frame register and its offset from rsp, in 16-byte units
+    pub frame: Option<(u8, u8)>,
+    /// what the prologue does, in its order: each with the offset past the instruction it
+    /// describes
+    pub ops: Vec<(u8, SehOp)>,
+    /// `.seh_handler`: the handler's symbol, and UNW_FLAG_EHANDLER (1) / UNW_FLAG_UHANDLER (2)
+    pub handler: Option<(String, u8)>,
+}
+
+/// One step of a prologue an unwind code describes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SehOp {
+    /// UWOP_PUSH_NONVOL: the register
+    PushReg(u8),
+    /// UWOP_ALLOC_SMALL / UWOP_ALLOC_LARGE: the bytes
+    Alloc(u32),
+    /// UWOP_SET_FPREG
+    SetFrame,
+    /// UWOP_SAVE_NONVOL(_FAR): the register, its offset from rsp
+    SaveReg(u8, u32),
+    /// UWOP_SAVE_XMM128(_FAR): the register, its offset from rsp
+    SaveXmm(u8, u32),
+    /// UWOP_PUSH_MACHFRAME: with an error code
+    PushFrame(bool),
+}
+
+impl SehProc {
+    /// Its unwind codes (UNWIND_CODE slots), the prologue's last step first.
+    fn codes(&self) -> Vec<u16> {
+        let mut c = Vec::new();
+        for &(at, op) in self.ops.iter().rev() {
+            let code = |op: u16, info: u8| at as u16 | op << 8 | (info as u16) << 12;
+            match op {
+                SehOp::PushReg(r) => c.push(code(0, r)),
+                SehOp::Alloc(n) if n <= 128 => c.push(code(2, (n / 8 - 1) as u8)),
+                SehOp::Alloc(n) if n / 8 <= 0xffff => c.extend([code(1, 0), (n / 8) as u16]),
+                SehOp::Alloc(n) => c.extend([code(1, 1), n as u16, (n >> 16) as u16]),
+                SehOp::SetFrame => c.push(code(3, 0)),
+                SehOp::SaveReg(r, o) if o / 8 <= 0xffff => c.extend([code(4, r), (o / 8) as u16]),
+                SehOp::SaveReg(r, o) => c.extend([code(5, r), o as u16, (o >> 16) as u16]),
+                SehOp::SaveXmm(r, o) if o / 16 <= 0xffff => c.extend([code(8, r), (o / 16) as u16]),
+                SehOp::SaveXmm(r, o) => c.extend([code(9, r), o as u16, (o >> 16) as u16]),
+                SehOp::PushFrame(e) => c.push(code(10, e as u8)),
+            }
+        }
+        c
+    }
+
+    /// Its UNWIND_INFO (version 1): the header, the unwind codes (padded to an even count), and
+    /// with a handler its address relative to the image base, `handler_rva`.
+    pub fn unwind_info(&self, handler_rva: u32) -> Vec<u8> {
+        let codes = self.codes();
+        let flags = self.handler.as_ref().map_or(0, |h| h.1);
+        let (reg, off) = self.frame.unwrap_or((0, 0));
+        let mut b = vec![1 | flags << 3, self.prologue, codes.len() as u8, reg | off << 4];
+        for c in &codes {
+            b.extend_from_slice(&c.to_le_bytes());
+        }
+        if codes.len() % 2 == 1 {
+            b.extend_from_slice(&[0, 0]);
+        }
+        if flags != 0 {
+            b.extend_from_slice(&handler_rva.to_le_bytes());
+        }
+        b
+    }
 }
 
 /// Where an error is: the template line and what is wrong.
@@ -605,7 +730,7 @@ impl std::fmt::Display for AsmError {
 /// The interface the instruction encoders get: the current section, labels, expressions,
 /// fixups.
 pub struct Ctx {
-    pub arch: Arch,
+    pub arch: TargetArch,
     pub format: Format,
     /// AT&T syntax (x64 `options(att_syntax)` / `.att_syntax`)
     pub att: bool,
@@ -614,6 +739,10 @@ pub struct Ctx {
     fixups: Vec<Fixup>,
     /// label -> (section, offset)
     labels: HashMap<LabelId, (u32, u32)>,
+    /// the labels of the previous pass, for a difference of labels defined later
+    /// (`cmp x0, #(.Lend - .Lbegin)`); `forward`: this pass took one from there (the first: 0)
+    layout: Option<HashMap<LabelId, (u32, u32)>>,
+    forward: std::cell::Cell<bool>,
     /// numeric label n -> how many definitions so far
     local_count: HashMap<u32, u32>,
     /// `.set` symbols
@@ -622,11 +751,30 @@ pub struct Ctx {
     defs_order: Vec<String>,
     /// inline asm: one text section, no section switching
     inline: bool,
+    object: bool,
+    previous: u32,
+    pushed_sections: Vec<u32>,
+    /// Unplaced literal loads, grouped by the section whose pool they address.
+    literals: HashMap<u32, Vec<(u32, u8, Value)>>,
+    cfi: cfi::Builder,
+    /// the functions' unwind descriptions; the one `.seh_proc` opened, and whether its prologue
+    /// ended
+    seh: Vec<SehProc>,
+    seh_open: Option<SehProc>,
+    #[cfg(any(not(target_arch = "aarch64"), feature = "cross-backends"))]
+    seh_prologue_done: bool,
 }
 
 impl Ctx {
-    fn new(arch: Arch, format: Format, att: bool, inline: bool) -> Ctx {
-        Ctx { arch, format, att, sections: vec![Section { name: ".text".to_string(), bytes: Vec::new(), exec: true, bss: false, align: 4 }], cur: 0, fixups: Vec::new(), labels: HashMap::new(), local_count: HashMap::new(), sets: HashMap::new(), globals: Vec::new(), defs_order: Vec::new(), inline }
+    fn new(arch: TargetArch, format: Format, att: bool, inline: bool) -> Ctx {
+        Ctx { arch, format, att, sections: vec![Section { name: ".text".to_string(), bytes: Vec::new(), exec: true, bss: false, align: 4 }], cur: 0, fixups: Vec::new(), labels: HashMap::new(), layout: None, forward: std::cell::Cell::new(false), local_count: HashMap::new(), sets: HashMap::new(), globals: Vec::new(), defs_order: Vec::new(), inline,
+            object: false, previous: 0, pushed_sections: Vec::new(), literals: HashMap::new(),
+            cfi: cfi::Builder::default(),
+            seh: Vec::new(),
+            seh_open: None,
+            #[cfg(any(not(target_arch = "aarch64"), feature = "cross-backends"))]
+            seh_prologue_done: false,
+        }
     }
 
     /// Offset in the current section.
@@ -664,11 +812,49 @@ impl Ctx {
         self.cur
     }
 
-    /// Parses an expression at toks[*i..] (LLVM AsmParser::parseExpression precedence: `|`
-    /// < `^` < `&` < `<< >>` < `+ -` < `* / %` < unary). Stops before a token it does not take
-    /// (`,` `]` `)`, a relocation specifier `@`, end).
+    /// Parses an expression at toks[*i..] (LLVM AsmParser::parseExpression precedence: `||`
+    /// < `&&` < `== != <> < <= > >=` < `|` < `^` < `&` < `<< >>` < `+ -` < `* / %` < unary).
+    /// Stops before a token it does not take (`,` `]` `)`, a relocation specifier `@`, end).
     pub fn expr(&self, t: &[Tok], i: &mut usize) -> Result<Value, String> {
-        self.expr_or(t, i)
+        self.expr_lor(t, i)
+    }
+    fn expr_lor(&self, t: &[Tok], i: &mut usize) -> Result<Value, String> {
+        let mut a = self.expr_land(t, i)?;
+        while t.get(*i).is_some_and(|x| x.is(b'|')) && t.get(*i + 1).is_some_and(|x| x.is(b'|')) {
+            *i += 2;
+            let b = self.expr_land(t, i)?;
+            a = Self::bin(a, b, |x, y| ((x != 0) || (y != 0)) as i128)?;
+        }
+        Ok(a)
+    }
+    fn expr_land(&self, t: &[Tok], i: &mut usize) -> Result<Value, String> {
+        let mut a = self.expr_cmp(t, i)?;
+        while t.get(*i).is_some_and(|x| x.is(b'&')) && t.get(*i + 1).is_some_and(|x| x.is(b'&')) {
+            *i += 2;
+            let b = self.expr_cmp(t, i)?;
+            a = Self::bin(a, b, |x, y| ((x != 0) && (y != 0)) as i128)?;
+        }
+        Ok(a)
+    }
+    fn expr_cmp(&self, t: &[Tok], i: &mut usize) -> Result<Value, String> {
+        let mut a = self.expr_or(t, i)?;
+        loop {
+            let (len, cmp): (usize, fn(i128, i128) -> bool) = match (t.get(*i), t.get(*i + 1)) {
+                (Some(Tok::Punct(b'=')), Some(Tok::Punct(b'='))) => (2, |x, y| x == y),
+                (Some(Tok::Punct(b'!')), Some(Tok::Punct(b'='))) => (2, |x, y| x != y),
+                (Some(Tok::Punct(b'<')), Some(Tok::Punct(b'>'))) => (2, |x, y| x != y),
+                (Some(Tok::Punct(b'<')), Some(Tok::Punct(b'='))) => (2, |x, y| x <= y),
+                (Some(Tok::Punct(b'>')), Some(Tok::Punct(b'='))) => (2, |x, y| x >= y),
+                (Some(Tok::Punct(b'<')), next) if !next.is_some_and(|x| x.is(b'<')) => (1, |x, y| x < y),
+                (Some(Tok::Punct(b'>')), next) if !next.is_some_and(|x| x.is(b'>')) => (1, |x, y| x > y),
+                _ => break,
+            };
+            *i += len;
+            let b = self.expr_or(t, i)?;
+            // GNU as / LLVM MCExpr: comparison evaluates to -1 (all-ones) for true, 0 for false.
+            a = Self::bin(a, b, |x, y| if cmp(x, y) { -1 } else { 0 })?;
+        }
+        Ok(a)
     }
     fn expr_or(&self, t: &[Tok], i: &mut usize) -> Result<Value, String> {
         let mut a = self.expr_xor(t, i)?;
@@ -690,7 +876,7 @@ impl Ctx {
     }
     fn expr_and(&self, t: &[Tok], i: &mut usize) -> Result<Value, String> {
         let mut a = self.expr_shift(t, i)?;
-        while t.get(*i).is_some_and(|x| x.is(b'&')) {
+        while t.get(*i).is_some_and(|x| x.is(b'&')) && !t.get(*i + 1).is_some_and(|x| x.is(b'&')) {
             *i += 1;
             let b = self.expr_shift(t, i)?;
             a = Self::bin(a, b, |x, y| x & y)?;
@@ -722,11 +908,22 @@ impl Ctx {
                 (Value::Sym(s, k), Value::Const(y)) => Value::Sym(s, if plus { k + y as i64 } else { k - y as i64 }),
                 (Value::Const(x), Value::Label(l, k)) if plus => Value::Label(l, k + x as i64),
                 (Value::Const(x), Value::Sym(s, k)) if plus => Value::Sym(s, k + x as i64),
-                // label - label of one section, both defined: a constant
-                (Value::Label(l1, k1), Value::Label(l2, k2)) if !plus => match (self.label_pos(&l1), self.label_pos(&l2)) {
-                    (Some((s1, o1)), Some((s2, o2))) if s1 == s2 => Value::Const((o1 as i64 + k1 - o2 as i64 - k2) as i128),
-                    _ => return Err("expression: a difference of labels must be of labels defined before it in one section".to_string()),
-                },
+                // label - label of one section: a constant (a label defined later at its place in
+                // the previous pass; the first pass takes 0 and the block is assembled again)
+                (Value::Label(l1, k1), Value::Label(l2, k2)) if !plus => {
+                    let (mut p1, mut p2) = (self.label_pos(&l1), self.label_pos(&l2));
+                    if p1.is_none() || p2.is_none() {
+                        self.forward.set(true);
+                        match &self.layout {
+                            Some(prev) => (p1, p2) = (p1.or_else(|| prev.get(&l1).copied()), p2.or_else(|| prev.get(&l2).copied())),
+                            None => (p1, p2) = (Some((0, 0)), Some((0, 0))),
+                        }
+                    }
+                    match (p1, p2) {
+                        (Some((s1, o1)), Some((s2, o2))) if s1 == s2 => Value::Const((o1 as i64 + k1 - o2 as i64 - k2) as i128),
+                        _ => return Err("expression: a difference of labels must be of labels of one section".to_string()),
+                    }
+                }
                 _ => return Err("expression: unsupported combination of symbols".to_string()),
             };
         }
@@ -782,7 +979,7 @@ impl Ctx {
             }
             Some(Tok::Punct(b'(')) => {
                 *i += 1;
-                let v = self.expr_or(t, i)?;
+                let v = self.expr(t, i)?;
                 if !t.get(*i).is_some_and(|x| x.is(b')')) {
                     return Err("expression: expected `)`".to_string());
                 }
@@ -877,22 +1074,43 @@ pub enum Kind {
     Inline,
     /// `global_asm!` / `naked_asm!`: sections, global symbols
     Global,
+    /// A linkable block retaining its input section names and section-switch stack.
+    Object,
 }
 
-/// Assembles a template. `args` are the operands by index.
-pub fn assemble(arch: Arch, format: Format, kind: Kind, pieces: &[Piece], args: &[Arg], att: bool) -> Result<Output, AsmError> {
+/// Assembles a template. `args` are the operands by index. For DWARF metadata use
+/// [`assemble_with_cfi`]. Both entry points validate the same directives.
+pub fn assemble(arch: impl Into<TargetArch>, format: Format, kind: Kind, pieces: &[Piece], args: &[Arg], att: bool) -> Result<Output, AsmError> {
+    Ok(assemble_with_cfi(arch, format, kind, pieces, args, att)?.output)
+}
+
+/// Assembles the block and preserves each procedure's DWARF rules alongside its code.
+pub fn assemble_with_cfi(arch: impl Into<TargetArch>, format: Format, kind: Kind, pieces: &[Piece], args: &[Arg], att: bool) -> Result<Assembled, AsmError> {
+    let arch = arch.into();
     let lexer = Lexer { arch, format, args };
     let stmts = lexer.lex(pieces).map_err(|msg| AsmError { line: 0, msg })?;
-    let mut ctx = Ctx::new(arch, format, att, kind == Kind::Inline);
-    let mut enc: Box<dyn Encoder> = match arch {
-        #[cfg(not(target_arch = "aarch64"))]
-        Arch::X64 => Box::new(x64::X64::default()),
-        #[cfg(target_arch = "aarch64")]
-        Arch::Arm64 => Box::new(arm64::Arm64::default()),
-    };
-    let mut macros: HashMap<String, Macro> = HashMap::new();
-    run(&mut ctx, &mut *enc, &stmts, &mut macros, 0)?;
-    finish(ctx, &*enc)
+    // A difference of labels defined later takes their places in the previous pass: the block is
+    // assembled again until those places stand.
+    let mut layout = None;
+    for _ in 0..16 {
+        let mut ctx = Ctx::new(arch, format, att, kind == Kind::Inline);
+        ctx.object = kind == Kind::Object;
+        ctx.layout = layout;
+        let mut enc = arch.encoder()?;
+        let mut macros: HashMap<String, Macro> = HashMap::new();
+        run(&mut ctx, &mut *enc, &stmts, &mut macros, 0)?;
+        if !ctx.literals.is_empty() {
+            for section in 0..ctx.sections.len() as u32 {
+                ctx.cur = section;
+                flush_literals(&mut ctx, &*enc).map_err(|why| err(0, why))?;
+            }
+        }
+        if !ctx.forward.get() || ctx.layout.as_ref() == Some(&ctx.labels) {
+            return finish(ctx, &*enc);
+        }
+        layout = Some(std::mem::take(&mut ctx.labels));
+    }
+    Err(err(0, "label differences that depend on their own size never settle"))
 }
 
 #[derive(Clone)]
@@ -975,17 +1193,37 @@ fn run(ctx: &mut Ctx, enc: &mut dyn Encoder, stmts: &[Stmt], macros: &mut HashMa
             continue;
         }
         if let Some(m) = macros.get(&name).cloned() {
-            let body = expand_macro(&m, args).map_err(|m| err(line, m))?;
+            let body = bind_macro_args(&m, args).and_then(|bind| expand_macro(&m.body, &bind)).map_err(|m| err(line, m))?;
             run(ctx, enc, &body, macros, depth + 1)?;
             continue;
         }
         if !name.starts_with('.') || name.len() == 1 {
             let mn = name.to_ascii_lowercase();
+            #[cfg(any(target_arch = "aarch64", feature = "cross-backends"))]
+            if ctx.object && ctx.arch.is_arm64() && mn == "ldr" && args.get(2).is_some_and(|t| t.is(b'=')) {
+                let [Tok::Ident(reg), Tok::Punct(b','), Tok::Punct(b'='), expr @ ..] = args else {
+                    return Err(err(line, "expected a register and a literal-pool expression"));
+                };
+                let (_, width) = arm64::parse_reg(reg).filter(|(r, _)| !r.vec)
+                    .ok_or_else(|| err(line, "literal-pool load requires a W or X register"))?;
+                let mut i = 0;
+                let value = ctx.expr(expr, &mut i).map_err(|why| err(line, why))?;
+                if i != expr.len() { return Err(err(line, "unexpected tokens in literal-pool expression")); }
+                let at = ctx.pos();
+                // Encode the regular PC-relative load; the section's next pool supplies its displacement.
+                enc.instruction(ctx, &mn, &[args[0].clone(), Tok::Punct(b','), Tok::Int(0)]).map_err(|why| err(line, why))?;
+                ctx.literals.entry(ctx.cur).or_default().push((at, width / 8, value));
+                continue;
+            }
             enc.instruction(ctx, &mn, args).map_err(|m| err(line, m))?;
             continue;
         }
         let d = name.to_ascii_lowercase();
         match d.as_str() {
+            ".ltorg" | ".pool" if ctx.object && ctx.arch.is_arm64() => {
+                if !args.is_empty() { return Err(err(line, "literal-pool directive takes no operands")); }
+                flush_literals(ctx, enc).map_err(|why| err(line, why))?;
+            }
             ".rept" => {
                 let mut i = 0;
                 let n = ctx.const_expr(args, &mut i).map_err(|m| err(line, m))?;
@@ -1002,9 +1240,9 @@ fn run(ctx: &mut Ctx, enc: &mut dyn Encoder, stmts: &[Stmt], macros: &mut HashMa
                 let Some(Tok::Ident(sym)) = sym.first() else { return Err(err(line, ".irp needs a symbol")) };
                 let (body, end) = block_until(stmts, si, ".irp", ".endr").map_err(|m| err(line, m))?;
                 si = end;
+                let key = format!("\\{}", sym);
                 for v in vals {
-                    let m = Macro { params: vec![(sym.clone(), None)], body: body.clone() };
-                    let b = expand_macro(&m, v).map_err(|m| err(line, m))?;
+                    let b = expand_macro(&body, &HashMap::from([(key.clone(), v.to_vec())])).map_err(|m| err(line, m))?;
                     run(ctx, enc, &b, macros, depth + 1)?;
                 }
             }
@@ -1031,6 +1269,37 @@ fn run(ctx: &mut Ctx, enc: &mut dyn Encoder, stmts: &[Stmt], macros: &mut HashMa
                 si = end;
                 macros.insert(mname.clone(), Macro { params, body });
             }
+            ".if" | ".ifeq" | ".ifne" | ".iflt" | ".ifle" | ".ifgt" | ".ifge" | ".ifdef" | ".ifndef" => {
+                let (arms, end) = split_conditional(stmts, line, &d, args, si)?;
+                si = end;
+                for arm in arms {
+                    let take = match arm.kind {
+                        CondKind::Expr(ref expr_toks, cmp) => {
+                            let mut i = 0;
+                            let v = ctx.const_expr(expr_toks, &mut i).map_err(|m| err(arm.line, m))?;
+                            if i != expr_toks.len() {
+                                return Err(err(arm.line, "unexpected tokens in conditional expression"));
+                            }
+                            cmp(v)
+                        }
+                        CondKind::Defined(ref sym_toks, want_defined) => {
+                            let sym = match sym_toks.first() {
+                                Some(Tok::Ident(n)) if sym_toks.len() == 1 => n.as_str(),
+                                _ => return Err(err(arm.line, ".ifdef/.ifndef needs a symbol name")),
+                            };
+                            let is_def = ctx.sets.contains_key(sym)
+                                || ctx.labels.contains_key(&LabelId::Named(sym.to_string()));
+                            is_def == want_defined
+                        }
+                        CondKind::Else => true,
+                    };
+                    if take {
+                        run(ctx, enc, &arm.body, macros, depth + 1)?;
+                        break;
+                    }
+                }
+            }
+            ".elseif" | ".else" | ".endif" => return Err(err(line, format!("unmatched {}", d))),
             ".endr" | ".endm" => return Err(err(line, format!("unmatched {}", d))),
             ".set" | ".equ" => {
                 let parts = split_commas(args);
@@ -1050,9 +1319,21 @@ fn run(ctx: &mut Ctx, enc: &mut dyn Encoder, stmts: &[Stmt], macros: &mut HashMa
                     Some(Tok::Str(s)) => String::from_utf8_lossy(s).into_owned(),
                     _ => return Err(err(line, ".section needs a name")),
                 };
-                let n = canonical_section(&n, args);
-                switch_section(ctx, &n).map_err(|m| err(line, m))?;
+                let class = canonical_section(&n, args);
+                if ctx.object && d == ".pushsection" {
+                    ctx.pushed_sections.push(ctx.cur);
+                }
+                let name = if ctx.object { &n } else { &class };
+                switch_section(ctx, name).map_err(|m| err(line, m))?;
+                let section = &mut ctx.sections[ctx.cur as usize];
+                section.exec |= class == ".text";
+                section.bss |= class == ".bss";
             }
+            ".popsection" if ctx.object => {
+                let restored = ctx.pushed_sections.pop().ok_or_else(|| err(line, ".popsection without .pushsection"))?;
+                ctx.previous = std::mem::replace(&mut ctx.cur, restored);
+            }
+            ".previous" if ctx.object => std::mem::swap(&mut ctx.cur, &mut ctx.previous),
             ".popsection" | ".previous" => switch_section(ctx, ".text").map_err(|m| err(line, m))?,
             ".globl" | ".global" => {
                 for p in split_commas(args) {
@@ -1064,13 +1345,15 @@ fn run(ctx: &mut Ctx, enc: &mut dyn Encoder, stmts: &[Stmt], macros: &mut HashMa
             }
             // visibility and symbol type/size: nothing to do for code Relax places itself
             ".hidden" | ".private_extern" | ".protected" | ".internal" | ".weak" | ".weak_definition" | ".weak_reference" | ".type" | ".size" | ".local" | ".file" | ".ident" | ".loc" | ".no_dead_strip" | ".alt_entry" | ".subsections_via_symbols" | ".build_version" | ".end" => {}
-            d if d.starts_with(".cfi_") => {}
+            d if d.starts_with(".cfi_") => ctx.cfi_directive(d, args, line).map_err(|m| err(line, format!("{d}: {m}")))?,
+            #[cfg(any(not(target_arch = "aarch64"), feature = "cross-backends"))]
+            d if !ctx.arch.is_arm64() && d.starts_with(".seh_") => seh_directive(ctx, d, args).map_err(|m| err(line, m))?,
             ".p2align" | ".balign" | ".align" | ".p2alignw" | ".p2alignl" | ".balignw" | ".balignl" => {
                 let parts = split_commas(args);
                 let mut i = 0;
                 let a = parts.first().map(|p| ctx.const_expr(p, &mut i)).transpose().map_err(|m| err(line, m))?.unwrap_or(0);
                 // .align is a power of two on arm64 / Mach-O, bytes on x64 ELF (GNU as / LLVM)
-                let pow = d.starts_with(".p2") || (d == ".align" && (cfg!(target_arch = "aarch64") || ctx.format == Format::MachO));
+                let pow = d.starts_with(".p2") || (d == ".align" && (ctx.arch.is_arm64() || ctx.format == Format::MachO));
                 let bytes: u64 = if pow {
                     if !(0..=16).contains(&a) {
                         return Err(err(line, "alignment too large"));
@@ -1089,14 +1372,15 @@ fn run(ctx: &mut Ctx, enc: &mut dyn Encoder, stmts: &[Stmt], macros: &mut HashMa
                     }
                     _ => None,
                 };
-                align(ctx, enc, bytes as u32, fill);
+                let bytes = u32::try_from(bytes).map_err(|_| err(line, "alignment exceeds the section offset range"))?;
+                align(ctx, enc, bytes, fill);
             }
             ".byte" | ".short" | ".hword" | ".2byte" | ".value" | ".word" | ".long" | ".int" | ".4byte" | ".quad" | ".xword" | ".8byte" | ".dword" => {
                 let size = match d.as_str() {
                     ".byte" => 1,
                     ".short" | ".hword" | ".2byte" | ".value" => 2,
                     // .word is 4 bytes on arm64 and 2 on x86 (GNU as / LLVM)
-                    ".word" if cfg!(not(target_arch = "aarch64")) => 2,
+                    ".word" if !ctx.arch.is_arm64() => 2,
                     ".word" | ".long" | ".int" | ".4byte" => 4,
                     _ => 8,
                 };
@@ -1190,10 +1474,145 @@ fn canonical_section(n: &str, args: &[Tok]) -> String {
     n.to_string()
 }
 
+/// A `.seh_*` directive (Windows x64 unwind info, LLVM's names): what the function it is in
+/// does in its prologue, at the offset past the instruction before the directive.
+#[cfg(any(not(target_arch = "aarch64"), feature = "cross-backends"))]
+fn seh_directive(ctx: &mut Ctx, d: &str, args: &[Tok]) -> Result<(), String> {
+    if ctx.inline {
+        return Err(format!("{} in inline assembly: the function holding it has its own unwind info", d));
+    }
+    if ctx.format != Format::Coff {
+        return Err(format!("{}: Windows unwind info, for COFF only", d));
+    }
+    let pos = ctx.pos();
+    if d == ".seh_proc" {
+        if ctx.seh_open.is_some() {
+            return Err(".seh_proc inside another function's: no .seh_endproc before it".to_string());
+        }
+        ctx.seh_open = Some(SehProc { section: ctx.cur, start: pos, end: pos, prologue: 0, frame: None, ops: Vec::new(), handler: None });
+        ctx.seh_prologue_done = false;
+        return Ok(());
+    }
+    let Some(mut p) = ctx.seh_open.take() else { return Err(format!("{} outside a function: no .seh_proc before it", d)) };
+    let r = seh_step(ctx, &mut p, d, args, pos);
+    if d != ".seh_endproc" || r.is_err() {
+        ctx.seh_open = Some(p);
+    }
+    r
+}
+
+/// `seh_directive` in the function `p` (taken out of `ctx` meanwhile; `.seh_endproc` ends it).
+#[cfg(any(not(target_arch = "aarch64"), feature = "cross-backends"))]
+fn seh_step(ctx: &mut Ctx, p: &mut SehProc, d: &str, args: &[Tok], pos: u32) -> Result<(), String> {
+    if p.section != ctx.cur {
+        return Err(format!("{} in another section than its function's .seh_proc", d));
+    }
+    let done = ctx.seh_prologue_done;
+    let at = u8::try_from(pos - p.start).map_err(|_| format!("{}: more than 255 bytes into its function", d));
+    let parts = split_commas(args);
+    let reg = |i: usize, vec: bool| -> Result<u8, String> {
+        let t: &[Tok] = parts.get(i).copied().unwrap_or(&[]);
+        let t = if t.first().is_some_and(|x| x.is(b'%')) { &t[1..] } else { t };
+        let r = match t {
+            [Tok::Reg(r, _)] => Some(*r),
+            [Tok::Ident(n)] => x64::parse_reg(n.trim_start_matches('%')).filter(|r| r.1 == if vec { 128 } else { 64 }).map(|r| r.0),
+            _ => None,
+        };
+        r.filter(|r| r.vec == vec && r.n < 16).map(|r| r.n).ok_or_else(|| format!("{} needs {} register", d, if vec { "an xmm" } else { "a 64-bit integer" }))
+    };
+    let konst = |i: usize| -> Result<u32, String> {
+        let mut k = 0;
+        let v = ctx.const_expr(parts.get(i).copied().unwrap_or(&[]), &mut k).map_err(|m| format!("{}: {}", d, m))?;
+        u32::try_from(v).map_err(|_| format!("{}: {} is out of range", d, v))
+    };
+    let step = |op: SehOp| -> Result<(u8, SehOp), String> {
+        if done {
+            return Err(format!("{} after .seh_endprologue", d));
+        }
+        Ok((at.clone()?, op))
+    };
+    match d {
+        ".seh_endproc" => {
+            if !p.ops.is_empty() && !done {
+                return Err(".seh_endproc of a function whose prologue has no .seh_endprologue".to_string());
+            }
+            if p.codes().len() > 255 {
+                return Err("a prologue of more than 255 unwind code slots".to_string());
+            }
+            p.end = pos;
+            ctx.seh.push(p.clone());
+        }
+        // the epilogue marks of unwind info version 2 tell version 1 nothing
+        ".seh_startepilogue" | ".seh_endepilogue" => {}
+        ".seh_handler" => {
+            let name = match parts.first().and_then(|t| t.first()) {
+                Some(Tok::Ident(n)) | Some(Tok::Sym(SymRef::Name(n))) => n.clone(),
+                _ => return Err(".seh_handler needs the handler's symbol".to_string()),
+            };
+            let mut flags = 0;
+            for t in parts.iter().skip(1) {
+                match t.iter().find_map(|x| x.ident()) {
+                    Some("except") => flags |= 1,
+                    Some("unwind") => flags |= 2,
+                    _ => return Err(".seh_handler takes @except and @unwind".to_string()),
+                }
+            }
+            if flags == 0 {
+                return Err(".seh_handler names neither @except nor @unwind".to_string());
+            }
+            p.handler = Some((name, flags));
+        }
+        ".seh_endprologue" => {
+            if done {
+                return Err(".seh_endprologue twice in one function".to_string());
+            }
+            p.prologue = at.clone()?;
+            ctx.seh_prologue_done = true;
+        }
+        ".seh_pushreg" => p.ops.push(step(SehOp::PushReg(reg(0, false)?))?),
+        ".seh_stackalloc" => {
+            let n = konst(0)?;
+            if n == 0 || n % 8 != 0 {
+                return Err(format!(".seh_stackalloc {}: the size is a nonzero multiple of 8", n));
+            }
+            p.ops.push(step(SehOp::Alloc(n))?);
+        }
+        ".seh_setframe" => {
+            let (r, off) = (reg(0, false)?, konst(1)?);
+            if off % 16 != 0 || off > 240 {
+                return Err(format!(".seh_setframe: offset {} is not a multiple of 16 up to 240", off));
+            }
+            if p.frame.is_some() {
+                return Err(".seh_setframe twice in one function".to_string());
+            }
+            p.ops.push(step(SehOp::SetFrame)?);
+            p.frame = Some((r, (off / 16) as u8));
+        }
+        ".seh_savereg" => {
+            let (r, off) = (reg(0, false)?, konst(1)?);
+            if off % 8 != 0 {
+                return Err(format!(".seh_savereg: offset {} is not a multiple of 8", off));
+            }
+            p.ops.push(step(SehOp::SaveReg(r, off))?);
+        }
+        ".seh_savexmm" => {
+            let (r, off) = (reg(0, true)?, konst(1)?);
+            if off % 16 != 0 {
+                return Err(format!(".seh_savexmm: offset {} is not a multiple of 16", off));
+            }
+            p.ops.push(step(SehOp::SaveXmm(r, off))?);
+        }
+        ".seh_pushframe" => p.ops.push(step(SehOp::PushFrame(args.iter().any(|x| x.ident() == Some("code"))))?),
+        _ => return Err(format!("unknown directive `{}`", d)),
+    }
+    Ok(())
+}
+
 fn switch_section(ctx: &mut Ctx, n: &str) -> Result<(), String> {
     if ctx.inline && n != ".text" {
         return Err(format!("section `{}` in inline assembly: Relax places an asm! block inside its function only", n));
     }
+    ctx.previous = ctx.cur;
     if let Some(i) = ctx.sections.iter().position(|s| s.name == n) {
         ctx.cur = i as u32;
         return Ok(());
@@ -1238,6 +1657,107 @@ fn data_value(ctx: &mut Ctx, size: usize, v: Value) -> Result<(), String> {
     Ok(())
 }
 
+fn flush_literals(ctx: &mut Ctx, enc: &dyn Encoder) -> Result<(), String> {
+    if let Some(loads) = ctx.literals.remove(&ctx.cur) {
+        for (at, size, value) in loads {
+            align(ctx, enc, size.into(), Some(0));
+            let offset = ctx.pos();
+            patch(ctx.bytes_mut(), at as usize, FixKind::A64Branch19, offset.into(), at.into())?;
+            data_value(ctx, size.into(), value)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, any(target_arch = "aarch64", feature = "cross-backends")))]
+#[test]
+fn object_literal_pools_follow_their_section() {
+    let text = ".section .head.text,\"ax\"\nldr x1, =entry+8\n.pushsection .text.vectors,\"ax\"\n\
+                .balign 2048\nldr w2, =0x11223344\nret\n.popsection\nret\n.ltorg\n";
+    let obj = assemble(TargetArch::Arm64, Format::Elf, Kind::Object, &[Piece::Text(text.into())], &[], false).unwrap();
+    let section = |name| obj.sections.iter().position(|s| s.name == name).unwrap();
+    let head = section(".head.text");
+    let vectors = &obj.sections[section(".text.vectors")];
+    assert_eq!(vectors.align, 2048);
+    assert_eq!(vectors.bytes.as_slice(), &[0x42, 0, 0, 0x18, 0xc0, 3, 0x5f, 0xd6, 0x44, 0x33, 0x22, 0x11]);
+    assert_eq!(&obj.sections[head].bytes[..4], &[0x41, 0, 0, 0x58]);
+    assert_eq!(obj.fixups, vec![Fixup { section: head as u32, at: 8, kind: FixKind::Abs64,
+        target: Value::Sym(SymRef::Name("entry".into()), 8) }]);
+}
+
+#[derive(Clone)]
+enum CondKind {
+    Expr(Vec<Tok>, fn(i128) -> bool),
+    Defined(Vec<Tok>, bool),
+    Else,
+}
+
+#[derive(Clone)]
+struct CondArm {
+    line: u32,
+    kind: CondKind,
+    body: Vec<Stmt>,
+}
+
+fn cond_kind(dir: &str, args: &[Tok]) -> CondKind {
+    match dir {
+        ".if" | ".ifne" | ".elseif" => CondKind::Expr(args.to_vec(), |v| v != 0),
+        ".ifeq" => CondKind::Expr(args.to_vec(), |v| v == 0),
+        ".iflt" => CondKind::Expr(args.to_vec(), |v| v < 0),
+        ".ifle" => CondKind::Expr(args.to_vec(), |v| v <= 0),
+        ".ifgt" => CondKind::Expr(args.to_vec(), |v| v > 0),
+        ".ifge" => CondKind::Expr(args.to_vec(), |v| v >= 0),
+        ".ifdef" => CondKind::Defined(args.to_vec(), true),
+        ".ifndef" => CondKind::Defined(args.to_vec(), false),
+        _ => CondKind::Else,
+    }
+}
+
+fn is_cond_open(d: &str) -> bool {
+    matches!(d, ".if" | ".ifeq" | ".ifne" | ".iflt" | ".ifle" | ".ifgt" | ".ifge" | ".ifdef" | ".ifndef")
+}
+
+/// Splits a `.if` / `.ifdef` / `.ifndef` ... `.elseif` ... `.else` ... `.endif` block into
+/// arms without evaluating or parsing skipped branches. Returns the arms and the index past `.endif`.
+fn split_conditional(stmts: &[Stmt], open_line: u32, open_dir: &str, open_args: &[Tok], from: usize) -> Result<(Vec<CondArm>, usize), AsmError> {
+    let mut arms = Vec::new();
+    let mut cur_line = open_line;
+    let mut cur_kind = cond_kind(open_dir, open_args);
+    let mut arm_start = from;
+    let mut seen_else = false;
+    let mut depth = 0usize;
+    let mut i = from;
+    while i < stmts.len() {
+        if let Some(Tok::Ident(n)) = stmts[i].toks.first() {
+            let d = n.to_ascii_lowercase();
+            if is_cond_open(&d) {
+                depth += 1;
+            } else if d == ".endif" {
+                if depth == 0 {
+                    arms.push(CondArm { line: cur_line, kind: cur_kind, body: stmts[arm_start..i].to_vec() });
+                    return Ok((arms, i + 1));
+                }
+                depth -= 1;
+            } else if depth == 0 && (d == ".elseif" || d == ".else") {
+                if seen_else {
+                    return Err(err(stmts[i].line, format!("{} after .else", d)));
+                }
+                arms.push(CondArm { line: cur_line, kind: cur_kind, body: stmts[arm_start..i].to_vec() });
+                cur_line = stmts[i].line;
+                if d == ".else" {
+                    seen_else = true;
+                    cur_kind = CondKind::Else;
+                } else {
+                    cur_kind = cond_kind(".elseif", &stmts[i].toks[1..]);
+                }
+                arm_start = i + 1;
+            }
+        }
+        i += 1;
+    }
+    Err(err(open_line, format!("no .endif for {}", open_dir)))
+}
+
 /// The statements between stmts[from..] and the matching end directive; returns them and the
 /// index after the end.
 fn block_until(stmts: &[Stmt], from: usize, open: &str, close: &str) -> Result<(Vec<Stmt>, usize), String> {
@@ -1261,23 +1781,49 @@ fn block_until(stmts: &[Stmt], from: usize, open: &str, close: &str) -> Result<(
     Err(format!("no {} for {}", close, open))
 }
 
-/// A macro body with `\param` replaced by the argument tokens (GNU as / LLVM macro semantics:
-/// positional arguments, separated by commas or spaces; defaults).
-fn expand_macro(m: &Macro, args: &[Tok]) -> Result<Vec<Stmt>, String> {
-    let mut vals: Vec<Vec<Tok>> = split_commas(args).iter().map(|p| p.to_vec()).collect();
-    if vals.len() == 1 && vals[0].is_empty() {
-        vals.clear();
+/// Binds a macro call's comma-separated arguments to `\param` keys (GNU as / LLVM macro
+/// semantics): positional arguments first, in order, then `name=value` keyword arguments in any
+/// order; an empty argument or an unbound parameter takes the default.
+fn bind_macro_args(m: &Macro, args: &[Tok]) -> Result<HashMap<String, Vec<Tok>>, String> {
+    let mut vals: Vec<Option<&[Tok]>> = vec![None; m.params.len()];
+    let mut positional = 0;
+    let mut keyword = false;
+    for arg in split_commas(args) {
+        // `name=value`; `name == value` is a comparison
+        if let [Tok::Ident(name), Tok::Punct(b'='), value @ ..] = arg {
+            if !value.first().is_some_and(|t| t.is(b'=')) {
+                let k = m.params.iter().position(|(p, _)| p == name)
+                    .ok_or_else(|| format!("the macro has no parameter `{}`", name))?;
+                if vals[k].replace(value).is_some() {
+                    return Err(format!("macro parameter `{}` given twice", name));
+                }
+                keyword = true;
+                continue;
+            }
+        }
+        if keyword {
+            return Err("a positional macro argument after a keyword argument".into());
+        }
+        match vals.get_mut(positional) {
+            Some(v) => *v = Some(arg).filter(|a| !a.is_empty()),
+            None if arg.is_empty() => {}
+            None => return Err(format!("too many macro arguments (the macro takes {})", m.params.len())),
+        }
+        positional += 1;
     }
-    let mut bind: HashMap<String, Vec<Tok>> = HashMap::new();
-    for (k, (p, def)) in m.params.iter().enumerate() {
-        let v = match vals.get(k) {
-            Some(v) if !v.is_empty() => v.clone(),
+    Ok(m.params.iter().zip(vals).map(|((p, def), v)| {
+        let v = match v {
+            Some(v) if !v.is_empty() => v.to_vec(),
             _ => def.clone().unwrap_or_default(),
         };
-        bind.insert(format!("\\{}", p), v);
-    }
+        (format!("\\{}", p), v)
+    }).collect())
+}
+
+/// A macro or `.irp` body with each `\param` replaced by its bound tokens.
+fn expand_macro(body: &[Stmt], bind: &HashMap<String, Vec<Tok>>) -> Result<Vec<Stmt>, String> {
     let mut out = Vec::new();
-    for st in &m.body {
+    for st in body {
         let mut toks = Vec::new();
         for t in &st.toks {
             match t {
@@ -1299,7 +1845,7 @@ fn expand_macro(m: &Macro, args: &[Tok]) -> Result<Vec<Stmt>, String> {
 }
 
 /// Resolves label fixups within a section and returns what is left.
-fn finish(mut ctx: Ctx, _enc: &dyn Encoder) -> Result<Output, AsmError> {
+fn finish(mut ctx: Ctx, _enc: &dyn Encoder) -> Result<Assembled, AsmError> {
     let mut sections = std::mem::take(&mut ctx.sections);
     let mut left = Vec::new();
     for f in std::mem::take(&mut ctx.fixups) {
@@ -1327,6 +1873,11 @@ fn finish(mut ctx: Ctx, _enc: &dyn Encoder) -> Result<Output, AsmError> {
                 let b = &mut sections[s as usize].bytes;
                 patch(b, f.at as usize, f.kind, off, pc).map_err(|m| err(0, m))?;
             }
+            Some((section, _)) if ctx.object => {
+                let Value::Label(label, addend) = &f.target else { unreachable!() };
+                let (_, offset) = ctx.label_pos(label).unwrap();
+                left.push(Fixup { target: Value::Label(LabelId::At(section, offset), *addend), ..f });
+            }
             _ => left.push(f),
         }
     }
@@ -1341,7 +1892,11 @@ fn finish(mut ctx: Ctx, _enc: &dyn Encoder) -> Result<Output, AsmError> {
             return Err(err(0, format!("`.globl {}` names no label of the block", g)));
         }
     }
-    Ok(Output { sections, fixups: left, defs })
+    if ctx.seh_open.is_some() {
+        return Err(err(0, ".seh_proc without its .seh_endproc"));
+    }
+    let output = Output { sections, fixups: left, defs, seh: ctx.seh };
+    ctx.cfi.finish(output)
 }
 
 pub fn is_pc_relative(k: FixKind) -> bool {
@@ -1359,14 +1914,14 @@ pub fn patch(b: &mut [u8], at: usize, kind: FixKind, target: i64, pc: i64) -> Re
     match kind {
         FixKind::X64Rel32 { .. } | FixKind::X64Branch32 => {
             let tail = if let FixKind::X64Rel32 { tail } = kind { tail } else { 0 };
-            let d = target - (pc + 4 + tail as i64);
+            let d = target.wrapping_sub(pc).wrapping_sub(4 + tail as i64);
             if d < i32::MIN as i64 || d > i32::MAX as i64 {
                 return Err("rel32 out of range".to_string());
             }
             b[at..at + 4].copy_from_slice(&(d as i32).to_le_bytes());
         }
         FixKind::X64Rel8 => {
-            let d = target - (pc + 1);
+            let d = target.wrapping_sub(pc).wrapping_sub(1);
             if !(-128..128).contains(&d) {
                 return Err("short jump out of range".to_string());
             }
@@ -1380,7 +1935,7 @@ pub fn patch(b: &mut [u8], at: usize, kind: FixKind, target: i64, pc: i64) -> Re
             b[at..at + 4].copy_from_slice(&(target as u32).to_le_bytes());
         }
         FixKind::A64Branch26 | FixKind::A64Branch19 | FixKind::A64Branch14 => {
-            let d = target - pc;
+            let d = target.wrapping_sub(pc);
             if d & 3 != 0 {
                 return Err("branch target not 4-byte aligned".to_string());
             }
@@ -1398,7 +1953,7 @@ pub fn patch(b: &mut [u8], at: usize, kind: FixKind, target: i64, pc: i64) -> Re
             b[at..at + 4].copy_from_slice(&v.to_le_bytes());
         }
         FixKind::A64Adr21 => {
-            let d = target - pc;
+            let d = target.wrapping_sub(pc);
             if !(-(1 << 20)..(1 << 20)).contains(&d) {
                 return Err("adr target out of range".to_string());
             }
@@ -1407,7 +1962,7 @@ pub fn patch(b: &mut [u8], at: usize, kind: FixKind, target: i64, pc: i64) -> Re
             b[at..at + 4].copy_from_slice(&v.to_le_bytes());
         }
         FixKind::A64Page21 => {
-            let d = ((target & !0xfff) - (pc & !0xfff)) >> 12;
+            let d = (target & !0xfff).wrapping_sub(pc & !0xfff) >> 12;
             if !(-(1 << 20)..(1 << 20)).contains(&d) {
                 return Err("adrp target out of range".to_string());
             }
@@ -1436,8 +1991,16 @@ fn kind_len(k: FixKind) -> usize {
 }
 
 #[cfg(test)]
+const TEST_ARCHES: &[TargetArch] = &[
+    #[cfg(any(not(target_arch = "aarch64"), feature = "cross-backends"))]
+    TargetArch::X64,
+    #[cfg(any(target_arch = "aarch64", feature = "cross-backends"))]
+    TargetArch::Arm64,
+];
+
+#[cfg(test)]
 mod tests;
-#[cfg(all(test, not(target_arch = "aarch64")))]
+#[cfg(all(test, any(not(target_arch = "aarch64"), feature = "cross-backends")))]
 mod tests_x64;
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests_arm64;

@@ -52,17 +52,28 @@ impl Cx<'_> {
 
     fn mirror_expr_inner(&mut self, e: ast::ExprId) -> BuildResult<ExprId> {
         let two_phase = std::mem::take(&mut self.two_phase);
-        let span = self.espan(e);
-        let expr_scope = self.node_scope(Node::Expr(e.0), span)?;
-        let mut expr = self.make_mirror_unadjusted(e)?;
+        // rustc erases parentheses before assigning HIR scopes. Relax's typeck still keeps
+        // their adjustments, so apply those from the inside out under the inner node's scope.
+        let mut parens = Vec::new();
+        let mut inner = e;
+        while let A::Paren(x) = self.ast().expr(inner).kind() {
+            parens.push(inner);
+            inner = x;
+        }
+        let span = self.espan(inner);
+        let expr_scope = self.node_scope(Node::Expr(inner.0), span)?;
+        let mut expr = self.make_mirror_unadjusted(inner)?;
         // Now apply adjustments, if any.
-        for adjustment in self.value_adjustments(e, expr.ty) {
-            expr = self.apply_adjustment(e, expr, adjustment, two_phase)?;
+        for node in std::iter::once(inner).chain(parens.into_iter().rev()) {
+            if node != inner { self.ety(node)?; }
+            for adjustment in self.value_adjustments(node, expr.ty) {
+                expr = self.apply_adjustment(node, expr, adjustment, two_phase && node == e)?;
+            }
         }
         // Finally, wrap this up in the expr's scope.
-        let (ty, temp_scope, bid) = (expr.ty, self.temp_scope(e), self.bid_scope(e));
+        let (ty, temp_scope, bid) = (expr.ty, self.temp_scope(inner), self.bid_scope(inner));
         let value = self.push(expr);
-        Ok(self.push(Expr { temp_scope, bid, ty, span, kind: ExprKind::Scope { region_scope: expr_scope, node: e.0, value } }))
+        Ok(self.push(Expr { temp_scope, bid, ty, span, kind: ExprKind::Scope { region_scope: expr_scope, node: inner.0, value } }))
     }
 
     pub(super) fn mirror_exprs(&mut self, list: &[ast::ExprId]) -> BuildResult<Box<[ExprId]>> {
@@ -84,7 +95,13 @@ impl Cx<'_> {
     /// The value-site adjustments of `e`: typeck stores a reference coercion without its leading
     /// builtin `Deref(None)`; insert it as rustc has it.
     fn value_adjustments(&self, e: ast::ExprId, source_ty: TyId) -> Vec<Adjustment> {
-        let Some(adj) = self.tb().adjustments(e.0) else { return Vec::new() };
+        self.value_adjustments_at(e.0, source_ty)
+    }
+
+    /// `value_adjustments` of an adjustments key (a node, or a synthetic key such as
+    /// `ASSIGN_VALUE_KEY`'s).
+    pub(super) fn value_adjustments_at(&self, key: u32, source_ty: TyId) -> Vec<Adjustment> {
+        let Some(adj) = self.tb().adjustments(key) else { return Vec::new() };
         let mut list: Vec<Adjustment> = adj.value.iter().copied().collect();
         if list.iter().any(|a| matches!(a.kind, Adjust::Borrow(_))) {
             if let TyKind::Ref(_, pointee, _) = *self.tcx().tys.kind(source_ty) {
@@ -102,7 +119,7 @@ impl Cx<'_> {
         matches!(self.prog().syms.str(self.prog().def(def).name), "deref_mut" | "index_mut")
     }
 
-    fn apply_adjustment(&mut self, e: ast::ExprId, expr: Expr, adjustment: Adjustment, two_phase: bool) -> BuildResult<Expr> {
+    pub(super) fn apply_adjustment(&mut self, e: ast::ExprId, expr: Expr, adjustment: Adjustment, two_phase: bool) -> BuildResult<Expr> {
         let (temp_scope, bid, span) = (expr.temp_scope, expr.bid, expr.span);
         let target = adjustment.target;
         let tcx = self.tcx();
@@ -255,14 +272,10 @@ impl Cx<'_> {
         let tcx = self.tcx();
         let span = self.espan(e);
         let expr_ty = self.ety(e)?;
-        let kind = match ast.expr(e).kind {
+        let kind = match ast.expr(e).kind() {
             A::MethodCall(recv, row) => return self.method_call(e, recv, *ast.row(row), expr_ty),
             A::Call(fun, args) => return self.call(e, fun, ast.list(args), expr_ty),
-            A::Paren(x) => {
-                // parentheses do not exist in HIR: the inner expression, with the paren node's adjustments
-                let inner = self.mirror_expr(x)?;
-                return Ok(self.thir.exprs[inner.0 as usize].clone());
-            }
+            A::Paren(_) => unreachable!("parentheses were removed before mirroring"),
             A::AddrOf(raw, mutable, x) => {
                 let arg = self.mirror_expr(x)?;
                 if raw {
@@ -387,7 +400,7 @@ impl Cx<'_> {
                     return self.overloaded_operator(e, m, Box::new([arg]), expr_ty);
                 }
                 let xe = super::strip_paren(ast, x);
-                match (op, ast.expr(xe).kind) {
+                match (op, ast.expr(xe).kind()) {
                     (ast::UnOp::Neg, A::Lit(_)) => ExprKind::Literal { expr: xe, neg: true },
                     (ast::UnOp::Not, _) => ExprKind::Unary { op: MUnOp::Not, arg: self.mirror_expr(x)? },
                     _ => ExprKind::Unary { op: MUnOp::Neg, arg: self.mirror_expr(x)? },
@@ -397,7 +410,7 @@ impl Cx<'_> {
             A::Closure(row) => return self.closure_expr(e, *ast.row(row), expr_ty),
             A::Path(_) => return self.convert_path_expr(e, expr_ty),
             A::ConstBlock(_) => {
-                let Some(&def) = self.prog().node_id_to_def_id.get(&(tb.file, crate::def_collector::NodeId::InlineConst(e))) else {
+                let Some(def) = self.prog().node_def_in_owner(Some(tb.def), tb.file, crate::def_collector::NodeId::InlineConst(e)) else {
                     return self.unresolved(span, "inline const definition");
                 };
                 let root_args = self.tcx().generic_indices_of(self.prog(), tb.def).identity_types_consts(&tcx.tys);
@@ -450,6 +463,7 @@ impl Cx<'_> {
             A::While(row) => return self.while_expr(e, *ast.row(row), expr_ty),
             A::For(row) => return self.for_expr(e, *ast.row(row), expr_ty),
             A::Try(x) => return self.try_expr(e, x, expr_ty),
+            A::TryBlock(b) => return self.try_block_expr(e, b, expr_ty),
             A::Mac(m) => return self.mac_expr(e, *ast.row(m), expr_ty),
             A::Field(base, _) | A::TupleField(base, _) => {
                 let Some(&(_, index)) = tb.field_idx.get(&e.0) else { return self.unresolved(span, "field index") };
@@ -525,12 +539,12 @@ impl Cx<'_> {
     fn convert_arm(&mut self, node: u32, arm: &ast::Arm) -> BuildResult<ArmId> {
         let ast = self.ast();
         let pat_span = self.pat_span(arm.pat);
-        let body_hi = ast.expr(arm.body).hi;
+        let body_hi = ast.expr_hi(arm.body);
         let span = self.span(pat_span.lo, body_hi.max(pat_span.hi));
         let scope = self.node_scope(Node::Arm(node), span)?;
         self.pat_hint = pat_span.lo;
         let pattern = Box::new(self.lower_pattern(arm.pat)?);
-        let guard = match arm.guard {
+        let guard = match arm.guard.get() {
             Some(g) => Some(self.mirror_expr(g)?),
             None => None,
         };
@@ -624,7 +638,7 @@ impl Cx<'_> {
         let Some(m) = tb.methods.get(&e.0).copied() else { return self.unresolved(span, "method resolution") };
         let args_list = tcx.tys.list(m.args);
         let callee_ty = self.fn_def_ty(m.def, args_list);
-        let fn_span = self.span(row.name.lo, span.hi);
+        let fn_span = self.span(self.ast().seg_name(row.seg).lo, span.hi);
         // Rewrite `a.b(c)` into UFCS form like `Trait::b(a, c)`.
         let fun = self.push(self.mk_at(e, fn_span, ExprKind::ZstLiteral { user_ty: self.user_ty_of(UserTypeKey::Expr(e.0)) }, callee_ty));
         let receiver = self.method_receiver(e, recv, &m)?;
@@ -651,7 +665,7 @@ impl Cx<'_> {
             // an array receiver of a slice method: the borrow unsizes
             if let TyKind::Array(elem, _) = *tcx.tys.kind(cur.ty) {
                 if let Some(sig) = tcx.fn_sig(prog, m.def) {
-                    if let Some(&p0) = sig.params.first() {
+                    if let Some(&p0) = sig.params(&tcx.tys).first() {
                         let p0 = tcx.tys.subst(p0, tcx.tys.list(m.args));
                         let p0 = tcx.try_normalize_erasing_late_bound_regions(prog, self.root.cx.env, p0).unwrap_or(p0);
                         if matches!(*tcx.tys.kind(p0), TyKind::Ref(_, inner, _) if matches!(tcx.tys.kind(inner), TyKind::Slice(_))) {
@@ -686,7 +700,7 @@ impl Cx<'_> {
         };
         // Tuple-like ADTs are represented as `ExprKind::Call`; we convert them here.
         let callee_expr = super::strip_paren(ast, fun);
-        if let (A::Path(_), Some(Res::Def(d))) = (ast.expr(callee_expr).kind, tb.res.get(&callee_expr.0).copied()) {
+        if let (A::Path(_), Some(Res::Def(d))) = (ast.expr(callee_expr).kind(), tb.res.get(&callee_expr.0).copied()) {
             if matches!(prog.def(d).kind, DefKind::Variant | DefKind::Struct) && matches!(tcx.tys.kind(expr_ty), TyKind::Adt(..)) {
                 let (adt, adt_args) = self.adt_args(expr_ty, span)?;
                 let variant_index = if prog.def(d).kind == DefKind::Variant { VariantIdx(prog.def(d).sub) } else { VariantIdx(0) };
@@ -769,13 +783,13 @@ impl Cx<'_> {
             _ => VariantIdx(0),
         };
         let mut fields = Vec::new();
-        for f in ast.list(row.fields) {
+        for f in ast.list(row.fields()) {
             let Some(idx) = self.field_index(adt_def, variant_index.0, f.name) else { return self.unresolved(span, "unknown field") };
             fields.push(FieldExpr { name: FieldIdx(idx), expr: self.mirror_expr(f.expr)? });
         }
         // `S { a, .. }`: each omitted field takes the const holding its declared default
         // (rustc builds `AdtExprBase::DefaultFields`, whose operands are exactly these consts)
-        if row.rest {
+        if row.rest() {
             let field_args = tcx.tys.list(match *tcx.tys.kind(expr_ty) {
                 TyKind::Adt(_, a, _) => a,
                 _ => unreachable!(),
@@ -919,7 +933,7 @@ impl Cx<'_> {
             TyKind::FnPtr(..) => Some(ty),
             TyKind::FnDef(d, args, regions) => {
                 let sig = tcx.fn_item_sig(prog, d).cloned()?;
-                let poly = tcx.tys.intern(TyKind::FnPtr(tcx.tys.mk_list(&sig.params), sig.ret, sig.header, sig.bound_regions));
+                let poly = tcx.tys.intern(TyKind::FnPtr(sig.params, sig.ret, sig.header, sig.bound_regions));
                 let args = tcx.complete_args(prog, d, tcx.tys.list(args), regions);
                 Some(tcx.tys.erase_regions(tcx.instantiate_ty(prog, d, &args, poly)))
             }
@@ -952,13 +966,16 @@ impl Cx<'_> {
         let kind = if !ptr_to_ptr && (adjusted == expr_ty || tcx.tys.erase_regions(adjusted) == tcx.tys.erase_regions(expr_ty)) {
             // a coercion cast (or a no-op): the value converted by the coercion
             ExprKind::Use { source: mirrored }
-        } else if matches!(tcx.tys.kind(source_ty), TyKind::Ref(..)) {
+        } else if matches!(tcx.tys.kind(source_ty), TyKind::Ref(..)) && matches!(tcx.tys.kind(expr_ty), TyKind::Ptr(..)) {
             // `&[T; N] as *const T`: the element type of the source matches the pointee of the destination
             ExprKind::PointerCoercion { source: mirrored, cast: PointerCoercion::ArrayToPointer, is_from_as_cast: true }
+        } else if matches!(tcx.tys.kind(source_ty), TyKind::Ref(..)) {
+            // a cast to a reference is always a coercion, which typeck records on the operand
+            return self.unresolved(span, "a cast to a reference without its coercion");
         } else {
             // casting an enum variant's discriminant
             let src = super::strip_paren(ast, source);
-            let discr = match (ast.expr(src).kind, tb.res.get(&src.0).copied(), tcx.tys.kind(source_ty)) {
+            let discr = match (ast.expr(src).kind(), tb.res.get(&src.0).copied(), tcx.tys.kind(source_ty)) {
                 (A::Path(_), Some(Res::Def(d)), TyKind::Adt(adt, _, _)) if prog.def(d).kind == DefKind::Variant => {
                     let idx = prog.def(d).sub;
                     tcx.adts.get(adt).and_then(|a| a.discriminant_for_variant(tcx, prog, idx))

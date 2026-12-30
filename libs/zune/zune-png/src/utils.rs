@@ -11,6 +11,8 @@ use makepad_zune_core::bit_depth::{BitDepth, ByteEndian};
 use crate::decoder::PLTEEntry;
 use crate::enums::PngColor;
 
+// MakepadOS's kernel saves the FXSAVE state only: its image holds no AVX code.
+#[cfg(not(makepad_os))]
 mod avx;
 mod sse;
 
@@ -36,6 +38,7 @@ fn convert_be_to_le_u16(out: &mut [u8], _use_sse4: bool) {
     #[cfg(feature = "std")]
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
+        #[cfg(not(makepad_os))]
         if _use_sse4 && is_x86_feature_detected!("avx2") {
             unsafe {
                 return avx::convert_be_to_ne_avx(out);
@@ -356,7 +359,7 @@ pub fn convert_u16_to_u8_slice(slice: &mut [u16]) -> &mut [u8] {
     // the alignment of the target is smaller.
     unsafe {
         core::slice::from_raw_parts_mut(
-            slice.as_ptr() as *mut u8,
+            slice.as_mut_ptr() as *mut u8,
             slice.len().checked_mul(2).unwrap()
         )
     }

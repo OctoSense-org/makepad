@@ -91,7 +91,7 @@ pub fn merge_gate(root: &Path, base: &str, sha: &str, tree: &str) -> Result<(), 
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String, Vec<String>> {
-    let out = Command::new("git").arg("-C").arg(root).args(args).output().map_err(|e| vec![format!("private check: git: {e}")])?;
+    let out = Command::new(crate::os::tool("git")).arg("-C").arg(root).args(args).output().map_err(|e| vec![format!("private check: git: {e}")])?;
     if !out.status.success() {
         return Err(vec![format!("private check: git {} failed: {}", args[0], String::from_utf8_lossy(&out.stderr).trim())]);
     }
@@ -130,6 +130,63 @@ pub fn install_message_check(repo: &Path, scan: &Path) -> Result<(), String> {
     std::fs::rename(&next, &hook).map_err(fail)
 }
 
+/// The private check's other hooks in `repo`'s shared git dir, beside its message check
+/// ([`install_message_check`]), for every worktree of it: the staged diff (pre-commit) and what a
+/// push sends (pre-push: each pushed commit's diff and message, `<sha> --not --remotes`), each
+/// running `scan`, the makepad checkout's. The tracked hooks (tools/private_check/hooks) find the
+/// scanner beside the git dir, which a nested repository has none of: one copied into makepad/apps
+/// would refuse every commit (11-22), and commercial's pushes went out unscanned. A tracked hook is
+/// kept, devhub's own is brought up to `scan`. Another pre-commit is said and left as it is; a
+/// repository's own pre-push policy (commercial's) moves to `pre-push.own` once, and runs after the
+/// check with the same refs and arguments. What it could not install, said (empty: all in place).
+pub fn install_checks(repo: &Path, scan: &Path) -> Vec<String> {
+    let Some(p) = crate::gitread::paths(repo) else { return vec![format!("private check hooks: no repository at {}", repo.display())] };
+    let s = scan.to_string_lossy();
+    if s.contains('\'') {
+        return vec![format!("private check hooks: {s}: a quote in the path")];
+    }
+    let hooks = p.common_dir.join("hooks");
+    let mut said = Vec::new();
+    let pre_commit = format!("#!/bin/sh\n{STAGED_CHECK}, {BY_DEVHUB} for every\n# worktree of this repository. Never commit with --no-verify.\nexec sh '{s}' staged\n");
+    let pre_push = format!("#!/bin/sh\n{PUSH_CHECK}, {BY_DEVHUB} for every\n# worktree of this repository: each pushed commit's diff and message. The repository's own\n# policy, pre-push.own beside this, runs after it with the same refs. Never push with --no-verify.\nz=0000000000000000000000000000000000000000\nrefs=$(cat)\nprintf '%s\\n' \"$refs\" | while read -r lref lsha rref rsha; do\n    {{ [ -z \"$lsha\" ] || [ \"$lsha\" = \"$z\" ]; }} && continue\n    sh '{s}' commits \"$lsha\" --not --remotes >&2 || {{ echo \"pre-push: REFUSED $lref -> $rref: private data (above)\" >&2; exit 1; }}\ndone || exit 1\nown=\"$(dirname \"$0\")/pre-push.own\"\nif [ -x \"$own\" ]; then printf '%s\\n' \"$refs\" | \"$own\" \"$@\"; exit $?; fi\nexit 0\n");
+    for (name, check, body) in [("pre-commit", STAGED_CHECK, pre_commit), ("pre-push", PUSH_CHECK, pre_push)] {
+        let hook = hooks.join(name);
+        let fail = |e: std::io::Error| format!("private check hooks: {}: {e}", hook.display());
+        match std::fs::read_to_string(&hook) {
+            Ok(text) if text == body || (text.contains(check) && !text.contains(BY_DEVHUB)) => continue,
+            Ok(text) if !text.contains(check) => {
+                let own = hooks.join(format!("{name}.own"));
+                if name != "pre-push" || own.exists() {
+                    said.push(format!("private check hooks: {} is a {name} hook of its own; the private check needs that hook", hook.display()));
+                    continue;
+                }
+                if let Err(e) = std::fs::rename(&hook, &own) {
+                    said.push(fail(e));
+                    continue;
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => { said.push(fail(e)); continue; }
+        }
+        let next = hook.with_extension("next");
+        let wrote = std::fs::create_dir_all(&hooks).and_then(|_| std::fs::write(&next, &body));
+        #[cfg(unix)]
+        let wrote = wrote.and_then(|_| std::fs::set_permissions(&next, std::os::unix::fs::PermissionsExt::from_mode(0o755)));
+        if let Err(e) = wrote.and_then(|_| std::fs::rename(&next, &hook)) {
+            said.push(fail(e));
+        }
+    }
+    said
+}
+
+/// The first line of the tracked pre-commit hook's comment, and of devhub's.
+const STAGED_CHECK: &str = "# The private-data check on the staged diff (AGENTS.md)";
+/// The first line of the tracked pre-push hook's comment, and of devhub's.
+const PUSH_CHECK: &str = "# The private-data check on everything a push sends";
+/// What marks a hook as devhub's (brought up to the scanner it names).
+const BY_DEVHUB: &str = "installed by devhub";
+
 /// The makepad checkout's scanner, for [`install_message_check`].
 pub fn scan_in(makepad_root: &Path) -> PathBuf {
     makepad_root.join("tools/private_check/scan.sh")
@@ -138,7 +195,7 @@ pub fn scan_in(makepad_root: &Path) -> PathBuf {
 /// One scan.sh run over `input`; Ok holds its hit lines (none when clean).
 fn scan(staged: &Staged, root: &Path, mode: &str, input: &str) -> Result<Vec<String>, Vec<String>> {
     let script = staged.0.join("scan.sh");
-    let mut child = Command::new("sh")
+    let mut child = Command::new(crate::os::tool("sh"))
         .arg(&script)
         .arg(mode)
         .current_dir(root)
@@ -199,6 +256,69 @@ mod tests {
         }
     }
 
+    /// A node's number used as its machine's name is one: "<N>'s", "<N>, <date>", "<N> sat", and in
+    /// parentheses with a date, "(<N>: ...)" and "held <N> at" (a test string and two comments got
+    /// past the other shapes, 11-07), and a job named after its box, "prebuild-<N>" (two doc
+    /// comments, 11-08). Seven such comments reached work through the hooks (11-06), and "<N>
+    /// held" and a test's `Node::new("<name>", ...)` with its session `"<name>.0"` got past them
+    /// (11-21): a Mac's name quoted beside node or host, or with an instance number, is one too,
+    /// and the same short name quoted alone (a screw's size) is none. An exit code, a count, a
+    /// lease or a line number is none, and without the untracked file's numbers and names the
+    /// shapes are off. Fake numbers and a fake name here, defined as the untracked file defines
+    /// the real ones; the tree scan takes the same rules. A message also names none of the fleet's
+    /// machines as a bare word, from devhub's own list of them ("then avoided <name>" reached
+    /// work, 11-24); a diff or the tree may (a matrix's or a size's name), and so may a capital (a
+    /// product's), a longer word or a number (a count).
+    #[cfg(unix)]
+    #[test]
+    fn a_node_number_as_a_machine_is_one_and_a_count_is_not() {
+        let staged = Staged::new().unwrap();
+        let defs = staged.0.join("fake-patterns");
+        std::fs::write(&defs, "define node-number 90[1-7]\ndefine mac-name qz9\n").unwrap();
+        // (and its fleet beside it, as nodes.conf lists one)
+        std::fs::write(defs.with_extension("nodes"), "# the fleet\n901 addr=192.0.2.1\nqz9 addr=192.0.2.9 # a Mac\nzorp.lan addr=192.0.2.7\n").unwrap();
+        let scan = |dir: &Path, patterns: &Path, args: &[&str], input: &str| {
+            let mut child = Command::new("sh").arg(staged.0.join("scan.sh")).args(args).current_dir(dir).env("MAKEPAD_PRIVATE_PATTERNS", patterns).env("MAKEPAD_NODES_CONF", patterns.with_extension("nodes")).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+            String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+        };
+        let hit = |s: &str| scan(&root(), &defs, &["text", "t"], &format!("{s}\n")).contains("t:1: node-number");
+        for s in ["L1796519 903: cargo builds this tree's JIT first", "  L42 905: granted", "(903 sat as a bench box, 11-06)", "an override ended L515981, 905's lease", "(L515981, 905's, 11-06)", "the baseline: 901, 2026-11-06)", "(902, the bench box, 11-06)", "(11-06, 904)", "(11-06 on 901 and 902)", "906 crashed twice", "the build log 905's tail", "L5 gate: 1st in queue (901: waits)", "a landing gate held 902 at \"node busy\"", "gate held 902 behind four leases", "started on 903.", "on 903 and 904", "holds 905, the gate", "moved to 906)", "the box's prebuild-903 waited", "(warm-905)", "upkeep-901.", "kept by hash past them, 904 held", "905 holds the gate"] {
+            assert!(hit(s), "{s}");
+        }
+        for s in ["L903: granted", "L12 9031: x", "col12 903: y", "exit 901", "took(\"L2\", 902, 8)", "(exit 901, 11-06)", "L901's lease", "W903 sat", "#905's", "a.rs:901, 11-06", "line 902 is short", "903 ms (11-06)", "(11-06, 905 ms)", "test result: ok. 905 passed; 0 failed", "exit code 901 was its panic", "(took 902 ms, 11-06)", "v1.903's", "(901 ms, 11-06)", "the 9015's", "height: 904 is_multiline", "// 901 is indivisible by 3", "field 901 has trailing bytes", "sun_path holds 904 bytes", "on 901 files", "(901:3)", "from 900 to 907 ms", "exit 901: a::b", "OSC 904: reset", "above 905: limits", "held 9021 at", "the centre (WR-903)", "baked field-901 hits", "rfc-9035", "prebuild-9031", "test-902 fails", "lease 904 held", "9041 held"] {
+            assert!(!hit(s), "{s}");
+        }
+        let named = |s: &str| scan(&root(), &defs, &["text", "t"], &format!("{s}\n")).contains("t:1: node-name");
+        for s in ["L1796519 qz9: cargo builds", "(Node::new(\"qz9\", fake.clone(), clock, store), fake)", "n.open_session(\"qz9.0\", true)", "--host 'QZ9'", "the box `qz9` hung"] {
+            assert!(named(s), "{s}");
+        }
+        for s in ["L12 qz90: x", "HeatSet { name: \"QZ9\", diameter: 3.0 }", "g(\"qz9\", p)", "node(\"qz90\")", "node(\"aqz9\")", "\"qz9.x\"", "match n { -3 => \"qz9\" }"] {
+            assert!(!named(s), "{s}");
+        }
+        let fleet = |args: &[&str], s: &str| scan(&root(), &defs, args, &format!("{s}\n")).contains(": fleet-name");
+        for s in ["The lane then avoided qz9, the GPU target", "qz9's hub restarted", "(ran on zorp.lan)", "--node qz9"] {
+            assert!(fleet(&["text", "t"], s), "{s}");
+        }
+        assert!(fleet(&["messages"], "\u{1}message of a\nsubject\n\nran on qz9"), "a landing's messages");
+        for s in ["a QZ9 heat-set insert", "Qz9 screws", "qz90", "aqz9", "qz9x", "zorpXlan", "901 tests passed"] {
+            assert!(!fleet(&["text", "t"], s), "{s}");
+        }
+        assert!(!fleet(&["diff"], "+++ b/a.rs\n@@ -0,0 +1 @@\n+let m = qz9;"), "a diff's code is no message");
+        let none = staged.0.join("no-patterns");
+        std::fs::write(&none, "").unwrap();
+        assert_eq!(scan(&root(), &none, &["text", "t"], "(901, 11-06)\nNode::new(\"qz9.0\")\navoided qz9\n"), "", "no numbers, names or fleet list: the shapes are off");
+        // the tree scan: its candidate lines come from the same rules, defines put in
+        let repo = staged.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("a.txt"), "exit 903\n(903 sat, 11-06)\navoided qz9\n").unwrap();
+        let git = |args: &[&str]| crate::git_exec::command().arg("-C").arg(&repo).args(args).output().unwrap();
+        assert!(git(&["init", "-q", "--template="]).status.success() && git(&["add", "a.txt"]).status.success());
+        let tree = scan(&repo, &defs, &["tree"], "");
+        assert_eq!(tree.lines().next(), Some("a.txt:2: node-number"));
+        assert!(!tree.contains("fleet-name"), "the tree is no message: {tree}");
+    }
+
     /// A lane's commit with a private shape in its message is refused as it is written, in both
     /// repositories; a clean one goes in, and the hook stays as it is when installed again.
     #[test]
@@ -227,6 +347,42 @@ mod tests {
         }
         std::fs::write(d.join("makepad/.git/hooks/commit-msg"), "#!/bin/sh\nexit 0\n").unwrap();
         assert!(install_message_check(&d.join("makepad"), &staged.0.join("scan.sh")).is_err(), "a hook of its own is never overwritten");
+        // a nested repository's staged diffs and pushes too (makepad/apps, 11-22): the scanner by its
+        // path, the repository's own pre-push policy kept and run after the check with the same refs
+        let apps = d.join("apps");
+        std::fs::create_dir_all(&apps).unwrap();
+        assert!(git(&apps, &["init", "-q", "--template=", "-b", "main"]).status.success());
+        std::fs::create_dir_all(apps.join(".git/hooks")).unwrap();
+        let own = "#!/bin/sh\ncat > \"$(dirname \"$0\")/../own-saw\"\n";
+        std::fs::write(apps.join(".git/hooks/pre-push"), own).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(apps.join(".git/hooks/pre-push"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        assert_eq!(install_checks(&apps, &d.join("moved/scan.sh")), Vec::<String>::new());
+        assert_eq!(install_checks(&apps, &staged.0.join("scan.sh")), Vec::<String>::new());
+        assert_eq!(std::fs::read_to_string(apps.join(".git/hooks/pre-push.own")).unwrap(), own, "its own policy moved aside whole");
+        let commit = |args: &[&str]| git(&apps, &[&["-c", "user.name=t", "-c", "user.email=t@example.com"][..], args].concat());
+        std::fs::write(apps.join("a.txt"), format!("from /{}/somebody/x\n", "home")).unwrap();
+        assert!(git(&apps, &["add", "a.txt"]).status.success());
+        let refused = commit(&["commit", "-q", "-m", "a"]);
+        assert!(!refused.status.success() && format!("{}{}", String::from_utf8_lossy(&refused.stdout), String::from_utf8_lossy(&refused.stderr)).contains("home-path"), "the staged diff is checked: {refused:?}");
+        std::fs::write(apps.join("a.txt"), "clean\n").unwrap();
+        assert!(git(&apps, &["add", "a.txt"]).status.success() && commit(&["commit", "-q", "-m", "clean"]).status.success());
+        // a commit made past the hooks (as plumbing makes one): its push is refused, before the own policy runs
+        std::fs::write(apps.join("b.txt"), format!("/{}/somebody/y\n", "home")).unwrap();
+        assert!(git(&apps, &["add", "b.txt"]).status.success() && commit(&["-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "b"]).status.success());
+        let remote = d.join("remote.git");
+        assert!(git(&d, &["init", "-q", "--bare", "--template=", remote.to_str().unwrap()]).status.success());
+        let pushed = git(&apps, &["push", "-q", remote.to_str().unwrap(), "main"]);
+        assert!(!pushed.status.success() && String::from_utf8_lossy(&pushed.stderr).contains("pre-push: REFUSED refs/heads/main"), "{pushed:?}");
+        assert!(!apps.join(".git/own-saw").exists(), "the own policy runs only after the check passed");
+        assert!(git(&apps, &["reset", "-q", "--hard", "HEAD~1"]).status.success());
+        assert!(git(&apps, &["push", "-q", remote.to_str().unwrap(), "main"]).status.success());
+        assert!(std::fs::read_to_string(apps.join(".git/own-saw")).unwrap().starts_with("refs/heads/main "), "the own policy read the same refs");
+        // a pre-commit of its own is said and left as it is
+        std::fs::write(apps.join(".git/hooks/pre-commit"), "#!/bin/sh\nexit 0\n").unwrap();
+        let said = install_checks(&apps, &staged.0.join("scan.sh"));
+        assert!(said.len() == 1 && said[0].contains("a pre-commit hook of its own"), "{said:?}");
+        assert_eq!(std::fs::read_to_string(apps.join(".git/hooks/pre-commit")).unwrap(), "#!/bin/sh\nexit 0\n");
         let _ = std::fs::remove_dir_all(&d);
     }
 

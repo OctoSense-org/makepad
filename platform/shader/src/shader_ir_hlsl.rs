@@ -66,7 +66,7 @@ pub fn hlsl_draw(output: &ShaderOutput, types: &impl crate::shader_types::Shader
                 if k < 32 && tt == TextureType::Texture2d {
                     if let Some(g) = ir.find_global(IrGlobalKind::Io(IrIo::Texture(tt)), io.name) {
                         cx.pick_twins.push((g, k));
-                        twins.push((k, cx.plain_global_name(g)));
+                        twins.push((k, pick_twin_name(&cx.plain_global_name(g))));
                     }
                 }
                 k += 1;
@@ -202,7 +202,7 @@ pub fn hlsl_draw(output: &ShaderOutput, types: &impl crate::shader_types::Shader
     }
     if pick {
         for (k, name) in &twins {
-            writeln!(out, "Texture2D {}__pick : register(t{});", name, ntex as u32 + 1 + k).ok();
+            writeln!(out, "Texture2D {} : register(t{});", name, ntex as u32 + 1 + k).ok();
         }
         out.push_str(HLSL_PICK);
     }
@@ -226,6 +226,7 @@ pub fn hlsl_draw(output: &ShaderOutput, types: &impl crate::shader_types::Shader
         }
     }
     out.push_str(HLSL_HELPERS);
+    cx.hlsl_texture_helpers(&mut out);
     if cx.needs_inverse {
         out.push_str(HLSL_INVERSE4);
     }
@@ -260,7 +261,7 @@ fn struct_def(cx: &TextCx, s: u32, done: &mut Vec<bool>, out: &mut String) {
     out.push_str("};\n");
 }
 
-fn semantic(b: IrIoBinding, fragment_output: bool) -> String {
+pub(crate) fn semantic(b: IrIoBinding, fragment_output: bool) -> String {
     match b {
         IrIoBinding::Builtin(bi) => match bi {
             IrBuiltinIo::Position => "SV_POSITION",
@@ -268,6 +269,8 @@ fn semantic(b: IrIoBinding, fragment_output: bool) -> String {
             IrBuiltinIo::InstanceIndex => "SV_InstanceID",
             IrBuiltinIo::ViewIndex => "SV_ViewID",
             IrBuiltinIo::FrontFacing => "SV_IsFrontFace",
+            IrBuiltinIo::PointSize => "PSIZE",
+            IrBuiltinIo::PointCoord => "TEXCOORD15",
             IrBuiltinIo::FragDepth => "SV_Depth",
             IrBuiltinIo::FragDepthGreater => "SV_DepthGreaterEqual",
             IrBuiltinIo::FragDepthLess => "SV_DepthLessEqual",
@@ -304,7 +307,16 @@ fn entry(cx: &mut TextCx, fi: FuncId, in_struct: &str, out_struct: &str, name: &
     }
     writeln!(out, "struct {} {{", out_struct).ok();
     for io in &e.outputs {
-        let interp = if !fragment && m.scalar_of(io.ty).map(|s| !s.is_float()).unwrap_or(false) { "nointerpolation " } else { "" };
+        let interp = if !fragment {
+            match m.io_interp(io) {
+                IrInterp::Flat => "nointerpolation ",
+                IrInterp::Linear => "noperspective ",
+                IrInterp::Perspective if m.scalar_of(io.ty).map(|s| !s.is_float()).unwrap_or(false) => "nointerpolation ",
+                IrInterp::Perspective => "",
+            }
+        } else {
+            ""
+        };
         writeln!(out, "    {}{} : {};", interp, cx.decl(io.ty, &io.name), semantic(io.binding, fragment)).ok();
     }
     out.push_str("};\n");
@@ -349,6 +361,7 @@ float2 _mp_unpack_unorm2x16(uint u) { return float2(float(u & 0xffff), float(u >
 float2 _mp_unpack_snorm2x16(uint u) { int2 i = int2(int(u << 16), int(u)) >> 16; return clamp(float2(i) / 32767.0, -1.0, 1.0); }
 float4 _mp_unpack_unorm4x8(uint u) { return float4(float(u & 0xff), float((u >> 8) & 0xff), float((u >> 16) & 0xff), float((u >> 24) & 0xff)) * (1.0 / 255.0); }
 float4 _mp_unpack_snorm4x8(uint u) { int4 i = int4(int(u << 24), int(u << 16), int(u << 8), int(u)) >> 24; return clamp(float4(i) / 127.0, -1.0, 1.0); }
+float3 _mpTexSize3D(Texture3D tex) { uint w, h, d; tex.GetDimensions(w, h, d); return float3(w, h, d); }
 float2 _mpTexSize2D(Texture2D tex) { uint w, h; tex.GetDimensions(w, h); return float2(w, h); }
 float2 _mpTexSize2D(Texture2D<float> tex) { uint w, h; tex.GetDimensions(w, h); return float2(w, h); }
 #define _mp_asinh(x) log((x) + sqrt((x) * (x) + 1.0))

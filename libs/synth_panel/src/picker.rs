@@ -9,7 +9,8 @@
 
 use crate::host as synth;
 use crate::browser::Browser;
-use makepad_value_pickers::panel::control::{DrawPanelShape, R_GROUP};
+use makepad_value_pickers::panel::control::{fit_text, DrawPanelShape, R_GROUP};
+use makepad_widgets::badge::advance;
 use makepad_widgets::*;
 
 script_mod! {
@@ -80,7 +81,7 @@ impl Widget for SynthPicker {
                 let out = self.browser.handle_event(cx, event);
                 if out.close {
                     self.open = false;
-                    synth::set_searching(false);
+                    self.release_keys(cx);
                 }
                 if out.redraw {
                     self.redraw(cx);
@@ -88,7 +89,10 @@ impl Widget for SynthPicker {
                 }
                 if out.consumed {
                     if matches!(event, Event::MouseDown(_)) {
-                        cx.set_key_focus(self.draw_bg.area());
+                        // The press is the picker's: held here, so the window
+                        // around it does not take the keys from the search.
+                        let _ = event.hits(cx, self.draw_bg.area());
+                        cx.set_key_focus_from_user(self.draw_bg.area());
                     }
                     return;
                 }
@@ -97,18 +101,24 @@ impl Widget for SynthPicker {
         match event.hits(cx, self.draw_bg.area()) {
             Hit::FingerHoverIn(_) => cx.set_cursor(MouseCursor::Hand),
             Hit::KeyFocus(_) => synth::set_searching(self.open),
-            Hit::KeyFocusLost(_) => synth::set_searching(false),
+            Hit::KeyFocusLost(_) => {
+                if self.open {
+                    cx.hide_text_ime();
+                }
+                synth::set_searching(false);
+            }
             Hit::FingerUp(fe) if fe.is_over && fe.was_tap() && self.head.contains(fe.abs) => {
                 synth::select(&self.node);
                 self.open = !self.open;
                 if self.open {
                     self.browser.inline = true;
                     self.browser.open(&self.node);
-                    cx.set_key_focus(self.draw_bg.area());
+                    cx.set_key_focus_from_user(self.draw_bg.area());
+                    synth::set_searching(true);
                 } else {
                     self.browser.close();
+                    self.release_keys(cx);
                 }
-                synth::set_searching(self.open);
                 self.redraw(cx);
             }
             _ => {}
@@ -124,19 +134,42 @@ impl Widget for SynthPicker {
         self.draw_row.edged_round(cx, rect, color(p.row, 1.0), color(p.separator, 1.0), 1.0, R_GROUP);
         self.head = Rect { pos: rect.pos, size: dvec2(rect.size.x, HEAD) };
         let label = if self.label.is_empty() { "INSTRUMENT".to_string() } else { self.label.to_uppercase() };
-        self.draw_small.color = color(p.secondary, 1.0);
-        self.draw_small.draw_abs(cx, dvec2(rect.pos.x + 8.0, rect.pos.y + 9.0), &format!("{label}  {}", self.node));
         let now = synth::current(&self.node).map(|k| k.split_once(':').map_or(k.clone(), |(t, f)| format!("{t} {}", f.split(',').filter_map(|x| x.split_once('=')).map(|(_, v)| v.trim_start_matches('@').trim_matches('"').replace('_', " ")).collect::<Vec<_>>().join(" ")))).unwrap_or_default();
-        let current = format!("{now}  {}", if self.open { "close" } else { "browse" });
+        let action = if self.open { "Close" } else { "Browse" };
+        let cy = self.head.center().y;
+        let right = rect.pos.x + rect.size.x - 8.0;
+        let ax = right - advance(&self.draw_bold, cx, action);
+        let room = ax - rect.pos.x - 18.0;
+        let caption = if rect.size.x < 300.0 { self.node.clone() } else { format!("{label}  {}", self.node) };
+        let (caption, _) = fit_text(&self.draw_small, cx, &caption, room * 0.45);
+        self.draw_small.color = color(p.secondary, 1.0);
+        self.draw_small.draw_abs(cx, dvec2(rect.pos.x + 8.0, cy - 5.0), &caption);
+        let caption_width = advance(&self.draw_small, cx, &caption);
+        let (current, _) = fit_text(&self.draw_bold, cx, &now, room - caption_width - 8.0);
+        let w = advance(&self.draw_bold, cx, &current);
         self.draw_bold.color = color(p.text_hi, 1.0);
-        let w = makepad_widgets::badge::advance(&self.draw_bold, cx, &current);
-        self.draw_bold.draw_abs(cx, dvec2(rect.pos.x + rect.size.x - 8.0 - w, rect.pos.y + 8.0), &current);
+        self.draw_bold.draw_abs(cx, dvec2(ax - 10.0 - w, cy - 6.0), &current);
+        self.draw_bold.color = color(p.accent_soft, 1.0);
+        self.draw_bold.draw_abs(cx, dvec2(ax, cy - 6.0), action);
         if self.open {
             let list = Rect { pos: dvec2(rect.pos.x, rect.pos.y + HEAD), size: dvec2(rect.size.x, self.list_height) };
             if self.browser.draw(cx, list) {
                 self.next_frame = cx.new_next_frame();
             }
+            self.browser.raise_text_input(cx, self.draw_bg.area());
         }
         DrawStep::done()
+    }
+}
+
+impl SynthPicker {
+    /// The browser closed: the keys were its search's, so its text input
+    /// goes and the page's keys (Space plays) come back.
+    fn release_keys(&mut self, cx: &mut Cx) {
+        if cx.has_key_focus(self.draw_bg.area()) {
+            cx.hide_text_ime();
+            cx.set_key_focus(Area::Empty);
+        }
+        synth::set_searching(false);
     }
 }

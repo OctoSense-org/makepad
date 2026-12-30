@@ -4,7 +4,7 @@ use crate::consts::{ConstKind, InferConst, IsRigid};
 use crate::infer::type_variable::TypeVariableValue;
 use crate::infer::unify_key::ConstVariableValue;
 use crate::types::{RegionKind, UniverseIndex};
-use std::collections::HashMap;
+use crate::fxhash::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TermVid { Ty(u32), Const(u32) }
@@ -34,7 +34,7 @@ impl InferCtxt<'_> {
             let TypeVariableValue::Unknown { universe } = table.probe(target_vid) else { panic!("resolved target") };
             (universe, table.root_var(target_vid))
         };
-        let mut generalizer = Generalizer { infcx: self, prog: prog, root_vid: TermVid::Ty(root), for_universe: universe, ambient_variance: variance, in_alias: false, cache: HashMap::new() };
+        let mut generalizer = Generalizer { infcx: self, prog: prog, root_vid: TermVid::Ty(root), for_universe: universe, ambient_variance: variance, in_alias: false, cache: HashMap::default() };
         let generalized = generalizer.tys(source, source)?;
         if let TyKind::Infer(vid) = self.tcx.tys.kind(generalized) {
             self.inner.borrow_mut().type_variables().equate(target_vid, *vid);
@@ -50,7 +50,7 @@ impl InferCtxt<'_> {
             let ConstVariableValue::Unknown { universe } = table.probe_value(target_vid) else { panic!("resolved target") };
             (universe, table.find(target_vid))
         };
-        let mut generalizer = Generalizer { infcx: self, prog: relation.prog(), root_vid: TermVid::Const(root), for_universe: universe, ambient_variance: V::Inv, in_alias: false, cache: HashMap::new() };
+        let mut generalizer = Generalizer { infcx: self, prog: relation.prog(), root_vid: TermVid::Const(root), for_universe: universe, ambient_variance: V::Inv, in_alias: false, cache: HashMap::default() };
         let generalized = generalizer.consts(source, source)?;
         if let ConstKind::Infer(InferConst::Var(vid)) = self.tcx.tys.const_kind(generalized) {
             self.inner.borrow_mut().const_unification_table().union(target_vid, vid.0);
@@ -142,14 +142,14 @@ impl<'tcx> TypeRelation<'tcx> for Generalizer<'_, 'tcx> {
             }
             ConstKind::Placeholder(p) if !self.for_universe.can_name(p.universe) => return Err(TypeError::Mismatch),
             ConstKind::Alias(rigid, mut alias) => {
-                let escaping = alias_has_escaping_bound_vars(tys, &alias.args);
+                let escaping = alias_has_escaping_bound_vars(tys, tys.list(alias.args));
                 if rigid == IsRigid::No && !escaping && !self.in_alias { return Ok(infcx.next_const_var_in_universe(self.for_universe)); }
                 let nested = self.in_alias;
                 if rigid == IsRigid::No { self.in_alias = true; }
-                let args = relate_args(self, &alias.args, &alias.args);
+                let args = relate_args(self, tys.list(alias.args), tys.list(alias.args));
                 self.in_alias = nested;
                 alias.args = match args {
-                    Ok(args) => args.into(),
+                    Ok(args) => tys.mk_list(&args),
                     Err(_) if rigid == IsRigid::No && !nested => return Ok(infcx.next_const_var_in_universe(self.for_universe)),
                     Err(e) => return Err(e),
                 };
@@ -176,7 +176,7 @@ pub(super) fn alias_has_escaping_bound_vars(tys: &crate::types::Types, args: &[G
             GenericArg::Lifetime(region) => { if matches!(tys.region_kind(*region), RegionKind::ReBound(..)) { return true; } }
             GenericArg::Const(ct) => match tys.const_kind(*ct) {
                 ConstKind::Bound(..) => return true,
-                ConstKind::Alias(_, alias) => { if alias_has_escaping_bound_vars(tys, &alias.args) { return true; } }
+                ConstKind::Alias(_, alias) => { if alias_has_escaping_bound_vars(tys, tys.list(alias.args)) { return true; } }
                 ConstKind::Value(value) => { if tys.has_vars_bound_at_or_above(value.ty, 0) { return true; } }
                 _ => {},
             },

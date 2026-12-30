@@ -2,10 +2,17 @@
 
 [app.linux]
 capture = ""
-date = "2026-11-05"
-digest = "bbfdde6d4ee43586e7cbb053e719d400a216e0593225057022a3253676240cba"
-main = "71832f8fa1c5a3f6f589b89749c6a99c189e3e8e"
-work = "5300f14ac2c7b3d5aa16bd89d98d789111fbbeb8"
+date = "2026-12-12"
+digest = "fb12975377be0fd76a2a942c582d9ffa2a9f302de4a6f92d76f41f3b33e402f2"
+main = "5f6cced81e195e0fdf95b9f534e4d2caa078cd31"
+work = "bcc9c0d3aa0939f30b452e66af46c219bd7c8c37"
+
+[app.macos]
+capture = ""
+date = "2026-12-13"
+digest = "f8821e34bec1817d861f1cd1decded124b2c409b6261a2fad038741e57043909"
+main = "b7ddd0e8045207d87cde1945939ba61af2741e2f"
+work = "a4fd2557ee82a3d5257e37982e568c2ab74b261a"
 
 [ci]
 box = "whole"
@@ -17,7 +24,7 @@ main = "5f4597d2fb65f354696542829214d4c6b99c39ab"
 work = "7d8695372c6cd232c174a43ee12e1ee51ba72023"
 
 [tests.linux]
-date = "2026-11-05"
-digest = "6b3403fcecf9eee902cfb00636f4b02bd9a9320284df10f2f4a1de5006575381"
-main = "71832f8fa1c5a3f6f589b89749c6a99c189e3e8e"
-work = "5300f14ac2c7b3d5aa16bd89d98d789111fbbeb8"
+date = "2026-11-06"
+digest = "5cceb6e0980ea940beea585dfb996cb2970bf093b1ddf814c14c0a64c9ce98e0"
+main = "74810ec7940302f8f3233d7fa5accc4a803e92b1"
+work = "9fb38317d1a5d6219ed5fbcc2e2d7241895f5831"

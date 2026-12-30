@@ -97,6 +97,42 @@ fn a_painted_sky_on_a_clock_runs_the_day_cycle() {
     assert!(day.dome_tint.x > day.dome_tint.z, "a pale, warm top tints the day dome");
     let night = analytic_sky_frame(&world, crate::sun::solar_dir(0.0, 52.0), true, true, true).unwrap();
     assert!((night.dome_tint - vec3f(1.0, 1.0, 1.0)).length() < 1.0e-4, "every night is the stock night");
+    use crate::custom_sky::SkyKind::{Analytic, Gradient};
+    use super::frame::DomeDraw;
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    let (mut hook, mut gradient, mut analytic) = cx.with_vm(|vm| {
+        let hook = crate::shaders::test_sky_hook(vm, &[Gradient, Analytic]);
+        (hook, DrawSceneSky::script_new_with_default(vm), DrawSceneSkyAnalytic::script_new_with_default(vm))
+    });
+    gradient.cube.draw_vars.ensure_compiled(&mut cx);
+    analytic.cube.draw_vars.ensure_compiled(&mut cx);
+    let stock_gradient = gradient.cube.draw_vars.draw_shader_id.unwrap();
+    let stock_analytic = analytic.cube.draw_vars.draw_shader_id.unwrap();
+    let control = vec4(noon.x, noon.y, noon.z, 1.0);
+    let painted_gradient = hook.gradient(&cx, control).unwrap().cube.draw_vars.draw_shader_id.unwrap();
+    let painted_analytic = hook.analytic(&cx, control).unwrap().cube.draw_vars.draw_shader_id.unwrap();
+    assert_ne!(painted_gradient, stock_gradient);
+    assert_ne!(painted_analytic, stock_analytic);
+    let mut renderer = Renderer::default();
+    renderer.set_sky_hook(Some(hook));
+    for running in [false, true] {
+        let frame = analytic_sky_frame(&world, noon, true, true, running);
+        match renderer.dome_draw(&mut cx, frame.as_ref(), control, &mut gradient, Some(&mut analytic)) {
+            DomeDraw::Gradient(draw) => {
+                assert!(!running, "the clock must switch away from the gradient");
+                assert_eq!(draw.cube.draw_vars.draw_shader_id, Some(painted_gradient), "fixed hour uses the painted gradient");
+            }
+            DomeDraw::Analytic(draw, _, _) => {
+                assert!(running, "the painted fixed hour must stay on the gradient");
+                assert_eq!(draw.cube.draw_vars.draw_shader_id, Some(painted_analytic), "running day uses the painted analytic sky");
+            }
+        }
+    }
+    renderer.set_sky_hook(None);
+    let DomeDraw::Gradient(draw) = renderer.dome_draw(&mut cx, None, control, &mut gradient, None) else {
+        panic!("clearing the hook must restore the gradient");
+    };
+    assert_eq!(draw.cube.draw_vars.draw_shader_id, Some(stock_gradient));
     world.sky = Some(makepad_scene::SkyConfig::default());
     let stock = analytic_sky_frame(&world, noon, true, true, false).unwrap();
     assert_eq!(stock.dome_tint, vec3f(1.0, 1.0, 1.0), "the stock sky is untinted");
@@ -115,7 +151,7 @@ fn env_sun_of(dir: Vec3f, radiance: f32, radius_deg: f32, facing: f32) -> makepa
 
 fn env_named(source: makepad_scene::IblSource, sun: Option<makepad_scene::EnvSun>) -> World {
     let mut world = World::new();
-    world.environment.ibl = Some(makepad_scene::Ibl { source, intensity: 1.0, rotation_deg: 0.0 });
+    world.environment.ibl = Some(makepad_scene::Ibl { key_reflection: makepad_scene::KeyReflection::Light, source, intensity: 1.0, rotation_deg: 0.0 });
     world.environment.sun = sun;
     world
 }
@@ -358,6 +394,38 @@ fn lamp_renderer(hdr: bool, clustered: bool, level: f32, key: Option<makepad_sce
     r
 }
 
+#[test]
+fn frame_shadow_dir_moves_on_the_keys_cone() {
+    let (key, daylight) = preset_keys("Three-point");
+    let mut renderer = lamp_renderer(true, true, 0.5, key, daylight);
+    let mut world = env_named(makepad_scene::IblSource::Hdri(makepad_scene::TextureRef(1)), key);
+    let bits = |v: Vec3f| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+    let centre = renderer.frame_start_sun(&world).dir;
+    let previous = crate::world_lights::world_sun_dir(&world).or_else(|| renderer.env_sun_dir(&world)).unwrap_or_else(|| crate::sun::resolve_sun(&world.sun).dir);
+    assert_eq!(bits(centre), bits(previous), "the shared centre selection preserves the previous cascade selection bit for bit");
+    assert_eq!(renderer.sun_disc_sample(), None, "disc sampling defaults to off");
+    assert_eq!(bits(renderer.frame_shadow_dir(&world)), bits(centre), "no sample preserves the previous cascade direction bit for bit");
+    renderer.set_sun_disc_sample(Some([0.5, 1.0]));
+    assert_eq!(renderer.sun_disc_sample(), Some([0.5, 1.0]), "the host's disc point is retained");
+    // the disc is centred where the cascades snap the key's centre
+    let snapped = crate::shadow_csm::cascade_light_dir(centre, None);
+    let angle = renderer.frame_shadow_dir(&world).dot(snapped).clamp(-1.0, 1.0).acos();
+    assert!((angle - key.expect("the studio has a key").cos_radius.acos()).abs() < 1e-4, "the studio key's rim uses its 20 degree cone: {angle}");
+    assert_eq!(bits(renderer.frame_start_sun(&world).dir), bits(centre), "disc sampling leaves the bake and shading centre unchanged");
+
+    let own = vec3f(-1.0, 1.0, 0.0).normalize();
+    world.lights.push(makepad_scene::Light::Sun { dir: own, color: vec3f(1.0, 1.0, 1.0), lux: 1.0, shadow: Default::default() });
+    let centre = crate::world_lights::world_sun_dir(&world).expect("the world has its own sun");
+    let snapped = crate::shadow_csm::cascade_light_dir(centre, None);
+    let angle = (renderer.frame_shadow_dir(&world) - snapped).length();
+    // the chord, not acos of a dot that rounds 1e-5 away from 1: 2 sin(r / 2) is r to 1e-9 here
+    assert!((angle - crate::sun::SUN_COS_RADIUS.acos()).abs() < 2e-6, "the world's sun uses the analytic solar radius: {angle}");
+    renderer.set_sun_disc_sample(None);
+    assert_eq!(bits(renderer.frame_shadow_dir(&world)), bits(centre), "disabling disc sampling restores the world's centre bit for bit");
+    world.lights.clear();
+    assert_eq!(bits(renderer.frame_shadow_dir(&world)), bits(renderer.frame_start_sun(&world).dir), "disabling disc sampling restores the environment centre bit for bit");
+}
+
 /// N1: a moon key lights the scene and steers its light (and the cascades),
 /// but the "is it day?" switches follow the real sun, which the moonlit
 /// preset reports 30 degrees under the horizon: in the clustered HDR lane
@@ -381,7 +449,8 @@ fn a_moon_key_lights_the_scene_while_the_lamps_and_the_sky_follow_the_sun() {
     assert!(rig.dir.dot(moon.dir) > 0.999 && rig.color.x > 0.0, "and lights: {rig:?}");
     assert!(daylight.dot(sun_dir) > 0.9999, "the switches read the sun: {daylight:?}");
     assert_eq!(r.frame_lights[0].color, street_lamp().color, "the photocell is fully on");
-    let sky = r.frame_sky(&world, &crate::world_lights::apply_world_sun(&world, rig), daylight, true).expect("the analytic sky");
+    let (_, frame) = r.frame_sky(&world, &crate::world_lights::apply_world_sun(&world, rig), daylight, true);
+    let sky = frame.expect("the analytic sky");
     assert!(sky.zenith.w > 0.95, "the analytic sky reads night: {}", sky.zenith.w);
     // The moon's own direction says day: what the switches must not read.
     assert_eq!(Renderer::lamp_photocell(moon.dir), 0.0);
@@ -429,7 +498,8 @@ fn the_frames_analytic_sky_puts_its_sun_where_the_light_is_when_the_key_is_the_s
     let frame_sky = |r: &mut Renderer, world: &World| {
         let (sun, daylight) = r.frame_lamps(world, Vec3f::default());
         let rig = crate::world_lights::apply_world_sun(world, r.lane_rig(world, sun));
-        let sky = r.frame_sky(world, &rig, daylight, true).expect("the analytic sky");
+        let (_, frame) = r.frame_sky(world, &rig, daylight, true);
+        let sky = frame.expect("the analytic sky");
         (rig.dir, vec3f(sky.sun_true.x, sky.sun_true.y, sky.sun_true.z), sky.zenith.w)
     };
     let preset = |name: &str| {
@@ -593,6 +663,7 @@ fn a_prepared_environment_colours_the_host_fog_only() {
     r.feed_environment_numbers_for_tests(sh9(&map), 1.0, vec3f(0.5, 0.6, 0.7));
     let mut world = World::new();
     world.environment.ibl = Some(makepad_scene::Ibl {
+        key_reflection: makepad_scene::KeyReflection::Light,
         source: makepad_scene::IblSource::Hdri(makepad_scene::TextureRef(1)),
         intensity: 1.0,
         rotation_deg: 0.0,
@@ -672,6 +743,7 @@ fn a_prepared_environment_colours_the_host_fog_only() {
 fn the_host_fog_takes_the_backgrounds_intensity_and_waits_for_the_preparation() {
     let mut world = World::new();
     world.environment.ibl = Some(makepad_scene::Ibl {
+        key_reflection: makepad_scene::KeyReflection::Light,
         source: makepad_scene::IblSource::Hdri(makepad_scene::TextureRef(1)),
         intensity: 2.0,
         rotation_deg: 0.0,

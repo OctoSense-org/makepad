@@ -38,13 +38,9 @@
 //!
 //! # Where the files are
 //!
-//! [`themes_dir`] is `<makepad home>/themes`, where the makepad home is the
-//! one shared per-user state directory the whole workspace already agrees on
-//! (`makepad_home`, which `MAKEPAD_HOME` redirects). A run that must leave
-//! the person's own themes alone -- a test, a demo, a CI job -- points
-//! `MAKEPAD_THEME_DIR` somewhere else instead, the same idiom the storybook's
-//! settings file uses. Nothing here ever writes outside that directory: every
-//! path is `dir.join(name + ".theme")` for a name that already passed
+//! [`themes_dir`] uses `themes` under [`app_state_home`], so a test instance
+//! keeps its own themes. `MAKEPAD_THEME_DIR` overrides that directory.
+//! Each path is `dir.join(name + ".theme")` for a name that already passed
 //! [`is_valid_name`], which admits no separator and no `..`.
 //!
 //! # Collisions
@@ -64,7 +60,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::makepad_platform::home::makepad_home;
+use crate::makepad_platform::home::app_state_home;
 use crate::theme_tokens::{theme_module_script, Scheme, TokenValue};
 use crate::Cx;
 
@@ -529,14 +525,13 @@ fn check_writable(theme: &SavedTheme) -> Result<(), StoreError> {
 // The folder
 // ---------------------------------------------------------------------------
 
-/// Where saved themes live: `MAKEPAD_THEME_DIR` when it is set, otherwise
-/// `themes` under the workspace's one per-user state directory, which
-/// `MAKEPAD_HOME` already redirects. Nothing is created until the first save.
+/// Saved themes live in `MAKEPAD_THEME_DIR` when set, otherwise in `themes`
+/// under [`app_state_home`]. The first save creates the directory.
 pub fn themes_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os(DIR_ENV) {
         return PathBuf::from(dir);
     }
-    makepad_home().join("themes")
+    app_state_home().join("themes")
 }
 
 /// The file a saved theme of this name would have. Errors on a name the
@@ -893,12 +888,12 @@ fn parse_hex_color(word: &str) -> Option<u32> {
 /// ACTUALLY bound to, which is not always the app's own base theme.
 ///
 /// A style sheet's first line rebinds `mod.theme` itself --
-/// `mod.theme = mod.themes.light` -- and six of the twelve shipped sheets
+/// `mod.theme = mod.themes.light` -- and some shipped sheets
 /// are written against the light theme, while the panel lays every sheet
 /// over the DARK base the way one arriving from the window manager is laid.
 /// So while a sheet is installed the app's base theme says nothing about
 /// what is on screen, and reading it here would record `dark` for a macOS,
-/// Windows, Windows-2000, NeXTSTEP, iOS or Android theme.
+/// Windows, Windows 2000, iOS or Android theme.
 ///
 /// That matters because a saved theme is applied as
 /// `mod.themes.<name> = mod.themes.<base>{ ... }`: everything a token cannot
@@ -1052,7 +1047,7 @@ mod tests {
         // because both would be the same key in `mod.themes`.
         assert!(is_builtin("Dark"));
         assert!(is_builtin("windows_2000"));
-        assert!(is_builtin("black_orange"));
+        assert!(is_builtin("macos_dark"));
         assert!(!is_builtin("sunset"));
         assert!(!is_builtin("my_windows_2000"));
     }
@@ -1060,7 +1055,7 @@ mod tests {
     #[test]
     fn a_builtin_can_never_be_saved_over_or_deleted() {
         let dir = scratch("builtin");
-        for name in ["dark", "light", "skeleton", "macos", "windows_2000", "nextstep", "theme"] {
+        for name in ["dark", "light", "skeleton", "macos", "windows_2000", "omarchy", "theme"] {
             let theme = sample(name);
             assert_eq!(save_in(&dir, &theme), Err(StoreError::Builtin(name.to_string())));
             // The yes-I-mean-it path does not make one writable either.

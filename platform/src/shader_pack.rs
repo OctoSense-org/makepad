@@ -30,14 +30,18 @@ impl DrawVars {
     }
 }
 
+/// A draw shader goes compile -> pack entry -> bytes -> entry -> mapping and comes back equal to
+/// the compile, field by field: its GLSL as a WebGL2 page compiles it, and its WGSL as a WebGPU
+/// page compiles it without `f16` (the entry carries WGSL exactly when the shader compiles to
+/// it). Its key, or the first difference.
 #[cfg(not(all(target_arch = "wasm32", makepad_precompiled_shaders)))]
 pub fn verify_shader_pack_entry(vm: &mut ScriptVm, io_self: ScriptObject) -> Result<u64, String> {
     use crate::draw_shader::{CxDrawShaderCode, CxDrawShaderMapping};
-    use crate::makepad_script::shader_pack::{record_shader, inspect_shader_pack};
+    use crate::makepad_script::shader_pack::{record_shader, inspect_shader_pack, compile_webgpu_draw_shader};
     let key = shader_pack_key(vm, io_self, false);
     let (output, code) = DrawVars::compile_glsl(vm, io_self, false).ok_or("the shader does not compile")?;
     let source = vm.new_object_ref(io_self);
-    let live = CxDrawShaderMapping::from_shader_output(source, code.clone(), vm, &output, None);
+    let live = CxDrawShaderMapping::from_shader_output(source, code.clone(), vm, &output);
     let record = record_shader(vm, io_self);
     let entry = record.entry().ok_or_else(|| record.error().unwrap().to_owned())?;
     let bytes = record.bytes();
@@ -50,11 +54,36 @@ pub fn verify_shader_pack_entry(vm: &mut ScriptVm, io_self: ScriptObject) -> Res
     if back_code != code { return Err("the pack's code differs from the compile's".into()); }
     let source = vm.new_object_ref(io_self);
     let back_desc = back.to_desc(vm.heap(), io_self);
-    let mut packed = CxDrawShaderMapping::from_desc(source, back_code, vm, &back_desc, None);
+    let mut packed = CxDrawShaderMapping::from_desc(source, back_code, vm, &back_desc);
     let mut live = live;
     live.fill_scope_uniforms_buffer(vm.heap(), &NoTrap);
     packed.fill_scope_uniforms_buffer(vm.heap(), &NoTrap);
-    mapping_difference(&live, &packed).map_or(Ok(key), Err)
+    if let Some(difference) = mapping_difference(&live, &packed) {
+        return Err(difference);
+    }
+    match (compile_webgpu_draw_shader(vm, io_self, false), back.wgsl()) {
+        (Err(_), None) => Ok(key),
+        (Err(report), Some(_)) => Err(format!("the pack has WGSL for a shader that does not compile to it:\n{report}")),
+        (Ok(_), None) => Err("the pack has no WGSL for a shader that compiles to it".into()),
+        (Ok((output, wgsl)), Some(packed_wgsl)) => {
+            let layout = (wgsl.texture_binding_base, wgsl.geometry_slots, wgsl.instance_slots, &wgsl.bindings, wgsl.uses_f16);
+            let packed_layout = (packed_wgsl.texture_binding_base, packed_wgsl.geometry_slots as usize, packed_wgsl.instance_slots as usize, &packed_wgsl.bindings, false);
+            if layout != packed_layout {
+                return Err(format!("the pack's WGSL bindings differ from the compile's:\n  compile: {:?}\n  pack:    {:?}", layout, packed_layout));
+            }
+            let code = CxDrawShaderCode::Combined { code: wgsl.wgsl };
+            let back_code = CxDrawShaderCode::Combined { code: packed_wgsl.code.clone() };
+            if back_code != code { return Err("the pack's WGSL differs from the compile's".into()); }
+            let source = vm.new_object_ref(io_self);
+            let mut live = CxDrawShaderMapping::from_shader_output(source, code, vm, &output);
+            let source = vm.new_object_ref(io_self);
+            let back_desc = back.to_wgsl_desc(vm.heap(), io_self);
+            let mut packed = CxDrawShaderMapping::from_desc(source, back_code, vm, &back_desc);
+            live.fill_scope_uniforms_buffer(vm.heap(), &NoTrap);
+            packed.fill_scope_uniforms_buffer(vm.heap(), &NoTrap);
+            mapping_difference(&live, &packed).map_or(Ok(key), |difference| Err(format!("WGSL: {difference}")))
+        }
+    }
 }
 /// The first field two mappings differ in (pod types compared by
 /// structure, table constants without their source position).
@@ -85,7 +114,7 @@ fn mapping_difference(a: &crate::draw_shader::CxDrawShaderMapping, b: &crate::dr
         )?;
         same("uniform_buffers", &a.uniform_buffers, &b.uniform_buffers)?;
         same("samplers", &a.samplers, &b.samplers)?;
-        same("texture_sampler_indices", &a.texture_sampler_indices, &b.texture_sampler_indices)?;
+        same("glsl_texture_bindings", &a.glsl_texture_bindings, &b.glsl_texture_bindings)?;
         same("uses_time", a.uses_time, b.uses_time)?;
         same("rect_pos", a.rect_pos, b.rect_pos)?;
         same("rect_size", a.rect_size, b.rect_size)?;
@@ -100,7 +129,6 @@ fn mapping_difference(a: &crate::draw_shader::CxDrawShaderMapping, b: &crate::dr
             a.table_consts.iter().map(|t| (t.shader_name, &t.doc, &t.name, t.min, t.max, t.step, t.initial, t.value, t.input)).collect::<Vec<_>>(),
             b.table_consts.iter().map(|t| (t.shader_name, &t.doc, &t.name, t.min, t.max, t.step, t.initial, t.value, t.input)).collect::<Vec<_>>(),
         )?;
-        same("geometry_id", a.geometry_id, b.geometry_id)?;
         same("varying_total_slots", a.varying_total_slots, b.varying_total_slots)?;
         same("color_format", a.color_format, b.color_format)?;
         same("blend_op", a.blend_op, b.blend_op)?;

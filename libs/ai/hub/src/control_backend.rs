@@ -403,7 +403,7 @@ mod control_worker {
             None => 0,
         };
         let (residual, trouble) =
-            match makepad_ai_common::backend::release_gpu_runtime_namespaces(&[""]) {
+            match makepad_ai_common::backend::release_gpu_runtime_all() {
                 Ok(count) => (count, String::new()),
                 Err(error) => (0, format!(", release error: {error}")),
             };
@@ -525,7 +525,7 @@ mod control_worker {
         let progress = |name: &str, fraction: f64| {
             let _ = events.send(WorkerEvent::Progress(name.to_string(), fraction));
         };
-        let is_cancelled = || cancel.is_cancelled();
+        let is_cancelled = || cancel.yield_if_preempted().is_err();
 
         if !warm
             .as_ref()
@@ -562,7 +562,7 @@ mod control_worker {
                 return Err(worker_err(err));
             }
         }
-        if cancel.is_cancelled() {
+        if cancel.yield_if_preempted().is_err() {
             return Err(ControlWorkerError::Cancelled);
         }
 
@@ -583,7 +583,7 @@ mod control_worker {
                 }
             }
         };
-        if cancel.is_cancelled() {
+        if cancel.yield_if_preempted().is_err() {
             return Err(ControlWorkerError::Cancelled);
         }
 
@@ -660,6 +660,7 @@ mod tests {
             delay_ms: 0,
             pull_only: false,
             stream: false,
+            memory_only: false,
             control: None,
             input_bytes: vec![1, 2, 3],
             input_content_type: "image/png".to_string(),
@@ -673,8 +674,11 @@ mod tests {
             codec: String::new(),
             audio: None,
             chat_session: String::new(),
+            prefix_id: String::new(),
+            reasoning_effort: None,
             chat_system: String::new(),
             chat_messages: Vec::new(),
+            claude_model: String::new(),
             chat_images: Vec::new(),
             target_domain: "image".to_string(),
             identity_anchor: String::new(),
@@ -689,10 +693,12 @@ mod tests {
             speed: 1.0,
             emotion: None,
             seconds: None,
+            requested_seconds: None,
             lyrics: String::new(),
             score: String::new(),
             score_mode: String::new(),
             score_only: false,
+            accompaniment: None,
             remesh_resolution: None,
             texture: None,
             decimation_target: None,

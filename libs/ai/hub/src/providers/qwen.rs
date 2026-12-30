@@ -34,10 +34,13 @@
 //! honestly.
 
 use crate::chat_wire::{ChatMessage, ChatRole, ProviderAvailability, ProviderKind, ServingFacts};
+use crate::client::RequestPolicy;
+use crate::hub_chat::{no_machine_model, ChatReach};
 use crate::providers::fleet_http;
 use crate::providers::provider::{ChatProvider, ProviderEvent, TurnInput};
 use makepad_strict_json::{self as json, Value};
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Transport seam so the provider is deterministic under test. The real
@@ -54,7 +57,7 @@ pub trait FleetTransport {
     fn post_json_detailed(&mut self, url: &str, body: &Value) -> Result<Value, FleetError> {
         self.post_json(url, body).map_err(FleetError::Other)
     }
-    /// Admission scheduling clock; scripted transports can advance fake time.
+    /// Retry scheduling clock; scripted transports can advance fake time.
     fn now(&self) -> Instant { Instant::now() }
 }
 
@@ -65,6 +68,8 @@ pub enum FleetError {
     /// A complete rejection. `no_job` requires an absent/null job id and an
     /// explicit JSON error, or the typed low-level empty 503 refusal.
     Http { status: u16, reason: String, no_job: bool },
+    /// Transport failed without proving whether a request reached the hub.
+    Transport(String),
     Other(String),
 }
 
@@ -72,7 +77,7 @@ impl std::fmt::Display for FleetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Http { status, reason, .. } => write!(f, "http {status}: {reason}"),
-            Self::Connection(s) | Self::Other(s) => f.write_str(s),
+            Self::Connection(s) | Self::Transport(s) | Self::Other(s) => f.write_str(s),
         }
     }
 }
@@ -147,38 +152,97 @@ impl FleetTransport for HttpFleetTransport {
     }
 }
 
+impl RequestPolicy {
+    fn chat_request(&self, method: &str, url: &str, body: Option<&Value>) -> Result<Value, FleetError> {
+        if !self.is_on_device() {
+            return HttpFleetTransport::request(method, url, body);
+        }
+        use crate::http_client::{BearerAuth, HttpClientRequest};
+        let secret = std::env::var("MAKEPAD_AI_HUB_SECRET").ok();
+        let token = secret.as_deref().map(str::trim);
+        if token.is_some_and(|s| s.contains(['\r', '\n'])) {
+            return Err(FleetError::Other("bearer credential contains a newline".into()));
+        }
+        let text = body.map(Value::to_json);
+        let mut request = match &text {
+            Some(text) => HttpClientRequest::post(url, "application/json", text.as_bytes()),
+            None => HttpClientRequest::get(url),
+        };
+        request.bearer = token.map(|token| BearerAuth { host_suffix: "127.0.0.1", token });
+        let transport_error = |e: crate::error::AssetAiError| match e {
+            crate::error::AssetAiError::HttpTransport(_) => FleetError::Transport(e.to_string()),
+            _ => FleetError::Other(e.to_string()),
+        };
+        let reply = self.fetch(&request).map_err(transport_error)?;
+        let status = reply.status;
+        let value = reply.read_body_to_vec(crate::client::MAX_JSON_BODY).map_err(transport_error)
+            .and_then(|bytes| if bytes.is_empty() { Ok(Value::Null) } else {
+                json::parse(&bytes).map_err(|e| FleetError::Other(format!("response json: {e}")))
+            });
+        // The status still applies when the error body is missing or unreadable.
+        // Without a complete refusal it cannot authorize another POST.
+        let value = if (200..300).contains(&status) { value? } else { value.unwrap_or(Value::Null) };
+        HttpFleetTransport::response(status, value, body, token)
+    }
+}
+
+impl FleetTransport for RequestPolicy {
+    fn get_json(&mut self, url: &str) -> Result<Value, String> {
+        self.get_json_detailed(url).map_err(|e| e.to_string())
+    }
+    fn post_json(&mut self, url: &str, body: &Value) -> Result<Value, String> {
+        self.post_json_detailed(url, body).map_err(|e| e.to_string())
+    }
+    fn get_json_detailed(&mut self, url: &str) -> Result<Value, FleetError> {
+        self.chat_request("GET", url, None)
+    }
+    fn post_json_detailed(&mut self, url: &str, body: &Value) -> Result<Value, FleetError> {
+        self.chat_request("POST", url, Some(body))
+    }
+}
+
 fn bounded_reason(reason: &str) -> String {
     let mut out: String = reason.chars().take(384).map(|c| if c.is_control() { ' ' } else { c }).collect();
     if reason.chars().count() > 384 { out.push('…'); }
     out
 }
 
-// Eight admission rounds, including rounds with no eligible node. At most
-// one POST per round; backoff is cooperative and capped, never a sleep here.
-const MAX_ADMISSION_ATTEMPTS: u8 = 8;
-const ADMISSION_BUDGET: Duration = Duration::from_secs(90);
+#[derive(Default)]
+struct ProbeNotes {
+    reasons: Vec<String>,
+    waiting: bool,
+}
 
 struct PendingSubmission {
     base: String,
     model: String,
     body: Value,
     inferred_open_think: bool,
-    attempts: u8,
+    retries: u8,
     retry_at: Instant,
-    deadline: Instant,
-    reasons: Vec<String>,
+    last_refusal: String,
     note: Option<String>,
-    interrupted_bases: Vec<String>,
+    excluded_bases: HashSet<String>,
+    interrupted_bases: HashSet<String>,
 }
 
 /// Model ids preferred in order when several chat models are available.
-const PREFERRED: &[&str] = &["qwen3.8-27b", "qwen3.6-27b", "qwen3.5-9b"];
+const PREFERRED: &[&str] = &[
+    "qwen4-35b-a3b-q8",
+    "qwen4-35b-a3b-fp8",
+    "qwen4-35b-a3b-q4",
+    "qwen4-35b-a3b-iq4xs",
+    "qwen3.8-27b",
+    "qwen3.6-27b",
+    "qwen3.5-9b",
+];
 /// Reuse a live pick so send() does not wait on dead fleet boxes again.
 const PICK_TTL: Duration = Duration::from_secs(60);
 /// Skip a node that just failed connect/read for this long.
 const DEAD_TTL: Duration = Duration::from_secs(30);
 
 struct ActiveJob {
+    submitted_at: Instant,
     submission: PendingSubmission,
     base: String,
     job: String,
@@ -207,9 +271,21 @@ struct ActiveJob {
     /// Consecutive failed polls. A single dropped TCP connect must not
     /// kill a long generation turn; the job keeps running server-side.
     poll_fails: u8,
+    retry_at: Option<Instant>,
 }
 
-/// Consecutive poll failures tolerated before the turn is declared dead.
+const MACHINE_WAIT_NOTE: &str = "waiting for this computer's AI Hub";
+
+fn backoff(retries: u8, first: Duration, ceiling: Duration) -> Duration {
+    first.saturating_mul(2u32.saturating_pow(retries.into())).min(ceiling)
+}
+
+fn machine_backoff(retries: u8) -> Duration {
+    // Ten seconds is the retry pace for a busy hub, not a limit on the wait.
+    backoff(retries, Duration::from_millis(250), Duration::from_secs(10))
+}
+
+/// Consecutive LAN poll failures tolerated before the turn is declared dead.
 /// Connect timeouts run ~3 s each, so this rides out a ~1 minute node
 /// stall (a busy box mid-import evicts and reloads the LLM; the job
 /// itself survives server-side).
@@ -241,16 +317,29 @@ pub struct FleetPickCache {
     state: std::sync::Mutex<PickState>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LaneSample {
+    active: u32,
+    total: u32,
+    free: u32,
+    queue_depth: u32,
+}
+
 #[derive(Default)]
 struct PickState {
     pick: Option<CachedPick>,
+    /// Per-session sticky home picks (`session_id` -> pinned worker), so
+    /// concurrent conversations sharing one [`FleetPickCache`] stay pinned to
+    /// their own GPU slot instead of collapsing onto a single global pick.
+    session_picks: std::collections::HashMap<String, CachedPick>,
+    /// Warm prefix homes (`prefix_id` -> preferred base URL) used to bias
+    /// cold sessions sharing a prompt prefix onto a warm worker with free slots.
+    prefix_picks: std::collections::HashMap<String, String>,
     dead_until: Vec<(String, Instant)>,
-    /// Decode lanes the last probed node advertised on `/health`, keyed by
-    /// its base URL: `(base, (lanes_active, slots_total))`. One heavy
-    /// resident per box means one set of lane facts at a time, so a single
-    /// slot is the whole story. Absent for a box that advertises no lanes
-    /// — which that protocol defines as ONE lane, never as "unknown".
-    lanes: Option<(String, (u32, u32))>,
+    /// Decode lanes advertised by each probed box on `/health`, keyed by its
+    /// base URL. Absent for a box that advertises no lanes — which that
+    /// protocol defines as ONE lane, never as "unknown".
+    lanes_by_base: std::collections::HashMap<String, LaneSample>,
 }
 
 impl FleetPickCache {
@@ -283,7 +372,11 @@ impl FleetPickCache {
         } else {
             state.dead_until.push((base.to_string(), until));
         }
-        // Deliberately KEEP the cached pick even when it names this base:
+        // Evict sticky session/prefix pins pointing at the unreachable node so
+        // the next turn fails over cleanly to a healthy worker.
+        state.session_picks.retain(|_, pick| pick.base != base);
+        state.prefix_picks.retain(|_, pinned| pinned != base);
+        // Deliberately KEEP the cached global pick even when it names this base:
         // the dead-list already stops its EARLY reuse (the TTL fast path
         // checks is_dead), while the scan's last-resort stale fallback
         // needs it — clearing it here turned one flaky probe into a dead
@@ -293,6 +386,62 @@ impl FleetPickCache {
     fn remember(&self, base: String, model: String, text_fallback: bool) {
         self.lock().pick =
             Some(CachedPick { base, model, text_fallback, at: Instant::now() });
+    }
+
+    fn remember_session(
+        &self,
+        session: &str,
+        prefix: Option<&str>,
+        base: String,
+        model: String,
+        text_fallback: bool,
+    ) {
+        let at = Instant::now();
+        let entry = CachedPick {
+            base: base.clone(),
+            model: model.clone(),
+            text_fallback,
+            at,
+        };
+        let mut state = self.lock();
+        state.pick = Some(entry.clone());
+        if !session.is_empty() {
+            state.session_picks.insert(session.to_string(), entry);
+        }
+        if let Some(prefix) = prefix.filter(|p| !p.is_empty()) {
+            state.prefix_picks.entry(prefix.to_string()).or_insert(base);
+        }
+    }
+
+    fn fresh_for_session(&self, session: &str) -> Option<(String, String, bool)> {
+        if session.is_empty() {
+            return None;
+        }
+        let pick = self.lock().session_picks.get(session).cloned()?;
+        if pick.at.elapsed() < PICK_TTL && !self.is_dead(&pick.base) {
+            Some((pick.base, pick.model, pick.text_fallback))
+        } else {
+            None
+        }
+    }
+
+    fn prefix_home(&self, prefix: Option<&str>) -> Option<String> {
+        let prefix = prefix.filter(|p| !p.is_empty())?;
+        let base = self.lock().prefix_picks.get(prefix).cloned()?;
+        (!self.is_dead(&base)).then_some(base)
+    }
+
+    /// The base URL currently pinned for `session_id`, if warm and healthy.
+    pub fn pinned_base_for_session(&self, session_id: &str) -> Option<String> {
+        self.fresh_for_session(session_id.trim()).map(|(base, _, _)| base)
+    }
+
+    /// Forget any sticky binding for `session_id`.
+    pub fn forget_session(&self, session_id: &str) {
+        let key = session_id.trim();
+        if !key.is_empty() {
+            self.lock().session_picks.remove(key);
+        }
     }
 
     /// The pick if it is still warm AND its node is not on the dead list.
@@ -312,15 +461,22 @@ impl FleetPickCache {
     /// Record what `base`'s `/health` said about its decode lanes (`None`
     /// clears an earlier advert: a box that stopped advertising is a box
     /// with nothing to say, not one that kept its old numbers).
-    fn remember_lanes(&self, base: &str, lanes: Option<(u32, u32)>) {
-        self.lock().lanes = lanes.map(|l| (base.to_string(), l));
+    fn remember_lanes(&self, base: &str, lanes: Option<LaneSample>) {
+        let mut state = self.lock();
+        match lanes {
+            Some(sample) => {
+                state.lanes_by_base.insert(base.to_string(), sample);
+            }
+            None => {
+                state.lanes_by_base.remove(base);
+            }
+        }
     }
 
-    /// Lane facts for `base`, if that is the box the last probe read.
+    /// Lane facts for `base`, if that box advertised decode lanes on its last probe.
     fn lanes_for(&self, base: &str) -> Option<(u32, u32)> {
         let state = self.lock();
-        let (probed, lanes) = state.lanes.as_ref()?;
-        (probed == base).then_some(*lanes)
+        state.lanes_by_base.get(base).map(|s| (s.active, s.total))
     }
 
     /// Inspect the stale pick for the scan's last-resort fallback. A caller
@@ -333,6 +489,7 @@ impl FleetPickCache {
 
 pub struct FleetQwenChatProvider<T: FleetTransport> {
     transport: T,
+    reach: ChatReach,
     /// Node base URLs from LAN discovery, e.g. `http://192.0.2.80:8123`.
     bases: Vec<String>,
     /// Exact fleet model requested by the caller. `None` keeps the normal
@@ -342,11 +499,21 @@ pub struct FleetQwenChatProvider<T: FleetTransport> {
     /// not): an unavailable pinned model reports those nodes' reasons, and
     /// one no node offers says so in one line.
     wanted_listed: Vec<String>,
+    /// Why this process has the local network off, if it has
+    /// ([`makepad_network::lan::off_why`]): a model no hub offers then says so, since no LAN
+    /// hub was heard or reachable (a lane's live app, MAKEPAD_LAN=0, 11-24).
+    lan_off: fn() -> Option<String>,
     /// `None` leaves the field off the wire so the serving node chooses its
     /// own default. A positive value is forwarded without alteration.
     max_tokens: Option<u32>,
     /// `None` preserves the serving model's default thinking mode.
     thinking: Option<bool>,
+    /// Optional explicit reasoning effort (`off` / `low` / `high` / `xhigh`).
+    /// Takes precedence over `thinking` when supplied.
+    reasoning_effort: Option<crate::protocol::ReasoningEffort>,
+    /// The Claude model a turn on a hub's Claude (`claude-cli`) runs, sent as the request's
+    /// `claude_model`; the hub refuses such a turn without one.
+    claude_model: Option<String>,
     /// Models the election leaves out unless they are asked for by name.
     excluded_models: Vec<String>,
     /// Every logical turn gets a fresh sample; admission attempts reuse it.
@@ -365,27 +532,57 @@ pub struct FleetQwenChatProvider<T: FleetTransport> {
     /// keep its prompt inside it instead of being refused.
     contexts: std::collections::HashMap<String, u64>,
     /// Conversation identity for lane stickiness — one per provider
-    /// instance, which is one per session. Travels as `chat_session`.
+    /// instance, or caller-supplied via [`Self::with_session_id`]. Travels as
+    /// `chat_session`.
     conversation: String,
+    /// Optional shared-prefix key for swarm routing and cross-slot KV/DeltaNet
+    /// prefix reuse. Travels as `prefix_id`.
+    prefix_id: Option<String>,
+    /// True when the caller explicitly requested sticky-session routing via
+    /// [`Self::with_session_id`].
+    explicit_sticky: bool,
     /// The WIRE transcript: every turn exactly as this provider sent it,
     /// raw replies echoed verbatim — which is precisely what the node's
     /// lane KV holds, so each new prompt token-extends the resident state
     /// and the box prefills only the delta (aicore §7). The session's own
     /// history strips thinking for storage and display; this mirror exists
     /// because the KV cannot (the recurrent layers never rewind).
-    wire: Vec<WireTurn>,
+    wire: Vec<Arc<WireTurn>>,
     /// Pictures for the next turn's newest row, labelled.
     pending_images: Vec<RowPicture>,
     /// Re-send pictures on their original history rows to preserve the KV prefix.
-    row_images: Vec<(ChatRole, String, Vec<RowPicture>)>,
+    row_images: Vec<PictureRow>,
+}
+
+/// Text alone is ambiguous when several calls return identical metadata.
+#[derive(Clone)]
+struct PictureRow {
+    index: usize,
+    role: ChatRole,
+    text: Arc<String>,
+    pictures: Vec<RowPicture>,
+}
+
+impl PictureRow {
+    fn present(&self, input: &TurnInput) -> bool {
+        input.messages.get(self.index).is_some_and(|m| m.role == self.role && self.text.as_str() == m.text)
+    }
+}
+
+/// A turn can evict earlier pictures and clear the wire mirror. Keep the
+/// original rows, sharing their text and encoded picture buffers.
+pub(crate) struct FleetTranscriptMark {
+    wire: Vec<Arc<WireTurn>>,
+    row_images: Vec<PictureRow>,
+    pending_images: Vec<RowPicture>,
 }
 
 /// A picture riding on one history row: what it shows (from the tool or
-/// the person) and the PNG as base64.
+/// the person) and the PNG or JPEG as base64.
 #[derive(Clone, Debug, PartialEq)]
 struct RowPicture {
     label: String,
-    b64: String,
+    b64: Arc<String>,
 }
 
 /// What an older tool result's pictures leave behind once a newer result
@@ -416,24 +613,37 @@ struct WireTurn {
 }
 
 impl<T: FleetTransport> FleetQwenChatProvider<T> {
+    pub(crate) fn checkpoint(&self) -> FleetTranscriptMark {
+        FleetTranscriptMark {
+            wire: self.wire.clone(),
+            row_images: self.row_images.clone(),
+            pending_images: self.pending_images.clone(),
+        }
+    }
+
+    pub(crate) fn restore(&mut self, mark: FleetTranscriptMark) {
+        self.cancel();
+        self.wire = mark.wire;
+        self.row_images = mark.row_images;
+        self.pending_images = mark.pending_images;
+    }
+
     pub fn new(transport: T, bases: Vec<String>) -> FleetQwenChatProvider<T> {
-        Self::new_inner(transport, bases)
+        Self::for_reach(transport, bases, ChatReach::Lan)
     }
 
     fn conversation_id() -> String {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let t = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        format!("{:016x}{:08x}", t as u64, std::process::id())
+        format!("{:016x}{:08x}{:x}", t as u64, std::process::id(), seq)
     }
 
-    fn new_inner(transport: T, bases: Vec<String>) -> FleetQwenChatProvider<T> {
-        FleetQwenChatProvider::with_pick_cache(
-            transport,
-            bases,
-            std::sync::Arc::new(FleetPickCache::new()),
-        )
+    pub(crate) fn for_reach(transport: T, bases: Vec<String>, reach: ChatReach) -> Self {
+        Self::with_cache(transport, bases, std::sync::Arc::default(), reach)
     }
 
     /// Share one node/model pick (and one dead-node list) across providers.
@@ -442,13 +652,25 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
         bases: Vec<String>,
         picks: std::sync::Arc<FleetPickCache>,
     ) -> FleetQwenChatProvider<T> {
-        let mut bases = bases;
-        crate::hub_order::order(&mut bases);
+        Self::with_cache(transport, bases, picks, ChatReach::Lan)
+    }
+
+    fn with_cache(transport: T, mut bases: Vec<String>, picks: std::sync::Arc<FleetPickCache>, reach: ChatReach) -> Self {
+        match reach {
+            ChatReach::Machine => {
+                bases.retain(|base| RequestPolicy::check_on_device_url(base).is_ok());
+                bases.sort();
+                bases.dedup();
+            }
+            ChatReach::Lan => crate::hub_order::order(&mut bases),
+        }
         FleetQwenChatProvider {
             transport,
+            reach,
             bases,
             preferred_model: None,
             wanted_listed: Vec::new(),
+            lan_off: makepad_network::lan::off_why,
             // NOT a policy number: the client requests the maximum and the
             // serving lane clamps to its physics (context minus prompt).
             // Every policy cap tried here got observed cutting a real
@@ -457,6 +679,8 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
             // their fixed ceiling, which is merely what they did before.
             max_tokens: Some(u32::MAX),
             thinking: None,
+            reasoning_effort: None,
+            claude_model: None,
             excluded_models: Vec::new(),
             sample_seed: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -470,6 +694,8 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
             home: None,
             contexts: std::collections::HashMap::new(),
             conversation: Self::conversation_id(),
+            prefix_id: None,
+            explicit_sticky: false,
             wire: Vec::new(),
             pending_images: Vec::new(),
             row_images: Vec::new(),
@@ -482,9 +708,7 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
     /// oldest for the current state. Earlier tool pictures keep their
     /// labels as a note; the person's own pictures (references) stay.
     fn remember_images(&mut self, input: &TurnInput, fresh_reader: bool) -> Result<(), String> {
-        self.row_images.retain(|(role, text, _)| {
-            input.messages.iter().any(|m| m.role == *role && m.text == *text)
-        });
+        self.row_images.retain(|row| row.present(input));
         if self.pending_images.is_empty() { return Ok(()); }
         // Pictures belong to the row they came with: the person's newest line,
         // or the tool result that produced them. Hanging a tool's render on an
@@ -493,19 +717,20 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
         let row = input.messages.last()
             .filter(|m| matches!(m.role, ChatRole::User | ChatRole::Tool))
             .ok_or("pictures go with a user line or a tool result")?;
-        let index = self.row_images.iter().position(|(role, text, _)| *role == row.role && *text == row.text)
-            .unwrap_or_else(|| {
-                self.row_images.push((row.role, row.text.clone(), Vec::new()));
-                self.row_images.len() - 1
+        let index = input.messages.len() - 1;
+        if self.row_images.last().is_none_or(|saved| saved.index != index) {
+            self.row_images.push(PictureRow {
+                index, role: row.role, text: Arc::new(row.text.clone()), pictures: Vec::new(),
             });
+        }
         if fresh_reader && row.role == ChatRole::Tool {
-            for (role, _, pictures) in self.row_images.iter_mut() {
-                if *role == ChatRole::Tool {
-                    pictures.iter_mut().for_each(|picture| picture.b64.clear());
+            for saved in &mut self.row_images {
+                if saved.role == ChatRole::Tool {
+                    saved.pictures.iter_mut().for_each(|picture| picture.b64 = Arc::default());
                 }
             }
         }
-        let images = &mut self.row_images[index].2;
+        let images = &mut self.row_images.last_mut().unwrap().pictures;
         images.retain(|picture| !picture.b64.is_empty());
         for image in std::mem::take(&mut self.pending_images) {
             if !images.contains(&image) { images.push(image); }
@@ -518,8 +743,8 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
         }
         let mut distinct = HashSet::new();
         let mut oldest = 0;
-        for (index, (_, _, images)) in self.row_images.iter().enumerate().rev() {
-            distinct.extend(images.iter().filter(|picture| !picture.b64.is_empty()).map(|picture| picture.b64.as_str()));
+        for (index, saved) in self.row_images.iter().enumerate().rev() {
+            distinct.extend(saved.pictures.iter().filter(|picture| !picture.b64.is_empty()).map(|picture| picture.b64.as_str()));
             if distinct.len() > crate::protocol::MAX_CHAT_IMAGES {
                 oldest = index + 1;
                 break;
@@ -554,9 +779,58 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
         self
     }
 
+    /// Set Qwen4 / Qwen3.8 configurable reasoning effort (`Off`, `Low`,
+    /// `High`, `XHigh`). Takes precedence over [`Self::with_thinking`].
+    pub fn with_reasoning_effort(
+        mut self,
+        effort: Option<crate::protocol::ReasoningEffort>,
+    ) -> Self {
+        self.reasoning_effort = effort;
+        self
+    }
+
+    /// Pin this provider to an explicit sticky session id (sent as
+    /// `chat_session`). When multiple workers share a [`FleetPickCache`], each
+    /// session keeps its own GPU-node pin and cold sessions spread across the
+    /// healthiest workers with the most free decode slots.
+    pub fn with_session_id(mut self, session_id: Option<String>) -> Self {
+        if let Some(id) = session_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            self.conversation = id;
+            self.explicit_sticky = true;
+        }
+        self
+    }
+
+    /// Attach an optional shared-prefix key (sent as `prefix_id`) for swarm
+    /// routing and cross-slot KV/DeltaNet prefix sharing.
+    pub fn with_prefix_id(mut self, prefix_id: Option<String>) -> Self {
+        self.prefix_id = prefix_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        self
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.conversation
+    }
+
+    pub fn prefix_id(&self) -> Option<&str> {
+        self.prefix_id.as_deref()
+    }
+
+    /// The Claude model to run when the turn goes to a hub's Claude (`claude-cli`): one of
+    /// [`crate::claude_cli::CLAUDE_MODELS`], the model the person picked.
+    pub fn with_claude_model(mut self, model: Option<String>) -> Self {
+        self.claude_model = model.map(|model| model.trim().to_string()).filter(|model| !model.is_empty());
+        self
+    }
+
     pub(crate) fn with_cancel_signal(mut self, signal: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
         self.cancel_signal = Some(signal);
         self
+    }
+
+    pub(crate) fn waiting_for_machine(&self) -> bool {
+        self.reach == ChatReach::Machine
+            && (self.pending.is_some() || self.active.as_ref().is_some_and(|job| job.retry_at.is_some()))
     }
 
     fn cancelled(&self) -> bool {
@@ -583,7 +857,12 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
     }
 
     fn probe(&mut self) -> Result<(String, String, bool), String> {
-        if let Some(home) = &self.home {
+        // A launch with no model (`super::no_model`) asks no hub.
+        if let Some(reason) = super::no_model() {
+            return Err(reason.to_string());
+        }
+        // The cached pick holds only a model id. On-device turns verify the current backend.
+        if let Some(home) = self.home.as_ref().filter(|_| self.reach == ChatReach::Lan) {
             if self.bases.contains(&home.0) && !self.picks.is_dead(&home.0)
                 && crate::fleet::role_allows(&home.0, "chat")
                 && self.preferred_model.as_deref().is_none_or(|wanted| wanted == home.1)
@@ -591,29 +870,55 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
                 return Ok(home.clone());
             }
         }
-        if let Some(pick) = self.picks.fresh() {
-            if self.bases.contains(&pick.0)
-                && crate::fleet::role_allows(&pick.0, "chat")
-                && self.preferred_model.as_deref().is_none_or(|wanted| wanted == pick.1) {
-                return Ok(pick);
+        let sticky_mode = self.explicit_sticky || self.prefix_id.is_some();
+        if self.reach == ChatReach::Lan {
+            if let Some(pick) = self.picks.fresh_for_session(&self.conversation) {
+                if self.bases.contains(&pick.0)
+                    && crate::fleet::role_allows(&pick.0, "chat")
+                    && self.preferred_model.as_deref().is_none_or(|wanted| wanted == pick.1)
+                {
+                    self.home = Some(pick.clone());
+                    return Ok(pick);
+                }
+            }
+        }
+        if !sticky_mode {
+            if let Some(pick) = self.picks.fresh().filter(|_| self.reach == ChatReach::Lan) {
+                if self.bases.contains(&pick.0)
+                    && crate::fleet::role_allows(&pick.0, "chat")
+                    && self.preferred_model.as_deref().is_none_or(|wanted| wanted == pick.1) {
+                    return Ok(pick);
+                }
             }
         }
         if self.bases.is_empty() {
+            if self.reach == ChatReach::Machine { return Err(no_machine_model(self.preferred_model.as_deref())); }
             return Err(format!(
                 "no fleet nodes heard on the LAN yet (listening for fleet '{}')",
                 crate::discovery::wanted_fleet()
             ));
         }
-        let mut reasons = Vec::new();
+        let mut notes = ProbeNotes::default();
         self.wanted_listed.clear();
         let mut order = self.bases.clone();
-        if let Some(last) = self.picks.last_base() {
-            // The last good node goes first, but never ahead of a better tier
-            // (this machine's hub, a pinned hub): the ranking is the election.
-            let better_tier_exists = order.first().is_some_and(|f| crate::hub_order::tier(f) < crate::hub_order::tier(&last));
-            if let Some(i) = order.iter().position(|b| b == &last).filter(|_| !better_tier_exists) {
-                let good = order.remove(i);
-                order.insert(0, good);
+        let sticky_key: Option<String> = sticky_mode.then(|| {
+            if self.explicit_sticky {
+                self.conversation.clone()
+            } else {
+                self.prefix_id.clone().unwrap_or_else(|| self.conversation.clone())
+            }
+        });
+        let warm_prefix_base = self.picks.prefix_home(self.prefix_id.as_deref());
+        if !sticky_mode {
+            if let Some(last) = self.picks.last_base() {
+                // The last good node goes first, but never ahead of a better tier
+                // (this machine's hub, a pinned hub): the ranking is the election.
+                let better_tier_exists = self.reach == ChatReach::Lan
+                    && order.first().is_some_and(|f| crate::hub_order::tier(f) < crate::hub_order::tier(&last));
+                if let Some(i) = order.iter().position(|b| b == &last).filter(|_| !better_tier_exists) {
+                    let good = order.remove(i);
+                    order.insert(0, good);
+                }
             }
         }
         // One scan, three tiers. A chat HOME — a box whose /health
@@ -630,38 +935,57 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
         // over for a lane-rich LAN node. A tier that yields nothing falls to the next.
         let mut tiers: Vec<(u8, Vec<String>)> = Vec::new();
         for base in order {
-            let t = crate::hub_order::tier(&base);
+            let t = if self.reach == ChatReach::Machine { 0 } else { crate::hub_order::tier(&base) };
             match tiers.last_mut() {
                 Some((last, group)) if *last == t => group.push(base),
                 _ => tiers.push((t, vec![base])),
             }
         }
         for (_, group) in tiers {
-        let mut preferred = PickLadder::default();
-        let mut fallback = PickLadder::default();
+        let mut preferred = PickLadder::new(sticky_key.as_deref(), warm_prefix_base.as_deref());
+        let mut fallback = PickLadder::new(sticky_key.as_deref(), warm_prefix_base.as_deref());
         for base in group {
             if self.picks.is_dead(&base) {
-                reasons.push(format!("{base}: skipped (recently unreachable)"));
+                notes.reasons.push(format!("{base}: skipped (recently unreachable)"));
                 continue;
             }
-            if let Some(hit) = self.probe_one(&base, &mut reasons, self.preferred_model.clone().as_deref()) {
+            if let Some(hit) = self.probe_one(&base, &mut notes, self.preferred_model.clone().as_deref()) {
                 if let Some((model, text_fallback)) = hit.preferred {
                     let pick = (base.clone(), model, text_fallback);
-                    if hit.tier == HomeTier::FreeLane {
-                        self.picks.remember(pick.0.clone(), pick.1.clone(), pick.2);
+                    if !sticky_mode && hit.tier == HomeTier::FreeLane {
+                        self.picks.remember_session(
+                            &self.conversation,
+                            self.prefix_id.as_deref(),
+                            pick.0.clone(),
+                            pick.1.clone(),
+                            pick.2,
+                        );
                         return Ok(pick);
                     }
-                    preferred.offer(pick, hit.tier);
+                    preferred.offer(pick, hit.tier, hit.lanes);
                 }
                 if let Some((model, text_fallback)) = hit.fallback {
-                    fallback.offer((base, model, text_fallback), hit.tier);
+                    fallback.offer((base, model, text_fallback), hit.tier, hit.lanes);
                 }
             }
         }
         if let Some((base, model, text_fallback)) = preferred.best().or_else(|| self.preferred_model.is_none().then(|| fallback.best()).flatten()) {
-            self.picks.remember(base.clone(), model.clone(), text_fallback);
+            self.picks.remember_session(
+                &self.conversation,
+                self.prefix_id.as_deref(),
+                base.clone(),
+                model.clone(),
+                text_fallback,
+            );
             return Ok((base, model, text_fallback));
         }
+        }
+        if self.reach == ChatReach::Machine {
+            return Err(if notes.reasons.is_empty() {
+                no_machine_model(self.preferred_model.as_deref())
+            } else {
+                notes.reasons.join("; ")
+            });
         }
         // STALE-OK: the LAN to a busy GPU box drops the odd connect, and a
         // probe window can catch two drops in a row. A node that served
@@ -680,22 +1004,15 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
         }
         if let Some(wanted) = &self.preferred_model {
             if self.wanted_listed.is_empty() {
-                let unreachable = reasons.iter().filter(|r| r.contains("probe failed") || r.contains("recently unreachable")).count();
-                let heard = self.bases.len();
-                let hubs = if heard == 1 { "hub" } else { "hubs" };
-                return Err(if unreachable > 0 {
-                    format!("no fleet hub offers {wanted} ({heard} {hubs} heard, {unreachable} unreachable)")
-                } else {
-                    format!("no fleet hub offers {wanted} ({heard} {hubs} heard)")
-                });
+                return Err(no_offer(wanted, self.bases.len(), &notes.reasons, (self.lan_off)()));
             }
             let listed = &self.wanted_listed;
-            reasons.retain(|r| listed.iter().any(|base| r.starts_with(&format!("{base}:"))));
+            notes.reasons.retain(|r| listed.iter().any(|base| r.starts_with(&format!("{base}:"))));
         }
-        Err(if reasons.is_empty() {
+        Err(if notes.reasons.is_empty() {
             "no fleet node advertises a chat or Qwen text model".to_string()
         } else {
-            reasons.join("; ")
+            notes.reasons.join("; ")
         })
     }
 
@@ -712,7 +1029,8 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
 
     /// The third element of a hit places this box on the scan's ladder
     /// (see `probe`).
-    fn probe_one(&mut self, base: &str, reasons: &mut Vec<String>, wanted: Option<&str>) -> Option<NodePicks> {
+    fn probe_one(&mut self, base: &str, notes: &mut ProbeNotes, wanted: Option<&str>) -> Option<NodePicks> {
+        let reasons = &mut notes.reasons;
         if self.cancelled() { return None; }
         if !crate::fleet::role_allows(base, "chat") {
             reasons.push(format!("{base}: role excludes chat"));
@@ -749,9 +1067,9 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
         if let Some(context) = context {
             self.contexts.insert(base.to_string(), context);
         }
-        let lanes = parse_lanes(&health);
+        let lanes = parse_lanes_sample(&health);
         let tier = match lanes {
-            Some((active, total)) if active < total => HomeTier::FreeLane,
+            Some(sample) if sample.free > 0 && sample.active < sample.total => HomeTier::FreeLane,
             Some(_) => HomeTier::FullLanes,
             None => HomeTier::NoLanes,
         };
@@ -768,7 +1086,7 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
             reasons.push(format!("{base}: malformed models response"));
             return None;
         };
-        if !has_chat {
+        if !has_chat && self.reach == ChatReach::Lan {
             reasons.push(format!("{base}: no chat capability (will try text models)"));
         }
         let mut preferred_chat: Option<String> = None;
@@ -781,12 +1099,13 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
                 continue;
             };
             if !matches!(domain, "chat" | "text") { continue; }
+            if !self.reach.allows_backend(row.get("backend").and_then(Value::as_str).unwrap_or("")) { continue; }
             if wanted == Some(id) && !self.wanted_listed.iter().any(|b| b == base) {
                 self.wanted_listed.push(base.to_string());
             }
             // claude-cli (a hub's own Claude Code) is never a fallback pick:
             // only a client that names it gets it.
-            if row.get("backend").and_then(Value::as_str) == Some(crate::claude_cli::BACKEND) && wanted != Some(id) {
+            if (row.get("backend").and_then(Value::as_str).is_some_and(crate::chat_wire::is_fleet_cli) || crate::chat_wire::is_fleet_cli(id)) && wanted != Some(id) {
                 continue;
             }
             if !crate::fleet::role_allows(base, domain) || (domain == "chat" && !has_chat) {
@@ -802,6 +1121,9 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
                     .get("unavailable_reason")
                     .and_then(Value::as_str)
                     .unwrap_or("unavailable");
+                if wanted == Some(id) && crate::error::AssetAiError::paused_model(why) {
+                    notes.waiting = true;
+                }
                 reasons.push(format!("{base}: {id} {}", bounded_reason(why)));
                 continue;
             }
@@ -845,31 +1167,29 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
             preferred,
             fallback,
             tier,
+            lanes,
         })
     }
 
-    fn admission_error(&self, pending: &PendingSubmission) -> String {
-        format!("{} admission failed after {} rounds: {}", pending.model,
-            pending.attempts, pending.reasons.join("; "))
-    }
-
-    fn wait_submission(&mut self, mut pending: PendingSubmission, reason: String) -> Result<(), String> {
-        let reason = bounded_reason(&reason);
-        if !pending.reasons.contains(&reason) { pending.reasons.push(reason.clone()); }
-        let now = self.transport.now();
-        if pending.attempts >= MAX_ADMISSION_ATTEMPTS || now >= pending.deadline {
-            return Err(self.admission_error(&pending));
-        }
-        let backoff_ms = (500u64 << pending.attempts.saturating_sub(1)).min(8_000);
-        // Stable per-turn jitter separates concurrent queues without changing
-        // the request's sample seed or creating another source of identity.
-        let jitter_ms = pending.body.get("seed").and_then(Value::as_u64).unwrap_or(0) % 251;
-        pending.retry_at = now + Duration::from_millis(backoff_ms + jitter_ms);
-        pending.note = Some(format!("waiting for {} admission (round {}/{}; retry in {:.1}s): {}",
-            pending.model, pending.attempts, MAX_ADMISSION_ATTEMPTS,
-            (backoff_ms + jitter_ms) as f64 / 1000.0, reason));
+    fn wait_submission(&mut self, mut pending: PendingSubmission, reason: String) {
+        let delay = if self.reach == ChatReach::Machine {
+            if pending.retries == 0 {
+                pending.note = Some(MACHINE_WAIT_NOTE.into());
+            }
+            machine_backoff(pending.retries)
+        } else {
+            let reason = bounded_reason(&reason);
+            let jitter = pending.body.get("seed").and_then(Value::as_u64).unwrap_or(0) % 251;
+            let delay = backoff(pending.retries, Duration::from_millis(500), Duration::from_secs(8))
+                + Duration::from_millis(jitter);
+            pending.note = Some(format!("waiting for {} admission (retry in {:.1}s): {reason}",
+                pending.model, delay.as_secs_f64()));
+            pending.last_refusal = reason;
+            delay
+        };
+        pending.retry_at = self.transport.now() + delay;
+        pending.retries = pending.retries.saturating_add(1);
         self.pending = Some(pending);
-        Ok(())
     }
 
     fn submit(&mut self, mut pending: PendingSubmission) -> Result<(), String> {
@@ -879,20 +1199,31 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
             self.cancel();
             return Ok(());
         }
-        if self.transport.now() >= pending.deadline {
-            return Err(self.admission_error(&pending));
-        }
-        pending.attempts += 1;
         let url = format!("{}/generate", pending.base);
         let resp = match self.transport.post_json_detailed(&url, &pending.body) {
             Ok(value) => value,
             Err(error) => {
-                let retry = matches!(error, FleetError::Connection(_)
-                    | FleetError::Http { status: 409 | 429 | 503, no_job: true, .. });
-                if matches!(error, FleetError::Connection(_)) { self.mark_dead(&pending.base); }
+                match &error {
+                    FleetError::Http { status: 429 | 503, no_job: true, .. } if self.reach == ChatReach::Machine => {}
+                    _ if self.reach == ChatReach::Machine => return Err(format!("{}: {error}", pending.base)),
+                    FleetError::Http { status: 409 | 429 | 503, reason, no_job: true }
+                        if crate::error::AssetAiError::admission_refusal(reason).is_some() => {}
+                    // A model disabled at this peer can still run at another peer.
+                    FleetError::Http { status: 503, reason, no_job: true }
+                        if reason.starts_with("model ") && reason.contains(" is unavailable:") => {
+                            pending.excluded_bases.insert(pending.base.clone());
+                        }
+                    FleetError::Connection(_) => {
+                        self.mark_dead(&pending.base);
+                    }
+                    _ => return Err(format!("{}: {error}", pending.base)),
+                }
                 let reason = format!("{}: {error}", pending.base);
-                if retry { return self.wait_submission(pending, reason); }
-                return Err(reason);
+                if pending.retries == 0 {
+                    eprintln!("waiting for {} admission: {}", pending.model, bounded_reason(&reason));
+                }
+                self.wait_submission(pending, reason);
+                return Ok(());
             }
         };
         let job = resp.get("job_id").and_then(Value::as_str).filter(|s| !s.is_empty())
@@ -900,16 +1231,62 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
             .to_string();
         let open_think = resp.get("think_open").and_then(Value::as_bool)
             .unwrap_or(pending.inferred_open_think);
-        self.home = Some((pending.base.clone(), pending.model.clone(),
-            pending.body.get("domain").and_then(Value::as_str) == Some("text")));
+        let text_fallback = pending.body.get("domain").and_then(Value::as_str) == Some("text");
+        self.home = Some((pending.base.clone(), pending.model.clone(), text_fallback));
+        self.picks.remember_session(
+            &self.conversation,
+            self.prefix_id.as_deref(),
+            pending.base.clone(),
+            pending.model.clone(),
+            text_fallback,
+        );
+        if self.reach == ChatReach::Machine { pending.retries = 0; }
         self.active = Some(ActiveJob {
+            submitted_at: self.transport.now(),
             base: pending.base.clone(), submission: pending, job, delivered: 0, finished: false,
             last_note: String::new(), gen_tokens: 0, think_tokens: None,
             think_opened: false, open_think, visible_tokens: None,
-            prefix_ingested: None, poll_fails: 0,
+            prefix_ingested: None, poll_fails: 0, retry_at: None,
         });
         if self.cancelled() { self.cancel(); }
         Ok(())
+    }
+
+    fn pick_submission_base(
+        &mut self,
+        bases: Vec<String>,
+        pending: &PendingSubmission,
+        notes: &mut ProbeNotes,
+    ) -> Option<(String, String, bool)> {
+        let sticky_mode = self.explicit_sticky || self.prefix_id.is_some();
+        let sticky_key: Option<String> = sticky_mode.then(|| {
+            if self.explicit_sticky {
+                self.conversation.clone()
+            } else {
+                self.prefix_id.clone().unwrap_or_else(|| self.conversation.clone())
+            }
+        });
+        let warm_prefix_base = self.picks.prefix_home(self.prefix_id.as_deref());
+        let mut ladder = PickLadder::new(sticky_key.as_deref(), warm_prefix_base.as_deref());
+        for base in bases {
+            if self.cancelled() {
+                return None;
+            }
+            if let Some(hit) = self.probe_one(&base, notes, Some(&pending.model)) {
+                if let Some((model, text_fallback)) = hit.preferred {
+                    let domain = if text_fallback { "text" } else { "chat" };
+                    if pending.body.get("domain").and_then(Value::as_str) == Some(domain) {
+                        ladder.offer((base, model, text_fallback), hit.tier, hit.lanes);
+                        if !sticky_mode && hit.tier == HomeTier::FreeLane { break; }
+                    } else {
+                        notes.reasons.push(format!("{base}: {} has incompatible domain {domain}", pending.model));
+                    }
+                } else {
+                    notes.reasons.push(format!("{base}: {} is not eligible", pending.model));
+                }
+            }
+        }
+        ladder.best()
     }
 
     fn poll_submission(&mut self) -> Vec<ProviderEvent> {
@@ -919,13 +1296,18 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
             return vec![ProviderEvent::Status { note, permille: 0 }];
         }
         let now = self.transport.now();
-        if now >= pending.deadline {
-            self.wire.clear();
-            return vec![ProviderEvent::Error(self.admission_error(&pending))];
-        }
         if now < pending.retry_at {
             self.pending = Some(pending);
             return Vec::new();
+        }
+        if self.reach == ChatReach::Machine {
+            return match self.submit(pending) {
+                Ok(()) => Vec::new(),
+                Err(error) => {
+                    self.wire.clear();
+                    vec![ProviderEvent::Error(error)]
+                }
+            };
         }
         // Revalidate the SAME model; no cached/stale pick may override a
         // current refusal or send this logical turn to a different model.
@@ -933,44 +1315,37 @@ impl<T: FleetTransport> FleetQwenChatProvider<T> {
         let mut order = self.bases.clone();
         order.retain(|b| b != &pending.base);
         order.push(pending.base.clone());
-        order.retain(|base| !pending.interrupted_bases.contains(base));
-        let mut ladder = PickLadder::default();
-        let mut reasons = Vec::new();
-        for base in order {
-            if self.transport.now() >= pending.deadline {
-                self.wire.clear();
-                return vec![ProviderEvent::Error(self.admission_error(&pending))];
-            }
-            if self.cancelled() {
-                self.cancel();
-                return Vec::new();
-            }
-            if let Some(hit) = self.probe_one(&base, &mut reasons, Some(&pending.model)) {
-                if let Some((model, text_fallback)) = hit.preferred {
-                    let domain = if text_fallback { "text" } else { "chat" };
-                    if pending.body.get("domain").and_then(Value::as_str) == Some(domain) {
-                        ladder.offer((base, model, text_fallback), hit.tier);
-                        if hit.tier == HomeTier::FreeLane { break; }
-                    } else {
-                        reasons.push(format!("{base}: {} has incompatible domain {domain}", pending.model));
-                    }
-                } else {
-                    reasons.push(format!("{base}: {} is not eligible", pending.model));
-                }
-            }
-        }
+        let (untried, interrupted) = order.into_iter()
+            .filter(|base| !pending.excluded_bases.contains(base))
+            .partition(|base| !pending.interrupted_bases.contains(base));
+        let mut notes = ProbeNotes::default();
+        let pick = self.pick_submission_base(untried, &pending, &mut notes).or_else(|| {
+            // The backoff has elapsed. An owner who interrupted us may be idle again.
+            pending.interrupted_bases.clear();
+            self.pick_submission_base(interrupted, &pending, &mut notes)
+        });
         if self.cancelled() {
             self.cancel();
             return Vec::new();
         }
-        let result = if let Some((base, model, text_fallback)) = ladder.best() {
-            self.picks.remember(base.clone(), model, text_fallback);
+        let result = if let Some((base, model, text_fallback)) = pick {
+            self.picks.remember_session(
+                &self.conversation,
+                self.prefix_id.as_deref(),
+                base.clone(),
+                model,
+                text_fallback,
+            );
             pending.base = base;
             self.submit(pending)
         } else {
-            pending.attempts += 1;
-            if reasons.is_empty() { reasons.push(format!("no eligible node for {}", pending.model)); }
-            self.wait_submission(pending, reasons.join("; "))
+            let reason = notes.reasons.join("; ");
+            if notes.waiting {
+                self.wait_submission(pending, reason);
+                Ok(())
+            } else {
+                Err(format!("{}; no eligible peer for {}: {reason}", pending.last_refusal, pending.model))
+            }
         };
         match result {
             Err(error) => {
@@ -993,22 +1368,71 @@ struct NodePicks {
     preferred: Option<(String, bool)>,
     fallback: Option<(String, bool)>,
     tier: HomeTier,
+    lanes: Option<LaneSample>,
 }
 
-#[derive(Default)]
-struct PickLadder {
-    free: Option<(String, String, bool)>,
-    full: Option<(String, String, bool)>,
-    laneless: Option<(String, String, bool)>,
+type LadderScore = (bool, u32, std::cmp::Reverse<u32>, std::cmp::Reverse<u32>, u64);
+
+struct PickLadder<'a> {
+    sticky_key: Option<&'a str>,
+    warm_prefix_base: Option<&'a str>,
+    seen: u64,
+    free: Option<(LadderScore, (String, String, bool))>,
+    full: Option<(LadderScore, (String, String, bool))>,
+    laneless: Option<(LadderScore, (String, String, bool))>,
 }
 
-impl PickLadder {
-    fn offer(&mut self, pick: (String, String, bool), tier: HomeTier) {
-        match tier {
-            HomeTier::FreeLane if self.free.is_none() => self.free = Some(pick),
-            HomeTier::FullLanes if self.full.is_none() => self.full = Some(pick),
-            HomeTier::NoLanes if self.laneless.is_none() => self.laneless = Some(pick),
-            _ => {}
+fn sticky_node_hash(key: &str, base: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in key.as_bytes().iter().chain(b"|").chain(base.trim_end_matches('/').as_bytes()) {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    hash
+}
+
+impl<'a> PickLadder<'a> {
+    fn new(sticky_key: Option<&'a str>, warm_prefix_base: Option<&'a str>) -> Self {
+        Self {
+            sticky_key,
+            warm_prefix_base,
+            seen: 0,
+            free: None,
+            full: None,
+            laneless: None,
+        }
+    }
+
+    fn score(&mut self, base: &str, tier: HomeTier, lanes: Option<LaneSample>) -> LadderScore {
+        let order = self.seen;
+        self.seen = self.seen.saturating_add(1);
+        let prefix_warm = tier == HomeTier::FreeLane
+            && self
+                .warm_prefix_base
+                .is_some_and(|warm| warm.trim_end_matches('/') == base.trim_end_matches('/'));
+        let (free, active, queue_depth) = lanes.map_or((0, 0, 0), |s| (s.free, s.active, s.queue_depth));
+        let tiebreak = match self.sticky_key {
+            Some(key) => sticky_node_hash(key, base),
+            None => u64::MAX - order,
+        };
+        (
+            prefix_warm,
+            free,
+            std::cmp::Reverse(active),
+            std::cmp::Reverse(queue_depth),
+            tiebreak,
+        )
+    }
+
+    fn offer(&mut self, pick: (String, String, bool), tier: HomeTier, lanes: Option<LaneSample>) {
+        let score = self.score(&pick.0, tier, lanes);
+        let slot = match tier {
+            HomeTier::FreeLane => &mut self.free,
+            HomeTier::FullLanes => &mut self.full,
+            HomeTier::NoLanes => &mut self.laneless,
+        };
+        if slot.as_ref().is_none_or(|(best, _)| score > *best) {
+            *slot = Some((score, pick));
         }
     }
 
@@ -1016,6 +1440,7 @@ impl PickLadder {
         self.free
             .or(self.full)
             .or(self.laneless)
+            .map(|(_, pick)| pick)
     }
 }
 
@@ -1029,11 +1454,34 @@ enum HomeTier {
     NoLanes,
 }
 
-fn preferred_rank(id: &str) -> usize {
+pub(crate) fn preferred_rank(id: &str) -> usize {
     PREFERRED
         .iter()
         .position(|w| *w == id)
         .unwrap_or(PREFERRED.len())
+}
+
+/// Why no hub offers `wanted`, in one line that reads as the cause: how many hubs were heard, each
+/// unreachable one with its reason (a pin's port, the local-network gate's refusal), and the local
+/// network being off for this process (`lan_off`), which leaves only this machine's hub to hear.
+fn no_offer(wanted: &str, heard: usize, reasons: &[String], lan_off: Option<String>) -> String {
+    let unreachable: Vec<String> = reasons.iter().filter(|r| r.contains("probe failed") || r.contains("recently unreachable")).map(|r| {
+        let base = r.split(": ").next().unwrap_or("");
+        match crate::hub_order::bare_pin_port(base) {
+            Some(port) => format!("{r} (a pin without a port means :{port}; the AI Hub app serves on :{})", crate::hub_order::APP_PORT),
+            None => r.clone(),
+        }
+    }).collect();
+    let hubs = if heard == 1 { "hub" } else { "hubs" };
+    let mut line = if unreachable.is_empty() {
+        format!("no fleet hub offers {wanted} ({heard} {hubs} heard)")
+    } else {
+        format!("no fleet hub offers {wanted} ({heard} {hubs} heard, {} unreachable: {})", unreachable.len(), unreachable.join("; "))
+    };
+    if let Some(off) = lan_off {
+        line.push_str(&format!("; {off}"));
+    }
+    line
 }
 
 /// One chat model a hub offers, as its `/models` lists it.
@@ -1051,6 +1499,32 @@ pub struct ChatOffer {
 /// including the hub's Claude (`claude-cli`), which the election only gives a
 /// client that names it. Two GETs (`/health`, `/models`), nothing loaded.
 pub fn chat_offers<T: FleetTransport>(transport: &mut T, base: &str) -> Result<Vec<ChatOffer>, String> {
+    chat_offers_for(transport, base, ChatReach::Lan)
+}
+
+pub(crate) fn chat_offers_for<T: FleetTransport>(transport: &mut T, base: &str, reach: ChatReach) -> Result<Vec<ChatOffer>, String> {
+    let probe = probe_node_chat_offers(transport, base, reach)?;
+    Ok(probe.offers.into_iter().map(|o| ChatOffer { model: o.model, backend: o.backend }).collect())
+}
+
+/// One eligible model advertised by a specific hub.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NodeModelOffer {
+    pub model: String,
+    pub backend: String,
+    pub state: String,
+}
+
+/// Node identity and telemetry from the same probe as the model inventory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NodeChatProbe {
+    pub node_identity: String,
+    pub gpu: Option<String>,
+    pub lanes: Option<(u32, u32)>,
+    pub offers: Vec<NodeModelOffer>,
+}
+
+pub(crate) fn probe_node_chat_offers<T: FleetTransport>(transport: &mut T, base: &str, reach: ChatReach) -> Result<NodeChatProbe, String> {
     if !crate::fleet::role_allows(base, "chat") {
         return Err(format!("{base}: role excludes chat"));
     }
@@ -1068,22 +1542,31 @@ pub fn chat_offers<T: FleetTransport>(transport: &mut T, base: &str) -> Result<V
         let Some(id) = row.get("id").and_then(Value::as_str) else { continue };
         let eligible = match domain {
             "chat" => has_chat,
-            "text" => id.to_ascii_lowercase().contains("qwen"),
+            "text" => {
+                let lower = id.to_ascii_lowercase();
+                lower.contains("qwen") || lower.starts_with("minimax-m3")
+            }
             _ => false,
         };
         if !eligible || !crate::fleet::role_allows(base, domain) || row.get("available").and_then(Value::as_bool) != Some(true) {
             continue;
         }
-        if row.get("state").and_then(Value::as_str).is_some_and(|state| !matches!(state, "loaded" | "ready")) {
+        // Older hubs omit state on available models. Only an explicit "loaded" confirms residency.
+        let state = row.get("state").and_then(Value::as_str).unwrap_or("ready");
+        if !matches!(state, "loaded" | "ready") {
             continue;
         }
-        if offers.iter().any(|o: &ChatOffer| o.model == id) {
+        let backend = row.get("backend").and_then(Value::as_str).unwrap_or("");
+        if !reach.allows_backend(backend) || offers.iter().any(|o: &NodeModelOffer| o.model == id) {
             continue;
         }
-        let backend = row.get("backend").and_then(Value::as_str).unwrap_or("").to_string();
-        offers.push(ChatOffer { model: id.to_string(), backend });
+        offers.push(NodeModelOffer { model: id.to_string(), backend: backend.to_string(), state: state.into() });
     }
-    Ok(offers)
+    let health_text = |field| health.get(field).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let node_identity = health_text("node_key").map(|key| format!("key:{key}"))
+        .or_else(|| health.get("node_id").and_then(Value::as_u64).map(|id| format!("id:{id}")))
+        .unwrap_or_else(|| format!("url:{}", base.trim_end_matches('/')));
+    Ok(NodeChatProbe { node_identity, gpu: health_text("gpu").map(str::to_string), lanes: parse_lanes(&health), offers })
 }
 
 fn legacy_chat_cache(health: &Value) -> bool {
@@ -1127,13 +1610,17 @@ impl<T: FleetTransport> ChatProvider for FleetQwenChatProvider<T> {
     /// Pinned to the hub's Claude (`claude-cli`), the model reasons on
     /// its own channel; the fleet's Qwen reasons in text.
     fn reasons_natively(&self) -> bool {
-        self.preferred_model.as_deref() == Some(crate::claude_cli::MODEL_ID)
+        self.preferred_model.as_deref().is_some_and(crate::chat_wire::is_fleet_cli)
     }
 
     /// Pinned to a hub's Claude, this is the fleet's Claude: a cloud model
     /// (it runs at Anthropic), whatever route reaches it.
     fn kind(&self) -> ProviderKind {
-        if self.reasons_natively() { ProviderKind::FleetClaude } else { ProviderKind::FleetQwen }
+        match self.preferred_model.as_deref() {
+            Some(crate::claude_cli::MODEL_ID) => ProviderKind::FleetClaude,
+            Some(crate::codex_hub::MODEL_ID) => ProviderKind::FleetCodex,
+            _ => ProviderKind::FleetQwen,
+        }
     }
 
     fn availability(&mut self) -> ProviderAvailability {
@@ -1148,7 +1635,7 @@ impl<T: FleetTransport> ChatProvider for FleetQwenChatProvider<T> {
         self.pending_images = images.into_iter().map(|image| RowPicture {
             label: image.label,
             b64: String::from_utf8(makepad_base64::base64_encode(&image.png, &makepad_base64::BASE64_STANDARD))
-                .expect("base64 is ASCII"),
+                .expect("base64 is ASCII").into(),
         }).collect();
         Ok(())
     }
@@ -1157,17 +1644,17 @@ impl<T: FleetTransport> ChatProvider for FleetQwenChatProvider<T> {
         if self.active.is_some() || self.pending.is_some() {
             return Err("a turn is already in flight".to_string());
         }
-        tap_turn_input(input);
+        if self.reach == ChatReach::Lan { tap_turn_input(input); }
         let (base, model, text_fallback) = self.probe()?;
-        if text_fallback && (!self.pending_images.is_empty() || self.row_images.iter().any(|(role, text, _)| {
-            input.messages.iter().any(|m| m.role == *role && m.text == *text)
-        })) {
+        if text_fallback && (!self.pending_images.is_empty() || self.row_images.iter().any(|row| row.present(input))) {
             return Err("this node's model cannot look at pictures".into());
         }
-        self.remember_images(input, self.reasons_natively() || model == crate::claude_cli::MODEL_ID)?;
+        self.remember_images(input, self.reasons_natively() || crate::chat_wire::is_fleet_cli(&model))?;
         // Older nodes do not advertise the prefill shape, so retain the
         // historical model/request inference only as a compatibility fallback.
-        let inferred_open_think = self.thinking != Some(false)
+        let thinking_disabled = self.reasoning_effort == Some(crate::protocol::ReasoningEffort::Off)
+            || (self.reasoning_effort.is_none() && self.thinking == Some(false));
+        let inferred_open_think = !thinking_disabled
             && crate::protocol::model_uses_open_think(&model);
         // The WIRE transcript is append-only, mirroring the lane's KV: turns
         // already sent are reused byte-for-byte (raw assistant replies
@@ -1199,32 +1686,22 @@ impl<T: FleetTransport> ChatProvider for FleetQwenChatProvider<T> {
         let last_index = input.messages.len().saturating_sub(1);
         for (index, m) in input.messages.iter().enumerate().skip(start) {
             let (wire_role, text) = match m.role {
-                ChatRole::Assistant => {
-                    ("assistant", format!("\n</think>\n\n{}", m.text))
+                ChatRole::User if index == last_index && !input.dynamic_context.is_empty() => {
+                    (m.role.slug(), format!("{}\n\n{}", input.dynamic_context, m.text))
                 }
-                ChatRole::Tool => {
-                    ("user", format!("<tool_response>\n{}\n</tool_response>", m.text))
-                }
-                _ => {
-                    let text = if index == last_index
-                        && m.role == ChatRole::User
-                        && !input.dynamic_context.is_empty()
-                    {
-                        format!("{}\n\n{}", input.dynamic_context, m.text)
-                    } else {
-                        m.text.clone()
-                    };
-                    (m.role.slug(), text)
-                }
+                role => crate::local_llm::wire_turn(role, &m.text),
             };
-            self.wire.push(WireTurn { role: m.role, wire_role, text });
+            self.wire.push(Arc::new(WireTurn { role: m.role, wire_role, text }));
         }
+        // Picture rows are ordered by transcript index. Walk them once
+        // alongside the wire rows, including superseded references.
+        let mut rows = self.row_images.iter().peekable();
         let messages: Vec<Value> = self
             .wire
             .iter()
-            .zip(&input.messages)
-            .map(|(w, m)| {
-                match self.row_images.iter().find(|(role, text, _)| *role == m.role && *text == m.text).map(|(_, _, pictures)| pictures) {
+            .enumerate()
+            .map(|(index, w)| {
+                match rows.next_if(|row| row.index == index).map(|row| &row.pictures) {
                     Some(pictures) if pictures.iter().all(|picture| picture.b64.is_empty()) => json::obj(vec![
                         ("role", json::s(w.wire_role)),
                         ("text", json::s(format!("{}{}", w.text, superseded_note(pictures)))),
@@ -1234,7 +1711,7 @@ impl<T: FleetTransport> ChatProvider for FleetQwenChatProvider<T> {
                     Some(pictures) => json::obj(vec![
                         ("role", json::s(w.wire_role)),
                         ("text", json::s(format!("{}{}", w.text, pictures_note(pictures)))),
-                        ("images", Value::Arr(pictures.iter().map(|picture| json::s(picture.b64.clone())).collect())),
+                        ("images", Value::Arr(pictures.iter().map(|picture| json::s(picture.b64.as_str())).collect())),
                     ]),
                     None => json::obj(vec![("role", json::s(w.wire_role)), ("text", json::s(w.text.clone()))]),
                 }
@@ -1264,18 +1741,30 @@ impl<T: FleetTransport> ChatProvider for FleetQwenChatProvider<T> {
             ("chat_session", json::s(self.conversation.clone())),
             ("chat_messages", Value::Arr(messages)),
         ];
+        if let Some(prefix_id) = self.prefix_id.as_ref() {
+            fields.push(("prefix_id", json::s(prefix_id.clone())));
+        }
         if let Some(max_tokens) = self.max_tokens {
             fields.push(("max_tokens", Value::Int(max_tokens as i64)));
         }
         if let Some(thinking) = self.thinking {
             fields.push(("thinking", Value::Bool(thinking)));
+        } else if self.reasoning_effort == Some(crate::protocol::ReasoningEffort::Off) {
+            // Preserve compatibility with older nodes that only inspect `thinking`.
+            fields.push(("thinking", Value::Bool(false)));
+        }
+        if let Some(effort) = self.reasoning_effort {
+            fields.push(("reasoning_effort", json::s(effort.as_str())));
+        }
+        if let Some(claude) = self.claude_model.as_ref().filter(|_| model == crate::claude_cli::MODEL_ID) {
+            fields.push(("claude_model", json::s(claude.clone())));
         }
         let body = json::obj(fields);
         let now = self.transport.now();
         let pending = PendingSubmission {
             base, model, body, inferred_open_think,
-            attempts: 0, retry_at: now, deadline: now + ADMISSION_BUDGET,
-            reasons: Vec::new(), note: None, interrupted_bases: Vec::new(),
+            retries: 0, retry_at: now, last_refusal: String::new(),
+            note: None, excluded_bases: HashSet::new(), interrupted_bases: HashSet::new(),
         };
         let result = self.submit(pending);
         if result.is_err() { self.wire.clear(); }
@@ -1297,18 +1786,32 @@ impl<T: FleetTransport> ChatProvider for FleetQwenChatProvider<T> {
             self.active = None;
             return Vec::new();
         }
+        if active.retry_at.is_some_and(|at| self.transport.now() < at) {
+            return Vec::new();
+        }
         let url = format!("{}/job/{}", active.base, active.job);
         let status = match self.transport.get_json_detailed(&url) {
             Ok(v) => {
                 active.poll_fails = 0;
+                active.retry_at = None;
                 v
             }
             Err(e) => {
-                active.poll_fails += 1;
-                let terminal = matches!(e, FleetError::Http { status, .. } if !matches!(status, 429 | 503));
-                if !terminal && active.poll_fails < MAX_POLL_FAILS {
-                    // Transient: the job is still running on the node.
-                    return Vec::new();
+                let busy = matches!(e, FleetError::Http { status: 429 | 503, .. });
+                let previous_fails = active.poll_fails;
+                active.poll_fails = previous_fails.saturating_add(1);
+                match self.reach {
+                    ChatReach::Machine if busy || matches!(e, FleetError::Connection(_) | FleetError::Transport(_)) => {
+                        active.retry_at = Some(self.transport.now() + machine_backoff(previous_fails));
+                        if previous_fails == 0 {
+                            active.last_note.clear();
+                            return vec![ProviderEvent::Status { note: MACHINE_WAIT_NOTE.into(), permille: 0 }];
+                        }
+                        return Vec::new();
+                    }
+                    ChatReach::Lan if active.poll_fails < MAX_POLL_FAILS
+                        && (busy || !matches!(e, FleetError::Http { .. })) => return Vec::new(),
+                    _ => {}
                 }
                 self.active = None;
                 return vec![ProviderEvent::Error(format!("fleet job poll failed: {e}"))];
@@ -1321,27 +1824,33 @@ impl<T: FleetTransport> ChatProvider for FleetQwenChatProvider<T> {
             let reason = status.get("error").and_then(Value::as_str)
                 .filter(|reason| !reason.trim().is_empty()).unwrap_or("fleet job cancelled");
             let active = self.active.take().unwrap();
-            if reason.starts_with("local-use:") && active.delivered == 0 {
-                let mut pending = active.submission;
-                pending.interrupted_bases.push(active.base.clone());
-                if pending.interrupted_bases.len() < 3 {
-                    // Loading/generation time does not consume the admission
-                    // wait budget, but total attempts and failed nodes remain
-                    // bounded across the entire logical turn.
-                    pending.deadline = self.transport.now() + ADMISSION_BUDGET;
-                    let note = format!("{} interrupted: {}; choosing another worker",
-                        active.base, bounded_reason(reason));
-                    return match self.wait_submission(pending, note) {
-                        Ok(()) => self.poll_submission(),
-                        Err(error) => { self.wire.clear(); vec![ProviderEvent::Error(error)] }
-                    };
+            if reason.starts_with("local-use:") {
+                let note = format!("{} interrupted: {}", active.base, bounded_reason(reason));
+                eprintln!("[fleet-qwen] {note}");
+                if active.delivered == 0 {
+                    let mut pending = active.submission;
+                    pending.interrupted_bases.insert(active.base);
+                    self.wait_submission(pending, note);
+                    return self.poll_submission();
                 }
             }
             self.wire.clear();
             return vec![ProviderEvent::Error(format!("{}: {}", active.base, bounded_reason(reason)))];
         }
         let mut events = Vec::new();
-        if let Some((note, permille)) = job_status_note(&status) {
+        // A fleet CLI can withhold the whole reply until the final tool call.
+        // Report elapsed time only on a successful, running job response.
+        // The proxy's silence watchdog still covers a lost connection.
+        let progress = job_status_note(&status).or_else(|| {
+            let model = active.submission.model.as_str();
+            if !crate::chat_wire::is_fleet_cli(model) || status.get("state").and_then(Value::as_str) != Some("running") {
+                return None;
+            }
+            let elapsed = self.transport.now().saturating_duration_since(active.submitted_at);
+            let name = if model == crate::codex_hub::MODEL_ID { "Codex" } else { "Claude" };
+            Some((format!("{name} working · {} s", elapsed.as_secs()), 0))
+        });
+        if let Some((note, permille)) = progress {
             if note != active.last_note {
                 active.last_note = note.clone();
                 events.push(ProviderEvent::Status { note, permille });
@@ -1352,6 +1861,11 @@ impl<T: FleetTransport> ChatProvider for FleetQwenChatProvider<T> {
         // will never see (the think block). Absent from an older service, and
         // then simply not forwarded.
         let serving = status.get("serving");
+        if let Some(window) = serving.and_then(|s| s.get("measure"))
+            .and_then(|m| m.get("window")).and_then(Value::as_u64).filter(|n| *n > 0)
+        {
+            self.contexts.insert(active.base.clone(), window);
+        }
         // How many tokens the turn has generated. `serving.gen_tokens` is the
         // box REPORTING a count; the `decode k/n` stage is a progress LABEL we
         // scrape when the box is too old to report one.
@@ -1453,7 +1967,7 @@ impl<T: FleetTransport> ChatProvider for FleetQwenChatProvider<T> {
                 if unclosed_think {
                     full.push_str("</think>\n");
                 }
-                tap_completion(&full);
+                if self.reach == ChatReach::Lan { tap_completion(&full); }
                 // Mirror the RAW reply — without the synthetic tags — onto
                 // the wire transcript: the lane's KV holds exactly these
                 // tokens after the open `<think>\n` the template laid down,
@@ -1464,20 +1978,19 @@ impl<T: FleetTransport> ChatProvider for FleetQwenChatProvider<T> {
                 let raw = partial.to_string();
                 events.push(ProviderEvent::Done { text: full });
                 self.active = None;
-                self.wire.push(WireTurn {
+                self.wire.push(Arc::new(WireTurn {
                     role: ChatRole::Assistant,
                     wire_role: "assistant",
                     text: raw,
-                });
+                }));
             }
             Some("error") => {
                 let msg =
                     status.get("error").and_then(Value::as_str).unwrap_or("fleet job failed");
+                if let Some((_, max)) = crate::llm_context::overflow_counts(msg).filter(|&(_, max)| max > 0) {
+                    self.contexts.insert(active.base.clone(), max as u64);
+                }
                 events.push(ProviderEvent::Error(msg.to_string()));
-                self.active = None;
-            }
-            Some("cancelled") => {
-                events.push(ProviderEvent::Error("fleet job cancelled".to_string()));
                 self.active = None;
             }
             _ => {}
@@ -1495,6 +2008,13 @@ impl<T: FleetTransport> ChatProvider for FleetQwenChatProvider<T> {
             let url = format!("{}/job/{}/cancel", active.base, active.job);
             let _ = self.transport.post_json(&url, &Value::Obj(Vec::new()));
         }
+    }
+
+    /// Start a fresh conversation on the elected node, keeping its picks and context ceiling.
+    fn reset_conversation(&mut self) {
+        self.cancel();
+        self.row_images.clear();
+        self.conversation = Self::conversation_id();
     }
 }
 
@@ -1568,18 +2088,34 @@ fn parse_decode_tokens(stage: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-/// `(lanes_active, slots_total)` from an asset-ai `/health.lanes` block.
-/// The block's ABSENCE is that protocol's way of saying "one lane"; this
-/// returns `None` there too, so a consumer shows nothing rather than a
-/// meaningless "1/1".
-fn parse_lanes(health: &Value) -> Option<(u32, u32)> {
+fn parse_lanes_sample(health: &Value) -> Option<LaneSample> {
     let lanes = health.get("lanes")?;
     let total = lanes.get("slots_total").and_then(Value::as_u64)?;
     let active = lanes.get("lanes_active").and_then(Value::as_u64)?;
     if total == 0 {
         return None;
     }
-    Some((active.min(u32::MAX as u64) as u32, total.min(u32::MAX as u64) as u32))
+    let claimed = lanes.get("slots_claimed").and_then(Value::as_u64);
+    let free = lanes
+        .get("slots_free")
+        .and_then(Value::as_u64)
+        .map(|f| f.min(total))
+        .unwrap_or_else(|| total.saturating_sub(claimed.unwrap_or(active).max(active)));
+    let queue_depth = lanes.get("queue_depth").and_then(Value::as_u64).unwrap_or(0);
+    Some(LaneSample {
+        active: active.min(u32::MAX as u64) as u32,
+        total: total.min(u32::MAX as u64) as u32,
+        free: free.min(u32::MAX as u64) as u32,
+        queue_depth: queue_depth.min(u32::MAX as u64) as u32,
+    })
+}
+
+/// `(lanes_active, slots_total)` from an asset-ai `/health.lanes` block.
+/// The block's ABSENCE is that protocol's way of saying "one lane"; this
+/// returns `None` there too, so a consumer shows nothing rather than a
+/// meaningless "1/1".
+fn parse_lanes(health: &Value) -> Option<(u32, u32)> {
+    parse_lanes_sample(health).map(|s| (s.active, s.total))
 }
 
 fn is_active_download(stage: &str, permille: u16) -> bool {
@@ -1706,16 +2242,26 @@ mod wire_transcript_tests {
     /// every /generate body, and replies each job poll from a queue.
     #[derive(Clone, Default)]
     struct Scripted {
+        clock: Option<Instant>,
         generates: Rc<RefCell<Vec<Value>>>,
+        cancels: Rc<RefCell<Vec<String>>>,
+        gets: Rc<RefCell<Vec<String>>>,
+        health_context: Option<u64>,
         replies: Rc<RefCell<VecDeque<String>>>,
         polls: Rc<RefCell<VecDeque<Value>>>,
         think_open: Rc<RefCell<Option<bool>>>,
-        /// The node serves only a hub's claude-cli model.
-        claude_only: bool,
+        /// Restrict this node to a single fleet CLI model.
+        cli_only: Option<&'static str>,
     }
 
     impl FleetTransport for Scripted {
+        fn now(&self) -> Instant { self.clock.unwrap_or_else(Instant::now) }
+
         fn post_json(&mut self, url: &str, body: &Value) -> Result<Value, String> {
+            if url.ends_with("/cancel") {
+                self.cancels.borrow_mut().push(url.to_string());
+                return Ok(Value::Null);
+            }
             assert!(url.ends_with("/generate"), "{url}");
             self.generates.borrow_mut().push(body.clone());
             let n = self.generates.borrow().len();
@@ -1726,27 +2272,35 @@ mod wire_transcript_tests {
             Ok(json::obj(fields))
         }
         fn get_json(&mut self, url: &str) -> Result<Value, String> {
+            self.gets.borrow_mut().push(url.to_string());
             if url.ends_with("/health") {
-                return Ok(json::obj(vec![(
-                    "capabilities",
-                    Value::Arr(vec![json::s("chat")]),
-                )]));
+                let lanes = self.health_context.map_or(Value::Null, |context| json::obj(vec![
+                    ("context_per_slot", Value::Int(context.try_into().unwrap())),
+                    ("lanes_active", Value::Int(0)),
+                    ("slots_total", Value::Int(2)),
+                ]));
+                return Ok(json::obj(vec![
+                    ("capabilities", Value::Arr(vec![json::s("chat")])),
+                    ("lanes", lanes),
+                    ("llm_context_loaded", Value::Null),
+                ]));
             }
             if url.ends_with("/models") {
-                let claude = json::obj(vec![
-                    ("id", json::s("claude-cli")),
+                let cli_row = |id| json::obj(vec![
+                    ("id", json::s(id)),
                     ("domain", json::s("chat")),
-                    ("backend", json::s("claude-cli")),
+                    ("backend", json::s(id)),
                     ("available", Value::Bool(true)),
                     ("state", json::s("ready")),
                 ]);
-                if self.claude_only {
-                    return Ok(json::obj(vec![("models", Value::Arr(vec![claude]))]));
+                if let Some(id) = self.cli_only {
+                    return Ok(json::obj(vec![("models", Value::Arr(vec![cli_row(id)]))]));
                 }
                 return Ok(json::obj(vec![(
                     "models",
                     Value::Arr(vec![
-                        claude,
+                        cli_row("claude-cli"),
+                        cli_row("codex-cli"),
                         json::obj(vec![
                             ("id", json::s("qwen3.8-27b")),
                             ("domain", json::s("chat")),
@@ -1815,6 +2369,85 @@ mod wire_transcript_tests {
     }
 
     #[test]
+    fn reset_conversation_cancels_active_rotates_session_clears_images_and_keeps_home_picks_contexts() {
+        let base = "http://n1:1";
+        let node = Scripted { health_context: Some(65_536), ..Scripted::default() };
+        let mut provider = FleetQwenChatProvider::new(node.clone(), vec![base.into()]);
+        let picture = crate::providers::provider::ToolImage {
+            label: "red".into(),
+            png: crate::testpattern::encode_png_rgb8(&[255, 0, 0], 1, 1).unwrap().into(),
+        };
+        let question = "what colour is it?";
+        let first = TurnInput::new("SYS", vec![user(question)]);
+        provider.attach_tool_images(vec![picture.clone()]).unwrap();
+        node.replies.borrow_mut().push_back("red".into());
+        provider.begin_turn(&first).unwrap();
+        assert!(provider.poll().iter().any(|e| matches!(e, ProviderEvent::Done { .. })));
+        let home = provider.home.clone();
+        assert_eq!(home.as_ref().map(|h| h.0.as_str()), Some(base));
+        assert_eq!(provider.context_tokens(), Some(65_536));
+        let old_session = node.generates.borrow()[0].get("chat_session").and_then(Value::as_str).unwrap().to_string();
+
+        let second = TurnInput::new("SYS", vec![user(question), assistant("red"), user("what shape?")]);
+        provider.begin_turn(&second).unwrap();
+        provider.attach_tool_images(vec![picture]).unwrap();
+        let gets_before = node.gets.borrow().len();
+        provider.reset_conversation();
+        assert_eq!(node.cancels.borrow().as_slice(), ["http://n1:1/job/j2/cancel"]);
+        assert!(provider.active.is_none());
+        assert!(provider.wire.is_empty());
+        assert!(provider.row_images.is_empty());
+        assert!(provider.pending_images.is_empty());
+        assert_eq!(provider.home, home);
+        assert_eq!(provider.picks.stale(), home);
+        assert_eq!(provider.picks.lanes_for(base), Some((0, 2)));
+        assert_eq!(provider.context_tokens(), Some(65_536));
+        assert_ne!(provider.conversation, old_session);
+
+        provider.begin_turn(&first).unwrap();
+        assert_eq!(node.gets.borrow().len(), gets_before, "the elected LAN node needs no new probe");
+        let generates = node.generates.borrow();
+        let fresh = &generates[2];
+        assert_eq!(fresh.get("chat_session").and_then(Value::as_str), Some(provider.conversation.as_str()));
+        let messages = fresh.get("chat_messages").and_then(Value::as_arr).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].get("text").and_then(Value::as_str), Some(question));
+        assert!(messages[0].get("images").is_none());
+    }
+
+    #[test]
+    fn cold_hub_learns_fitted_window_from_serving_measure_and_tracks_resize() {
+        let node = Scripted::default();
+        let mut provider = FleetQwenChatProvider::new(node.clone(), vec!["http://192.0.2.1".into()]);
+        let mut history = Vec::new();
+        for window in [262_144, 114_688] {
+            history.push(user("hello"));
+            node.polls.borrow_mut().push_back(json::obj(vec![
+                ("state", json::s("done")),
+                ("partial_text", json::s("ok")),
+                ("serving", json::obj(vec![("measure", json::obj(vec![("window", Value::Int(window))]))])),
+            ]));
+            provider.begin_turn(&TurnInput::new("SYS", history.clone())).unwrap();
+            if history.len() == 1 { assert_eq!(provider.context_tokens(), None); }
+            drain_done(&mut provider);
+            assert_eq!(provider.context_tokens(), Some(window as usize));
+            history.push(assistant("ok"));
+        }
+    }
+
+    #[cfg(all(test, feature = "server"))]
+    #[test]
+    fn overflow_refusal_updates_known_context_window() {
+        let node = Scripted::default();
+        let msg = crate::llm_backend::overflow_message(120_000, crate::llm_backend::DECODE_RESERVE, 114_688).unwrap();
+        node.polls.borrow_mut().push_back(json::obj(vec![("state", json::s("error")), ("error", json::s(msg))]));
+        let mut provider = FleetQwenChatProvider::new(node, vec!["http://192.0.2.1".into()]);
+        provider.begin_turn(&TurnInput::new("SYS", vec![user("hello")])).unwrap();
+        assert!(provider.poll().iter().any(|e| matches!(e, ProviderEvent::Error(_))));
+        assert_eq!(provider.context_tokens(), Some(114_688));
+    }
+
+    #[test]
     fn an_exact_preferred_model_overrides_the_default_rank() {
         let transport = Scripted::default();
         let mut provider = FleetQwenChatProvider::new(transport.clone(), vec!["http://n1:1".into()])
@@ -1833,20 +2466,27 @@ mod wire_transcript_tests {
     }
 
     #[test]
-    fn claude_cli_is_picked_only_when_named() {
-        let transport = Scripted { claude_only: true, ..Scripted::default() };
-        let mut provider = FleetQwenChatProvider::new(transport.clone(), vec!["http://n1:1".into()]);
-        assert!(matches!(provider.availability(), ProviderAvailability::Unavailable { .. }));
+    fn fleet_cli_is_picked_only_when_named() {
+        for id in ["codex-cli", "claude-cli"] {
+            let transport = Scripted { cli_only: Some(id), ..Scripted::default() };
+            let mut provider = FleetQwenChatProvider::new(transport, vec!["http://n1:1".into()]);
+            assert!(matches!(provider.availability(), ProviderAvailability::Unavailable { .. }));
+        }
         let transport = Scripted::default();
-        let mut provider = FleetQwenChatProvider::new(transport.clone(), vec!["http://n1:1".into()]);
+        // A picked Claude model rides only on a turn to the hub's Claude.
+        let mut provider = FleetQwenChatProvider::new(transport.clone(), vec!["http://n1:1".into()])
+            .with_claude_model(Some("claude-fable-5-2".into()));
         provider.begin_turn(&TurnInput::new("SYS", vec![user("hello")])).unwrap();
         assert_eq!(transport.generates.borrow()[0].get("model").and_then(Value::as_str), Some("qwen3.8-27b"));
+        assert!(transport.generates.borrow()[0].get("claude_model").is_none());
         let transport = Scripted::default();
         let mut provider = FleetQwenChatProvider::new(transport.clone(), vec!["http://n1:1".into()])
-            .with_preferred_model(Some("claude-cli".into()));
+            .with_preferred_model(Some("claude-cli".into()))
+            .with_claude_model(Some("claude-fable-5-2".into()));
         provider.begin_turn(&TurnInput::new("SYS", vec![user("hello")])).unwrap();
         let body = &transport.generates.borrow()[0];
         assert_eq!(body.get("model").and_then(Value::as_str), Some("claude-cli"));
+        assert_eq!(body.get("claude_model").and_then(Value::as_str), Some("claude-fable-5-2"));
         assert_eq!(body.get("domain").and_then(Value::as_str), Some("chat"));
         assert_eq!(body.get("chat_system").and_then(Value::as_str), Some("SYS"));
         // Claude reasons natively (no <think> instructions); the fleet Qwen does not.
@@ -1863,6 +2503,44 @@ mod wire_transcript_tests {
         assert_eq!(claude.kind(), ProviderKind::FleetClaude);
         assert_eq!(claude.kind().locality(), crate::chat_wire::Locality::Cloud);
         assert_eq!(ProviderKind::from_slug("fleet-claude"), Some(ProviderKind::FleetClaude));
+    }
+
+    #[test]
+    fn quiet_codex_turn_reports_elapsed_time_only_while_the_hub_confirms_it_runs() {
+        let start = Instant::now();
+        let transport = Scripted { clock: Some(start), cli_only: Some("codex-cli"), ..Scripted::default() };
+        let mut provider = FleetQwenChatProvider::new(transport.clone(), vec!["http://n1:1".into()])
+            .with_preferred_model(Some("codex-cli".into()));
+        provider.begin_turn(&TurnInput::new("tools", vec![user("draw")])).unwrap();
+        let running = json::obj(vec![("state", json::s("running")), ("stage", json::s("codex: generating"))]);
+        for seconds in [0, 20, 40, 61] {
+            transport.polls.borrow_mut().push_back(running.clone());
+            provider.transport.clock = Some(start + Duration::from_secs(seconds));
+            assert!(matches!(&provider.poll()[..], [ProviderEvent::Status { note, .. }]
+                if note == &format!("Codex working · {seconds} s")));
+        }
+        transport.polls.borrow_mut().push_back(running);
+        assert!(provider.poll().is_empty());
+        transport.replies.borrow_mut().push_back("ready".to_string());
+        assert!(provider.poll().iter().any(|e| matches!(e, ProviderEvent::Done { text } if text == "ready")));
+        assert!(transport.cancels.borrow().is_empty());
+        assert_eq!(transport.generates.borrow().len(), 1);
+    }
+
+    #[test]
+    fn fleet_codex_sends_game_context_to_the_explicit_cloud_model() {
+        let transport = Scripted { cli_only: Some("codex-cli"), ..Scripted::default() };
+        let mut provider = FleetQwenChatProvider::new(transport.clone(), vec!["http://n1:1".into()])
+            .with_preferred_model(Some("codex-cli".into()));
+        assert_eq!(provider.kind(), ProviderKind::FleetCodex);
+        assert!(provider.reasons_natively());
+        assert_eq!(provider.kind().locality(), crate::chat_wire::Locality::Cloud);
+        provider.begin_turn(&TurnInput::new("game tools", vec![user("make a two-player game")])).unwrap();
+        let requests = transport.generates.borrow();
+        let body = &requests[0];
+        assert_eq!(body.get("model").and_then(Value::as_str), Some("codex-cli"));
+        assert_eq!(body.get("chat_system").and_then(Value::as_str), Some("game tools"));
+        assert!(body.get("claude_model").is_none());
     }
 
     /// A hub without Claude says nothing per node: the picker gets one line.
@@ -1897,9 +2575,23 @@ mod wire_transcript_tests {
         let claude = || Some(crate::claude_cli::MODEL_ID.to_string());
         let mut none = FleetQwenChatProvider::new(QwenOnly, vec!["http://n1:1".into(), "http://n2:1".into()])
             .with_preferred_model(claude());
+        none.lan_off = || None;
         assert_eq!(none.availability(), ProviderAvailability::Unavailable {
             reason: "no fleet hub offers claude-cli (2 hubs heard)".into(),
         });
+        // A process with the local network off (a lane's live app) hears only its own hub, and an
+        // unreachable hub gives its reason: the line reads as the cause, not as the hubs' (11-24)
+        let mut off = FleetQwenChatProvider::new(QwenOnly, vec!["http://n1:1".into(), "http://down:1".into()])
+            .with_preferred_model(claude());
+        off.lan_off = || Some("the local network is off for this process (a lane's test instance)".into());
+        match off.availability() {
+            ProviderAvailability::Unavailable { reason } => {
+                assert!(reason.starts_with("no fleet hub offers claude-cli (2 hubs heard, 1 unreachable: http://down:1: "), "the unreachable hub, by name: {reason}");
+                assert!(reason.contains("connect refused"), "with its reason: {reason}");
+                assert!(reason.ends_with("; the local network is off for this process (a lane's test instance)"), "and the process's local network: {reason}");
+            }
+            other => panic!("{other:?}"),
+        }
         let mut tired = FleetQwenChatProvider::new(QwenOnly, vec!["http://n1:1".into(), "http://tired:1".into()])
             .with_preferred_model(claude());
         match tired.availability() {
@@ -2022,6 +2714,27 @@ mod wire_transcript_tests {
         let body = &capped.generates.borrow()[0];
         assert_eq!(body.get("max_tokens").and_then(Value::as_u64), Some(73));
         assert!(body.get("thinking").is_none());
+    }
+
+    #[test]
+    fn repeated_tool_text_does_not_move_the_latest_picture_to_an_earlier_row() {
+        let transport = Scripted::default();
+        let mut provider = FleetQwenChatProvider::new(transport.clone(), vec!["http://n1:1".into()]);
+        let result = || ChatMessage { role: ChatRole::Tool, text: "One rendered frame".into() };
+        let mut draft = TurnInput::new("SYS", vec![user("Compare"), assistant("First"), result()]);
+        let picture = |label: &str| RowPicture { label: label.to_string(), b64: Arc::new("AQID".into()) };
+        provider.pending_images.push(picture("reference"));
+        provider.remember_images(&draft, true).unwrap();
+        draft.messages.extend([assistant("Second"), result()]);
+        provider.pending_images.push(picture("revision"));
+        provider.remember_images(&draft, true).unwrap();
+        provider.begin_turn(&draft).unwrap();
+        let sent = transport.generates.borrow();
+        let rows = sent[0].get("chat_messages").and_then(Value::as_arr).unwrap();
+        assert!(rows[2].get("images").is_none());
+        assert!(rows[2].get("text").and_then(Value::as_str).unwrap().contains("reference"));
+        assert!(rows[4].get("images").is_some());
+        assert!(rows[4].get("text").and_then(Value::as_str).unwrap().contains("revision"));
     }
 
     #[test]
@@ -2156,6 +2869,168 @@ mod wire_transcript_tests {
         drain_done(&mut p);
         let g3 = t.generates.borrow()[2].clone();
         assert_eq!(wire_messages(&g3).len(), 1, "mirror rebuilt from the new history");
+    }
+
+    #[test]
+    fn reasoning_effort_and_prefix_id_forward_cleanly_with_backwards_compat() {
+        use crate::protocol::ReasoningEffort;
+
+        let t = Scripted::default();
+        let mut p = FleetQwenChatProvider::new(t.clone(), vec!["http://n1:1".into()])
+            .with_reasoning_effort(Some(ReasoningEffort::Low))
+            .with_session_id(Some("swarm-agent-7".into()))
+            .with_prefix_id(Some("workspace-prefix-1".into()));
+        p.begin_turn(&TurnInput::new("SYS", vec![user("fix test")])).unwrap();
+        let body = &t.generates.borrow()[0];
+        assert_eq!(body.get("reasoning_effort").and_then(Value::as_str), Some("low"));
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body.get("chat_session").and_then(Value::as_str), Some("swarm-agent-7"));
+        assert_eq!(body.get("prefix_id").and_then(Value::as_str), Some("workspace-prefix-1"));
+
+        // Off emits both reasoning_effort="off" and legacy thinking=false for older hubs.
+        let t_off = Scripted::default();
+        let mut p_off = FleetQwenChatProvider::new(t_off.clone(), vec!["http://n1:1".into()])
+            .with_reasoning_effort(Some(ReasoningEffort::Off));
+        p_off.begin_turn(&TurnInput::new("SYS", vec![user("ping")])).unwrap();
+        let body_off = &t_off.generates.borrow()[0];
+        assert_eq!(body_off.get("reasoning_effort").and_then(Value::as_str), Some("off"));
+        assert_eq!(body_off.get("thinking").and_then(Value::as_bool), Some(false));
+    }
+
+    #[test]
+    fn sticky_session_providers_pick_highest_free_slots_stay_pinned_and_fail_over() {
+        #[derive(Clone)]
+        struct FleetCluster {
+            state: Rc<RefCell<ClusterState>>,
+        }
+        struct ClusterState {
+            lanes: std::collections::HashMap<String, (u64, u64, u64)>, // (active, claimed, total)
+            models: std::collections::HashMap<String, String>,
+            down: HashSet<String>,
+            posts: Vec<(String, Value)>,
+            gets: Vec<String>,
+        }
+        impl FleetTransport for FleetCluster {
+            fn post_json_detailed(&mut self, url: &str, body: &Value) -> Result<Value, FleetError> {
+                let base = url.trim_end_matches("/generate").to_string();
+                let mut st = self.state.borrow_mut();
+                if st.down.contains(&base) {
+                    return Err(FleetError::Connection("node down".into()));
+                }
+                st.posts.push((base, body.clone()));
+                let id = st.posts.len();
+                Ok(json::obj(vec![("job_id", json::s(format!("job-{id}")))]))
+            }
+            fn post_json(&mut self, url: &str, body: &Value) -> Result<Value, String> {
+                self.post_json_detailed(url, body).map_err(|e| e.to_string())
+            }
+            fn get_json_detailed(&mut self, url: &str) -> Result<Value, FleetError> {
+                let mut st = self.state.borrow_mut();
+                st.gets.push(url.to_string());
+                let base = url.split("/health").next()
+                    .and_then(|s| s.split("/models").next())
+                    .and_then(|s| s.split("/job/").next())
+                    .unwrap_or("")
+                    .to_string();
+                if st.down.contains(&base) {
+                    return Err(FleetError::Connection("connect refused".into()));
+                }
+                if url.ends_with("/health") {
+                    let (active, claimed, total) = st.lanes[&base];
+                    return Ok(json::obj(vec![
+                        ("capabilities", Value::Arr(vec![json::s("chat")])),
+                        ("lanes", json::obj(vec![
+                            ("lanes_active", Value::Int(active as i64)),
+                            ("slots_claimed", Value::Int(claimed as i64)),
+                            ("slots_free", Value::Int(total.saturating_sub(claimed) as i64)),
+                            ("slots_total", Value::Int(total as i64)),
+                            ("context_per_slot", Value::Int(65_536)),
+                        ])),
+                    ]));
+                }
+                if url.ends_with("/models") {
+                    let model_id = st.models[&base].clone();
+                    return Ok(json::obj(vec![("models", Value::Arr(vec![
+                        json::obj(vec![
+                            ("id", json::s(model_id)),
+                            ("domain", json::s("chat")),
+                            ("available", Value::Bool(true)),
+                            ("state", json::s("loaded")),
+                        ]),
+                        json::obj(vec![
+                            ("id", json::s("qwen3.8-27b")),
+                            ("domain", json::s("chat")),
+                            ("available", Value::Bool(true)),
+                            ("state", json::s("loaded")),
+                        ]),
+                    ]))]));
+                }
+                Ok(json::obj(vec![
+                    ("state", json::s("done")),
+                    ("partial_text", json::s("\n</think>\n\nok")),
+                    ("text", json::s("")),
+                ]))
+            }
+            fn get_json(&mut self, url: &str) -> Result<Value, String> {
+                self.get_json_detailed(url).map_err(|e| e.to_string())
+            }
+        }
+
+        let n1 = "http://192.0.2.31:8123".to_string();
+        let n2 = "http://192.0.2.32:8123".to_string();
+        let n3 = "http://192.0.2.33:8123".to_string();
+        let cluster = FleetCluster {
+            state: Rc::new(RefCell::new(ClusterState {
+                lanes: std::collections::HashMap::from([
+                    (n1.clone(), (1, 1, 2)),  // 1 free slot
+                    (n2.clone(), (1, 2, 12)), // 10 free slots (highest!)
+                    (n3.clone(), (0, 1, 4)),  // 3 free slots
+                ]),
+                models: std::collections::HashMap::from([
+                    (n1.clone(), "qwen4-35b-a3b-iq4xs".into()),
+                    (n2.clone(), "qwen4-35b-a3b-q8".into()),
+                    (n3.clone(), "qwen4-35b-a3b-q4".into()),
+                ]),
+                down: HashSet::new(),
+                posts: Vec::new(),
+                gets: Vec::new(),
+            })),
+        };
+        let bases = vec![n1.clone(), n2.clone(), n3.clone()];
+        let cache = Arc::new(FleetPickCache::new());
+
+        // Turn 1: picks n2 (most free slots) and chooses Qwen4 ahead of Qwen3.8.
+        let mut p1 = FleetQwenChatProvider::with_pick_cache(cluster.clone(), bases.clone(), cache.clone())
+            .with_session_id(Some("coder-alpha".into()));
+        p1.begin_turn(&TurnInput::new("SYS", vec![user("turn 1")])).unwrap();
+        assert_eq!(cluster.state.borrow().posts[0].0, n2);
+        assert_eq!(
+            cluster.state.borrow().posts[0].1.get("model").and_then(Value::as_str),
+            Some("qwen4-35b-a3b-q8")
+        );
+        assert_eq!(cache.pinned_base_for_session("coder-alpha").as_deref(), Some(n2.as_str()));
+
+        // Turn 2 from a reconstructed provider with the same session_id + shared cache hits n2 with ZERO re-probes!
+        let gets_before = cluster.state.borrow().gets.len();
+        let mut p1_resumed = FleetQwenChatProvider::with_pick_cache(cluster.clone(), bases.clone(), cache.clone())
+            .with_session_id(Some("coder-alpha".into()));
+        p1_resumed.begin_turn(&TurnInput::new("SYS", vec![user("turn 2")])).unwrap();
+        assert_eq!(cluster.state.borrow().gets.len(), gets_before, "sticky cache avoids re-probing");
+        assert_eq!(cluster.state.borrow().posts[1].0, n2);
+
+        // Failover: when n2 goes down and is marked dead, coder-alpha moves to n3 (next most free slots: 3 > 1).
+        cluster.state.borrow_mut().down.insert(n2.clone());
+        cache.mark_dead(&n2);
+        assert_eq!(cache.pinned_base_for_session("coder-alpha"), None);
+        let mut p1_failover = FleetQwenChatProvider::with_pick_cache(cluster.clone(), bases, cache.clone())
+            .with_session_id(Some("coder-alpha".into()));
+        p1_failover.begin_turn(&TurnInput::new("SYS", vec![user("turn 3")])).unwrap();
+        assert_eq!(cluster.state.borrow().posts[2].0, n3);
+        assert_eq!(
+            cluster.state.borrow().posts[2].1.get("model").and_then(Value::as_str),
+            Some("qwen4-35b-a3b-q4")
+        );
+        assert_eq!(cache.pinned_base_for_session("coder-alpha").as_deref(), Some(n3.as_str()));
     }
 }
 

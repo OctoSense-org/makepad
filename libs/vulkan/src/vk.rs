@@ -54,6 +54,7 @@ pub const KHR_DISPLAY_NAME: &CStr = c"VK_KHR_display";
 pub const KHR_DRIVER_PROPERTIES_NAME: &CStr = c"VK_KHR_driver_properties";
 pub const KHR_EXTERNAL_MEMORY_FD_NAME: &CStr = c"VK_KHR_external_memory_fd";
 pub const KHR_EXTERNAL_SEMAPHORE_FD_NAME: &CStr = c"VK_KHR_external_semaphore_fd";
+pub const KHR_FORMAT_FEATURE_FLAGS_2_NAME: &CStr = c"VK_KHR_format_feature_flags2";
 pub const KHR_IMAGE_FORMAT_LIST_NAME: &CStr = c"VK_KHR_image_format_list";
 pub const KHR_PRESENT_ID_NAME: &CStr = c"VK_KHR_present_id";
 pub const KHR_PRESENT_WAIT_NAME: &CStr = c"VK_KHR_present_wait";
@@ -3301,8 +3302,19 @@ pub struct BlendFactor(pub i32);
 impl BlendFactor {
     pub const fn from_raw(value: i32) -> Self { Self(value) }
     pub const fn as_raw(self) -> i32 { self.0 }
+    pub const CONSTANT_COLOR: Self = Self(10 as i32);
+    pub const DST_ALPHA: Self = Self(8 as i32);
+    pub const DST_COLOR: Self = Self(4 as i32);
     pub const ONE: Self = Self(1 as i32);
+    pub const ONE_MINUS_CONSTANT_COLOR: Self = Self(11 as i32);
+    pub const ONE_MINUS_DST_ALPHA: Self = Self(9 as i32);
+    pub const ONE_MINUS_DST_COLOR: Self = Self(5 as i32);
     pub const ONE_MINUS_SRC_ALPHA: Self = Self(7 as i32);
+    pub const ONE_MINUS_SRC_COLOR: Self = Self(3 as i32);
+    pub const SRC_ALPHA: Self = Self(6 as i32);
+    pub const SRC_ALPHA_SATURATE: Self = Self(14 as i32);
+    pub const SRC_COLOR: Self = Self(2 as i32);
+    pub const ZERO: Self = Self(0 as i32);
 }
 impl core::fmt::Debug for BlendFactor { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
 match self.0 {
@@ -3336,6 +3348,9 @@ impl BlendOp {
     pub const fn as_raw(self) -> i32 { self.0 }
     pub const ADD: Self = Self(0 as i32);
     pub const MAX: Self = Self(4 as i32);
+    pub const MIN: Self = Self(3 as i32);
+    pub const REVERSE_SUBTRACT: Self = Self(2 as i32);
+    pub const SUBTRACT: Self = Self(1 as i32);
 }
 impl core::fmt::Debug for BlendOp { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
 match self.0 {
@@ -3716,6 +3731,26 @@ match self.0 {
 }
 } }
 #[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ClearAttachment {
+    pub aspect_mask: ImageAspectFlags,
+    pub color_attachment: u32,
+    pub clear_value: ClearValue,
+}
+impl Default for ClearAttachment { fn default() -> Self {
+    unsafe { core::mem::zeroed() }
+} }
+unsafe impl Send for ClearAttachment {}
+unsafe impl Sync for ClearAttachment {}
+impl ClearAttachment {
+    #[inline]
+    pub fn aspect_mask(mut self, value: ImageAspectFlags) -> Self { self.aspect_mask = value; self }
+    #[inline]
+    pub fn color_attachment(mut self, value: u32) -> Self { self.color_attachment = value; self }
+    #[inline]
+    pub fn clear_value(mut self, value: ClearValue) -> Self { self.clear_value = value; self }
+}
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub union ClearColorValue {
     pub float32: [f32; 4 as usize],
@@ -3744,6 +3779,26 @@ impl ClearDepthStencilValue {
     pub fn depth(mut self, value: f32) -> Self { self.depth = value; self }
     #[inline]
     pub fn stencil(mut self, value: u32) -> Self { self.stencil = value; self }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ClearRect {
+    pub rect: Rect2D,
+    pub base_array_layer: u32,
+    pub layer_count: u32,
+}
+impl Default for ClearRect { fn default() -> Self {
+    unsafe { core::mem::zeroed() }
+} }
+unsafe impl Send for ClearRect {}
+unsafe impl Sync for ClearRect {}
+impl ClearRect {
+    #[inline]
+    pub fn rect(mut self, value: Rect2D) -> Self { self.rect = value; self }
+    #[inline]
+    pub fn base_array_layer(mut self, value: u32) -> Self { self.base_array_layer = value; self }
+    #[inline]
+    pub fn layer_count(mut self, value: u32) -> Self { self.layer_count = value; self }
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -4079,8 +4134,14 @@ pub struct CompareOp(pub i32);
 impl CompareOp {
     pub const fn from_raw(value: i32) -> Self { Self(value) }
     pub const fn as_raw(self) -> i32 { self.0 }
+    pub const ALWAYS: Self = Self(7 as i32);
+    pub const EQUAL: Self = Self(2 as i32);
     pub const GREATER: Self = Self(4 as i32);
+    pub const GREATER_OR_EQUAL: Self = Self(6 as i32);
+    pub const LESS: Self = Self(1 as i32);
     pub const LESS_OR_EQUAL: Self = Self(3 as i32);
+    pub const NEVER: Self = Self(0 as i32);
+    pub const NOT_EQUAL: Self = Self(5 as i32);
 }
 impl core::fmt::Debug for CompareOp { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
 match self.0 {
@@ -4356,6 +4417,7 @@ impl CullModeFlags {
     pub const fn from_raw(value: u32) -> Self { Self(value) }
     pub const fn as_raw(self) -> u32 { self.0 }
     pub const BACK: Self = Self(2 as u32);
+    pub const FRONT: Self = Self(1 as u32);
     pub const NONE: Self = Self(0 as u32);
     #[inline]
     pub const fn from_bits_retain(value: u32) -> Self { Self(value) }
@@ -6113,6 +6175,7 @@ impl Format {
     pub const A2B10G10R10_UNORM_PACK32: Self = Self(64 as i32);
     pub const A8B8G8R8_UNORM_PACK32: Self = Self(51 as i32);
     pub const ASTC_4X4_UNORM_BLOCK: Self = Self(157 as i32);
+    pub const B10G11R11_UFLOAT_PACK32: Self = Self(122 as i32);
     pub const B8G8R8A8_SRGB: Self = Self(50 as i32);
     pub const B8G8R8A8_UNORM: Self = Self(44 as i32);
     pub const BC5_UNORM_BLOCK: Self = Self(141 as i32);
@@ -6654,6 +6717,7 @@ pub struct FrontFace(pub i32);
 impl FrontFace {
     pub const fn from_raw(value: i32) -> Self { Self(value) }
     pub const fn as_raw(self) -> i32 { self.0 }
+    pub const CLOCKWISE: Self = Self(1 as i32);
     pub const COUNTER_CLOCKWISE: Self = Self(0 as i32);
 }
 impl core::fmt::Debug for FrontFace { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -7281,6 +7345,7 @@ impl ImageUsageFlags {
     pub const STORAGE: Self = Self(8 as u32);
     pub const TRANSFER_DST: Self = Self(2 as u32);
     pub const TRANSFER_SRC: Self = Self(1 as u32);
+    pub const TRANSIENT_ATTACHMENT: Self = Self(64 as u32);
     pub const VIDEO_ENCODE_DPB_KHR: Self = Self(32768 as u32);
     pub const VIDEO_ENCODE_QUANTIZATION_DELTA_MAP_KHR: Self = Self(33554432 as u32);
     pub const VIDEO_ENCODE_SRC_KHR: Self = Self(16384 as u32);
@@ -7970,6 +8035,7 @@ impl MemoryPropertyFlags {
     pub const HOST_CACHED: Self = Self(8 as u32);
     pub const HOST_COHERENT: Self = Self(4 as u32);
     pub const HOST_VISIBLE: Self = Self(2 as u32);
+    pub const LAZILY_ALLOCATED: Self = Self(16 as u32);
     pub const PROTECTED: Self = Self(32 as u32);
     #[inline]
     pub const fn from_bits_retain(value: u32) -> Self { Self(value) }
@@ -11205,6 +11271,7 @@ impl PresentModeKHR {
     pub const fn from_raw(value: i32) -> Self { Self(value) }
     pub const fn as_raw(self) -> i32 { self.0 }
     pub const FIFO: Self = Self(2 as i32);
+    pub const MAILBOX: Self = Self(1 as i32);
 }
 impl core::fmt::Debug for PresentModeKHR { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
 match self.0 {
@@ -11224,7 +11291,11 @@ pub struct PrimitiveTopology(pub i32);
 impl PrimitiveTopology {
     pub const fn from_raw(value: i32) -> Self { Self(value) }
     pub const fn as_raw(self) -> i32 { self.0 }
+    pub const LINE_LIST: Self = Self(1 as i32);
+    pub const LINE_STRIP: Self = Self(2 as i32);
+    pub const POINT_LIST: Self = Self(0 as i32);
     pub const TRIANGLE_LIST: Self = Self(3 as i32);
+    pub const TRIANGLE_STRIP: Self = Self(4 as i32);
 }
 impl core::fmt::Debug for PrimitiveTopology { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
 match self.0 {
@@ -12760,6 +12831,14 @@ pub struct StencilOp(pub i32);
 impl StencilOp {
     pub const fn from_raw(value: i32) -> Self { Self(value) }
     pub const fn as_raw(self) -> i32 { self.0 }
+    pub const DECREMENT_AND_CLAMP: Self = Self(4 as i32);
+    pub const DECREMENT_AND_WRAP: Self = Self(7 as i32);
+    pub const INCREMENT_AND_CLAMP: Self = Self(3 as i32);
+    pub const INCREMENT_AND_WRAP: Self = Self(6 as i32);
+    pub const INVERT: Self = Self(5 as i32);
+    pub const KEEP: Self = Self(0 as i32);
+    pub const REPLACE: Self = Self(2 as i32);
+    pub const ZERO: Self = Self(1 as i32);
 }
 impl core::fmt::Debug for StencilOp { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
 match self.0 {

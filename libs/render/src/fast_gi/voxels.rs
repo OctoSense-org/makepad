@@ -15,12 +15,80 @@
 //! owns a CPU mirror of the three voxel images; the UI thread copies the
 //! changed rows of a finished job into the GPU textures.
 use super::*;
+use crate::texture_restore::TAIL_EDGE;
+use makepad_draw::makepad_platform::CompressedTextureFormat;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 /// Voxels per brick edge: the unit of scrolling and of edit invalidation.
 pub(crate) const BRICK: usize = 8;
 /// z slices laid side by side per texture row of a level.
 pub(crate) const TILE_COLUMNS: usize = 8;
+
+/// The shader tests normalized BGRA8 alpha with `w > 0.5`.
+fn albedo_is_solid(texel: u32) -> bool { texel >> 24 >= 128 }
+
+#[derive(Clone)]
+pub(super) enum ImagePixels {
+    Bgra(Vec<u32>),
+    Blocks { format: CompressedTextureFormat, bytes: Vec<u8>, decoded: OnceLock<Option<Vec<u32>>> },
+}
+
+impl ImagePixels {
+    /// Resident 32-bit words, including decoded texels once the voxel worker has used them.
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Bgra(words) => words.len(),
+            Self::Blocks { bytes, decoded, .. } =>
+                bytes.len() / 4 + decoded.get().and_then(Option::as_ref).map_or(0, Vec::len),
+        }
+    }
+}
+
+/// One albedo level, copied from the texture bound to this draw.
+#[derive(Clone)]
+pub struct MeshImage(usize, usize, pub(super) ImagePixels);
+
+impl MeshImage {
+    pub(crate) fn bgra((w, h, words): (usize, usize, Vec<u32>)) -> Self {
+        Self(w, h, ImagePixels::Bgra(words))
+    }
+
+    pub(crate) fn compressed(w: usize, h: usize, format: CompressedTextureFormat, blocks: &[u8]) -> Self {
+        Self(w, h, ImagePixels::Blocks { format, bytes: blocks.to_vec(), decoded: OnceLock::new() })
+    }
+
+    /// The dimensions and BGRA texels. The first read on the voxel worker decodes a block
+    /// image. A failed block leaves the whole image absent on later reads too.
+    pub fn texels(&self) -> Option<(usize, usize, &[u32])> {
+        let (w, h) = (self.0, self.1);
+        let words = match &self.2 {
+            ImagePixels::Bgra(words) => words.as_slice(),
+            ImagePixels::Blocks { format, bytes, decoded } => decoded.get_or_init(|| {
+                let blocks_wide = w.div_ceil(4);
+                let mut words = vec![0; w * h];
+                for (i, block) in bytes.chunks_exact(16).enumerate() {
+                    let block: &[u8; 16] = block.try_into().ok()?;
+                    let texels = match format {
+                        CompressedTextureFormat::Astc4x4 => makepad_texcomp::astc::decode_block(block)?,
+                        // BC7's reserved mode byte has no endpoints to decode.
+                        CompressedTextureFormat::Bc7 if block[0] != 0 => makepad_texcomp::bc7::decode_block(block),
+                        _ => return None,
+                    };
+                    let (x, y) = (4 * (i % blocks_wide), 4 * (i / blocks_wide));
+                    for dy in 0..4.min(h - y) {
+                        for dx in 0..4.min(w - x) {
+                            let [r, g, b, a] = texels[dy * 4 + dx];
+                            words[(y + dy) * w + x + dx] = u32::from_le_bytes([b, g, r, a]);
+                        }
+                    }
+                }
+                Some(words)
+            }).as_deref()?,
+        };
+        Some((w, h, words))
+    }
+}
 
 /// A render mesh copied once and shared by every instance that draws it.
 #[derive(Clone)]
@@ -30,8 +98,8 @@ pub struct Mesh {
     pub stride: usize,
     /// -1 uniform white; 5 packed model colour (uv pair at 4); 8 unpacked rgb.
     pub color_lane: i32,
-    /// A small copy of the albedo texture (BGRA u32), sampled per vertex.
-    pub image: Option<(usize, usize, Vec<u32>)>,
+    /// A small copy of the albedo texture, sampled per vertex.
+    pub image: Option<MeshImage>,
     pub lo: Vec3f,
     pub hi: Vec3f,
     /// Content hash: a regenerated but identical mesh is not an edit.
@@ -40,6 +108,10 @@ pub struct Mesh {
 
 impl Mesh {
     pub fn new(vertices: Vec<f32>, indices: Vec<u32>, stride: usize, color_lane: i32, image: Option<(usize, usize, Vec<u32>)>) -> Option<Self> {
+        Self::with_image(vertices, indices, stride, color_lane, image.map(MeshImage::bgra))
+    }
+
+    pub(crate) fn with_image(vertices: Vec<f32>, indices: Vec<u32>, stride: usize, color_lane: i32, image: Option<MeshImage>) -> Option<Self> {
         let lane_ok = match color_lane { -1 => true, 5 => stride >= 6, l => l >= 0 && stride >= l as usize + 3 };
         if stride < 3 || !lane_ok { return None; }
         let count = vertices.len() / stride;
@@ -55,22 +127,32 @@ impl Mesh {
         let mut h = 0xcbf2_9ce4_8422_2325u64 ^ ((stride as u64) << 8) ^ (color_lane as u64);
         for v in &vertices { h = (h ^ v.to_bits() as u64).wrapping_mul(0x100_0000_01b3); }
         for i in &indices { h = (h ^ *i as u64).wrapping_mul(0x100_0000_01b3); }
-        if let Some((w, hh, px)) = &image { h ^= (*w as u64) << 32 ^ *hh as u64; for p in px { h = (h ^ *p as u64).wrapping_mul(0x100_0000_01b3); } }
+        if let Some(MeshImage(w, height, pixels)) = &image {
+            h ^= (*w as u64) << 32 ^ *height as u64;
+            let mut mix = |value: u64| { h = (h ^ value).wrapping_mul(0x100_0000_01b3); };
+            match pixels {
+                ImagePixels::Bgra(words) => words.iter().for_each(|&p| mix(u64::from(p))),
+                ImagePixels::Blocks { format, bytes, .. } => {
+                    mix(*format as u64);
+                    bytes.iter().for_each(|&b| mix(u64::from(b)));
+                }
+            }
+        }
         Some(Self { vertices, indices, stride, color_lane, image, lo, hi, hash: h })
     }
 
     /// Authored (sRGB-encoded) vertex albedo; the shader decodes it when the
     /// host lights in linear space.
-    fn vertex_color(&self, v: &[f32]) -> Vec3f {
+    fn vertex_color(&self, v: &[f32], image: Option<(usize, usize, &[u32])>) -> Vec3f {
         match self.color_lane {
             5 => {
                 let bits = v[5].to_bits();
                 let mut c = vec3f((bits & 255) as f32, ((bits >> 8) & 255) as f32, ((bits >> 16) & 255) as f32) * (1.0 / 255.0);
-                if let Some((w, h, pixels)) = &self.image {
-                    if *w > 0 && *h > 0 {
+                if let Some((w, h, pixels)) = image {
+                    if w > 0 && h > 0 {
                         let (u, t) = makepad_draw::vector::unpack_pair_f16(v[4]);
-                        let x = (u.rem_euclid(1.0) * *w as f32) as usize;
-                        let y = (t.rem_euclid(1.0) * *h as f32) as usize;
+                        let x = (u.rem_euclid(1.0) * w as f32) as usize;
+                        let y = (t.rem_euclid(1.0) * h as f32) as usize;
                         if let Some(&px) = pixels.get(y.min(h - 1) * w + x.min(w - 1)) {
                             c = mul(c, vec3f(((px >> 16) & 255) as f32, ((px >> 8) & 255) as f32, (px & 255) as f32) * (1.0 / 255.0));
                         }
@@ -85,11 +167,10 @@ impl Mesh {
 }
 
 /// Downsample a texture for GI albedo: GI reads one colour per vertex, so a
-/// strided copy of at most `MAX_IMAGE`² texels is plenty and bounds memory.
+/// strided copy of at most `TAIL_EDGE`² texels is plenty and bounds memory.
 pub(crate) fn gi_image(width: usize, height: usize, data: &[u32]) -> Option<(usize, usize, Vec<u32>)> {
-    const MAX_IMAGE: usize = 128;
     if width == 0 || height == 0 || data.len() < width * height { return None; }
-    let (w, h) = (width.min(MAX_IMAGE), height.min(MAX_IMAGE));
+    let (w, h) = (width.min(TAIL_EDGE), height.min(TAIL_EDGE));
     let mut out = Vec::with_capacity(w * h);
     for y in 0..h { for x in 0..w { out.push(data[(y * height / h) * width + x * width / w]); } }
     Some((w, h, out))
@@ -166,12 +247,102 @@ impl Instance {
     pub(crate) fn triangles(&self) -> usize {
         match &self.solid { Solid::Mesh(m) => m.indices.len() / 3, Solid::Field(_) => 0 }
     }
+
+    pub(crate) fn overlaps(&self, (lo, hi): (Vec3f, Vec3f)) -> bool {
+        !(self.hi.x < lo.x || self.lo.x > hi.x || self.hi.y < lo.y || self.lo.y > hi.y
+            || self.hi.z < lo.z || self.lo.z > hi.z)
+    }
 }
 
-/// One scene state for the worker, limited to `region` around the camera.
+/// One scene state for the worker.
 pub(crate) struct Snapshot {
     pub instances: Vec<Instance>,
     pub triangles: usize,
+    /// The region used to filter the instances, if the scene was filtered.
+    pub region: Option<(Vec3f, Vec3f)>,
+}
+
+impl Snapshot {
+    /// Geometry bounds, not the camera's snapshot region or voxel window.
+    /// An empty scene keeps an inverted box so every finite ray endpoint
+    /// is outside it.
+    pub fn padded_bounds(&self, padding: f32) -> (Vec3f, Vec3f) {
+        let mut lo = vec3f(f32::MAX, f32::MAX, f32::MAX);
+        let mut hi = vec3f(f32::MIN, f32::MIN, f32::MIN);
+        for instance in &self.instances {
+            lo = vec3f(lo.x.min(instance.lo.x), lo.y.min(instance.lo.y), lo.z.min(instance.lo.z));
+            hi = vec3f(hi.x.max(instance.hi.x), hi.y.max(instance.hi.y), hi.z.max(instance.hi.z));
+        }
+        let pad = vec3f(padding, padding, padding);
+        (lo - pad, hi + pad)
+    }
+}
+
+/// Highest surface over each world XZ cell, including geometry beyond the
+/// resident voxel windows. Uncovered cells hold the padded scene floor.
+#[derive(Clone)]
+pub(crate) struct Skyline {
+    pub min: [f32; 2],
+    pub cell: f32,
+    pub width: usize,
+    pub height: usize,
+    pub heights: Vec<f32>,
+}
+
+impl Skyline {
+    fn same_map(&self, other: &Self) -> bool {
+        self.min.map(f32::to_bits) == other.min.map(f32::to_bits)
+            && self.cell.to_bits() == other.cell.to_bits()
+            && self.width == other.width
+            && self.height == other.height
+            && self.heights.iter().map(|h| h.to_bits()).eq(other.heights.iter().map(|h| h.to_bits()))
+    }
+
+    pub fn build(snapshot: &Snapshot, (lo, hi): (Vec3f, Vec3f), min_cell: f32) -> Self {
+        if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z {
+            return Self { min: [0.0; 2], cell: 1.0, width: 1, height: 1, heights: vec![lo.y] };
+        }
+        let (dx, dz) = (hi.x - lo.x, hi.z - lo.z);
+        let cell = (dx.max(dz) / 512.0).max(min_cell);
+        let width = ((dx / cell).ceil() as usize).max(1);
+        let height = ((dz / cell).ceil() as usize).max(1);
+        let mut map = Self { min: [lo.x, lo.z], cell, width, height, heights: vec![lo.y; width * height] };
+        let mut world = Vec::new();
+        for inst in &snapshot.instances {
+            match &inst.solid {
+                Solid::Field(_) => map.cover(inst.lo, inst.hi),
+                Solid::Mesh(mesh) => {
+                    world.clear();
+                    world.extend(mesh.vertices.chunks_exact(mesh.stride).map(|v| {
+                        point(&inst.transform, vec3f(v[0], v[1], v[2]))
+                    }));
+                    for ids in mesh.indices.chunks_exact(3) {
+                        let (a, b, c) = (world[ids[0] as usize], world[ids[1] as usize], world[ids[2] as usize]);
+                        let lo = Vec3f::min_componentwise(a, Vec3f::min_componentwise(b, c));
+                        let hi = Vec3f::max_componentwise(a, Vec3f::max_componentwise(b, c));
+                        map.cover(lo, hi);
+                    }
+                }
+            }
+        }
+        map
+    }
+
+    fn cover(&mut self, lo: Vec3f, hi: Vec3f) {
+        let index = |p: f32, min: f32, size: usize| {
+            (((p - min) / self.cell).floor() as usize).min(size - 1)
+        };
+        let x0 = index(lo.x, self.min[0], self.width);
+        let x1 = index(hi.x, self.min[0], self.width);
+        let z0 = index(lo.z, self.min[1], self.height);
+        let z1 = index(hi.z, self.min[1], self.height);
+        for z in z0..=z1 {
+            let row = z * self.width;
+            for height in &mut self.heights[row + x0..=row + x1] {
+                *height = height.max(hi.y);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -215,12 +386,34 @@ impl VoxelLayout {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Accum { color: Vec3f, normal: Vec3f, emission: Vec3f, weight: f32 }
+struct Accum { color: Vec3f, normal: Vec3f, emission: Vec3f, weight: f32, emissive_weight: f32 }
+
+impl Accum {
+    /// `weight` is surface area inside the voxel / voxel face area.
+    fn add(&mut self, color: Vec3f, normal: Vec3f, emission: Vec3f, weight: f32) {
+        self.color = self.color + color * weight;
+        self.normal = self.normal + normal * weight;
+        self.weight += weight;
+        let emission = vec3f(emission.x.max(0.0), emission.y.max(0.0), emission.z.max(0.0));
+        if emission.x > 0.0 || emission.y > 0.0 || emission.z > 0.0 {
+            self.emission = self.emission + emission * weight;
+            self.emissive_weight += weight;
+        }
+    }
+
+    fn covered_emission(&self) -> Vec3f {
+        // Area-weighted emissive radiance times min(emissive coverage, 1).
+        // Non-emissive surfaces affect albedo, not the emitter's coverage.
+        self.emission * (1.0 / self.emissive_weight.max(1.0))
+    }
+}
 
 /// What a finished job changed, for the UI thread to upload and to
 /// invalidate probes with.
 #[derive(Default)]
 pub(crate) struct VoxelUpdate {
+    /// First far-sky map, or a change to its grid or heights.
+    pub skyline: Option<Skyline>,
     /// Per level: whether its texture rows changed.
     pub levels: Vec<bool>,
     /// Per level: the first and last changed row of its band.
@@ -230,6 +423,10 @@ pub(crate) struct VoxelUpdate {
     pub needed: Vec<Option<Vec<bool>>>,
     /// World boxes of instances that changed (edit invalidation).
     pub dirty: Vec<(Vec3f, Vec3f)>,
+    /// A scene edit touched resident bricks, the far-sky map or the padded ray bounds.
+    pub edited: bool,
+    /// Every changed box entered or left because the snapshot region moved.
+    pub recentred: bool,
     pub bricks: usize,
     pub triangles: usize,
     pub ms: f64,
@@ -240,6 +437,7 @@ pub(crate) struct VoxelWorld {
     /// Per level: the window whose voxels the mirror holds.
     pub windows: Vec<Option<[i32; 3]>>,
     scene: Option<Arc<Snapshot>>,
+    skyline: Option<Skyline>,
     keys: HashMap<u64, u32>,
     pub albedo: Vec<u32>,
     pub normal: Vec<u32>,
@@ -262,10 +460,14 @@ fn key_counts(s: &Snapshot) -> HashMap<u64, u32> {
     m
 }
 
+/// Half-diagonal of a unit voxel (`sqrt(3)/2` rounded up) used by `voxelize_field`
+/// to rasterize 1-Lipschitz fields, and symmetrically to pad dirty-brick bounds.
+const FIELD_HALF_DIAG_RATIO: f32 = 0.87;
+
 impl VoxelWorld {
     pub fn new(layout: VoxelLayout) -> Self {
         let n = layout.width() * layout.height();
-        Self { layout, windows: vec![None; layout.levels], scene: None, keys: HashMap::new(),
+        Self { layout, windows: vec![None; layout.levels], scene: None, skyline: None, keys: HashMap::new(),
             albedo: vec![0; n], normal: vec![0; n], emission: vec![0; n], accum: Vec::new(), track_needed: false }
     }
 
@@ -273,18 +475,44 @@ impl VoxelWorld {
     pub fn update(&mut self, scene: Option<Arc<Snapshot>>, windows: &[[i32; 3]]) -> VoxelUpdate {
         let start = Cx::monotonic_now();
         let mut out = VoxelUpdate { levels: vec![false; self.layout.levels], rows: vec![None; self.layout.levels], needed: vec![None; self.layout.levels], ..Default::default() };
+        let mut dirty_is_field = Vec::new();
         if let Some(new) = scene {
             // Multiset diff: an instance present in both (same key) is
             // untouched, whatever its position in the list.
             let new_keys = key_counts(&new);
+            let mut world_diff = false;
             if let Some(old) = &self.scene {
-                let mut remaining = new_keys.clone();
-                for i in &old.instances {
-                    match remaining.get_mut(&i.key) { Some(n) if *n > 0 => *n -= 1, _ => out.dirty.push((i.lo, i.hi)) }
+                for (from, other, other_keys) in [(old, &new, &new_keys), (&new, old, &self.keys)] {
+                    // With two filtered snapshots, a missing instance is a world
+                    // change only if the other region would have included it.
+                    let other_region = from.region.and(other.region);
+                    let mut remaining = other_keys.clone();
+                    for i in &from.instances {
+                        match remaining.get_mut(&i.key) {
+                            Some(n) if *n > 0 => *n -= 1,
+                            _ => {
+                                out.dirty.push((i.lo, i.hi));
+                                dirty_is_field.push(matches!(i.solid, Solid::Field(_)));
+                                world_diff |= other_region.is_none_or(|r| i.overlaps(r));
+                            }
+                        }
+                    }
                 }
-                let mut remaining = self.keys.clone();
-                for i in &new.instances {
-                    match remaining.get_mut(&i.key) { Some(n) if *n > 0 => *n -= 1, _ => out.dirty.push((i.lo, i.hi)) }
+                out.recentred = !out.dirty.is_empty() && !world_diff;
+            }
+            // Newly exposed probes trace against the current snapshot, including
+            // changes to its far field caused solely by the region moving.
+            if self.scene.is_none() || !out.dirty.is_empty() {
+                let coarsest = self.layout.voxel_size(self.layout.levels - 1);
+                let bounds = new.padded_bounds(coarsest);
+                let map = Skyline::build(&new, bounds, coarsest);
+                let changed = self.skyline.as_ref().is_none_or(|last| !last.same_map(&map));
+                // The trace also tests the exact bounds, even when the map rounds to the same grid.
+                out.edited = world_diff && (changed
+                    || self.scene.as_ref().is_some_and(|old| old.padded_bounds(coarsest) != bounds));
+                if changed {
+                    out.skyline = Some(map.clone());
+                    self.skyline = Some(map);
                 }
             }
             self.keys = new_keys;
@@ -303,14 +531,18 @@ impl VoxelWorld {
                 if !covered { flags[x + b[0] * (y + b[1] * z)] = true; any = true; }
             }}}
             let v = self.layout.voxel_size(level);
-            for (lo, hi) in &out.dirty {
-                let a = [lo.x, lo.y, lo.z]; let c = [hi.x, hi.y, hi.z];
+            let hv = v * FIELD_HALF_DIAG_RATIO;
+            for ((lo, hi), &is_field) in out.dirty.iter().zip(&dirty_is_field) {
+                let pad = if is_field { hv } else { 0.0 };
+                let a = [lo.x - pad, lo.y - pad, lo.z - pad];
+                let c = [hi.x + pad, hi.y + pad, hi.z + pad];
                 let range = [0, 1, 2].map(|k| {
                     let l = ((a[k] / v).floor() as i32 - win[k]).div_euclid(BRICK as i32).max(0);
                     let h = ((c[k] / v).floor() as i32 - win[k]).div_euclid(BRICK as i32).min(b[k] as i32 - 1);
                     (l, h)
                 });
                 for z in range[2].0..=range[2].1 { for y in range[1].0..=range[1].1 { for x in range[0].0..=range[0].1 {
+                    out.edited = true;
                     flags[x as usize + b[0] * (y as usize + b[1] * z as usize)] = true; any = true;
                 }}}
             }
@@ -353,7 +585,7 @@ impl VoxelWorld {
         let mut out = vec![false; g[0] * g[1] * g[2]];
         for z in 0..d[2] as i32 { for y in 0..d[1] as i32 { for x in 0..d[0] as i32 {
             let c = [win[0] + x, win[1] + y, win[2] + z];
-            if self.albedo[self.layout.texel(level, c)] >> 24 == 0 { continue; }
+            if !albedo_is_solid(self.albedo[self.layout.texel(level, c)]) { continue; }
             let r = [0, 1, 2].map(|a| {
                 let l = (c[a] as f32 + 0.5) * 0.25 - self.layout.home[a];
                 let lo = ((l - 0.35).floor() as i32 - org[a]).max(0);
@@ -378,7 +610,7 @@ impl VoxelWorld {
         let m = &inst.transform.v;
         let scale = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt().max(1e-12);
         // World half diagonals of a voxel and a brick.
-        let hv = v * 0.87;
+        let hv = v * FIELD_HALF_DIAG_RATIO;
         let hb = hv * BRICK as f32;
         let (cover_lo, cover_hi) = (inst.lo - vec3f(hb, hb, hb), inst.hi + vec3f(hb, hb, hb));
         let voxel_world = |x: i32, y: i32, z: i32| vec3f((win[0] + x) as f32 + 0.5, (win[1] + y) as f32 + 0.5, (win[2] + z) as f32 + 0.5) * v;
@@ -406,8 +638,9 @@ impl VoxelWorld {
                 let c = albedo * diffuse;
                 for z in 0..brick { for y in 0..brick { for x in 0..brick {
                     let a = &mut self.accum[cell(x, y, z)];
-                    a.color = a.color + c; a.weight += 1.0;
-                    a.emission = vec3f(a.emission.x.max(emission.x), a.emission.y.max(emission.y), a.emission.z.max(emission.z));
+                    // Distance fields supply no sub-voxel surface area;
+                    // retain their full-cell coverage approximation.
+                    a.add(c, Vec3f::default(), emission, 1.0);
                 }}}
                 continue;
             }
@@ -438,8 +671,7 @@ impl VoxelWorld {
                 };
                 let c = albedo * diffuse;
                 let a = &mut self.accum[cell(x, y, z)];
-                a.color = a.color + c; a.normal = a.normal + n; a.weight += 1.0;
-                a.emission = vec3f(a.emission.x.max(emission.x), a.emission.y.max(emission.y), a.emission.z.max(emission.z));
+                a.add(c, n, emission, 1.0);
             }}}
         }}}
     }
@@ -450,6 +682,7 @@ impl VoxelWorld {
         let b = d.map(|d| d / BRICK);
         let v = layout.voxel_size(level);
         let half = v * 0.5;
+        let inverse_face_area = 1.0 / (v * v);
         self.accum.clear();
         self.accum.resize(layout.level_voxels(), Accum::default());
         let (wlo, whi) = layout.window_box(level, win);
@@ -457,11 +690,17 @@ impl VoxelWorld {
         if let Some(scene) = self.scene.clone() {
             let mut world = Vec::new();
             let mut colors = Vec::new();
+            let hv = v * FIELD_HALF_DIAG_RATIO;
             for inst in &scene.instances {
-                if inst.hi.x < wlo.x || inst.lo.x > whi.x || inst.hi.y < wlo.y || inst.lo.y > whi.y || inst.hi.z < wlo.z || inst.lo.z > whi.z { continue; }
+                // Fields mark voxels solid within `hv` outside `[lo, hi]`, so pad
+                // their window/brick overlap by the same half-diagonal.
+                let pad = if matches!(inst.solid, Solid::Field(_)) { hv } else { 0.0 };
+                let ilo = inst.lo - vec3f(pad, pad, pad);
+                let ihi = inst.hi + vec3f(pad, pad, pad);
+                if ihi.x < wlo.x || ilo.x > whi.x || ihi.y < wlo.y || ilo.y > whi.y || ihi.z < wlo.z || ilo.z > whi.z { continue; }
                 // Skip instances that touch no flagged brick at all.
-                let lo_b = [inst.lo.x, inst.lo.y, inst.lo.z].iter().enumerate().map(|(a, p)| (((p / v).floor() as i32 - win[a]).div_euclid(BRICK as i32)).clamp(0, b[a] as i32 - 1)).collect::<Vec<_>>();
-                let hi_b = [inst.hi.x, inst.hi.y, inst.hi.z].iter().enumerate().map(|(a, p)| (((p / v).floor() as i32 - win[a]).div_euclid(BRICK as i32)).clamp(0, b[a] as i32 - 1)).collect::<Vec<_>>();
+                let lo_b = [ilo.x, ilo.y, ilo.z].iter().enumerate().map(|(a, p)| (((p / v).floor() as i32 - win[a]).div_euclid(BRICK as i32)).clamp(0, b[a] as i32 - 1)).collect::<Vec<_>>();
+                let hi_b = [ihi.x, ihi.y, ihi.z].iter().enumerate().map(|(a, p)| (((p / v).floor() as i32 - win[a]).div_euclid(BRICK as i32)).clamp(0, b[a] as i32 - 1)).collect::<Vec<_>>();
                 let mut touches = false;
                 'scan: for z in lo_b[2]..=hi_b[2] { for y in lo_b[1]..=hi_b[1] { for x in lo_b[0]..=hi_b[0] {
                     if flags[x as usize + b[0] * (y as usize + b[1] * z as usize)] { touches = true; break 'scan; }
@@ -472,9 +711,10 @@ impl VoxelWorld {
                     Solid::Field(field) => { self.voxelize_field(inst, field, level, win, flags); continue; }
                 };
                 world.clear(); colors.clear();
+                let image = mesh.image.as_ref().and_then(MeshImage::texels);
                 for vtx in mesh.vertices.chunks_exact(mesh.stride) {
                     world.push(point(&inst.transform, vec3f(vtx[0], vtx[1], vtx[2])));
-                    colors.push(mesh.vertex_color(vtx));
+                    colors.push(mesh.vertex_color(vtx, image));
                 }
                 for ids in mesh.indices.chunks_exact(3) {
                     let p = [world[ids[0] as usize], world[ids[1] as usize], world[ids[2] as usize]];
@@ -497,9 +737,10 @@ impl VoxelWorld {
                         if !flags[x / BRICK + b[0] * (y / BRICK + b[1] * (z / BRICK))] { continue; }
                         let center = vec3f((win[0] + x as i32) as f32 + 0.5, (win[1] + y as i32) as f32 + 0.5, (win[2] + z as i32) as f32 + 0.5) * v;
                         if !single && !tri_box_overlap(center, half, p) { continue; }
+                        let weight = tri_box_area(center, half, p) * inverse_face_area;
+                        if weight <= 0.0 { continue; }
                         let a = &mut self.accum[x + d[0] * (y + d[1] * z)];
-                        a.color = a.color + c; a.normal = a.normal + n; a.weight += 1.0;
-                        a.emission = vec3f(a.emission.x.max(inst.emission.x), a.emission.y.max(inst.emission.y), a.emission.z.max(inst.emission.z));
+                        a.add(c, n, inst.emission, weight);
                     }}}
                 }
             }
@@ -510,13 +751,15 @@ impl VoxelWorld {
         for bz in 0..b[2] { for by in 0..b[1] { for bx in 0..b[0] {
             if !flags[bx + b[0] * (by + b[1] * bz)] { continue; }
             bricks += 1;
+            let mut occupied = [[[false; 2]; 2]; 2];
             for z in bz * BRICK..(bz + 1) * BRICK { for y in by * BRICK..(by + 1) * BRICK { for x in bx * BRICK..(bx + 1) * BRICK {
                 let a = self.accum[x + d[0] * (y + d[1] * z)];
                 let t = layout.texel(level, [win[0] + x as i32, win[1] + y as i32, win[2] + z as i32]);
                 if a.weight > 0.0 {
+                    occupied[z / 4 % 2][y / 4 % 2][x / 4 % 2] = true;
                     let c = a.color * (1.0 / a.weight);
                     let n = a.normal * (1.0 / a.weight);
-                    let e = a.emission;
+                    let e = a.covered_emission();
                     self.albedo[t] = pack(c.x, c.y, c.z, 255);
                     self.normal[t] = pack(n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, n.z * 0.5 + 0.5, 255);
                     // Hue (authored encoding) + intensity m/(1+m) in alpha.
@@ -525,6 +768,20 @@ impl VoxelWorld {
                 } else {
                     self.albedo[t] = 0; self.normal[t] = 0; self.emission[t] = 0;
                 }
+            }}}
+            // Empty cells in an occupied 4-brick keep alpha 0. Stamp the
+            // wholly empty 4-bricks with 32, or 64 if the whole 8-brick is empty.
+            let empty = if occupied == [[[false; 2]; 2]; 2] { 64 << 24 } else { 32 << 24 };
+            for (sz, plane) in occupied.iter().enumerate() { for (sy, row) in plane.iter().enumerate() { for (sx, &solid) in row.iter().enumerate() {
+                if solid { continue; }
+                let x = win[0] + (bx * BRICK + sx * 4) as i32;
+                let y = win[1] + (by * BRICK + sy * 4) as i32;
+                let z = win[2] + (bz * BRICK + sz * 4) as i32;
+                for dz in 0..4 { for dy in 0..4 {
+                    // An aligned 4-cell row is contiguous even in the wrapped texture.
+                    let t = layout.texel(level, [x, y + dy, z + dz]);
+                    self.albedo[t..t + 4].fill(empty);
+                }}
             }}}
         }}}
         (bricks, triangles)
@@ -535,8 +792,50 @@ impl VoxelWorld {
     pub fn solid(&self, level: usize, c: [i32; 3]) -> Option<bool> {
         let w = self.windows[level]?;
         if (0..3).any(|a| c[a] < w[a] || c[a] >= w[a] + self.layout.dims[a] as i32) { return None; }
-        Some(self.albedo[self.layout.texel(level, c)] >> 24 != 0)
+        Some(albedo_is_solid(self.albedo[self.layout.texel(level, c)]))
     }
+}
+
+/// Area of the triangle clipped to the voxel's six planes, in world units.
+fn tri_box_area(center: Vec3f, half: f32, tri: [Vec3f; 3]) -> f32 {
+    let tri = tri.map(|p| p - center);
+    if tri.iter().all(|p| p.x.abs() <= half && p.y.abs() <= half && p.z.abs() <= half) {
+        return Vec3f::cross(tri[1] - tri[0], tri[2] - tri[0]).length() * 0.5;
+    }
+    // Clipping a convex polygon by a plane adds at most one vertex:
+    // a triangle clipped by six planes needs at most nine, with no heap work.
+    let mut polygon = [Vec3f::default(); 9];
+    let mut clipped = polygon;
+    polygon[..3].copy_from_slice(&tri);
+    let mut count = 3;
+    for axis in 0..3 { for sign in [-1.0, 1.0] {
+        let distance = |p: Vec3f| half - sign * [p.x, p.y, p.z][axis];
+        let mut previous = polygon[count - 1];
+        let mut previous_distance = distance(previous);
+        let mut next_count = 0;
+        for &current in &polygon[..count] {
+            let current_distance = distance(current);
+            if (previous_distance >= 0.0) != (current_distance >= 0.0) {
+                let t = previous_distance / (previous_distance - current_distance);
+                clipped[next_count] = previous + (current - previous) * t;
+                next_count += 1;
+            }
+            if current_distance >= 0.0 {
+                clipped[next_count] = current;
+                next_count += 1;
+            }
+            previous = current;
+            previous_distance = current_distance;
+        }
+        if next_count < 3 { return 0.0; }
+        std::mem::swap(&mut polygon, &mut clipped);
+        count = next_count;
+    }}
+    let mut area = Vec3f::default();
+    for i in 1..count - 1 {
+        area = area + Vec3f::cross(polygon[i] - polygon[0], polygon[i + 1] - polygon[0]);
+    }
+    area.length() * 0.5
 }
 
 /// Triangle / axis-aligned box overlap (separating axis test, Akenine-Möller).
@@ -556,4 +855,64 @@ pub(crate) fn tri_box_overlap(center: Vec3f, half: f32, tri: [Vec3f; 3]) -> bool
     for a in axes { if separated(a) { return false; } }
     let n = Vec3f::cross(e[0], e[1]);
     !(n.length() > 1e-12 && separated(n))
+}
+
+#[cfg(test)]
+mod field_dirty_tests {
+    use super::*;
+    use crate::fast_gi::GiConfig;
+
+    /// Slab at `x in [0.0, 0.25]` with an optional hole around `y, z in [1.0, 3.0]`.
+    struct SlabField {
+        key: u64,
+        with_hole: bool,
+    }
+
+    impl GiField for SlabField {
+        fn bounds(&self) -> (Vec3f, Vec3f) {
+            (vec3f(0.0, 0.0, 0.0), vec3f(0.25, 4.0, 4.0))
+        }
+        fn key(&self) -> u64 {
+            self.key
+        }
+        fn sample(&self, _region: (Vec3f, Vec3f), points: &[[f32; 3]], out: &mut Vec<(f32, u8)>) {
+            for &[x, y, z] in points {
+                let dx = if x < 0.0 { -x } else if x > 0.25 { x - 0.25 } else { 0.0 };
+                let dy = if y < 0.0 { -y } else if y > 4.0 { y - 4.0 } else { 0.0 };
+                let dz = if z < 0.0 { -z } else if z > 4.0 { z - 4.0 } else { 0.0 };
+                let mut d = (dx * dx + dy * dy + dz * dz).sqrt();
+                if self.with_hole && y > 1.0 && y < 3.0 && z > 1.0 && z < 3.0 {
+                    let hole_d = (y - 1.0).min(3.0 - y).min(z - 1.0).min(3.0 - z);
+                    d = (d * d + hole_d * hole_d).sqrt();
+                }
+                out.push((d, 1));
+            }
+        }
+        fn material(&self, _slot: u8) -> (Vec3f, Vec3f, f32) {
+            (vec3f(0.8, 0.8, 0.8), Vec3f::default(), 1.0)
+        }
+    }
+
+    #[test]
+    fn field_edit_on_brick_boundary_clears_adjacent_skin_brick() {
+        let layout = VoxelLayout::new(GiConfig { spacing: 1.0, grid: [16, 16, 16], cascades: 1, ..GiConfig::default() });
+        let win = [layout.window_for(0, vec3f(2.0, 2.0, 2.0))];
+        let mut world = VoxelWorld::new(layout);
+
+        // Initial solid slab aligned on x = 0.0 (an exact GI brick boundary) writes skin into ix = -1.
+        let closed = Instance::field(Arc::new(SlabField { key: 1, with_hole: false }), Mat4f::identity()).unwrap();
+        let snap1 = Arc::new(Snapshot { instances: vec![closed], triangles: 0, region: None });
+        world.update(Some(snap1), &win);
+        assert_eq!(world.solid(0, [0, 8, 8]), Some(true));
+        assert_eq!(world.solid(0, [-1, 8, 8]), Some(true), "initial slab writes skin into adjacent brick ix = -1");
+
+        // Opening a hole in the brick-aligned wall must invalidate brick ix = -8..-1 too.
+        let open = Instance::field(Arc::new(SlabField { key: 2, with_hole: true }), Mat4f::identity()).unwrap();
+        let snap2 = Arc::new(Snapshot { instances: vec![open], triangles: 0, region: None });
+        world.update(Some(snap2), &win);
+        assert_eq!(world.solid(0, [0, 8, 8]), Some(false));
+        assert_eq!(world.solid(0, [-1, 8, 8]), Some(false), "adjacent skin brick must not keep stale ghost voxels");
+        // Intact wall outside the hole stays solid on both sides of the boundary.
+        assert_eq!(world.solid(0, [-1, 1, 1]), Some(true));
+    }
 }

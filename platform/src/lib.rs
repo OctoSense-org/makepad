@@ -1,9 +1,11 @@
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_env = "ohos")))]
 pub mod gl_render_bridge;
 pub mod home;
 /// Allocator swaps (before/after loading something that replaces the process allocator).
 pub use makepad_alloc_epoch as alloc_epoch;
+pub use makepad_alloc_guard as alloc_guard;
 pub mod archive_cache;
+pub mod confine;
 pub mod folder_access;
 pub mod os;
 #[cfg(all(not(target_arch = "wasm32"), feature = "web-protocol"))]
@@ -18,8 +20,8 @@ mod web_alloc;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 #[global_allocator]
-static WEB_GLOBAL_ALLOCATOR: web_alloc::ThreadCachingAllocator =
-    web_alloc::ThreadCachingAllocator::new();
+static WEB_GLOBAL_ALLOCATOR: alloc_guard::Guarded<web_alloc::ThreadCachingAllocator> =
+    alloc_guard::Guarded(web_alloc::ThreadCachingAllocator::new());
 
 #[macro_use]
 pub mod log;
@@ -28,10 +30,13 @@ pub mod log;
 mod cx;
 mod arc_string_mut;
 mod cx_api;
+pub mod ar;
 mod shared_bytes;
 
 pub mod action;
 pub mod a11y;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod test_alloc;
 pub use makepad_a11y as a11y_tree;
 pub mod game_input;
 pub mod frame_trace;
@@ -45,12 +50,14 @@ pub mod script;
 /// Last-known device GPS fix (fork port; read by Splash `sys.gps`).
 pub mod gps;
 pub mod thread;
+pub mod boot_progress;
+pub mod ui_progress;
 pub mod storage;
 pub mod video;
 pub mod native_layer;
 pub use native_layer::{NativeContent, NativeLayer, NativeLayerId, NativeLayerStyle, NativeLayerMode, NativeLayerHandle, NativeLayerEvent, NativeLayerEventKind};
 pub mod gpu_texture;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 pub mod foreign_dmabuf;
 pub mod gpu_inventory;
 pub mod gpu_ledger;
@@ -74,6 +81,9 @@ pub mod draw_shader_layout;
 mod draw_vars;
 #[cfg(not(target_arch = "wasm32"))]
 mod frame_build;
+pub(crate) mod instance_store;
+#[cfg(not(target_arch = "wasm32"))]
+mod draw_damage;
 pub mod shader_pack;
 pub mod collect;
 pub mod splash_blank;
@@ -81,19 +91,21 @@ pub mod splash_blank;
 pub mod splash_trace;
 
 // Native Linux services are owned by the HAL.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub mod linux_display;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 #[path = "os/hal/input.rs"]
 pub mod linux_input;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 pub use makepad_hal::wide_desktop as linux_wide_desktop;
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod app_activity;
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos")), target_os = "windows"))]
 mod app_icon;
 pub mod app_meta;
 pub mod app_open;
 mod area;
+mod background_launch;
 pub mod component;
 mod component_list;
 mod component_map;
@@ -105,21 +117,27 @@ mod gpu_info;
 mod id_pool;
 pub mod ime;
 pub mod live_reload;
+pub mod script_mod_doc;
 mod macos_menu;
 pub mod tray;
+pub mod notification;
 mod performance_stats;
 pub mod memory_watchdog;
 pub mod perf_monitor;
 pub mod thread_counters;
 pub mod gpu_frame_timer;
 pub mod pass_load;
+#[cfg(not(target_arch = "wasm32"))]
+mod first_draw;
 pub mod gpu_admission;
+pub mod hardware_budgets;
 pub mod sploded;
 pub mod pick;
 pub mod permission;
 mod screen;
 mod texture;
 mod uniform_buffer;
+pub mod uniform_stream;
 mod window;
 /// The XR room field (surfaces as a signed distance field): `makepad_tsdf`, its process-wide store.
 pub mod xr_tsdf;
@@ -129,6 +147,7 @@ pub mod web_socket;
 pub mod audio_stream;
 
 pub mod file_dialogs;
+pub mod print;
 pub mod hosted_relay;
 
 mod media_api;
@@ -145,9 +164,12 @@ pub mod font_policy;
 #[macro_use]
 mod app_main;
 pub mod remote;
+// The remote's commands as the AI services' manifest describes them: native, as the remote
+// (makepad-remote) is; the web has neither.
+#[cfg(not(target_arch = "wasm32"))]
 pub mod remote_schema;
 // the profiler stream of a native build (a `makepad run` app serves it from relax inspect)
-#[cfg(all(not(relax), any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(not(relax), any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos")))))]
 pub mod prof_native;
 // `prof` / `why-slow` of a native build (inspect's sampler and buckets; a `makepad run` app gets them from relax inspect)
 #[cfg(all(not(relax), target_os = "macos"))]
@@ -155,9 +177,11 @@ pub mod prof_sampler;
 pub mod devtools;
 pub mod pixel_probe;
 pub mod screen_capture;
+pub mod desktop_capture;
 pub mod system_info;
 pub mod clipboard_read;
 pub mod window_snapshot;
+pub mod audio_mute;
 pub mod audio_output_tap;
 pub mod log_ring;
 
@@ -196,13 +220,16 @@ pub fn host_dark() -> Option<bool> {
 }
 #[cfg(all(target_os = "android", not(relax)))]
 pub use crate::app_main::android_on_load;
+#[cfg(all(target_env = "ohos", not(relax)))]
+pub use crate::app_main::ohos_on_load;
+pub use crate::background_launch::set_background_launch;
 pub use crate::app_main::{
-    admitted_by_window_manager, attach_parent_console, discover_window_manager, hosted_by_window_manager, is_window_manager, launched_by_host, set_menu_bar_app, set_outlives_window_manager,
-    new_cx_with_font_set, resolve_studio_http, run_app, set_window_manager, should_run_stdin_loop_from_env, WmAdmission,
+    attach_parent_console, hosted_by_window_manager, is_window_manager, launched_by_host, launched_by_window_manager, set_menu_bar_app, set_outlives_window_manager,
+    new_cx_with_font_set, resolve_studio_http, run_app, run_init_process, set_init_process, set_window_manager, should_run_stdin_loop_from_env, name_for_window_manager,
 };
 // Working-tree startup instrumentation (`MAKEPAD_TRACE=startup`).
 pub use crate::cx::{
-    first_present_seen, launched_hidden_until_first_present, relax_app_main, startup_trace_first_present,
+    first_present_seen, launched_hidden_until_first_present, relax_app_main, runtime_early_prelink_ready, startup_trace_first_present,
     startup_acc, startup_since_exec_ms, startup_trace, startup_trace_enabled, startup_trace_flush,
 };
 pub use crate::cx_api::can_play_type;
@@ -232,8 +259,16 @@ pub use makepad_hal::window_controls;
 #[path = "../hal/src/window_controls.rs"]
 pub mod window_controls;
 
+/// A window's points and dpi to its pixels: the HAL's one conversion, compiled in directly on the
+/// web as well, so an app host sizes a window's frames the same way on every target.
+#[cfg(not(target_arch = "wasm32"))]
+pub use makepad_hal::window_size;
+#[cfg(target_arch = "wasm32")]
+#[path = "../hal/src/window_size.rs"]
+pub mod window_size;
+
 pub use makepad_futures;
-pub use makepad_script_std::makepad_network;
+pub use makepad_network;
 pub use makepad_script_std::makepad_script;
 pub use makepad_script_census;
 pub use makepad_studio_protocol as studio;
@@ -251,13 +286,14 @@ pub use {
         component::{ComponentInfo, ComponentRegistries, ComponentRegistry},
         cursor::MouseCursor,
         cx::{Cx, CxMemoryReport, CxRef, GpuBackend, LinuxWindowParams, OsType},
-        cx_api::{ CxOsApi, CxOsOp, CxThreadPriority, HapticFeedback, OpenUrlInPlace, ScreenEdges},
+        ar::{ArCaps, ArConfig, ArFrameEvent, ArHit, ArSessionState, ArStateEvent, ArTracking, ArTrackingReason, ThermalState},
+        cx_api::{ CxOsApi, CxOsOp, CxThreadPriority, HapticFeedback, OpenUrlInPlace, ScreenEdges, XrDisplayKind},
         display_context::{DisplayContext, NativeAppearance, ScreenOrientation, SystemBarAppearance},
         font_policy::{
             extend_font_asset_manifest, font_asset_manifest_len, FontAsset, FontChain, FontPolicy,
             FontRole, FontSet, LazyFontAsset, LazyFontFamily, FONT_ASSET_MANIFEST_SECTION, LAZY_FONT_FACES, LAZY_FONT_FALLBACKS,
             INTERNATIONAL_FONT_ASSET_MANIFEST, LATIN_FONT_ASSET_MANIFEST,
-            LATIN_FONT_ASSET_PACKAGE_MANIFEST, SYSTEM_FONT_ASSET_MANIFEST, MATH_VIEW_FONT_ASSET, INTER_FONT_ASSET,
+            SYSTEM_FONT_ASSET_MANIFEST, MATH_VIEW_FONT_ASSET, INTER_FONT_ASSET,
             ROBOTO_FLEX_FONT_ASSET, UI_SYMBOL_FALLBACK,
         },
         draw_list::{CxDrawCall, CxDrawKind, CxDrawItem, CxDrawListPool, CxRectArea, DrawList, DrawListId, DrawListRecordingStorage},
@@ -269,11 +305,12 @@ pub use {
         draw_matrix::DrawMatrix,
         draw_pass::{
             CxDrawPassParent, CxDrawPassRect, DrawPass, DrawPassClearColor, DrawPassClearDepth,
-            DrawPassId, ScriptDrawPass, union_rects,
+            DrawPassId, PassLayout, ScriptDrawPass, union_rects,
         },
         draw_vars::{DrawVars, DRAW_CALL_MAX_UNIFORM_FLOATS, DRAW_CALL_TEXTURE_SLOTS},
         sploded::{SplodedParams, SplodedView},
         event::{
+            file_url_to_path, url_scheme_len,
             AppOpenEvent,
             AppOpenItem,
             AppOpenSource,
@@ -323,6 +360,7 @@ pub use {
             ImeAction,
             ImeActionEvent,
             Inset,
+            EditModifier,
             KeyCode,
             KeyEvent,
             KeyFocusEvent,
@@ -371,20 +409,23 @@ pub use {
             FileDialog, FileDialogAction, VirtualFile, VirtualFileLimits,
             DEFAULT_VIRTUAL_FILE_SIZE_LIMIT,
         },
+        print::{PrintId, PrintJob, PrintResult, PrintResultEvent},
         game_input::*,
         geometry::{CxGeometry, Geometry, GeometryId, IndexData, VertexData},
         draw_shader::{
             CxDrawShaderCode, CxDrawShaderMapping, DrawShaderAttrFormat,
             DrawShaderInputPacking, DrawShaderInputs,
         },
-        gpu_info::GpuPerformance,
+        gpu_info::{GpuDeviceKind, GpuInfo, GpuPerformance},
         gpu_info::{gpu_working_set_bytes, max_gpu_buffer_bytes, set_gpu_working_set_bytes, set_max_gpu_buffer_bytes},
+        hardware_budgets::{hardware_budgets_current, HardwareBudgets, HardwareCaps, PlatformClass},
         ime::{
             AutoCapitalize, AutoCorrect, InputMode, ReturnKeyType, SoftKeyboardConfig,
             TextInputConfig,
         },
         macos_menu::MacosMenu,
         tray::{TrayClickEvent, TrayIcon, TrayImage, TrayMenuEvent, TrayMenuItem},
+        notification::{Notification, NotificationClickEvent},
         media_api::CxMediaApi,
         media_host::{MediaControlBridge, MediaEventBridge, MediaTextureBridge, MediaTextureInfo},
         media_plugin::{
@@ -412,9 +453,10 @@ pub use {
             StorageEstimate, StorageResponse, StorageResult, StorageStat, DEFAULT_STORAGE_VALUE_CAP,
             MAX_STORAGE_KEY_BYTES, MAX_STORAGE_LIST_LIMIT, MAX_STORAGE_NAMESPACE_BYTES,
         },
-        texture::{ReadbackTicket, ReadbackRequest, ReadbackError, TextureReadback, TEXTURE_READBACK_MAX_BYTES,
+        texture::{ReadbackTicket, ReadbackRequest, ReadbackError, TextureReadback, TEXTURE_READBACK_MAX_BYTES, STAGED_UPLOAD_BYTES,
             image_cache_use_mipmaps, Texture, TextureAnimation, TextureFormat, TextureId,
             TextureSize, TextureUpdated, TextureWrap, CompressedTextureFormat,
+            VolumeCaps, VolumeDesc, VolumeFormat, VolumeRegion, VolumeTextureError,
         },
         thread::*,
         ui_runner::*,
@@ -428,7 +470,7 @@ pub use {
         web_socket::{WebSocket, WebSocketMessage},
         window::{
             CxWindowPool, MacosWindowChrome, MacosWindowConfig, MacosWindowKind, MacosWindowLevel,
-            ScriptWindowHandle, WaylandDecorationPreference, WindowBackdrop, WindowHandle,
+            NoticePlace, ScreenCorner, ScriptWindowHandle, WaylandDecorationPreference, WindowBackdrop, WindowHandle,
             WindowIcon, WindowIconBuffer, WindowId, WindowVisuals, badge_window_title, test_lane,
         },
         window_snapshot::WindowSnapshotState,
@@ -445,7 +487,7 @@ pub use {
     log::*,
     makepad_math::makepad_micro_serde,
     makepad_math::*,
-    makepad_script_std::makepad_network::{
+    makepad_network::{
         HttpError, HttpMethod, HttpProgress, HttpRequest, HttpResponse, NetworkResponse,
     },
     makepad_script_std::makepad_script::{
@@ -460,6 +502,7 @@ pub use {
     smallvec::SmallVec,
 };
 
+pub use crate::draw_shader::CullMode;
 /// The compiled-shader handle the const-table API is keyed by
 /// (`Cx::shader_const_table`, `shader_const_patch`, `shader_const_reset`).
 pub use crate::draw_shader::DrawShaderId;

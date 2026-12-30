@@ -191,6 +191,7 @@ impl DomainHost for Fake {
 fn fake_app(hal: Arc<Hal>, l: DomainLaunch, stop: Arc<AtomicBool>, log: Arc<Mutex<Vec<String>>>) {
     let info = hal.open(&open_req(l.app_key, l.parent));
     assert_eq!(info.session, l.domain, "the app opens the session the parent asked for");
+    assert_ne!(info.flags & info_flags::WM_HOSTED, 0, "domain windows draw their own controls");
     let sid = info.session;
     let mut w = CmdWriter::new(sid);
     let mut frame = 1u64;
@@ -204,19 +205,25 @@ fn fake_app(hal: Arc<Hal>, l: DomainLaunch, stop: Arc<AtomicBool>, log: Arc<Mute
     hal.submit(&w.buf());
     w.clear();
     let mut store = EventStore::new(sid, 64, 8192);
+    let mut size = (200.0, 100.0);
     while !stop.load(Ordering::SeqCst) {
         let mut buf = store.buf();
         let n = hal.pump(20_000_000, &mut buf);
         let mut clicked = false;
+        let mut resized = false;
         let mut quit = false;
         for (_, e) in store.reader(n, buf.arena_len) {
             if !matches!(e, HalEvent::Wake {}) {
                 log.lock().unwrap().push(format!("{e:?}"));
             }
             clicked |= matches!(e, HalEvent::MouseDown { .. });
+            // a new size draws again, as Cx does
+            if let HalEvent::Geom { window: WIN, w, h, .. } = e {
+                resized |= std::mem::replace(&mut size, (w, h)) != (w, h);
+            }
             quit |= matches!(e, HalEvent::Lifecycle { kind } if kind == lifecycle::QUIT_REQUESTED);
         }
-        if clicked {
+        if clicked || resized {
             frame += 1;
             w.frame_begin(frame, FrameMeta::default());
             w.pass(Pass { color: [Id::NONE; 4], depth: Id::NONE, ..Default::default() });
@@ -372,13 +379,17 @@ fn a_wm_runs_two_child_domains() {
     hal.submit(&pw.buf());
     assert_eq!(rig.stats(plain).denied, 4);
     assert_eq!(rig.stats(a).forwarded, 1);
+    pw.clear();
+    pw.parent_message(b"no window host");
+    hal.submit(&pw.buf());
+    assert_eq!(rig.stats(plain).denied, 5, "a parentless session on a backend without a window host is denied");
 
     // focus: keyboard / IME / cursor / clipboard requests of a child count only while it has it
     let ask = |hal: &Hal, d: u32| {
         let mut cw = CmdWriter::new(d);
         cw.ime_show(WIN, [0.0; 4], 0);
         cw.cursor(WIN, 1);
-        cw.clip_set(b"x");
+        cw.clip_set(&makepad_hal::clipboard::ClipboardData { text: "x".into(), ..Default::default() }.pack());
         hal.submit(&cw.buf());
     };
     ask(&hal, a);
@@ -399,17 +410,17 @@ fn a_wm_runs_two_child_domains() {
     rig.fake.wait_saw(a, "Focus { window: Id { index: 0, gen: 1 }, focused: true }");
     rig.fake.wait_saw(a, "focused: false");
 
-    // ChildGeom resizes: a new texture for the window, the old one becomes stale
+    // ChildGeom resizes: the child draws at the new size, and once that frame completed the wm's
+    // alias of the window shows it (the same alias, announced at its new size); the old surface goes
     rig.w.child_geom(WIN, a, [300.0, 150.0], 2.0);
     rig.submit();
     rig.wait(|e| windows_of(e, a).len() >= 2);
     let resized = *windows_of(&rig.evs, a).last().unwrap();
-    assert_eq!((resized.1, resized.2), (600, 300));
-    assert_ne!(resized.0, tex_a.0);
+    assert_eq!(resized, (tex_a.0, 600, 300), "the same alias at the new size");
     let before = rig.stats(wm);
-    let rec = rig.composite(&[tex_a.0, tex_b.0, resized.0]);
+    let rec = rig.composite(&[resized.0, tex_b.0]);
     let after = rig.stats(wm);
-    assert_eq!((after.stale_lent_draws - before.stale_lent_draws, after.skipped_draws - before.skipped_draws), (1, 1));
+    assert_eq!((after.stale_lent_draws - before.stale_lent_draws, after.skipped_draws - before.skipped_draws), (0, 0), "a resize leaves no stale alias");
     assert_eq!(rec.deps.len(), 2, "the new surface and b's");
     assert_eq!(hal.with_world(|w| w.session(a).unwrap().ledger.entries().filter(|e| e.kind == Kind::Texture).count()), 2, "own texture + resized surface, not both surfaces");
 
@@ -839,16 +850,29 @@ fn child_frames_notify_the_parent_and_coalesce_per_window() {
     present(plain, 1, target::WINDOW);
     present(child, 4, target::TEXTURE);
     assert!(pump(&mut store).is_empty(), "neither an ordinary window nor a texture target notifies the parent");
+    let presented = || hal.with_world(|w| w.session(child).unwrap().windows.get(child, WIN).unwrap().val.presented_frame);
+    assert_eq!(presented(), 3, "the texture pass must not advance the window's frame");
     present(child, 5, target::WINDOW);
+    assert_eq!(presented(), 5);
     hal.with_world(|w| assert!(w.resize_embedded(child, WIN, [300.0, 150.0], 1.0, 0)));
     present(child, 6, target::WINDOW);
     let mut buf = store.buf();
     let n = hal.pump(0, &mut buf);
     let events: Vec<_> = store.reader(n, buf.arena_len).map(|(_, e)| e).collect();
     assert_eq!(events.len(), 2, "the old frame was replaced after the resize announcement");
-    let HalEvent::ChildWindow { texture: resized, .. } = events[0] else { panic!("resize must precede the frame") };
-    assert_ne!(resized, texture);
-    assert_eq!(events[1], HalEvent::ChildFrame { child, window: WIN, texture: resized, frame: 6 });
+    let HalEvent::ChildWindow { texture: resized, w, h, .. } = events[0] else { panic!("resize must precede the frame") };
+    assert_eq!((resized, w, h), (texture, 300, 150), "the parent's alias stays and shows the new size at the first frame drawn at it");
+    assert_eq!(events[1], HalEvent::ChildFrame { child, window: WIN, texture, frame: 6 });
+    let mut resize = CmdWriter::new(child);
+    resize.window_geom(WIN, [0.0, 0.0, 180.0, 90.0]);
+    hal.submit(&resize.buf());
+    assert_eq!(presented(), 6);
+    present(child, 7, target::WINDOW | target::SNAPSHOT);
+    let mut buf = store.buf();
+    let n = hal.pump(0, &mut buf);
+    let events: Vec<_> = store.reader(n, buf.arena_len).map(|(_, e)| e).collect();
+    assert!(matches!(events.as_slice(), [HalEvent::ChildWindow { w: 180, h: 90, .. }, HalEvent::ChildFrame { frame: 7, .. }]));
+    assert_eq!(presented(), 7);
     assert!(hal.close(parent));
     assert!(hal.close(plain));
 }
@@ -889,7 +913,7 @@ fn child_scale_follows_the_parent_window_and_child_geom() {
         let t = &s.textures.get(child, em.tex).unwrap().val;
         assert_eq!((t.w, t.h), pixels);
     });
-    let check_events = |dpi, pixels| {
+    let check_events = |dpi, pixels, frame| {
         let mut child_store = EventStore::new(child, 64, 4096);
         let mut buf = child_store.buf();
         let n = hal.pump(0, &mut buf);
@@ -907,6 +931,12 @@ fn child_scale_follows_the_parent_window_and_child_geom() {
             }
         }
         assert!(display && geom);
+        // the parent hears a size once the child's first frame at it completed
+        let mut cw = CmdWriter::new(child);
+        cw.frame_begin(frame, FrameMeta::default());
+        cw.pass(Pass::default());
+        cw.frame_end(WIN, target::WINDOW);
+        hal.submit(&cw.buf());
         let mut parent_store = EventStore::new(parent, 64, 4096);
         let mut buf = parent_store.buf();
         let n = hal.pump(0, &mut buf);
@@ -915,11 +945,97 @@ fn child_scale_follows_the_parent_window_and_child_geom() {
                 if c == child && d == dpi && (w, h) == pixels)));
     };
     check_surface(2.0, (600, 300));
-    check_events(2.0, (600, 300));
+    check_events(2.0, (600, 300), 1);
     pw.clear();
     pw.child_geom(WIN, child, [300.0, 150.0], 1.0);
     hal.submit(&pw.buf());
     check_surface(1.0, (300, 150));
-    check_events(1.0, (300, 150));
+    check_events(1.0, (300, 150), 2);
     assert!(hal.close(parent));
+}
+
+#[test]
+fn auxiliary_open_ignores_launch_caps_and_blocks_windows() {
+    let launch = DomainLaunch {
+        domain: 0,
+        parent: 0,
+        req: 0,
+        app: String::new(),
+        args: String::new(),
+        app_key: 0x00ab_cdef_1234_5678,
+    };
+    let (sid_app, sid_aux, sid_aux_under_wm) = with_caps(Caps { privileged: true }, || {
+        with_launch(&launch, || {
+            let app = hal_open(&OpenReq {
+                backend: backend_id::HEADLESS,
+                app_key: 0,
+                flags: 0,
+                dpi_hint: 0.0,
+                parent: 0,
+            });
+            assert_ne!(app.session, 0);
+            assert_ne!(app.flags & info_flags::PRIVILEGED, 0);
+
+            let aux = hal_open(&OpenReq {
+                backend: backend_id::AUTO,
+                app_key: 0x9999,
+                flags: open_flags::AUXILIARY,
+                dpi_hint: 0.0,
+                parent: 0,
+            });
+            assert_ne!(aux.session, 0);
+            assert_ne!(aux.session, app.session);
+            assert_eq!(aux.flags & (info_flags::PRIVILEGED | info_flags::EMBEDDED | info_flags::WM_HOSTED), 0);
+
+            // Also verify under a WM-like child launch (`parent != 0`): auxiliary open still succeeds.
+            let wm_launch = DomainLaunch { parent: app.session, app_key: 0x7777, ..launch.clone() };
+            let aux_wm = with_launch(&wm_launch, || {
+                hal_open(&OpenReq {
+                    backend: backend_id::AUTO,
+                    app_key: 0,
+                    flags: open_flags::AUXILIARY,
+                    dpi_hint: 0.0,
+                    parent: 0,
+                })
+            });
+            assert_ne!(aux_wm.session, 0);
+            assert_ne!(aux_wm.session, app.session);
+            (app.session, aux.session, aux_wm.session)
+        })
+    });
+
+    // Primary app session stayed alive and auxiliary session ignored LAUNCH/CAPS.
+    Hal::global().with_world(|w| {
+        assert!(w.session(sid_app).is_some(), "primary app session must remain open");
+        let s = w.session(sid_aux).expect("auxiliary session open");
+        assert_eq!((s.parent, s.app_key, s.privileged, s.auxiliary), (0, 0, false, true));
+        let s2 = w.session(sid_aux_under_wm).expect("wm auxiliary session open");
+        assert_eq!((s2.parent, s2.app_key, s2.privileged, s2.auxiliary), (0, 0, false, true));
+    });
+
+    // WindowCreate on an auxiliary session is denied and creates zero windows.
+    let mut w = CmdWriter::new(sid_aux);
+    w.window_create(WIN, window_kind::NORMAL, Id::NONE, [0.0, 0.0, 200.0, 200.0], false);
+    hal_submit(&w.buf());
+    Hal::global().with_world(|w| {
+        let s = w.session(sid_aux).expect("auxiliary session open");
+        assert_eq!(s.stats.denied, 1);
+        assert_eq!(s.windows.len(), 0);
+    });
+
+    // Quit closes only the auxiliary sessions; primary app session stays alive.
+    for sid in [sid_aux, sid_aux_under_wm] {
+        let mut qw = CmdWriter::new(sid);
+        qw.quit();
+        hal_submit(&qw.buf());
+    }
+    Hal::global().with_world(|w| {
+        assert!(w.session(sid_aux).is_none());
+        assert!(w.session(sid_aux_under_wm).is_none());
+        assert!(w.session(sid_app).is_some(), "closing auxiliary session must not close primary");
+    });
+
+    let mut qw = CmdWriter::new(sid_app);
+    qw.quit();
+    hal_submit(&qw.buf());
 }

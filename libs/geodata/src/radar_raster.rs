@@ -99,7 +99,7 @@ impl RadarProjection {
             // Mercator-linear in screen y so the texture maps 1:1 onto the
             // renderer's mercator plane with a simple quad.
             let merc = merc_n + (merc_s - merc_n) * ((py as f64 + 0.5) / height as f64);
-            let lat = (merc.sinh()).atan().to_degrees();
+            let lat = makepad_map_nav::geo::mercator_lat_deg(merc);
             for px in 0..width {
                 let lon =
                     RASTER_WEST + (RASTER_EAST - RASTER_WEST) * ((px as f64 + 0.5) / width as f64);

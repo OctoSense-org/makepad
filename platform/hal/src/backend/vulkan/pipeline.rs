@@ -3,11 +3,12 @@
 
 use super::device::{error, lock, Device, VideoSampler};
 use super::resources::vk_format;
+use crate::cmds::PipelineLayout;
 use crate::spirv::SpirvPipeline;
 use crate::types::*;
 use makepad_vulkan::vk;
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub(super) const ABSENT: u32 = u32::MAX;
@@ -15,10 +16,35 @@ pub(super) const ABSENT: u32 = u32::MAX;
 pub(super) const VIDEO_SHAPE: u32 = 6;
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
-pub(super) struct PassKey { pub colors: [u32; 4], pub depth: u32, pub load: [u8; 5], /** 1, or 2: a multiview pass */ pub views: u8, /** a fragment density map attachment after the others */ pub fdm: bool,
-    /** samples per pixel: 1, or an MSAA pass (`Pass::samples`) rendering into multisampled attachments resolved into the pass's own at its end */ pub samples: u8 }
+pub(super) struct PassKey { pub colors: [u32; MAX_COLOR_ATTACHMENTS], pub depth: u32, /** `pass_load` per colour attachment */ pub color_load: [u8; MAX_COLOR_ATTACHMENTS], pub depth_load: u8, pub stencil_load: u8, /** 1, or 2: a multiview pass */ pub views: u8, /** a fragment density map attachment after the others */ pub fdm: bool,
+    /** samples per pixel: 1, or an MSAA pass (`Pass::samples`) rendering into multisampled attachments resolved into the pass's own at its end */ pub samples: u8,
+    /** the depth is stored at the pass's end (`exec::depth_kept`), else nothing reads it and it stays in tile memory */ pub depth_kept: bool,
+    /** an MSAA pass's multisampled images are stored at its end (`exec::twins_kept`), else they live for the pass alone (transient: resolved, never stored) */ pub ms_kept: bool }
 
 pub(super) struct RenderPass { pub dev: Arc<Device>, pub raw: vk::RenderPass, pub key: PassKey }
+
+fn predicted_variant(colors: [u32; MAX_COLOR_ATTACHMENTS], blend: u32, depth_features: vk::FormatFeatureFlags) -> Option<(PassKey, u32)> {
+    let raw = blend & pipeline_blend::RAW != 0;
+    if raw && !matches!(colors[0], format::RGBA16F | format::RGBA32F | format::R32F) { return None; }
+    let has_depth = depth_features.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT);
+    if !has_depth && colors == [ABSENT; MAX_COLOR_ATTACHMENTS] { return None; }
+    let key = PassKey { colors, depth: if has_depth { format::DEPTH32F } else { ABSENT },
+        color_load: [pass_load::DONT_CARE; MAX_COLOR_ATTACHMENTS], depth_load: pass_load::DONT_CARE, stencil_load: pass_load::DONT_CARE,
+        views: 1, fdm: false, samples: 1, depth_kept: has_depth, ms_kept: false };
+    // data targets are drawn raw unless the shader explicitly requests Add
+    let blends = !raw && (blend & pipeline_blend::ADD != 0 || matches!(colors[0], format::BGRA8 | format::RGBA8 | format::RGBA16F));
+    let mut flags = if has_depth { Draw::DEPTH_WRITE } else { 0 };
+    if blends { flags |= Draw::BLEND; }
+    Some((key, flags))
+}
+
+fn load_op(load: u8) -> vk::AttachmentLoadOp {
+    match load {
+        pass_load::LOAD => vk::AttachmentLoadOp::LOAD,
+        pass_load::CLEAR => vk::AttachmentLoadOp::CLEAR,
+        _ => vk::AttachmentLoadOp::DONT_CARE,
+    }
+}
 
 impl RenderPass {
     pub fn new(dev: Arc<Device>, key: PassKey) -> Result<Arc<Self>, String> {
@@ -26,11 +52,7 @@ impl RenderPass {
         let mut attachments = Vec::new();
         let mut colors = Vec::new();
         let count = key.colors.iter().rposition(|f| *f != ABSENT).map_or(0, |i| i + 1);
-        let load = |i: usize| match key.load[i] {
-            pass_load::LOAD => vk::AttachmentLoadOp::LOAD,
-            pass_load::CLEAR => vk::AttachmentLoadOp::CLEAR,
-            _ => vk::AttachmentLoadOp::DONT_CARE,
-        };
+        let sload = load_op(key.stencil_load);
         for i in 0..count {
             if key.colors[i] == ABSENT {
                 // VK_ATTACHMENT_UNUSED is the all-ones attachment index.
@@ -39,15 +61,16 @@ impl RenderPass {
             }
             colors.push(vk::AttachmentReference::default().attachment(attachments.len() as u32).layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL));
             attachments.push(vk::AttachmentDescription::default().format(vk_format(key.colors[i]).ok_or("unknown color format")?)
-                .samples(vk::SampleCountFlags::TYPE_1).load_op(load(i)).store_op(vk::AttachmentStoreOp::STORE)
+                .samples(vk::SampleCountFlags::TYPE_1).load_op(load_op(key.color_load[i])).store_op(vk::AttachmentStoreOp::STORE)
                 .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE).stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
                 .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL).final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL));
         }
         let depth = vk::AttachmentReference::default().attachment(attachments.len() as u32).layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         if key.depth != ABSENT {
+            let store = if key.depth_kept { vk::AttachmentStoreOp::STORE } else { vk::AttachmentStoreOp::DONT_CARE };
             attachments.push(vk::AttachmentDescription::default().format(vk_format(key.depth).ok_or("unknown depth format")?)
-                .samples(vk::SampleCountFlags::TYPE_1).load_op(load(4)).store_op(vk::AttachmentStoreOp::STORE)
-                .stencil_load_op(load(4)).stencil_store_op(vk::AttachmentStoreOp::STORE)
+                .samples(vk::SampleCountFlags::TYPE_1).load_op(load_op(key.depth_load)).store_op(store)
+                .stencil_load_op(sload).stencil_store_op(store)
                 .initial_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL).final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL));
         }
         let mut subpass = vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&colors);
@@ -85,18 +108,15 @@ impl RenderPass {
     fn multisampled(dev: Arc<Device>, key: PassKey) -> Result<Arc<Self>, String> {
         if key.fdm { return Err("an MSAA pass with a fragment density map".into()); }
         let samples = vk::SampleCountFlags(key.samples as u32);
-        let load = |i: usize| match key.load[i] {
-            pass_load::LOAD => vk::AttachmentLoadOp::LOAD,
-            pass_load::CLEAR => vk::AttachmentLoadOp::CLEAR,
-            _ => vk::AttachmentLoadOp::DONT_CARE,
-        };
         let count = key.colors.iter().rposition(|f| *f != ABSENT).map_or(0, |i| i + 1);
         let used: Vec<usize> = (0..count).filter(|i| key.colors[*i] != ABSENT).collect();
         let mut attachments = Vec::new();
         let colour = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+        // the multisampled images: stored for a pass that continues them, else resolved alone
+        let ms_store = if key.ms_kept { vk::AttachmentStoreOp::STORE } else { vk::AttachmentStoreOp::DONT_CARE };
         for i in &used {
             let fmt = vk_format(key.colors[*i]).ok_or("unknown color format")?;
-            attachments.push(vk::AttachmentDescription2::default().format(fmt).samples(samples).load_op(load(*i)).store_op(vk::AttachmentStoreOp::STORE)
+            attachments.push(vk::AttachmentDescription2::default().format(fmt).samples(samples).load_op(load_op(key.color_load[*i])).store_op(ms_store)
                 .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE).stencil_store_op(vk::AttachmentStoreOp::DONT_CARE).initial_layout(colour).final_layout(colour));
         }
         for i in &used {
@@ -120,11 +140,12 @@ impl RenderPass {
         }
         let depth_layout = vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         let depth_at = attachments.len() as u32;
-        let depth_aspect = if key.depth == crate::types::format::DEPTH24_STENCIL8 { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH };
+        let depth_aspect = if crate::types::format::has_stencil(key.depth) { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH };
+        let sload = load_op(key.stencil_load);
         if key.depth != ABSENT {
             let fmt = vk_format(key.depth).ok_or("unknown depth format")?;
-            attachments.push(vk::AttachmentDescription2::default().format(fmt).samples(samples).load_op(load(4)).store_op(vk::AttachmentStoreOp::STORE)
-                .stencil_load_op(load(4)).stencil_store_op(vk::AttachmentStoreOp::STORE).initial_layout(depth_layout).final_layout(depth_layout));
+            attachments.push(vk::AttachmentDescription2::default().format(fmt).samples(samples).load_op(load_op(key.depth_load)).store_op(ms_store)
+                .stencil_load_op(sload).stencil_store_op(ms_store).initial_layout(depth_layout).final_layout(depth_layout));
             attachments.push(vk::AttachmentDescription2::default().format(fmt).samples(vk::SampleCountFlags::TYPE_1).load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .store_op(vk::AttachmentStoreOp::STORE).stencil_load_op(vk::AttachmentLoadOp::DONT_CARE).stencil_store_op(vk::AttachmentStoreOp::STORE)
                 .initial_layout(depth_layout).final_layout(depth_layout));
@@ -153,14 +174,16 @@ impl Drop for RenderPass { fn drop(&mut self) { unsafe { self.dev.raw.destroy_re
 pub(super) struct Program {
     pub dev: Arc<Device>,
     pub desc: PipelineDesc,
+    pub render_state: Option<RenderStateDesc>,
+    pub name: String,
     pub code: SpirvPipeline,
     pub bindings: Vec<u32>,
     pub storage: Vec<StorageBinding>,
     pub vertex_stride: u32,
     pub layout: vk::PipelineLayout,
     pub descriptors: vk::DescriptorSetLayout,
-    /// Held while the layout is: what is kept for it (a batch slot's descriptor pool) goes after it.
-    pub alive: Arc<()>,
+    /// What a kept descriptor set names its layout and samplers by (`sets::serial`).
+    pub serial: u64,
     pub descriptor_types: Vec<(u32, vk::DescriptorType)>,
     /// The bindings fed from the batch's upload arena (the uniform blocks, the pick block and
     /// the instance storage), by binding number: dynamic, so one written set serves every draw
@@ -180,10 +203,16 @@ pub(super) struct Program {
 
 impl Program {
     /// `video`: the samplers of its video slots (`None`: an ordinary image's for each).
-    pub fn new(dev: Arc<Device>, desc: PipelineDesc, code: SpirvPipeline, bindings: Vec<u32>, vertex_stride: u32, storage: Vec<StorageBinding>, video: Option<&[VideoSampler]>) -> Result<Arc<Self>, String> {
-        if bindings.len() < pipeline_binding::BUFFERS || bindings.len() > pipeline_binding::BUFFERS + 4
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(dev: Arc<Device>, desc: PipelineDesc, render_state: Option<RenderStateDesc>, code: SpirvPipeline, bindings: Vec<u32>, vertex_stride: u32, storage: Vec<StorageBinding>, video: Option<&[VideoSampler]>, name: &str) -> Result<Arc<Self>, String> {
+        if bindings.len() < pipeline_binding::BUFFERS || bindings.len() > pipeline_binding::BUFFERS + pipeline_binding::MAX_CUSTOM_BUFFERS
             || bindings[pipeline_binding::TEXTURES] as usize != code.textures.len() || vertex_stride % 4 != 0 {
             return Err("SPIR-V pipeline binding/layout mismatch".into());
+        }
+        if desc.blend & (pipeline_blend::ADD | pipeline_blend::RAW) == pipeline_blend::ADD {
+            for (i, f) in desc.all_color_formats(render_state.as_ref()).into_iter().enumerate() {
+                if desc.outputs & (1 << i) != 0 { require_add_blend(&dev, f, name)?; }
+            }
         }
         let slots = code.textures.iter().filter(|t| **t == VIDEO_SHAPE).count();
         let video = match video {
@@ -192,8 +221,8 @@ impl Program {
             None if slots == 0 => Vec::new(),
             None => vec![dev.video_sampler(0, None)?; slots],
         };
-        let mut out = Self { dev, desc, code, bindings, storage, vertex_stride, layout: vk::PipelineLayout::null(),
-            descriptors: vk::DescriptorSetLayout::null(), alive: Arc::new(()), descriptor_types: Vec::new(), dynamic: Vec::new(), samplers: Vec::new(), video,
+        let mut out = Self { dev, desc, render_state, name: name.to_owned(), code, bindings, storage, vertex_stride, layout: vk::PipelineLayout::null(),
+            descriptors: vk::DescriptorSetLayout::null(), serial: super::sets::serial(), descriptor_types: Vec::new(), dynamic: Vec::new(), samplers: Vec::new(), video,
             vertex: vk::ShaderModule::null(), fragment: vk::ShaderModule::null(),
             xr_vertex: vk::ShaderModule::null(), xr_fragment: vk::ShaderModule::null() };
         for (i, slot) in out.bindings.iter().enumerate() {
@@ -205,7 +234,11 @@ impl Program {
         }
         for i in 0..out.code.textures.len() as u32 {
             // a video slot is a combined image sampler (its sampler immutable in the layout)
-            let ty = if out.code.textures[i as usize] == VIDEO_SHAPE { vk::DescriptorType::COMBINED_IMAGE_SAMPLER } else { vk::DescriptorType::SAMPLED_IMAGE };
+            let ty = match out.code.textures[i as usize] {
+                VIDEO_SHAPE => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                crate::TEXTURE_SHAPE_STORAGE => vk::DescriptorType::STORAGE_IMAGE,
+                _ => vk::DescriptorType::SAMPLED_IMAGE,
+            };
             out.descriptor_types.push((out.code.texture_base.checked_add(i).ok_or("texture binding overflow")?, ty));
             if out.code.pick_texture_base != ABSENT {
                 out.descriptor_types.push((out.code.pick_texture_base.checked_add(i).ok_or("pick binding overflow")?, vk::DescriptorType::SAMPLED_IMAGE));
@@ -226,7 +259,9 @@ impl Program {
         let limits = &out.dev.properties.limits;
         let count = |t: &[vk::DescriptorType]| out.descriptor_types.iter().filter(|(_, ty)| t.contains(ty)).count() as u32;
         let (uniform, storage) = ([vk::DescriptorType::UNIFORM_BUFFER, vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC], [vk::DescriptorType::STORAGE_BUFFER, vk::DescriptorType::STORAGE_BUFFER_DYNAMIC]);
+        if count(&[vk::DescriptorType::STORAGE_IMAGE]) > 0 && out.dev.features.fragment_stores_and_atomics == 0 { return Err("fragment storage writes unsupported".into()); }
         for (t, max, what) in [(&[vk::DescriptorType::SAMPLED_IMAGE][..], limits.max_per_stage_descriptor_sampled_images, "sampled images"),
+            (&[vk::DescriptorType::STORAGE_IMAGE][..], limits.max_per_stage_descriptor_storage_images, "storage images"),
             (&[vk::DescriptorType::SAMPLER][..], limits.max_per_stage_descriptor_samplers, "samplers"),
             (&uniform[..], limits.max_per_stage_descriptor_uniform_buffers, "uniform buffers"),
             (&storage[..], limits.max_per_stage_descriptor_storage_buffers, "storage buffers"),
@@ -253,6 +288,7 @@ impl Program {
             let push_size = out.desc.storage_push_size;
             if out.storage.iter().any(|b| b.offset % 8 != 0 || b.offset.checked_add(8).is_none_or(|n| n > push_size)) { return Err("invalid draw storage push layout".into()); }
             if push_size > 128 || (!out.storage.is_empty() && !out.dev.compute) { return Err("draw storage unsupported".into()); }
+            if out.storage.iter().any(|b| b.writable != 0) && out.dev.features.fragment_stores_and_atomics == 0 { return Err("fragment storage writes unsupported".into()); }
             let push: Vec<_> = (push_size > 0).then(|| vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT).size(push_size)).into_iter().collect();
             out.layout = out.dev.raw.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&push), None).map_err(error)?;
             out.vertex = out.dev.raw.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&out.code.vertex), None).map_err(error)?;
@@ -262,20 +298,69 @@ impl Program {
                 out.xr_fragment = out.dev.raw.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&out.code.xr_fragment), None).map_err(error)?;
             }
             for s in &out.code.samplers {
-                let filter = if s.filter == 0 { vk::Filter::NEAREST } else { vk::Filter::LINEAR };
-                let address = match s.address { 0 => vk::SamplerAddressMode::REPEAT, 1 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
-                    2 => vk::SamplerAddressMode::CLAMP_TO_BORDER, _ => vk::SamplerAddressMode::MIRRORED_REPEAT };
-                if s.pixel && (s.compare || !matches!(s.address, 1 | 2)) { return Err("invalid unnormalized sampler".into()); }
-                out.samplers.push(out.dev.raw.create_sampler(&vk::SamplerCreateInfo::default().mag_filter(filter).min_filter(filter)
-                    .mipmap_mode(if s.pixel { vk::SamplerMipmapMode::NEAREST } else { vk::SamplerMipmapMode::LINEAR })
-                    .address_mode_u(address).address_mode_v(address).address_mode_w(address)
-                    .border_color(vk::BorderColor::FLOAT_TRANSPARENT_BLACK).unnormalized_coordinates(s.pixel)
-                    .compare_enable(s.compare).compare_op(vk::CompareOp::LESS_OR_EQUAL).min_lod(0.0)
-                    .max_lod(if s.pixel { 0.0 } else { vk::LOD_CLAMP_NONE }), None).map_err(error)?);
+                out.samplers.push(sampler(&out.dev, s, false)?);
             }
         }
         Ok(Arc::new(out))
     }
+}
+
+/// Whether sampler `s` blends texels (a linear filter, or a linear blend between mip levels),
+/// which Vulkan allows only on a format with `SAMPLED_IMAGE_FILTER_LINEAR` (a depth compare is
+/// exempt).
+pub(super) fn blends(s: &crate::spirv::SpirvSampler) -> bool { !s.compare && (s.filter != 0 || !s.pixel) }
+
+/// The sampler a draw's or a kernel's sampler `s` describes; `unfiltered`: its twin that blends
+/// nothing (nearest within and between mip levels, no anisotropy).
+pub(super) fn sampler(dev: &Device, s: &crate::spirv::SpirvSampler, unfiltered: bool) -> Result<vk::Sampler, String> {
+    let filter = if s.filter == 0 || unfiltered { vk::Filter::NEAREST } else { vk::Filter::LINEAR };
+    let address = match s.address { 0 => vk::SamplerAddressMode::REPEAT, 1 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        2 => vk::SamplerAddressMode::CLAMP_TO_BORDER, _ => vk::SamplerAddressMode::MIRRORED_REPEAT };
+    if s.pixel && (s.compare || !matches!(s.address, 1 | 2)) { return Err("invalid unnormalized sampler".into()); }
+    let mut info = vk::SamplerCreateInfo::default().mag_filter(filter).min_filter(filter)
+        .mipmap_mode(if s.pixel || unfiltered { vk::SamplerMipmapMode::NEAREST } else { vk::SamplerMipmapMode::LINEAR })
+        .address_mode_u(address).address_mode_v(address).address_mode_w(address)
+        .border_color(vk::BorderColor::FLOAT_TRANSPARENT_BLACK).unnormalized_coordinates(s.pixel)
+        .compare_enable(s.compare).compare_op(vk::CompareOp::LESS_OR_EQUAL).min_lod(0.0)
+        .max_lod(if s.pixel { 0.0 } else { vk::LOD_CLAMP_NONE });
+    if s.anisotropy > 1 && !unfiltered && dev.features.sampler_anisotropy == vk::TRUE {
+        info = info.anisotropy_enable(true).max_anisotropy((s.anisotropy as f32).min(dev.properties.limits.max_sampler_anisotropy));
+    }
+    unsafe { dev.raw.create_sampler(&info, None) }.map_err(error)
+}
+
+/// Whether draw sampler `s` (`DrawExt::samplers`) blends texels, as [`blends`] tells for a
+/// program's sampler.
+pub(super) fn draw_sampler_blends(s: &HalSamplerDesc) -> bool { s.filter_flags & 8 == 0 && s.filter_flags & 7 != 0 }
+
+/// Draw sampler `s` as the program's sampler `code` reads it: a comparison exactly when the
+/// shader compares (Vulkan leaves a comparison sampler read without a reference, or a plain
+/// one read with one, undefined), with the draw's compare op, or less-or-equal when it names none.
+pub(super) fn draw_sampler_for(mut s: HalSamplerDesc, code: &crate::spirv::SpirvSampler) -> HalSamplerDesc {
+    match (code.compare, s.filter_flags & 8 != 0) {
+        (true, false) => { s.filter_flags |= 8; s.compare = 3; }
+        (false, true) => { s.filter_flags &= !8; s.compare = 0; }
+        _ => {}
+    }
+    s
+}
+
+/// The sampler a draw's own sampler `s` describes; `unfiltered`: its twin that blends nothing.
+pub(super) fn draw_sampler(dev: &Device, s: &HalSamplerDesc, unfiltered: bool) -> Result<vk::Sampler, String> {
+    let filter = |bit: u8| if s.filter_flags & bit == 0 || unfiltered { vk::Filter::NEAREST } else { vk::Filter::LINEAR };
+    let address = |a: u8| match a { 1 => vk::SamplerAddressMode::REPEAT, 2 => vk::SamplerAddressMode::MIRRORED_REPEAT, _ => vk::SamplerAddressMode::CLAMP_TO_EDGE };
+    let min_lod = f32::from(s.lod_min_q4) / 16.0;
+    let max_lod = if s.lod_max_q2 == 255 { vk::LOD_CLAMP_NONE } else { (f32::from(s.lod_max_q2) / 4.0).max(min_lod) };
+    let compare = s.filter_flags & 8 != 0;
+    let mut info = vk::SamplerCreateInfo::default().mag_filter(filter(1)).min_filter(filter(2))
+        .mipmap_mode(if s.filter_flags & 4 == 0 || unfiltered { vk::SamplerMipmapMode::NEAREST } else { vk::SamplerMipmapMode::LINEAR })
+        .address_mode_u(address(s.address_u)).address_mode_v(address(s.address_v)).address_mode_w(address(s.address_w))
+        .compare_enable(compare).compare_op(if compare { vk_compare(s.compare) } else { vk::CompareOp::ALWAYS })
+        .min_lod(min_lod).max_lod(max_lod);
+    if s.max_anisotropy > 1 && !unfiltered && dev.features.sampler_anisotropy == vk::TRUE {
+        info = info.anisotropy_enable(true).max_anisotropy(f32::from(s.max_anisotropy).min(dev.properties.limits.max_sampler_anisotropy));
+    }
+    unsafe { dev.raw.create_sampler(&info, None) }.map_err(error)
 }
 
 impl Drop for Program {
@@ -297,13 +382,17 @@ impl Drop for Pipeline { fn drop(&mut self) { unsafe { self.program.dev.raw.dest
 /// A pipeline's render pass compatibility (formats, views, samples per pixel: a pipeline made
 /// for an MSAA pass rasterises at its sample count and must never draw in another) and its
 /// draw state.
-struct VariantKey { colors: [u32; 4], depth: u32, flags: u32, views: u8, samples: u8 }
+struct VariantKey { colors: [u32; MAX_COLOR_ATTACHMENTS], depth: u32, flags: u32, views: u8, samples: u8, stencil_ref: u8, blend_color: [u32; 4] }
 
 impl VariantKey {
-    fn new(pass: PassKey, flags: u32) -> Self {
-        let mut flags = flags & (Draw::BLEND | Draw::CULL | Draw::DEPTH_WRITE | Draw::WIREFRAME | Draw::DEPTH_GREATER);
+    fn new(program: &Program, pass: PassKey, flags: u32, stencil_ref: u8, blend_color: [f32; 4]) -> Self {
+        let mut flags = flags & (Draw::BLEND | Draw::CULL_MASK | Draw::DEPTH_WRITE | Draw::WIREFRAME | Draw::DEPTH_GREATER);
         if pass.depth == ABSENT { flags &= !(Draw::DEPTH_WRITE | Draw::DEPTH_GREATER); } // no depth attachment: the bit changes nothing
-        Self { colors: pass.colors, depth: pass.depth, flags, views: pass.views, samples: pass.samples.max(1) }
+        if program.desc.blend & pipeline_blend::RAW != 0 { flags &= !Draw::BLEND; } // a raw write never blends: neither does the bit
+        let (stencil_ref, blend_color) = if program.render_state.is_some() {
+            (stencil_ref, blend_color.map(f32::to_bits))
+        } else { (0, [0; 4]) };
+        Self { colors: pass.colors, depth: pass.depth, flags, views: pass.views, samples: pass.samples.max(1), stencil_ref, blend_color }
     }
 }
 
@@ -311,10 +400,23 @@ impl VariantKey {
 /// it may succeed once there is room, so it is not a final failure.
 pub(super) fn out_of_memory(e: &str) -> bool { e.contains("OUT_OF_DEVICE_MEMORY") || e.contains("OUT_OF_HOST_MEMORY") }
 
+/// The first pipeline the driver refused to build from our SPIR-V, which spirv-val passes: old
+/// Adreno compilers answer VK_INCOMPLETE. Android draws with GLES once it's set.
+static REFUSED: OnceLock<String> = OnceLock::new();
+
+fn note_refusal(e: &str) {
+    if e.starts_with("Vulkan: ") && !out_of_memory(e) && !e.ends_with("DEVICE_LOST") { let _ = REFUSED.set(e.to_owned()); }
+}
+
+#[cfg(target_os = "android")]
+pub fn refused_pipeline() -> Option<&'static str> { REFUSED.get().map(String::as_str) }
+
 /// A pipeline's create, as the app sent it: the program is made from it (again on a device that
 /// replaced a lost one). `key` names identical creates, which share one program.
 pub(super) struct Source {
     pub desc: PipelineDesc,
+    pub render_state: Option<RenderStateDesc>,
+    pub name: String,
     pub code: SpirvPipeline,
     pub bindings: Vec<u32>,
     pub storage: Vec<StorageBinding>,
@@ -335,7 +437,11 @@ pub(super) struct State {
     /// pictures), and their pipelines; made at the first draw that needs them.
     video: Mutex<HashMap<Vec<VideoSampler>, Result<Arc<Program>, String>>>,
     video_variants: Mutex<HashMap<(Vec<VideoSampler>, VariantKey), Result<Arc<Pipeline>, String>>>,
+    /// First terminal diagnostic per physical target layout, shared by identical programs.
+    pub layout_failures: Mutex<Vec<(PipelineLayout, String)>>,
     pub epoch: AtomicU64,
+    /// An Add variant failed: do not retry another layout or silently draw raw.
+    blend_failed: AtomicBool,
     /// the sessions whose pipelines wait for this program while it compiles (programs are shared
     /// by shader content, so every session that created a pipeline with it is told); `None` once
     /// the compile has answered
@@ -347,7 +453,7 @@ pub(super) struct State {
 impl State {
     pub fn new(src: Arc<Source>) -> Arc<Self> {
         Arc::new(Self { src, program: OnceLock::new(), variants: Mutex::new(HashMap::new()), video: Mutex::new(HashMap::new()), video_variants: Mutex::new(HashMap::new()),
-            epoch: AtomicU64::new(0), waiters: Mutex::new(Some(Vec::new())), rank: super::Compilers::rank(super::compile_rank::DRAW) })
+            layout_failures: Mutex::default(), epoch: AtomicU64::new(0), blend_failed: AtomicBool::new(false), waiters: Mutex::new(Some(Vec::new())), rank: super::Compilers::rank(super::compile_rank::DRAW) })
     }
 
     /// Session `sid` has a pipeline on this program: its pump is woken when the compile answers.
@@ -364,35 +470,74 @@ impl State {
     }
 
     /// Builds, with the program and before it is announced ready, the pipeline its draws most
-    /// often need: its own colour layout over a depth target, writing depth, blending into a
+    /// often need: its own colour layout, writing depth where supported, blending into a
     /// colour format (scene, UI and shadow-value passes). That is the first pipeline of about
     /// two thirds of the programs an app draws with, and nearly every program draws with one
     /// pipeline only; those draws are complete in the first frame after PipelineReady. A
-    /// raw-write program (pick ids, data passes) is not guessed: its layout is the pass's.
+    /// raw-write program into a float format (simulation states, accumulators, value targets)
+    /// is guessed the same way; other raw-write programs (pick ids, 8- and 16-bit data passes)
+    /// are not: their layout is the pass's.
     pub fn predict(&self, program: &Arc<Program>) {
-        if program.desc.blend & pipeline_blend::RAW != 0 { return; }
-        let mut colors = [ABSENT; 4];
-        for i in 0..4 { if program.desc.outputs & (1 << i) != 0 { colors[i] = program.desc.color_formats[i]; } }
-        let key = PassKey { colors, depth: format::DEPTH32F, load: [pass_load::DONT_CARE; 5], views: 1, fdm: false, samples: 1 };
-        // a data target (R32F depth/shadow values, ids) is drawn without blending
-        let blends = matches!(colors[0], format::BGRA8 | format::RGBA8 | format::RGBA16F);
-        let flags = Draw::DEPTH_WRITE | if blends { Draw::BLEND } else { 0 };
-        let made = RenderPass::new(program.dev.clone(), key).and_then(|pass| create_variant(program.clone(), &pass, flags));
-        if let Err(e) = &made { eprintln!("[hal-vulkan] pipeline variant: {e}"); }
+        let mut colors = [ABSENT; MAX_COLOR_ATTACHMENTS];
+        for (i, f) in program.desc.all_color_formats(program.render_state.as_ref()).into_iter().enumerate() {
+            if program.desc.outputs & (1 << i) != 0 { colors[i] = f; }
+        }
+        let depth_features = super::resources::format_features(&program.dev, format::DEPTH32F);
+        let Some((key, flags)) = predicted_variant(colors, program.desc.blend, depth_features) else { return };
+        let made = RenderPass::new(program.dev.clone(), key).and_then(|pass| create_variant(program.clone(), &pass, flags, 0, [0.0; 4]));
+        if let Err(e) = &made { eprintln!("[hal-vulkan] pipeline variant: {e}"); note_refusal(e); }
         // out of memory is not this pipeline's failure: the first draw that needs it tries again
         if made.as_ref().is_err_and(|e| out_of_memory(e)) { return; }
-        lock(&self.variants).insert(VariantKey::new(key, flags), made);
+        if let Err(log) = &made { self.reject_layout(key, log); }
+        lock(&self.variants).insert(VariantKey::new(program, key, flags, 0, [0.0; 4]), made);
     }
 
     /// Whether a draw into a pass of `key` with `flags` would compile its pipeline now: the
     /// program is built and that variant is not.
     pub fn lacks(&self, key: PassKey, flags: u32) -> bool {
-        matches!(self.program.get(), Some(Ok(_))) && !lock(&self.variants).contains_key(&VariantKey::new(key, flags))
+        if self.blend_failed.load(Ordering::Acquire) { return false; }
+        let Some(Ok(program)) = self.program.get() else { return false };
+        !lock(&self.variants).contains_key(&VariantKey::new(program, key, flags, 0, [0.0; 4]))
+    }
+
+    fn reject_layout(&self, key: PassKey, reason: &str) {
+        // a layout names four colours: a wider pass's failure is told by its first four
+        let layout = PipelineLayout { colors: std::array::from_fn(|i| key.colors[i]), depth: key.depth, views: key.views,
+            samples: key.samples.max(1), window: Id::NONE };
+        let mut failures = lock(&self.layout_failures);
+        if failures.iter().any(|(l, _)| *l == layout) { return; }
+        failures.push((layout, reason.to_owned()));
+        if self.src.desc.blend & pipeline_blend::ADD != 0 {
+            self.blend_failed.store(true, Ordering::Release);
+        }
+        self.epoch.fetch_add(1, Ordering::Release);
+    }
+
+    /// Preflight a draw on the compiler thread. A permanently unsupported
+    /// target can already be refused when creating its compatible render pass.
+    pub fn warm_variant(&self, dev: &Arc<Device>, key: PassKey, flags: u32) {
+        match RenderPass::new(dev.clone(), key) {
+            Ok(pass) => { self.select_ext(&pass, flags, 0, [0.0; 4]); }
+            Err(reason) => {
+                eprintln!("[hal-vulkan] render pass for a pipeline variant: {reason}");
+                if out_of_memory(&reason) { return; }
+                if let Some(Ok(program)) = self.program.get() {
+                    let mut variants = lock(&self.variants);
+                    if let Err(log) = variants.entry(VariantKey::new(program, key, flags, 0, [0.0; 4])).or_insert(Err(reason)) {
+                        self.reject_layout(key, log);
+                    }
+                }
+            }
+        }
     }
 
     pub fn failure(&self) -> Option<String> {
         if let Some(Err(e)) = self.program.get() { return Some(e.clone()); }
-        lock(&self.variants).values().find_map(|made| made.as_ref().err().cloned())
+        // Add promises blending in every target. Preserve its whole-program refusal.
+        if self.blend_failed.load(Ordering::Acquire) {
+            return lock(&self.layout_failures).first().map(|(_, log)| log.clone());
+        }
+        None
     }
 
     /// The pipeline for a draw into `pass` with `flags`. One the program was not built with is
@@ -400,14 +545,22 @@ impl State {
     /// rather than showing without the draw. None while the program itself compiles (the app
     /// paints again at PipelineReady) or when the pipeline failed.
     pub fn select(&self, pass: &RenderPass, flags: u32) -> Option<Arc<Pipeline>> {
+        self.select_ext(pass, flags, 0, [0.0; 4])
+    }
+
+    pub fn select_ext(&self, pass: &RenderPass, flags: u32, stencil_ref: u8, blend_color: [f32; 4]) -> Option<Arc<Pipeline>> {
+        if self.blend_failed.load(Ordering::Acquire) { return None; }
         let program = self.program.get()?.as_ref().ok()?.clone();
-        let key = VariantKey::new(pass.key, flags);
+        let key = VariantKey::new(&program, pass.key, flags, stencil_ref, blend_color);
         if let Some(made) = lock(&self.variants).get(&key) { return made.as_ref().ok().cloned(); }
-        let made = create_variant(program, pass, flags);
-        if let Err(e) = &made { eprintln!("[hal-vulkan] pipeline variant: {e}"); }
+        let made = create_variant(program, pass, flags, stencil_ref, blend_color);
+        if let Err(e) = &made { eprintln!("[hal-vulkan] pipeline variant: {e}"); note_refusal(e); }
         // out of memory is not kept: the next draw tries again (the frame skips it meanwhile)
         if made.as_ref().is_err_and(|e| out_of_memory(e)) { return None; }
-        lock(&self.variants).entry(key).or_insert(made).as_ref().ok().cloned()
+        let mut variants = lock(&self.variants);
+        let result = variants.entry(key).or_insert(made);
+        if let Err(log) = result { self.reject_layout(pass.key, log); }
+        result.as_ref().ok().cloned()
     }
 }
 
@@ -416,27 +569,130 @@ impl State {
     /// samplers: the program made with those samplers (compiled here, at the first draw that
     /// needs it, as an unknown pass variant is) and its pipeline for `pass` and `flags`.
     pub fn select_video(&self, pass: &RenderPass, flags: u32, video: &[VideoSampler]) -> Option<Arc<Pipeline>> {
+        if self.blend_failed.load(Ordering::Acquire) { return None; }
         let base = self.program.get()?.as_ref().ok()?.clone();
         if base.video == video { return self.select(pass, flags); }
         let program = {
             let mut programs = lock(&self.video);
-            programs.entry(video.to_vec()).or_insert_with(|| {
-                let made = Program::new(base.dev.clone(), self.src.desc, self.src.code.clone(), self.src.bindings.clone(), self.src.stride, self.src.storage.clone(), Some(video));
+            let made = programs.entry(video.to_vec()).or_insert_with(|| {
+                let made = Program::new(base.dev.clone(), self.src.desc, self.src.render_state, self.src.code.clone(), self.src.bindings.clone(), self.src.stride, self.src.storage.clone(), Some(video), &self.src.name);
                 if let Err(e) = &made { eprintln!("[hal-vulkan] video pipeline: {e}"); }
                 made
-            }).as_ref().ok()?.clone()
+            });
+            match made {
+                Ok(program) => program.clone(),
+                Err(log) if out_of_memory(log) => { programs.remove(video); return None; }
+                Err(log) => { self.reject_layout(pass.key, log); return None; }
+            }
         };
-        let key = (video.to_vec(), VariantKey::new(pass.key, flags));
+        let key = (video.to_vec(), VariantKey::new(&program, pass.key, flags, 0, [0.0; 4]));
         if let Some(made) = lock(&self.video_variants).get(&key) { return made.as_ref().ok().cloned(); }
-        let made = create_variant(program, pass, flags);
-        if let Err(e) = &made { eprintln!("[hal-vulkan] video pipeline variant: {e}"); }
+        let made = create_variant(program, pass, flags, 0, [0.0; 4]);
+        if let Err(e) = &made { eprintln!("[hal-vulkan] video pipeline variant: {e}"); note_refusal(e); }
         if made.as_ref().is_err_and(|e| out_of_memory(e)) { return None; }
-        lock(&self.video_variants).entry(key).or_insert(made).as_ref().ok().cloned()
+        let mut variants = lock(&self.video_variants);
+        let result = variants.entry(key).or_insert(made);
+        if let Err(log) = result { self.reject_layout(pass.key, log); }
+        result.as_ref().ok().cloned()
     }
 }
 
-fn create_variant(program: Arc<Program>, pass: &RenderPass, flags: u32) -> Result<Arc<Pipeline>, String> {
+fn require_add_blend(dev: &Device, format: u32, name: &str) -> Result<(), String> {
+    if !super::resources::format_features(dev, format).contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND) {
+        return Err(format!("shader `{name}`: blend_op: @Add requires VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT for target format {format}"));
+    }
+    Ok(())
+}
+
+fn vk_topology(t: u8) -> vk::PrimitiveTopology {
+    match t {
+        0 => vk::PrimitiveTopology::POINT_LIST,
+        1 => vk::PrimitiveTopology::LINE_LIST,
+        2 => vk::PrimitiveTopology::LINE_STRIP,
+        4 => vk::PrimitiveTopology::TRIANGLE_STRIP,
+        _ => vk::PrimitiveTopology::TRIANGLE_LIST,
+    }
+}
+
+fn vk_compare(c: u8) -> vk::CompareOp {
+    match c {
+        0 => vk::CompareOp::NEVER,
+        1 => vk::CompareOp::LESS,
+        2 => vk::CompareOp::EQUAL,
+        3 => vk::CompareOp::LESS_OR_EQUAL,
+        4 => vk::CompareOp::GREATER,
+        5 => vk::CompareOp::NOT_EQUAL,
+        6 => vk::CompareOp::GREATER_OR_EQUAL,
+        _ => vk::CompareOp::ALWAYS,
+    }
+}
+
+fn vk_stencil_op(op: u8) -> vk::StencilOp {
+    match op {
+        0 => vk::StencilOp::KEEP,
+        1 => vk::StencilOp::ZERO,
+        2 => vk::StencilOp::REPLACE,
+        3 => vk::StencilOp::INVERT,
+        4 => vk::StencilOp::INCREMENT_AND_CLAMP,
+        5 => vk::StencilOp::DECREMENT_AND_CLAMP,
+        6 => vk::StencilOp::INCREMENT_AND_WRAP,
+        7 => vk::StencilOp::DECREMENT_AND_WRAP,
+        _ => vk::StencilOp::KEEP,
+    }
+}
+
+fn vk_blend_factor(f: u8) -> vk::BlendFactor {
+    match f {
+        0 => vk::BlendFactor::ZERO,
+        1 => vk::BlendFactor::ONE,
+        2 => vk::BlendFactor::SRC_COLOR,
+        3 => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
+        4 => vk::BlendFactor::SRC_ALPHA,
+        5 => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+        6 => vk::BlendFactor::DST_COLOR,
+        7 => vk::BlendFactor::ONE_MINUS_DST_COLOR,
+        8 => vk::BlendFactor::DST_ALPHA,
+        9 => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
+        10 => vk::BlendFactor::SRC_ALPHA_SATURATE,
+        11 => vk::BlendFactor::CONSTANT_COLOR,
+        12 => vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR,
+        _ => vk::BlendFactor::ONE,
+    }
+}
+
+fn vk_blend_op(op: u8) -> vk::BlendOp {
+    match op {
+        1 => vk::BlendOp::SUBTRACT,
+        2 => vk::BlendOp::REVERSE_SUBTRACT,
+        3 => vk::BlendOp::MIN,
+        4 => vk::BlendOp::MAX,
+        _ => vk::BlendOp::ADD,
+    }
+}
+
+fn create_variant(program: Arc<Program>, pass: &RenderPass, flags: u32, stencil_ref: u8, blend_color: [f32; 4]) -> Result<Arc<Pipeline>, String> {
+    let rs = program.render_state;
+    let cull = if let Some(rs) = rs {
+        match rs.cull {
+            1 => vk::CullModeFlags::FRONT,
+            2 => vk::CullModeFlags::BACK,
+            _ => vk::CullModeFlags::NONE,
+        }
+    } else {
+        match Draw::cull_mode(flags) {
+            Some(CullMode::None) => vk::CullModeFlags::NONE,
+            Some(CullMode::Back) => vk::CullModeFlags::BACK,
+            Some(CullMode::Front) => vk::CullModeFlags::FRONT,
+            None => return Err("conflicting Draw::CULL and Draw::CULL_FRONT flags".into()),
+        }
+    };
     let dev = &program.dev;
+    let add = program.desc.blend & pipeline_blend::ADD != 0;
+    if rs.is_none() && add && program.desc.blend & pipeline_blend::RAW == 0 && flags & Draw::BLEND != 0 {
+        for (i, f) in pass.key.colors.iter().enumerate() {
+            if *f != ABSENT && program.desc.outputs & (1 << i) != 0 { require_add_blend(dev, *f, &program.name)?; }
+        }
+    }
     // a multiview pass runs the multiview stages (each view's matrices by view index)
     let (vertex_module, fragment_module) = if pass.key.views > 1 {
         if program.xr_vertex == vk::ShaderModule::null() { return Err("the shader has no multiview stages for a multiview pass".into()); }
@@ -450,35 +706,92 @@ fn create_variant(program: Arc<Program>, pass: &RenderPass, flags: u32) -> Resul
         .format(match (words - i * 4).min(4) { 1 => vk::Format::R32_SFLOAT, 2 => vk::Format::R32G32_SFLOAT,
             3 => vk::Format::R32G32B32_SFLOAT, _ => vk::Format::R32G32B32A32_SFLOAT })).collect();
     let vertex = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(if words == 0 { &[] } else { &bindings }).vertex_attribute_descriptions(&attrs);
-    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(rs.map_or(vk::PrimitiveTopology::TRIANGLE_LIST, |r| vk_topology(r.topology)));
     let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
     let lines = flags & Draw::WIREFRAME != 0 && program.dev.features.fill_mode_non_solid == vk::TRUE;
-    let raster = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(if lines { vk::PolygonMode::LINE } else { vk::PolygonMode::FILL })
-        .cull_mode(if flags & Draw::CULL != 0 { vk::CullModeFlags::BACK } else { vk::CullModeFlags::NONE })
-        .front_face(vk::FrontFace::COUNTER_CLOCKWISE).line_width(1.0);
-    // an MSAA pass: its sample count, per-sample shading off (one fragment shader run per pixel);
-    // an opaque draw's alpha is its coverage of the pixel (alpha to coverage: a cut-out's edge,
-    // `cut_coverage` in the scene shaders), stored as 1 where the device can (alpha to one)
+    let mut raster = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(if lines { vk::PolygonMode::LINE } else { vk::PolygonMode::FILL })
+        .cull_mode(cull)
+        .front_face(if rs.is_some_and(|r| r.front_face == 1) { vk::FrontFace::CLOCKWISE } else { vk::FrontFace::COUNTER_CLOCKWISE })
+        .line_width(1.0);
+    if let Some(r) = rs {
+        let slope = f32::from_bits(r.depth_bias_slope_bits);
+        let clamp = f32::from_bits(r.depth_bias_clamp_bits);
+        if r.depth_bias != 0 || slope != 0.0 {
+            raster = raster.depth_bias_enable(true)
+                .depth_bias_constant_factor(r.depth_bias as f32)
+                .depth_bias_slope_factor(slope)
+                .depth_bias_clamp(clamp);
+        }
+        raster = raster.depth_clamp_enable(r.state_flags & render_state_flags::UNCLIPPED_DEPTH != 0 && dev.features.depth_clamp == vk::TRUE);
+    }
     let msaa = pass.key.samples > 1;
-    let a2c = msaa && flags & Draw::BLEND == 0 && program.desc.blend & pipeline_blend::RAW == 0;
-    let samples = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags(pass.key.samples.max(1) as u32))
-        .alpha_to_coverage_enable(a2c).alpha_to_one_enable(a2c && dev.features.alpha_to_one == vk::TRUE);
+    let a2c = if let Some(r) = rs {
+        r.state_flags & render_state_flags::ALPHA_TO_COVERAGE != 0
+    } else {
+        msaa && flags & Draw::BLEND == 0 && program.desc.blend & pipeline_blend::RAW == 0
+    };
+    let sample_mask = rs.map_or(u32::MAX, |r| r.sample_mask);
+    let mut samples = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags(pass.key.samples.max(1) as u32))
+        .alpha_to_coverage_enable(a2c).alpha_to_one_enable(rs.is_none() && a2c && dev.features.alpha_to_one == vk::TRUE);
+    samples.p_sample_mask = &sample_mask;
     let count = pass.key.colors.iter().rposition(|f| *f != ABSENT).map_or(0, |i| i + 1);
     let attachments: Vec<_> = (0..count).map(|i| {
-        let writes = program.desc.outputs & (1 << i) != 0 && pass.key.colors[i] != ABSENT;
-        let blend = writes && flags & Draw::BLEND != 0 && program.desc.blend & pipeline_blend::RAW == 0 && pass.key.colors[i] != format::R32UINT;
-        let op = if program.desc.blend & pipeline_blend::MAX != 0 { vk::BlendOp::MAX } else { vk::BlendOp::ADD };
-        vk::PipelineColorBlendAttachmentState::default().blend_enable(blend)
-            .src_color_blend_factor(vk::BlendFactor::ONE).dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA).color_blend_op(op)
-            .src_alpha_blend_factor(vk::BlendFactor::ONE).dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA).alpha_blend_op(op)
-            .color_write_mask(if writes { vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B | vk::ColorComponentFlags::A } else { vk::ColorComponentFlags::empty() })
+        if let Some(r) = rs {
+            let mask = r.color_write_mask[i];
+            let mut cm = vk::ColorComponentFlags::empty();
+            if mask & 1 != 0 { cm |= vk::ColorComponentFlags::R; }
+            if mask & 2 != 0 { cm |= vk::ColorComponentFlags::G; }
+            if mask & 4 != 0 { cm |= vk::ColorComponentFlags::B; }
+            if mask & 8 != 0 { cm |= vk::ColorComponentFlags::A; }
+            let blend_on = r.blend_enable[i] != 0 && pass.key.colors[i] != ABSENT && !format::is_integer(pass.key.colors[i]);
+            let [sc, dc, oc, sa, da, oa] = r.blend_params[i];
+            vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(blend_on)
+                .src_color_blend_factor(vk_blend_factor(sc))
+                .dst_color_blend_factor(vk_blend_factor(dc))
+                .color_blend_op(vk_blend_op(oc))
+                .src_alpha_blend_factor(vk_blend_factor(sa))
+                .dst_alpha_blend_factor(vk_blend_factor(da))
+                .alpha_blend_op(vk_blend_op(oa))
+                .color_write_mask(if pass.key.colors[i] != ABSENT { cm } else { vk::ColorComponentFlags::empty() })
+        } else {
+            let writes = program.desc.outputs & (1 << i) != 0 && pass.key.colors[i] != ABSENT;
+            let blend = writes && flags & Draw::BLEND != 0 && program.desc.blend & pipeline_blend::RAW == 0 && !format::is_integer(pass.key.colors[i]);
+            let op = if program.desc.blend & pipeline_blend::MAX != 0 { vk::BlendOp::MAX } else { vk::BlendOp::ADD };
+            let dest = if add { vk::BlendFactor::ONE } else { vk::BlendFactor::ONE_MINUS_SRC_ALPHA };
+            vk::PipelineColorBlendAttachmentState::default().blend_enable(blend)
+                .src_color_blend_factor(vk::BlendFactor::ONE).dst_color_blend_factor(dest).color_blend_op(op)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE).dst_alpha_blend_factor(dest).alpha_blend_op(op)
+                .color_write_mask(if writes { vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B | vk::ColorComponentFlags::A } else { vk::ColorComponentFlags::empty() })
+        }
     }).collect();
     if dev.features.independent_blend == vk::FALSE && attachments.windows(2).any(|a| a[0].blend_enable != a[1].blend_enable || a[0].color_write_mask != a[1].color_write_mask) {
         return Err("device lacks independent blend for this MRT layout".into());
     }
-    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
-    let depth = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(pass.key.depth != ABSENT)
-        .depth_write_enable(pass.key.depth != ABSENT && flags & Draw::DEPTH_WRITE != 0).depth_compare_op(if flags & Draw::DEPTH_GREATER != 0 { vk::CompareOp::GREATER } else { vk::CompareOp::LESS_OR_EQUAL });
+    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments).blend_constants(blend_color);
+    let depth = if let Some(r) = rs {
+        let has_depth = pass.key.depth != ABSENT;
+        let face = |s: [u8; 4]| vk::StencilOpState {
+            fail_op: vk_stencil_op(s[1]),
+            pass_op: vk_stencil_op(s[3]),
+            depth_fail_op: vk_stencil_op(s[2]),
+            compare_op: vk_compare(s[0]),
+            compare_mask: r.stencil_read_mask as u32,
+            write_mask: r.stencil_write_mask as u32,
+            reference: stencil_ref as u32,
+        };
+        vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(has_depth && r.state_flags & render_state_flags::DEPTH_TEST != 0)
+            .depth_write_enable(has_depth && r.state_flags & render_state_flags::DEPTH_WRITE != 0)
+            .depth_compare_op(vk_compare(r.depth_compare))
+            .stencil_test_enable(has_depth && r.state_flags & render_state_flags::STENCIL_TEST != 0)
+            .front(face(r.stencil_front))
+            .back(face(r.stencil_back))
+    } else {
+        vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(pass.key.depth != ABSENT)
+            .depth_write_enable(pass.key.depth != ABSENT && flags & Draw::DEPTH_WRITE != 0).depth_compare_op(if flags & Draw::DEPTH_GREATER != 0 { vk::CompareOp::GREATER } else { vk::CompareOp::LESS_OR_EQUAL })
+    };
     let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
     let info = vk::GraphicsPipelineCreateInfo::default().stages(&stages).vertex_input_state(&vertex).input_assembly_state(&assembly)
@@ -493,4 +806,38 @@ fn create_variant(program: Arc<Program>, pass: &RenderPass, flags: u32) -> Resul
         Err((partial, e)) => { for p in partial { unsafe { dev.raw.destroy_pipeline(p, None); } } return Err(error(e)); }
     };
     Ok(Arc::new(Pipeline { program, raw }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{draw_sampler_for, predicted_variant, vk, ABSENT};
+    use crate::spirv::SpirvSampler;
+    use crate::types::{format, Draw, HalSamplerDesc, MAX_COLOR_ATTACHMENTS};
+
+    #[test]
+    fn predicted_depth_requires_attachment_support() {
+        let mut colors = [ABSENT; MAX_COLOR_ATTACHMENTS];
+        let transfer = vk::FormatFeatureFlags::TRANSFER_SRC;
+        assert!(predicted_variant(colors, 0, transfer).is_none());
+        colors[0] = format::RGBA8;
+        let (pass, flags) = predicted_variant(colors, 0, transfer).unwrap();
+        assert_eq!((pass.colors, pass.depth, pass.depth_kept, flags), (colors, ABSENT, false, Draw::BLEND));
+        let (pass, flags) = predicted_variant(colors, 0, transfer | vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT).unwrap();
+        assert_eq!((pass.colors, pass.depth, pass.depth_kept, flags), (colors, format::DEPTH32F, true, Draw::BLEND | Draw::DEPTH_WRITE));
+    }
+
+    /// A draw's sampler compares exactly when the shader's does: a web page's compare mode on a
+    /// plain sampler is dropped, and a shadow sampler without one compares less-or-equal.
+    #[test]
+    fn draw_samplers_compare_as_the_shader_reads_them() {
+        let shader = |compare| SpirvSampler { filter: 1, address: 1, compare, pixel: false, anisotropy: 1 };
+        let comparing = HalSamplerDesc { filter_flags: 1 | 2 | 8, compare: 6, ..HalSamplerDesc::default() };
+        let plain = HalSamplerDesc { filter_flags: 1 | 2, ..HalSamplerDesc::default() };
+        let read = draw_sampler_for(comparing, &shader(false));
+        assert_eq!((read.filter_flags, read.compare), (1 | 2, 0));
+        let read = draw_sampler_for(plain, &shader(true));
+        assert_eq!((read.filter_flags, read.compare), (1 | 2 | 8, 3));
+        assert_eq!(draw_sampler_for(comparing, &shader(true)), comparing);
+        assert_eq!(draw_sampler_for(plain, &shader(false)), plain);
+    }
 }

@@ -89,8 +89,15 @@ fn jit_diagnostic(t: &str) -> bool {
 }
 
 /// The lines of a log that say why it failed: cargo's `error` lines with the few lines under each
-/// (the `-->` pointer, the code), and test failures and panics.
+/// (the `-->` pointer, the code), and test failures and panics; or, from a fixture that names its
+/// failed rows, those lines alone.
 pub fn error_lines(log: &str) -> Vec<String> {
+    // a fixture that names its failed rows (ci.rs `failed_rows`) has those as its errors: the
+    // compile errors it prints by design (live_kinds' refused edits) are none
+    let rows: Vec<String> = log.lines().filter(|l| l.trim_start().starts_with("CI-FAILED ")).take(MAX_ERRORS).map(|l| crate::proto::clean(l, 300)).collect();
+    if !rows.is_empty() {
+        return rows;
+    }
     let mut out = Vec::new();
     let mut under = 0;
     for line in log.lines() {
@@ -126,6 +133,7 @@ fn script_verdict(leg: &str) -> &'static str {
         "fail" => "red",
         "run" => "running",
         crate::state::NOT_RUN => crate::state::NOT_RUN,
+        crate::state::NO_VERDICT => crate::state::NO_VERDICT,
         _ => "waiting",
     }
 }
@@ -136,6 +144,7 @@ fn step_state(leg: &str) -> &'static str {
         "fail" => "failed",
         "run" => "running",
         crate::state::NOT_RUN => crate::state::NOT_RUN,
+        crate::state::NO_VERDICT => crate::state::NO_VERDICT,
         _ => "waiting",
     }
 }
@@ -336,12 +345,14 @@ mod tests {
         let mut d = Doc::default();
         let p = Pair::new(&"e".repeat(40), &"c".repeat(40));
         let shard = |id: &str, state: &str, errors: Vec<String>| CiShard { id: id.into(), state: state.into(), node: "node-c".into(), summary: "x".into(), errors, ..Default::default() };
-        d.ci.run = Some(CiRun { id: "R".into(), pair: p.clone(), started_ms: 10_000, verdict: "running".into(), shards: vec![shard("smoke:apps/calc", "fail", vec!["error[E1]: boom".into()]), shard("jit:01", "run", vec![])], ..Default::default() });
+        d.ci.run = Some(CiRun { id: "R".into(), pair: p.clone(), started_ms: 10_000, verdict: "running".into(), shards: vec![shard("smoke:apps/calc", "fail", vec!["error[E1]: boom".into()]), shard("jit:01", "run", vec![]), shard("live:replay", crate::state::NO_VERDICT, vec![])], ..Default::default() });
         let v = status_value(&d, 1, &|_| String::new());
         let br = get(&v, &["branches", "0"]);
         assert_eq!(get(br, &["verdict"]).as_str(), Some("red"));
         assert_eq!(get(br, &["scripts", "0", "name"]).as_str(), Some("smoke:apps/calc"));
         assert!(get(br, &["scripts", "0", "steps", "0", "detail"]).as_str().unwrap().contains("error[E1]: boom"));
+        assert_eq!(get(br, &["scripts", "2", "verdict"]).as_str(), Some("no verdict"));
+        assert_eq!(get(br, &["scripts", "2", "steps", "0", "state"]).as_str(), Some("no verdict"));
         let mut r = d.ci.run.take().unwrap();
         r.verdict = "ok".into();
         r.ended_ms = 20_000;

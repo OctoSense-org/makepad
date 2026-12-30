@@ -74,7 +74,7 @@
 #![cfg(target_os = "linux")]
 
 use makepad_widgets::makepad_platform::linux_display::display_profiles::{DisplayProfile, DisplayProfiles, OutputKey, ProfileSettings};
-use makepad_widgets::makepad_platform::linux_display::{LinuxDisplayOutput, LinuxDisplaySnapshot, VirtualDisplay, VirtualPanels};
+use makepad_widgets::makepad_platform::linux_display::{LinuxDisplayOutput, LinuxDisplaySnapshot, VirtualDisplay, VirtualPanels, VIRTUAL_OUTPUT};
 
 use super::system_linux::{validate_gpu_choice, DISPLAY_SCALE_MAX, DISPLAY_SCALE_MIN};
 
@@ -130,8 +130,7 @@ impl SavedVirtual {
             VirtualSize::Follow => out.follow = true,
             VirtualSize::Fixed { width, height, refresh_mhz } => {
                 out.follow = false;
-                out.mode.width = clamp_even(width);
-                out.mode.height = clamp_even(height);
+                (out.mode.width, out.mode.height) = streamed_size(width, height);
                 out.mode.refresh_mhz = refresh_mhz.clamp(1000, 1_000_000);
             }
         }
@@ -140,15 +139,15 @@ impl SavedVirtual {
 
     /// The virtual display the desktop should have: the Desk Link viewer's
     /// window (`width, height, refresh_mhz`) while following and one has
-    /// reported, else the saved size. Sizes are clamped and even.
+    /// reported, else the saved size. A viewer's size is one the stream
+    /// carries whole ([`streamed_size`]).
     pub fn target(&self, viewer: Option<(u32, u32, u32)>) -> VirtualDisplay {
         match viewer.filter(|_| self.follow) {
-            Some((width, height, refresh_mhz)) => VirtualDisplay {
-                width: clamp_even(width),
-                height: clamp_even(height),
-                refresh_mhz: if (1000..=1_000_000).contains(&refresh_mhz) { refresh_mhz } else { self.mode.refresh_mhz },
-                panels: self.mode.panels,
-            },
+            Some((width, height, refresh_mhz)) => {
+                let (width, height) = streamed_size(width, height);
+                let refresh_mhz = if (1000..=1_000_000).contains(&refresh_mhz) { refresh_mhz } else { self.mode.refresh_mhz };
+                VirtualDisplay { width, height, refresh_mhz, panels: self.mode.panels }
+            }
             None => self.mode,
         }
     }
@@ -199,9 +198,13 @@ pub enum VirtualSize {
     Fixed { width: u32, height: u32, refresh_mhz: u32 },
 }
 
-/// `value` within the virtual display's limits, rounded down to even.
-fn clamp_even(value: u32) -> u32 {
-    (value.clamp(VirtualDisplay::MIN_SIZE, VirtualDisplay::MAX_SIZE)) & !1
+/// The largest virtual display within its limits and `width` x `height` that Desk Link streams
+/// whole: its pictures are 4 columns and 2 rows at a time (`DeskLink::stream_size_of`). A wider
+/// one would lose its last columns, and an encoder that reads the scanout in place takes only
+/// a picture of exactly its size.
+fn streamed_size(width: u32, height: u32) -> (u32, u32) {
+    let within = |value: u32| value.clamp(VirtualDisplay::MIN_SIZE, VirtualDisplay::MAX_SIZE);
+    (within(width) / 4 * 4, within(height) / 2 * 2)
 }
 
 /// Whether `MAKEPAD_VIRTUAL_DISPLAY` was pinned from outside: set and
@@ -280,7 +283,8 @@ impl DisplayLayout {
     }
 
     /// Saves `settings` as the profile of the monitors `snap` lists. `false`
-    /// (nothing saved) when no output's card has a PCI address, so no
+    /// (nothing saved) when no output has a bus token (its card's PCI
+    /// address, or `soc:…` / `virtio:…` where there is no PCI), so no
     /// monitor could be found again.
     pub fn save_profile(&mut self, settings: &ProfileSettings, snap: &LinuxDisplaySnapshot) -> bool {
         let connected = connected_keys(snap);
@@ -293,7 +297,7 @@ impl DisplayLayout {
 }
 
 /// Each listed output (the virtual display aside) with its key across boots;
-/// one whose card has no PCI address is left out.
+/// one without a bus token is left out.
 pub fn connected_keys(snap: &LinuxDisplaySnapshot) -> Vec<(String, OutputKey)> {
     snap.outputs.iter().filter_map(|o| Some((o.name.clone(), OutputKey::of(o)?))).collect()
 }
@@ -318,6 +322,49 @@ pub fn virtual_restore(layout: &DisplayLayout, snap: &LinuxDisplaySnapshot) -> O
             && (saved.follow || (v.width, v.height, v.refresh_mhz) == (saved.mode.width, saved.mode.height, saved.mode.refresh_mhz))
     });
     (!holds).then_some(saved.mode)
+}
+
+/// The virtual desktop a Desk Link viewer's window decides: the saved one while it follows the
+/// viewer; with none saved, the viewer's own while no output shows the desktop (every monitor
+/// off or unplugged: a box seen only over Desk Link) or while that one is already up
+/// (`viewer_up`). Without it such a desktop is 0x0 and the viewer gets no picture at all (a box
+/// whose monitor stayed off after a power cut, 11-17). The viewer's own is never saved: the next
+/// start goes back to the panels.
+pub fn viewer_desktop(saved: Option<SavedVirtual>, viewer_up: bool, snap: &LinuxDisplaySnapshot) -> Option<SavedVirtual> {
+    match saved {
+        Some(saved) => saved.follow.then_some(saved),
+        None => (snap.direct && (viewer_up || snap.screens.is_empty())).then(SavedVirtual::first_pick),
+    }
+}
+
+/// The desktop the WM starts by itself where no output shows one, none is saved and none is up
+/// (every monitor off or unplugged, no Desk Link viewer yet): the last real output's mode this
+/// session (`last`, [`shown_mode`]), else 1920x1080 at 60 Hz, following a viewer once one
+/// reports. Never saved, and it gives way as the viewer's own does ([`viewer_desktop_gives_way`]).
+/// Without it the WM's window was 0x0 until a viewer came: apps under it could not draw, and
+/// devhub kept screen and gui work off the box (a box whose monitor came off, its WM restarted
+/// four times in an hour, 11-27).
+pub fn no_output_desktop(saved: Option<SavedVirtual>, snap: &LinuxDisplaySnapshot, last: Option<(u32, u32, u32)>) -> Option<SavedVirtual> {
+    if saved.is_some() || !snap.direct || !snap.screens.is_empty() || snap.virtual_display.is_some() {
+        return None;
+    }
+    let (width, height, refresh_mhz) = last.unwrap_or((1920, 1080, 60_000));
+    Some(SavedVirtual { mode: VirtualDisplay { width, height, refresh_mhz, panels: VirtualPanels::Mirror }, follow: true, ..SavedVirtual::first_pick() })
+}
+
+/// The mode of the output that shows the main screen now, in the virtual display's limits: what
+/// [`no_output_desktop`] starts at once the monitors go.
+pub fn shown_mode(snap: &LinuxDisplaySnapshot) -> Option<(u32, u32, u32)> {
+    let name = snap.main_screen().and_then(|s| s.outputs.first())?;
+    let o = snap.outputs.iter().find(|o| &o.name == name && o.name != VIRTUAL_OUTPUT && o.active && o.width > 0 && o.height > 0)?;
+    let refresh_mhz = (o.refresh_hz * 1000.0).round() as u32;
+    let (width, height) = streamed_size(o.width, o.height);
+    (refresh_mhz > 0).then_some((width, height, refresh_mhz))
+}
+
+/// The viewer's own desktop gives way once a monitor shows a picture again.
+pub fn viewer_desktop_gives_way(snap: &LinuxDisplaySnapshot) -> bool {
+    snap.outputs.iter().any(|output| output.name != VIRTUAL_OUTPUT && output.active)
 }
 
 /// Whether the desktop's screens (shown, or on their way: [`is_joining`])
@@ -410,6 +457,40 @@ mod tests {
         assert_eq!(DisplayLayout::migrate(Some("nope")), DisplayLayout::default());
     }
 
+    /// Boards without PCI key their outputs by a bus token (`soc:…`, `virtio:…`): their
+    /// profiles save, read back and find the monitors again, while `render-on` stays a PCI GPU's.
+    #[test]
+    fn soc_and_virtio_bus_tokens_key_profiles_like_pci_addresses() {
+        let one = |name: &str, bus: &str, fingerprint: u64| LinuxDisplaySnapshot {
+            direct: true,
+            outputs: vec![output(name, bus, fingerprint)],
+            screens: vec![screen(name, &[name], true)],
+            arrangement: DisplayArrangement::parse(name).unwrap(),
+            ..Default::default()
+        };
+        // The scope's own panel beside an HDMI monitor pinned to a mode, both on one display controller.
+        let mut rigol = one("DSI-1", "soc:rk3399-display", 0x51);
+        let mut hdmi = output("HDMI-A-1", "soc:rk3399-display", 0x52);
+        hdmi.mode_override = Some("1920x1080@60".into());
+        rigol.outputs.push(hdmi);
+        rigol.screens.push(screen("HDMI-A-1", &["HDMI-A-1"], false));
+        rigol.arrangement = DisplayArrangement::parse("DSI-1,HDMI-A-1").unwrap();
+        let boards = [one("HDMI-A-1", "soc:apple-dcp", 0x41), rigol, one("FB-1", "soc:bcm2712-disp", (512 << 32) | 256), one("Virtual-1", "virtio:gpu0", 0x71)];
+        for snap in boards {
+            let mut layout = DisplayLayout::default();
+            assert!(layout.save_profile(&running_settings(&snap), &snap), "{:?}", snap.outputs[0].pci);
+            let text = layout.serialize();
+            for o in &snap.outputs {
+                assert!(text.contains(&format!("\noutput {} {} {:016x}", o.pci.as_deref().unwrap_or(""), o.name, o.fingerprint)), "{text}");
+            }
+            assert_eq!(DisplayLayout::parse(&text), layout);
+            assert_eq!(layout.profiles.profiles[0].resolve(&connected_keys(&snap)), running_settings(&snap), "{text}");
+        }
+        assert_eq!(DisplayLayout::parse("render-on soc:rk3399-display 1234:5678\n").render_on, None, "render-on names a PCI GPU only");
+        let unkeyed = one("FB-1", "", 1);
+        assert!(!DisplayLayout::default().save_profile(&running_settings(&unkeyed), &unkeyed), "no bus token, nothing to find it by");
+    }
+
     #[test]
     fn a_profile_saved_this_session_outlives_a_late_read() {
         let snap = users();
@@ -498,6 +579,23 @@ mod tests {
         assert_eq!(fixed.target(Some((3840, 2160, 60_000))), fixed.mode);
     }
 
+    /// Every window size a live resize ends at gives a desktop the stream carries whole, at most
+    /// 3 columns and 1 row smaller than the window, at the viewer's own refresh.
+    #[test]
+    fn a_followed_window_is_streamed_whole_at_its_refresh() {
+        let follow = SavedVirtual::first_pick();
+        for (width, height) in (1277..1293).map(|w| (w, 2 * w / 3)).chain([(3441, 1413), (2880, 1755)]) {
+            for hz in [60, 120, 240] {
+                let desktop = follow.target(Some((width, height, hz * 1000)));
+                assert_eq!((desktop.width % 4, desktop.height % 2), (0, 0));
+                assert!(width - desktop.width < 4 && height - desktop.height < 2, "{width}x{height} gave {desktop:?}");
+                assert_eq!(desktop.refresh_mhz, hz * 1000, "no 60 Hz ceiling");
+                assert_eq!(desktop.validate(), Ok(()));
+            }
+        }
+        assert_eq!(follow.target(Some((2560, 1440, 0))).refresh_mhz, 120_000, "a viewer that says no refresh gets the choice's, not 60 Hz");
+    }
+
     #[test]
     fn virtual_restore_compares_the_panels_and_a_fixed_size() {
         let layout = DisplayLayout { virtual_display: Some(saved_virtual()), ..Default::default() };
@@ -514,6 +612,41 @@ mod tests {
         let fixed = DisplayLayout { virtual_display: Some(SavedVirtual { follow: false, ..saved_virtual() }), ..Default::default() };
         assert_eq!(virtual_restore(&fixed, &on(viewer)), Some(saved_virtual().mode));
         assert_eq!(virtual_restore(&DisplayLayout::default(), &on(viewer)), None);
+    }
+
+    #[test]
+    fn a_viewer_gets_a_desktop_where_no_output_shows_one() {
+        let dark = LinuxDisplaySnapshot { direct: true, ..Default::default() };
+        let shown = users();
+        assert_eq!(viewer_desktop(None, false, &dark), Some(SavedVirtual::first_pick()), "no screen: the viewer's window is the desktop");
+        assert!(viewer_desktop(None, false, &dark).is_some_and(|v| v.follow), "it follows the viewer");
+        assert_eq!(viewer_desktop(None, false, &shown), None, "a monitor shows the desktop: the viewer sees it scaled");
+        assert_eq!(viewer_desktop(None, false, &LinuxDisplaySnapshot::default()), None, "not the direct renderer: nothing to set");
+        let up = LinuxDisplaySnapshot { virtual_display: Some(SavedVirtual::first_pick().mode), ..shown.clone() };
+        assert_eq!(viewer_desktop(None, true, &up), Some(SavedVirtual::first_pick()), "its own desktop up: it keeps following");
+        assert_eq!(viewer_desktop(Some(saved_virtual()), false, &dark), Some(saved_virtual()), "the saved one decides");
+        let fixed = SavedVirtual { follow: false, ..saved_virtual() };
+        assert_eq!(viewer_desktop(Some(fixed), false, &dark), None, "a saved fixed size is not the viewer's");
+        // It gives way once a monitor shows a picture, never for the virtual row itself.
+        let virtual_row = LinuxDisplayOutput { name: VIRTUAL_OUTPUT.into(), active: true, ..Default::default() };
+        let with_virtual = LinuxDisplaySnapshot { direct: true, outputs: vec![virtual_row.clone()], ..Default::default() };
+        assert!(!viewer_desktop_gives_way(&with_virtual));
+        let waking = LinuxDisplayOutput { name: "card1-DP-4".into(), active: false, ..Default::default() };
+        assert!(!viewer_desktop_gives_way(&LinuxDisplaySnapshot { outputs: vec![virtual_row.clone(), waking.clone()], ..with_virtual.clone() }), "not before it presents");
+        let showing = LinuxDisplayOutput { active: true, ..waking };
+        assert!(viewer_desktop_gives_way(&LinuxDisplaySnapshot { outputs: vec![virtual_row, showing], ..with_virtual }));
+        // With no viewer either, the WM starts one itself: the last shown mode, else 1080p60
+        let fallback = no_output_desktop(None, &dark, None).expect("no screen, none saved: a desktop all the same");
+        assert_eq!((fallback.mode.width, fallback.mode.height, fallback.mode.refresh_mhz, fallback.follow), (1920, 1080, 60_000, true), "1080p60, following a viewer");
+        assert_eq!(no_output_desktop(None, &dark, Some((3840, 2160, 60_000))).map(|v| (v.mode.width, v.mode.height)), Some((3840, 2160)), "the last real output's mode");
+        assert_eq!(no_output_desktop(None, &shown, None), None, "a monitor shows the desktop");
+        assert_eq!(no_output_desktop(None, &LinuxDisplaySnapshot::default(), None), None, "before the renderer's first scan");
+        assert_eq!(no_output_desktop(Some(saved_virtual()), &dark, None), None, "a saved one decides");
+        assert_eq!(no_output_desktop(None, &up, None), None, "one is up");
+        let mut main = users();
+        for o in &mut main.outputs { (o.width, o.height, o.refresh_hz, o.active) = (2561, 1440, 143.856, true); }
+        assert_eq!(shown_mode(&main), Some((2560, 1440, 143_856)), "the main screen's output, even-sized");
+        assert_eq!(shown_mode(&dark), None);
     }
 
     #[test]

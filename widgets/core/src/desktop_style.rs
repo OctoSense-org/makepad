@@ -22,27 +22,20 @@ pub enum DesktopStyle {
     Macos,
     Windows,
     Windows2000,
-    NextStep,
     Ios,
     Android,
-    /// A dark style in near-black and orange, the only one here not modelled
-    /// on somebody else's desktop. Declared last: the window manager's style
-    /// tween reads its weights by discriminant (1 is macOS, 3 Windows 2000,
-    /// 4 NeXTSTEP), so a new family takes the next number and `ALL` below
-    /// keeps the order they are shown in.
-    BlackOrange,
 }
 
 impl DesktopStyle {
     /// How many families there are, and so how many weights a table indexed
     /// by discriminant needs: every variant is in `ALL`.
-    pub const COUNT: usize = 8;
+    pub const COUNT: usize = 6;
     pub const ALL: [Self; Self::COUNT] = [
-        Self::Omarchy, Self::BlackOrange, Self::Macos, Self::Windows, Self::Windows2000, Self::NextStep, Self::Ios, Self::Android,
+        Self::Omarchy, Self::Macos, Self::Windows, Self::Windows2000, Self::Ios, Self::Android,
     ];
     /// The families laid out as tiles rather than as floating windows, with
     /// no shelf and no title bar of their own.
-    const TILING: [Self; 2] = [Self::Omarchy, Self::BlackOrange];
+    const TILING: [Self; 1] = [Self::Omarchy];
     fn tiling(self) -> bool {
         Self::TILING.contains(&self)
     }
@@ -51,11 +44,9 @@ impl DesktopStyle {
     pub fn id(self) -> &'static str {
         match self {
             Self::Omarchy => "omarchy",
-            Self::BlackOrange => "black-orange",
             Self::Macos => "macos",
             Self::Windows => "windows",
             Self::Windows2000 => "windows-2000",
-            Self::NextStep => "nextstep",
             Self::Ios => "ios",
             Self::Android => "android",
         }
@@ -63,11 +54,9 @@ impl DesktopStyle {
     pub fn label(self) -> &'static str {
         match self {
             Self::Omarchy => "Omarchy",
-            Self::BlackOrange => "Black orange",
             Self::Macos => "macOS",
             Self::Windows => "Windows",
             Self::Windows2000 => "Windows 2000",
-            Self::NextStep => "NeXTSTEP",
             Self::Ios => "iOS",
             Self::Android => "Android",
         }
@@ -81,6 +70,7 @@ impl DesktopStyle {
     /// sheet then offers as its `dark` variant.
     pub fn supports_dark(self) -> bool { matches!(self, Self::Macos | Self::Windows | Self::Ios | Self::Android) }
     pub fn mobile(self) -> bool { matches!(self, Self::Ios | Self::Android) }
+    pub const fn has_top_bar(self) -> bool { matches!(self, Self::Omarchy | Self::Macos) }
     /// Which set of app artwork this family draws, as an index into the icon
     /// table. A family is free to borrow another's drawings rather than have
     /// every icon redrawn for it -- the table is one entry per SET, not one
@@ -88,40 +78,33 @@ impl DesktopStyle {
     /// it.
     pub fn icon_set(self) -> usize {
         match self {
-            Self::Omarchy | Self::BlackOrange => 0,
+            Self::Omarchy => 0,
             Self::Macos => 1,
             Self::Windows => 2,
             Self::Windows2000 => 3,
-            Self::NextStep => 4,
-            Self::Ios => 5,
-            Self::Android => 6,
+            Self::Ios => 4,
+            Self::Android => 5,
         }
     }
     pub fn next(self) -> Self {
-        // By place in `ALL`, not by discriminant: the two orders differ.
-        let at = Self::ALL.iter().position(|style| *style == self).unwrap_or(0);
-        Self::ALL[(at + 1) % Self::ALL.len()]
+        Self::ALL[(self as usize + 1) % Self::COUNT]
     }
     pub fn floating(self) -> bool {
         !self.tiling() && !self.mobile()
     }
-    pub fn shelf_height(self) -> f64 {
+    pub const fn shelf_height(self) -> f64 {
         match self {
-            Self::Omarchy | Self::BlackOrange => 0.0,
-            Self::Macos => 86.0,
-            Self::Windows => 54.0,
-            Self::Windows2000 => 34.0,
-            Self::NextStep | Self::Ios | Self::Android => 0.0,
+            Self::Omarchy | Self::Ios | Self::Android => 0.0,
+            Self::Macos => 68.0,
+            Self::Windows => 48.0,
+            Self::Windows2000 => 28.0,
         }
     }
     pub fn title_height(self) -> f64 {
         match self {
-            Self::Omarchy | Self::BlackOrange => 0.0,
-            Self::Macos => 32.0,
-            Self::Windows => 34.0,
+            Self::Omarchy | Self::Ios | Self::Android => 0.0,
+            Self::Macos | Self::Windows => 32.0,
             Self::Windows2000 => 20.0,
-            Self::NextStep => 22.0,
-            Self::Ios | Self::Android => 0.0,
         }
     }
     /// The family's own sheet in the catalogue, in the appearance asked for
@@ -218,15 +201,13 @@ macro_rules! sheet_entry {
 
 /// The library's own sheets: the desktop families', each followed by its
 /// dark appearance where it has one.
-static DESKTOP_SHEETS: [SheetEntry; 12] = [
+static DESKTOP_SHEETS: [SheetEntry; 10] = [
     sheet_entry!(dir: "../themes", id: "omarchy", label: "Omarchy", family: DesktopStyle::Omarchy, dark: None, resources: crate::widgets_dir),
-    sheet_entry!(dir: "../themes", id: "black-orange", label: "Black orange", family: DesktopStyle::BlackOrange, dark: None, resources: crate::widgets_dir),
     sheet_entry!(dir: "../themes", id: "macos", label: "macOS", family: DesktopStyle::Macos, dark: Some("macos-dark"), resources: crate::widgets_dir),
     sheet_entry!(dir: "../themes", id: "macos-dark", label: "macOS dark", family: DesktopStyle::Macos, dark: None, resources: crate::widgets_dir),
     sheet_entry!(dir: "../themes", id: "windows", label: "Windows", family: DesktopStyle::Windows, dark: Some("windows-dark"), resources: crate::widgets_dir),
     sheet_entry!(dir: "../themes", id: "windows-dark", label: "Windows dark", family: DesktopStyle::Windows, dark: None, resources: crate::widgets_dir),
     sheet_entry!(dir: "../themes", id: "windows-2000", label: "Windows 2000", family: DesktopStyle::Windows2000, dark: None, resources: crate::widgets_dir),
-    sheet_entry!(dir: "../themes", id: "nextstep", label: "NeXTSTEP", family: DesktopStyle::NextStep, dark: None, resources: crate::widgets_dir),
     sheet_entry!(dir: "../themes", id: "ios", label: "iOS", family: DesktopStyle::Ios, dark: Some("ios-dark"), resources: crate::widgets_dir),
     sheet_entry!(dir: "../themes", id: "ios-dark", label: "iOS dark", family: DesktopStyle::Ios, dark: None, resources: crate::widgets_dir),
     sheet_entry!(dir: "../themes", id: "android", label: "Android", family: DesktopStyle::Android, dark: Some("android-dark"), resources: crate::widgets_dir),
@@ -322,19 +303,21 @@ struct Envelope {
     makepad_style: StyleSheet,
 }
 /// What a heap wears. `Inherited` is the sheet the window system handed
-/// down (`MAKEPAD_WIDGET_STYLE`, a WM's `makepad_style` event); `Picked` is
-/// what the app or somebody using it chose, `None` being the plain theme.
+/// down (`MAKEPAD_WIDGET_STYLE`, a WM's `makepad_style` event). `Default`
+/// is an app's standalone fallback. `Picked` is what the app or somebody
+/// using it chose, with `None` representing the plain theme.
 /// A pick stands: the window system's sheet neither comes back over it on
 /// the next read nor replaces it when the system look changes.
 #[derive(Clone, Debug, PartialEq)]
 enum Worn {
     Inherited(StyleSheet),
+    Default(StyleSheet),
     Picked(Option<StyleSheet>),
 }
 impl Worn {
     fn sheet(&self) -> Option<&StyleSheet> {
         match self {
-            Worn::Inherited(sheet) => Some(sheet),
+            Worn::Inherited(sheet) | Worn::Default(sheet) => Some(sheet),
             Worn::Picked(sheet) => sheet.as_ref(),
         }
     }
@@ -430,6 +413,38 @@ pub fn install(vm: &mut ScriptVm, sheet: StyleSheet) {
 pub fn uninstall(vm: &mut ScriptVm) {
     wear(vm, Worn::Picked(None));
 }
+/// Wear `make(vm)` as an app's standalone fallback sheet if this heap is
+/// unsettled. An environment or window-system sheet, an earlier default,
+/// and any explicit pick (including the plain theme) all take precedence.
+/// Only calls `make` and returns `true` when installing the fallback.
+pub fn install_default(vm: &mut ScriptVm, make: impl FnOnce(&mut ScriptVm) -> StyleSheet) -> bool {
+    let _ = current(vm); // Adopt the environment's sheet first.
+    let key = vm.heap_key();
+    if worn(vm.cx_mut(), key).is_some() {
+        return false;
+    }
+    let sheet = make(vm);
+    wear(vm, Worn::Default(sheet));
+    true
+}
+/// The id of the standing [`install_default`] sheet, if any.
+pub fn default_name(vm: &mut ScriptVm) -> Option<String> {
+    let key = vm.heap_key();
+    match vm.cx_mut().global::<Styles>().heaps.get(&key) {
+        Some(Worn::Default(sheet)) => Some(sheet.name.clone()),
+        _ => None,
+    }
+}
+/// Replace a standing standalone fallback and keep it a fallback. Returns
+/// `true` when replaced.
+pub fn replace_default(vm: &mut ScriptVm, sheet: StyleSheet) -> bool {
+    let key = vm.heap_key();
+    if !matches!(vm.cx_mut().global::<Styles>().heaps.get(&key), Some(Worn::Default(_))) {
+        return false;
+    }
+    wear(vm, Worn::Default(sheet));
+    true
+}
 fn wear(vm: &mut ScriptVm, worn: Worn) {
     if let Some(sheet) = worn.sheet() {
         crate::app_icon::install(vm.cx_mut(), sheet.family, &sheet.icons);
@@ -437,9 +452,8 @@ fn wear(vm: &mut ScriptVm, worn: Worn) {
     let key = vm.heap_key();
     vm.cx_mut().global::<Styles>().heaps.insert(key, worn);
 }
-/// What a VM wears, taken to put back later: the sheet and whether it was
-/// picked or handed down by the window system, so a tool that tries other
-/// sheets and returns leaves an app that followed the system following it.
+/// What a VM wears, taken to put back later, including whether the sheet
+/// was picked, installed as a fallback or handed down by the window system.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Wearing(Option<Worn>);
 impl Wearing {
@@ -506,6 +520,88 @@ pub fn current_name(vm: &mut ScriptVm) -> Option<String> {
     }
     current(vm).map(|sheet| sheet.name)
 }
+/// How a widget's `draw_bg.pixel` obtains its face colour, declared on
+/// `mod.widgets.<Widget>.draw_bg.face` by any sheet that replaces `draw_bg.pixel`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaceMode {
+    /// Replaces `draw_bg.pixel` for shape/effects while still reading `self.color*` / `self.face_fill()` (e.g. `terminal`).
+    SelfColor,
+    /// Paints its own face colours, ignoring `self.color*` (Group C `RadioButtonTabFlat`).
+    OwnFace,
+    /// Paints its own face colours wrapped in `self.host_over(...)` (Group C `ButtonFlat` / `ButtonFlatter`).
+    HostOver,
+}
+
+/// Splash-declared face swatches read from `mod.widgets.<Widget>.draw_bg.face`.
+/// Each colour is `0xRRGGBBAA` (alpha `0x00` = transparent over parent surface;
+/// `0x01..=0xfe` = translucent veil composited over parent surface; `0xff` = opaque).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WidgetFace {
+    pub mode: FaceMode,
+    pub rest: Option<u32>,
+    pub hover: Option<u32>,
+    pub down: Option<u32>,
+    pub focus: Option<u32>,
+    pub active: Option<u32>,
+}
+
+/// Fallible reader for `sheet_checks` and GPU cross-checks: returns `Ok(None)` when
+/// absent, `Ok(Some(face))` when valid, and `Err(msg)` on an unknown `draw_bg.face.mode`.
+pub fn try_widget_face(vm: &mut ScriptVm, widget: LiveId) -> Result<Option<WidgetFace>, String> {
+    let widgets = vm.module(id!(widgets));
+    let Some(w) = vm.value(widgets, widget).as_object() else { return Ok(None); };
+    let Some(bg) = vm.value(w, id!(draw_bg)).as_object() else { return Ok(None); };
+    let Some(face) = vm.value(bg, id!(face)).as_object() else { return Ok(None); };
+    let mode = match vm.value(face, id!(mode)).as_id() {
+        Some(id!(self_color)) => FaceMode::SelfColor,
+        Some(id!(host_over)) => FaceMode::HostOver,
+        Some(id!(own_face)) | None => FaceMode::OwnFace,
+        Some(other) => return Err(format!("unknown draw_bg.face.mode `{other}` on `{widget}`")),
+    };
+    let color = |vm: &mut ScriptVm, key: LiveId| vm.value(face, key).as_color();
+    Ok(Some(WidgetFace {
+        mode,
+        rest: color(vm, id!(rest)),
+        hover: color(vm, id!(hover)),
+        down: color(vm, id!(down)),
+        focus: color(vm, id!(focus)),
+        active: color(vm, id!(active)),
+    }))
+}
+
+/// Runtime reader for app theme switches: logs once and returns `None` on an unknown mode.
+pub fn widget_face(vm: &mut ScriptVm, widget: LiveId) -> Option<WidgetFace> {
+    match try_widget_face(vm, widget) {
+        Ok(face) => face,
+        Err(err) => {
+            log!("desktop_style::widget_face: {err}");
+            None
+        }
+    }
+}
+
+/// Content hash of `module.<widget>.draw_bg.pixel`, for structural shader-override checks.
+pub fn widget_pixel_key(vm: &mut ScriptVm, module: LiveId, widget: LiveId) -> Option<u64> {
+    let m = vm.module(module);
+    let w = vm.value(m, widget).as_object()?;
+    let bg = vm.value(w, id!(draw_bg)).as_object()?;
+    let px = vm.value(bg, id!(pixel)).as_object()?;
+    let ip = vm.heap().fn_script_ip(px)?;
+    Some(vm.bx.code_ref().fn_content_key(ip))
+}
+
+/// True when `mod.widgets.<widget>.draw_bg.pixel` differs structurally from `mod.stock_widgets`.
+/// Requires `stock_apart = true` (true in apps and `sheet_checks`).
+pub fn widget_pixel_overridden(vm: &mut ScriptVm, widget: LiveId) -> bool {
+    match (
+        widget_pixel_key(vm, id!(widgets), widget),
+        widget_pixel_key(vm, id!(stock_widgets), widget),
+    ) {
+        (Some(cur), Some(stock)) => cur != stock,
+        _ => false,
+    }
+}
+
 /// The window system's family: the sheet the environment names (the WM hands every app
 /// its look) or the WM's newest style event, independent of what the app picked for
 /// itself. What the window's controls follow under a window manager (window.rs): they are
@@ -527,7 +623,7 @@ pub fn current_style(vm: &mut ScriptVm) -> DesktopStyle {
     current(vm).map(|sheet| sheet.family).unwrap_or_default()
 }
 fn evaluate(vm: &mut ScriptVm, sheet: &StyleSheet, phase: &str, code: String) {
-    vm.eval(ScriptMod::new(&sheet.resources, &format!("desktop_style_{}_{}", sheet.name, phase), &format!("themes/{}/{phase}.splash", sheet.name), 0, 0, &code, &[]));
+    crate::with_splash_resources(vm, |vm| vm.eval(ScriptMod::new(&sheet.resources, &format!("desktop_style_{}_{}", sheet.name, phase), &format!("themes/{}/{phase}.splash", sheet.name), 0, 0, &code, &[])));
 }
 pub fn apply_theme(vm: &mut ScriptVm) {
     if let Some(sheet) = current(vm) {
@@ -943,6 +1039,9 @@ pub struct CaptionLook {
     pub size: f64,
     /// The window buttons' glyph colour (minimise / maximise / close at rest).
     pub button: u32,
+    /// The bar of a window that clears see-through (the terminal, translucent over the desk):
+    /// a clear bar has no window's ground under it there and lays its own (`ground`, window.rs).
+    pub bar_see_through: u32,
 }
 
 /// The stock caption of `mod.widgets.Window` in `vm` as its theme and sheet left it.
@@ -963,7 +1062,12 @@ pub fn caption_look(vm: &mut ScriptVm) -> CaptionLook {
     let color = |vm: &mut ScriptVm, ids: &[LiveId]| path(vm, ids).as_color();
     let ground = color(vm, &[id!(pass), id!(clear_color)]).unwrap_or(0);
     let over_ground = |c: u32| if c & 0xff == 0 { ground } else { c };
-    let bar = over_ground(color(vm, &[id!(caption_bar), id!(draw_bg), id!(color)]).unwrap_or(0));
+    let raw = color(vm, &[id!(caption_bar), id!(draw_bg), id!(color)]).unwrap_or(0);
+    let bar = over_ground(raw);
+    // `uniform(x)`: the colour under the wrapper
+    let laid = path(vm, &[id!(caption_bar), id!(draw_bg), id!(ground)]);
+    let laid = laid.as_object().map_or(laid, |o| vm.heap().proto(o)).as_color().unwrap_or(0);
+    let bar_see_through = if raw & 0xff == 0 { laid } else { raw };
     let bar_unfocused = color(vm, &[id!(caption_bar), id!(draw_bg), id!(color_unfocused)]).map_or(bar, over_ground);
     let ink = color(vm, &[id!(caption_bar), id!(caption_label), id!(label), id!(draw_text), id!(color)]).unwrap_or(0xff);
     let ink_unfocused = color(vm, &[id!(caption_bar), id!(caption_label), id!(label), id!(draw_text), id!(color_unfocused)]).unwrap_or(ink);
@@ -971,21 +1075,21 @@ pub fn caption_look(vm: &mut ScriptVm) -> CaptionLook {
     let style = path(vm, &[id!(caption_bar), id!(caption_label), id!(label), id!(draw_text), id!(text_style)]);
     let size = TextStyle::script_from_value(vm, style).font_size as f64;
     let button = color(vm, &[id!(caption_bar), id!(windows_buttons), id!(min), id!(draw_bg), id!(color)]).unwrap_or(ink);
-    CaptionLook { bar, bar_unfocused, ink, ink_unfocused, size, button }
+    CaptionLook { bar, bar_unfocused, ink, ink_unfocused, size, button, bar_see_through }
 }
 
 /// [`caption_look`] under `sheet`, in a VM of its own made as a child process makes its
 /// library (the sheet installed, then the theme and the widgets under it), freed after. What
 /// a window manager hands what draws its caption without widgets (`makepad run`'s load screen).
 pub fn caption_look_of(cx: &mut Cx, sheet: &StyleSheet) -> CaptionLook {
-    use crate::widget_async::CxSplashVmExt;
+    use crate::widget_async::{CxSplashVmExt, HostGrants};
     let sheet = sheet.clone();
-    let vm_id = cx.alloc_splash_vm_with_ui(false, std::rc::Rc::new(move |vm: &mut ScriptVm| {
+    let vm_id = cx.alloc_splash_vm_with_grants(HostGrants::DESKTOP_SHELL, Some(std::rc::Rc::new(move |vm: &mut ScriptVm| {
         install(vm, sheet.clone());
         crate::theme_mod(vm);
         crate::isolate_widgets_mod_with(vm, &[]);
         apply_widgets(vm);
-    }));
+    })));
     let look = cx.with_script_vm_id(vm_id, caption_look);
     cx.free_splash_vm(vm_id);
     look
@@ -999,8 +1103,8 @@ pub fn handle_event(cx: &mut Cx, event: &Event) {
     let Some(sheet) = StyleSheet::parse(json) else {
         return;
     };
-    // The window system's look: it restyles an app that wears the system
-    // sheet (or has not read one yet), never one that picked its own. Its
+    // The window system's look restyles an app on a system sheet, on a
+    // standalone fallback or still unsettled. An explicit pick stands. Its
     // family is the window controls' style either way (`system_style`).
     cx.global::<Styles>().system = Some(Some(sheet.family));
     let changed = cx.with_vm(|vm| {
@@ -1024,6 +1128,45 @@ mod tests {
     use super::*;
 
     use crate::sheet_checks;
+
+    #[test]
+    fn install_default_yields_to_uninstall_pick_and_system_events() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let dark = StyleSheet::named("macos-dark").unwrap();
+        let light = StyleSheet::named("macos").unwrap();
+        cx.with_vm(|vm| {
+            assert!(install_default(vm, |_| dark.clone()), "an unsettled heap accepts a fallback");
+            assert!(!install_default(vm, |_| panic!("a second fallback was built")));
+            assert_eq!(default_name(vm).as_deref(), Some("macos-dark"));
+            assert!(replace_default(vm, light.clone()), "a standing fallback can change appearance");
+            assert_eq!(default_name(vm).as_deref(), Some("macos"));
+
+            let fallback = wearing(vm);
+            uninstall(vm);
+            assert_eq!(default_name(vm), None);
+            assert!(!install_default(vm, |_| panic!("a fallback was built over the plain pick")));
+            assert!(!replace_default(vm, dark.clone()));
+            assert_eq!(current_name(vm), None, "the plain pick survives both fallback calls");
+
+            put_back(vm, fallback.clone());
+            assert_eq!(default_name(vm).as_deref(), Some("macos"), "restoring a fallback keeps its origin");
+            install(vm, light.clone());
+            assert_eq!(default_name(vm), None, "picking the very same sheet retires the fallback");
+            assert!(!install_default(vm, |_| panic!("a fallback was built over a picked sheet")));
+            assert!(!replace_default(vm, dark.clone()));
+            assert_eq!(current_name(vm).as_deref(), Some("macos"));
+            put_back(vm, fallback);
+        });
+
+        handle_event(&mut cx, &Event::Custom(dark.to_json()));
+        cx.with_vm(|vm| {
+            assert_eq!(current_name(vm).as_deref(), Some("macos-dark"), "the system supersedes the fallback");
+            assert_eq!(default_name(vm), None);
+            assert!(!install_default(vm, |_| panic!("a fallback was built over a system sheet")));
+            assert!(!replace_default(vm, light));
+        });
+    }
 
     /// A tool that tries a sheet and goes back (the Tweaker's lab and
     /// builder, a token resolve) leaves an app that wore the window system's
@@ -1049,8 +1192,21 @@ mod tests {
         cx.init_cx_os();
         for entry in catalogue() {
             let look = caption_look_of(&mut cx, &StyleSheet::load(entry));
-            println!("{}: {:08x} {:08x} {:08x} {:08x} {} {:08x}", entry.id, look.bar, look.bar_unfocused, look.ink, look.ink_unfocused, look.size, look.button);
+            println!("{}: {:08x} {:08x} {:08x} {:08x} {} {:08x} {:08x}", entry.id, look.bar, look.bar_unfocused, look.ink, look.ink_unfocused, look.size, look.button, look.bar_see_through);
             assert!(look.size > 0.0 && look.bar & 0xff != 0, "{}: {look:?}", entry.id);
+            // A window that clears see-through (the terminal) has the caption every window
+            // has, opaque: under the WM it showed the desk through its clear bar on every
+            // sheet but the macOS ones, the only ones that colour the bar.
+            assert_eq!(look.bar_see_through, look.bar, "{}: a see-through window's caption is another", entry.id);
+            assert_eq!(look.bar_see_through & 0xff, 0xff, "{}: a see-through window's caption is not opaque", entry.id);
+        }
+        for (id, colors) in [
+            ("windows", (0xf3f3f3ff, 0xf9f9f9ff, 0x1a1a1aff, 0x707070ff)),
+            ("windows-dark", (0x202020ff, 0x2c2c2cff, 0xffffffff, 0x8a8a8aff)),
+        ] {
+            let look = caption_look_of(&mut cx, &StyleSheet::named(id).unwrap());
+            assert_eq!((look.bar, look.bar_unfocused, look.ink, look.ink_unfocused), colors, "{id}");
+            assert_eq!(look.size, 9.0, "{id} caption in points");
         }
         let mac = caption_look_of(&mut cx, &StyleSheet::named("macos").unwrap());
         assert_eq!((mac.bar, mac.bar_unfocused, mac.ink, mac.ink_unfocused), (0xededf0ff, 0xf6f6f6ff, 0x242426ff, 0x98989eff));
@@ -1144,6 +1300,12 @@ mod tests {
         }
     }
     #[test]
+    fn button_and_tab_ink_reads_on_its_face_under_every_sheet() {
+        for entry in catalogue() {
+            sheet_checks::button_and_tab_contrast(crate::script_mod, entry);
+        }
+    }
+    #[test]
     fn every_shader_a_sheet_writes_compiles() {
         for entry in catalogue() {
             sheet_checks::replaced_shaders_compile(crate::script_mod, entry);
@@ -1179,7 +1341,6 @@ mod tests {
                         DesktopStyle::Windows => 4.0,
                         DesktopStyle::Ios => 14.0,
                         DesktopStyle::Android => 20.0,
-                        DesktopStyle::BlackOrange => 2.5,
                         _ => 0.0,
                     }
                 );
@@ -1241,12 +1402,23 @@ mod tests {
             assert!(!panel.visible, "Explicit visibility edits must still apply");
         });
     }
+    #[test]
+    fn only_omarchy_and_macos_have_a_top_bar() {
+        use DesktopStyle::*;
+        assert!(Omarchy.has_top_bar());
+        assert!(Macos.has_top_bar());
+        for style in [Windows, Windows2000, Ios, Android] {
+            assert!(!style.has_top_bar(), "{style:?}");
+        }
+    }
+
     /// A table indexed by discriminant is `COUNT` long, and every variant
     /// is in `ALL` exactly once, so no family falls off the end of one.
     #[test]
     fn every_style_is_listed_once_and_fits_the_count() {
         for (at, style) in DesktopStyle::ALL.into_iter().enumerate() {
-            assert!((style as usize) < DesktopStyle::COUNT, "{style:?}");
+            assert_eq!(style as usize, at, "{style:?}");
+            assert_eq!(makepad_app_icons::SETS[style.icon_set()], style.id());
             assert_eq!(DesktopStyle::ALL.iter().position(|s| *s == style), Some(at), "{style:?} twice");
             assert_eq!(DesktopStyle::parse(style.id()), Some(style));
         }

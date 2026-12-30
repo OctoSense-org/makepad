@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 
 #[relax_api(plain)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -165,6 +165,13 @@ pub fn input(input: Input) {
     }
 }
 
+/// What the user is doing now, as the profile files a sample taken now: 0 idle, 1 cursor,
+/// 2 drag, 3 scroll (the report's groups).
+#[relax_api]
+pub fn activity_now() -> u32 {
+    activity(crate::clock_ns()) as u32
+}
+
 fn activity(now: u64) -> usize {
     if now.saturating_sub(LAST_SCROLL.load(Ordering::Relaxed)) < RECENT_NS {
         3
@@ -240,10 +247,12 @@ pub fn count(what: &'static str) {
 /// The app was given frame credit (FrameReady) / submitted a window frame now.
 #[relax_api]
 pub fn credit() { if on() { CREDIT.store(crate::clock_ns(), Ordering::Relaxed); } }
-pub fn credit_at() -> u64 { CREDIT.load(Ordering::Relaxed) }
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
+pub(crate) fn credit_at() -> u64 { CREDIT.load(Ordering::Relaxed) }
 #[relax_api]
 pub fn submitted() { if on() { SUBMIT.store(crate::clock_ns(), Ordering::Relaxed); } }
-pub fn submitted_at() -> u64 { SUBMIT.swap(0, Ordering::Relaxed) }
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
+pub(crate) fn submitted_at() -> u64 { SUBMIT.swap(0, Ordering::Relaxed) }
 
 fn report(samples: &Samples) -> String {
     use std::fmt::Write;

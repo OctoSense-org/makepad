@@ -81,14 +81,61 @@ impl Wire for TouchPoint {
 }
 
 /// `XrEye`: orientation, position, fov, 4 bytes each (floats as their bits).
+impl XrEye {
+    fn write_wire(&self, bytes: &mut [u8]) {
+        let values = self.pose.orientation.iter().chain(&self.pose.position).chain(&self.fov);
+        for (slot, value) in bytes.chunks_exact_mut(4).zip(values) {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
+    }
+}
+
 impl Wire for XrEye {
     const SIZE: usize = 11 * 4;
     fn write(&self, out: &mut Vec<u8>) {
-        for x in self.pose.orientation.iter().chain(self.pose.position.iter()).chain(self.fov.iter()) { w32(out, x.to_bits()); }
+        let mut bytes = [0; Self::SIZE];
+        self.write_wire(&mut bytes);
+        out.extend_from_slice(&bytes);
     }
     fn read(b: &[u8]) -> Self {
         let f = |i: usize| f32::from_bits(r32(b, i * 4));
         XrEye { pose: XrPose { orientation: [f(0), f(1), f(2), f(3)], position: [f(4), f(5), f(6)] }, fov: [f(7), f(8), f(9), f(10)] }
+    }
+}
+
+impl ArFrameInfo {
+    const CONFIDENCE_OFFSET: usize = 96 + XrDepth::SIZE;
+
+    /// The same fixed-size record for an event and a waiting reader.
+    pub(crate) fn wire_bytes(&self) -> [u8; Self::SIZE] {
+        let mut bytes = [0; Self::SIZE];
+        bytes[0..8].copy_from_slice(&self.seq.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.time_ns.to_le_bytes());
+        bytes[16..20].copy_from_slice(&self.tracking.to_le_bytes());
+        self.camera.write_wire(&mut bytes[20..64]);
+        for (slot, value) in bytes[64..80].chunks_exact_mut(4).zip(self.intrinsics) {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[80..84].copy_from_slice(&self.image[0].to_le_bytes());
+        bytes[84..88].copy_from_slice(&self.image[1].to_le_bytes());
+        bytes[88..96].copy_from_slice(&self.picture.to_le_bytes());
+        self.depth.write_wire(&mut bytes[96..Self::CONFIDENCE_OFFSET]);
+        bytes[Self::CONFIDENCE_OFFSET..].copy_from_slice(&self.depth_confidence.to_le_bytes());
+        bytes
+    }
+}
+
+impl Wire for ArFrameInfo {
+    const SIZE: usize = Self::CONFIDENCE_OFFSET + 8;
+    fn write(&self, out: &mut Vec<u8>) { out.extend_from_slice(&self.wire_bytes()); }
+    fn read(b: &[u8]) -> Self {
+        Self {
+            seq: r64(b, 0), time_ns: r64(b, 8), tracking: r32(b, 16),
+            camera: XrEye::read(&b[20..64]), intrinsics: <[f32; 4]>::read(&b[64..80]),
+            image: <[u32; 2]>::read(&b[80..88]), picture: r64(b, 88),
+            depth: XrDepth::read(&b[96..Self::CONFIDENCE_OFFSET]),
+            depth_confidence: r64(b, Self::CONFIDENCE_OFFSET),
+        }
     }
 }
 
@@ -138,17 +185,24 @@ impl Wire for XrFrame {
     }
 }
 
+impl XrDepth {
+    fn write_wire(&self, bytes: &mut [u8]) {
+        let fields = [self.width, self.height, self.layers, self.near.to_bits(), self.far.to_bits()];
+        for (slot, field) in bytes[..20].chunks_exact_mut(4).zip(fields) {
+            slot.copy_from_slice(&field.to_le_bytes());
+        }
+        self.views[0].write_wire(&mut bytes[20..64]);
+        self.views[1].write_wire(&mut bytes[64..108]);
+        bytes[108..116].copy_from_slice(&self.image.to_le_bytes());
+    }
+}
+
 impl Wire for XrDepth {
     const SIZE: usize = (5 + 2 * 11 + 2) * 4;
     fn write(&self, out: &mut Vec<u8>) {
-        let f = |out: &mut Vec<u8>, v: &[f32]| for x in v { w32(out, x.to_bits()); };
-        w32(out, self.width);
-        w32(out, self.height);
-        w32(out, self.layers);
-        f(out, &[self.near, self.far]);
-        for e in &self.views { f(out, &e.pose.orientation); f(out, &e.pose.position); f(out, &e.fov); }
-        w32(out, self.image as u32);
-        w32(out, (self.image >> 32) as u32);
+        let mut bytes = [0; Self::SIZE];
+        self.write_wire(&mut bytes);
+        out.extend_from_slice(&bytes);
     }
     fn read(b: &[u8]) -> Self {
         let mut at = 0;
@@ -221,7 +275,7 @@ impl Wire for Layer {
 }
 
 impl Wire for PipelineDesc {
-    const SIZE: usize = 92;
+    const SIZE: usize = 100;
     fn write(&self, out: &mut Vec<u8>) {
         for r in [self.code, self.bindings, self.vertex_layout] {
             w32(out, r.off);
@@ -235,6 +289,8 @@ impl Wire for PipelineDesc {
         }
         for r in [self.storage_buffers, self.compute] { w32(out, r.off); w32(out, r.len); }
         w32(out, self.storage_push_size);
+        w32(out, self.render_state.off);
+        w32(out, self.render_state.len);
     }
     fn read(b: &[u8]) -> Self {
         let rg = |at| Range { off: r32(b, at), len: r32(b, at + 4) };
@@ -254,8 +310,223 @@ impl Wire for PipelineDesc {
             storage_buffers: rg(72),
             compute: rg(80),
             storage_push_size: r32(b, 88),
+            render_state: rg(92),
         }
     }
+}
+
+impl Wire for RenderStateDesc {
+    const SIZE: usize = 112;
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&[
+            self.topology, self.front_face, self.cull, self.state_flags,
+            self.depth_compare, self.stencil_read_mask, self.stencil_write_mask, self._pad0,
+        ]);
+        out.extend_from_slice(&self.stencil_front);
+        out.extend_from_slice(&self.stencil_back);
+        w32(out, self.depth_bias as u32);
+        w32(out, self.depth_bias_slope_bits);
+        w32(out, self.depth_bias_clamp_bits);
+        out.extend_from_slice(&self.color_write_mask);
+        out.extend_from_slice(&self.blend_enable);
+        for p in &self.blend_params {
+            out.extend_from_slice(p);
+        }
+        w32(out, self.sample_mask);
+        for f in self.color_formats_extra { w32(out, f); }
+    }
+    fn read(b: &[u8]) -> Self {
+        Self {
+            topology: b[0],
+            front_face: b[1],
+            cull: b[2],
+            state_flags: b[3],
+            depth_compare: b[4],
+            stencil_read_mask: b[5],
+            stencil_write_mask: b[6],
+            _pad0: b[7],
+            stencil_front: [b[8], b[9], b[10], b[11]],
+            stencil_back: [b[12], b[13], b[14], b[15]],
+            depth_bias: r32(b, 16) as i32,
+            depth_bias_slope_bits: r32(b, 20),
+            depth_bias_clamp_bits: r32(b, 24),
+            color_write_mask: std::array::from_fn(|i| b[28 + i]),
+            blend_enable: std::array::from_fn(|i| b[36 + i]),
+            blend_params: std::array::from_fn(|i| std::array::from_fn(|k| b[44 + i * 6 + k])),
+            sample_mask: r32(b, 92),
+            color_formats_extra: std::array::from_fn(|i| r32(b, 96 + i * 4)),
+        }
+    }
+}
+
+impl RenderStateDesc {
+    /// The size of the record before eight colour targets: four write masks, blend enables and
+    /// blend parameters, the sample mask and eight bytes of padding.
+    pub const LEGACY_SIZE: usize = 72;
+
+    /// A record of [`Self::LEGACY_SIZE`] (older captures' pipelines): its four targets as the
+    /// first four, the rest unused.
+    pub fn read_legacy(b: &[u8]) -> Self {
+        let mut wide = [0u8; Self::SIZE];
+        wide[..28].copy_from_slice(&b[..28]);
+        wide[28..32].copy_from_slice(&b[28..32]);
+        wide[36..40].copy_from_slice(&b[32..36]);
+        wide[44..68].copy_from_slice(&b[36..60]);
+        wide[92..96].copy_from_slice(&b[60..64]);
+        Self::read(&wide)
+    }
+}
+
+impl Wire for PassColorExtra {
+    const SIZE: usize = 124;
+    fn write(&self, out: &mut Vec<u8>) {
+        for id in self.color { w32(out, id.index); w32(out, id.gen); }
+        out.extend_from_slice(&self.load);
+        for c in self.clear { for v in c { w32(out, v.to_bits()); } }
+        for l in self.layer { w32(out, l); }
+        for m in self.color_mip { out.extend_from_slice(&m.to_le_bytes()); }
+    }
+    fn read(b: &[u8]) -> Self {
+        Self {
+            color: std::array::from_fn(|i| Id { index: r32(b, i * 8), gen: r32(b, i * 8 + 4) }),
+            load: [b[32], b[33], b[34], b[35]],
+            clear: std::array::from_fn(|i| std::array::from_fn(|k| f32::from_bits(r32(b, 36 + i * 16 + k * 4)))),
+            layer: std::array::from_fn(|i| r32(b, 100 + i * 4)),
+            color_mip: std::array::from_fn(|i| u16::from_le_bytes([b[116 + i * 2], b[117 + i * 2]])),
+        }
+    }
+}
+
+/// Every colour attachment slot of `pass`: its four, then its [`Pass::color_extra`] record's
+/// ([`Id::NONE`] when it has none, or the record leaves `arena`).
+pub fn pass_colors(arena: &[u8], pass: &Pass) -> [ColorSlot; MAX_COLOR_ATTACHMENTS] {
+    let extra = pass_color_extra(arena, pass).map_or_else(PassColorExtra::default, PassColorExtra::read);
+    std::array::from_fn(|i| match i.checked_sub(4) {
+        None => ColorSlot { id: pass.color[i], load: pass.load[i], clear: pass.clear[i], layer: pass.layer[i], mip: pass.color_mip[i] },
+        Some(k) => ColorSlot { id: extra.color[k], load: extra.load[k], clear: extra.clear[k], layer: extra.layer[k], mip: extra.color_mip[k] },
+    })
+}
+
+/// The bytes of a pass's [`PassColorExtra`] record: none without one, or when its range is not
+/// one whole record inside `arena`.
+fn pass_color_extra<'a>(arena: &'a [u8], pass: &Pass) -> Option<&'a [u8]> {
+    let r = pass.color_extra;
+    let start = r.off as usize;
+    (r.len as usize == PassColorExtra::SIZE).then(|| arena.get(start..start.checked_add(PassColorExtra::SIZE)?)).flatten()
+}
+
+/// Whether a pass's colour attachments read as written: no record, or one whole record.
+pub fn pass_colors_valid(arena: &[u8], pass: &Pass) -> bool {
+    pass.color_extra.len == 0 || pass_color_extra(arena, pass).is_some()
+}
+
+impl Wire for HalSamplerDesc {
+    const SIZE: usize = 8;
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&[
+            self.address_u, self.address_v, self.address_w, self.filter_flags,
+            self.compare, self.max_anisotropy, self.lod_min_q4, self.lod_max_q2,
+        ]);
+    }
+    fn read(b: &[u8]) -> Self {
+        Self {
+            address_u: b[0],
+            address_v: b[1],
+            address_w: b[2],
+            filter_flags: b[3],
+            compare: b[4],
+            max_anisotropy: b[5],
+            lod_min_q4: b[6],
+            lod_max_q2: b[7],
+        }
+    }
+}
+
+impl Wire for DrawExt {
+    const SIZE: usize = 84;
+    fn write(&self, out: &mut Vec<u8>) {
+        w32(out, self.draw_index);
+        w32(out, self.flags);
+        w32(out, self.ubufs_extra.off);
+        w32(out, self.ubufs_extra.len);
+        w32(out, self.samplers.off);
+        w32(out, self.samplers.len);
+        for v in self.blend_color { w32(out, v.to_bits()); }
+        w32(out, self.stencil_ref);
+        for v in self.viewport_override { w32(out, v.to_bits()); }
+        for v in self.depth_range { w32(out, v.to_bits()); }
+        w32(out, self.base_vertex as u32);
+        w32(out, self.occlusion_set.index);
+        w32(out, self.occlusion_set.gen);
+        w32(out, self.occlusion_query);
+    }
+    fn read(b: &[u8]) -> Self {
+        Self {
+            draw_index: r32(b, 0),
+            flags: r32(b, 4),
+            ubufs_extra: Range { off: r32(b, 8), len: r32(b, 12) },
+            samplers: Range { off: r32(b, 16), len: r32(b, 20) },
+            blend_color: [
+                f32::from_bits(r32(b, 24)), f32::from_bits(r32(b, 28)),
+                f32::from_bits(r32(b, 32)), f32::from_bits(r32(b, 36)),
+            ],
+            stencil_ref: r32(b, 40),
+            viewport_override: [
+                f32::from_bits(r32(b, 44)), f32::from_bits(r32(b, 48)),
+                f32::from_bits(r32(b, 52)), f32::from_bits(r32(b, 56)),
+            ],
+            depth_range: [f32::from_bits(r32(b, 60)), f32::from_bits(r32(b, 64))],
+            base_vertex: r32(b, 68) as i32,
+            occlusion_set: Id { index: r32(b, 72), gen: r32(b, 76) },
+            occlusion_query: r32(b, 80),
+        }
+    }
+}
+
+impl Wire for TextureCopyParams {
+    const SIZE: usize = 52;
+    fn write(&self, out: &mut Vec<u8>) {
+        w32(out, self.src_mip);
+        w32(out, self.src_layer);
+        for v in self.src_origin { w32(out, v); }
+        w32(out, self.dst_mip);
+        w32(out, self.dst_layer);
+        for v in self.dst_origin { w32(out, v); }
+        for v in self.extent { w32(out, v); }
+    }
+    fn read(b: &[u8]) -> Self {
+        Self {
+            src_mip: r32(b, 0),
+            src_layer: r32(b, 4),
+            src_origin: [r32(b, 8), r32(b, 12), r32(b, 16)],
+            dst_mip: r32(b, 20),
+            dst_layer: r32(b, 24),
+            dst_origin: [r32(b, 28), r32(b, 32), r32(b, 36)],
+            extent: [r32(b, 40), r32(b, 44), r32(b, 48)],
+        }
+    }
+}
+
+/// Reads the [`DrawExt`] wire records in `r` (byte range into `arena`).
+pub fn read_draw_exts(arena: &[u8], r: Range) -> impl Iterator<Item = DrawExt> + '_ {
+    let a = r.off as usize;
+    let bytes = a.checked_add(r.len as usize).and_then(|e| arena.get(a..e)).unwrap_or(&[]);
+    bytes.chunks_exact(DrawExt::SIZE).map(DrawExt::read)
+}
+
+/// Finds the [`DrawExt`] record for `draw_index` within a pass's `draw_exts` range.
+pub fn draw_ext_for(arena: &[u8], r: Range, draw_index: u32) -> Option<DrawExt> {
+    if r.is_empty() {
+        return None;
+    }
+    read_draw_exts(arena, r).find(|e| e.draw_index == draw_index)
+}
+
+/// Reads dynamic [`HalSamplerDesc`] records in `r` (byte range into `arena`).
+pub fn read_samplers(arena: &[u8], r: Range) -> impl Iterator<Item = HalSamplerDesc> + '_ {
+    let a = r.off as usize;
+    let bytes = a.checked_add(r.len as usize).and_then(|e| arena.get(a..e)).unwrap_or(&[]);
+    bytes.chunks_exact(HalSamplerDesc::SIZE).map(HalSamplerDesc::read)
 }
 
 /// The items a range of the arena holds (`count` records); a truncated range yields fewer.
@@ -299,17 +570,16 @@ pub fn read_ids(arena: &[u8], r: Range) -> impl Iterator<Item = Id> + '_ {
 
 /// Element `i` of an id range (see [`CmdWriter::put_ids`]); [`Id::NONE`] past its end.
 pub fn id_at(arena: &[u8], r: Range, i: usize) -> Id {
+    pair_at(arena, r, i).map_or(Id::NONE, |[index, gen]| Id { index, gen })
+}
+
+/// Element `i` of a pair range (see [`CmdWriter::put_pairs`]); `None` past its end.
+pub fn pair_at(arena: &[u8], r: Range, i: usize) -> Option<[u32; 2]> {
     if i >= r.len as usize {
-        return Id::NONE;
+        return None;
     }
     let at = (r.off as usize).saturating_add(i).saturating_mul(8);
-    match arena.get(at..at + 8) {
-        Some(b) => {
-            let [index, gen] = <[u32; 2]>::read(b);
-            Id { index, gen }
-        }
-        None => Id::NONE,
-    }
+    at.checked_add(8).and_then(|end| arena.get(at..end)).map(<[u32; 2]>::read)
 }
 
 /// The payload of an event that carries dragged items: the `DragItem`s, then each item's string
@@ -436,6 +706,7 @@ pub struct PipelineBlob<'a> {
     pub code: &'a [u8],
     pub bindings: Vec<u32>,
     pub vertex_layout: Vec<u32>,
+    pub render_state: Option<RenderStateDesc>,
 }
 
 impl<'a> PipelineBlob<'a> {
@@ -450,7 +721,24 @@ impl<'a> PipelineBlob<'a> {
             blob.get(a..a.checked_add(r.len as usize)?)
         };
         let words = |r: Range| part(r).map(|b| b.chunks_exact(4).map(|c| r32(c, 0)).collect::<Vec<u32>>());
-        Some(PipelineBlob { raw: blob, desc, code: part(desc.code)?, bindings: words(desc.bindings)?, vertex_layout: words(desc.vertex_layout)? })
+        let render_state = if desc.flags & pipeline_flags::EXTENDED_STATE != 0 {
+            let b = part(desc.render_state)?;
+            match b.len() {
+                RenderStateDesc::SIZE => Some(RenderStateDesc::read(b)),
+                RenderStateDesc::LEGACY_SIZE => Some(RenderStateDesc::read_legacy(b)),
+                _ => return None,
+            }
+        } else {
+            None
+        };
+        Some(PipelineBlob {
+            raw: blob,
+            desc,
+            code: part(desc.code)?,
+            bindings: words(desc.bindings)?,
+            vertex_layout: words(desc.vertex_layout)?,
+            render_state,
+        })
     }
 }
 
@@ -487,64 +775,59 @@ fn merge_closest(rects: &mut [[f32; 4]; 9]) {
     rects[best.3] = rects[8];
 }
 
-/// The bytes of a writer's upload commands and kept runs: copied in at the call (or moved in
-/// whole, `*_owned`) and held until [`CmdWriter::clear`], so the caller's memory may change or go
-/// away before the submit. A chunk never grows past the capacity it was made with, so a run in it
-/// never moves; runs start 16-byte aligned.
+/// Runs copied into writer-owned storage. Chunks never grow after allocation, so earlier
+/// commands keep valid addresses through submission. Runs start 16-byte aligned.
 #[derive(Default)]
-struct Uploads {
+struct UploadChunks {
     chunks: Vec<Vec<u8>>,
-    /// the chunk being filled
     at: usize,
-    /// payloads moved in whole, dropped at `clear`
-    owned: Vec<Vec<u8>>,
 }
 
-/// The smallest chunk: the first holds a frame's small uploads (glyph rects, uniforms) for good.
+/// The first chunk retains storage for small uploads such as glyph rectangles.
 const UPLOAD_CHUNK: usize = 256 << 10;
 
-impl Uploads {
+impl UploadChunks {
     fn keep(&mut self, bytes: &[u8]) -> Slice {
-        if bytes.is_empty() {
+        self.keep_rows(bytes.len(), std::iter::once(bytes))
+    }
+
+    fn keep_rows<'a>(&mut self, len: usize, rows: impl Iterator<Item = &'a [u8]>) -> Slice {
+        if len == 0 {
             return Slice::EMPTY;
         }
         loop {
             if self.at == self.chunks.len() {
-                // geometric: a turn's uploads take a few chunks, however many there are
+                // Geometric growth, with no relocation of runs already encoded in this turn.
                 let used: usize = self.chunks.iter().map(Vec::len).sum();
-                self.chunks.push(Vec::with_capacity((bytes.len() + 15).max(UPLOAD_CHUNK).max(used)));
+                let capacity = len.saturating_add(15).max(UPLOAD_CHUNK).max(used);
+                self.chunks.push(Vec::with_capacity(capacity));
             }
-            let chunk = &mut self.chunks[self.at];
-            let base = chunk.as_ptr() as usize;
-            let start = (base + chunk.len()).next_multiple_of(16) - base;
-            if start + bytes.len() <= chunk.capacity() {
-                chunk.resize(start, 0);
-                chunk.extend_from_slice(bytes);
-                return Slice { ptr: chunk[start..].as_ptr(), len: bytes.len() };
+            let dst = &mut self.chunks[self.at];
+            let base = dst.as_ptr() as usize;
+            let start = (base + dst.len()).next_multiple_of(16) - base;
+            if len <= dst.capacity().saturating_sub(start) {
+                dst.resize(start, 0);
+                for row in rows {
+                    // Even a malformed iterator must never grow a chunk with earlier live runs.
+                    assert!(row.len() <= start + len - dst.len());
+                    dst.extend_from_slice(row);
+                }
+                assert_eq!(dst.len() - start, len);
+                return Slice { ptr: dst[start..].as_ptr(), len };
             }
             self.at += 1;
         }
     }
 
-    fn own(&mut self, bytes: Vec<u8>) -> Slice {
-        // a Vec's heap block does not move with the Vec
-        let run = Slice { ptr: bytes.as_ptr(), len: bytes.len() };
-        self.owned.push(bytes);
-        run
-    }
-
-    /// After the submit. A chunk this turn filled stays for the next, as does the first small
-    /// one; a chunk the turn did not touch is freed, so a one-off upload does not stay resident.
-    fn clear(&mut self) {
+    fn clear(&mut self, keep_all: bool) {
         let mut first = true;
         self.chunks.retain_mut(|chunk| {
-            let keep = !chunk.is_empty() || (first && chunk.capacity() <= UPLOAD_CHUNK);
+            let keep = keep_all || !chunk.is_empty() || (first && chunk.capacity() <= UPLOAD_CHUNK);
             first = false;
             chunk.clear();
             keep
         });
         self.at = 0;
-        self.owned.clear();
     }
 }
 
@@ -560,10 +843,16 @@ pub struct CmdWriter {
     session: u32,
     cmds: Vec<Cmd>,
     arena: Vec<u8>,
-    uploads: Uploads,
+    uniforms: Vec<u8>,
+    uniform_align: u32,
+    uploads: UploadChunks,
+    /// A quiet frame retains the high-water storage for volume edits.
+    volume_uploads: UploadChunks,
+    owned_uploads: Vec<Vec<u8>>,
     frames: Vec<FramePacket>,
     passes: Vec<Pass>,
     draws: Vec<Draw>,
+    draw_exts: Vec<DrawExt>,
     layers: Vec<Layer>,
     // Optional precise input bounds, only for draws following a native slot. CPU-side
     // builder scratch: the wire contract still carries the resulting Layer.occluders.
@@ -573,12 +862,14 @@ pub struct CmdWriter {
 }
 
 struct OpenFrame {
+    uniform_base: usize,
     frame: u64,
     meta: FrameMeta,
     pass0: u32,
     draw0: u32,
     layer0: u32,
     pass_draw0: Option<u32>,
+    pass_ext0: usize,
     split_pass: Option<usize>,
     segment_draw0: u32,
 }
@@ -612,17 +903,24 @@ impl CmdWriter {
         &self.arena
     }
 
-    /// Copies `v` into the writer's upload memory, for a [`Pass`] / [`Draw`] / [`Inst`] field:
-    /// valid until [`CmdWriter::clear`], whatever happens to `v`.
+    /// Copies `v` into upload memory and returns a slice valid until [`CmdWriter::clear`].
+    /// For a pass or draw uniform block, use [`CmdWriter::put_uniform`].
     pub fn keep<T: Scalar>(&mut self, v: &[T]) -> Slice {
         // SAFETY: a `Scalar` has no padding: every byte of `v` is initialized
         let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) };
         self.uploads.keep(bytes)
     }
 
+    fn own_upload(&mut self, bytes: Vec<u8>) -> Slice {
+        // Moving the Vec leaves its payload at the address the command will read.
+        let run = Slice { ptr: bytes.as_ptr(), len: bytes.len() };
+        self.owned_uploads.push(bytes);
+        run
+    }
+
     /// [`CmdWriter::buffer_update`] with bytes the writer takes: they move in without a copy.
     pub fn buffer_update_owned(&mut self, id: Id, off: u64, bytes: Vec<u8>) {
-        let bytes = self.uploads.own(bytes);
+        let bytes = self.own_upload(bytes);
         self.push(Cmd::buffer_update(id, off, bytes));
     }
 
@@ -630,7 +928,7 @@ impl CmdWriter {
     pub fn texture_update_owned(&mut self, id: Id, mip: u16, rect: [u32; 4], layer: u32, mut bytes: Vec<u8>) {
         // the run's length is one word (`k::slice32`)
         bytes.truncate(u32::MAX as usize);
-        let bytes = self.uploads.own(bytes);
+        let bytes = self.own_upload(bytes);
         self.push(Cmd::texture_update(id, mip, rect, layer, bytes));
     }
 
@@ -642,12 +940,52 @@ impl CmdWriter {
         self.push(Cmd::buffer_update(id, off, Slice::from_bytes(bytes)));
     }
 
+    /// [`CmdWriter::buffer_update_parts`] without the copies: each part's record points at its
+    /// bytes. Nothing is sent for no parts.
+    ///
+    /// # Safety
+    /// Every part's bytes must stay alive and unchanged until this batch has been submitted.
+    pub unsafe fn buffer_update_parts_borrowed<'b>(&mut self, id: Id, parts: impl IntoIterator<Item = (u64, &'b [u8])>) {
+        let off = self.arena.len();
+        for (dst, bytes) in parts {
+            BufferParts::put_record(&mut self.arena, dst, bytes.as_ptr(), bytes.len());
+        }
+        if self.arena.len() > off {
+            let table = PartsTable(self.range_from(off));
+            self.push(Cmd::buffer_update_parts(id, table));
+        }
+    }
+
     /// [`CmdWriter::texture_update`] without the copy: the command points at `bytes`.
     ///
     /// # Safety
     /// As [`CmdWriter::buffer_update_borrowed`].
     pub unsafe fn texture_update_borrowed(&mut self, id: Id, mip: u16, rect: [u32; 4], layer: u32, bytes: &[u8]) {
         self.push(Cmd::texture_update(id, mip, rect, layer, Slice::from_bytes(&bytes[..bytes.len().min(u32::MAX as usize)])));
+    }
+
+    /// A packed 3D box whose storage the writer takes through submission.
+    pub fn texture_update_3d_owned(&mut self, id: Id, rect: [u32; 4], z_depth: [u16; 2], bytes: Vec<u8>) {
+        assert!(u32::try_from(bytes.len()).is_ok(), "split volume uploads before encoding");
+        let bytes = self.own_upload(bytes);
+        self.push(Cmd::texture_update_3d(id, rect, z_depth, bytes));
+    }
+
+    /// Pack the rows of one volume box directly into writer storage held through submission.
+    pub fn texture_update_3d_rows<'a>(&mut self, id: Id, rect: [u32; 4], z_depth: [u16; 2],
+        length: usize, rows: impl Iterator<Item = &'a [u8]>) {
+        assert!(u32::try_from(length).is_ok(), "split volume uploads before encoding");
+        let bytes = self.volume_uploads.keep_rows(length, rows);
+        self.push(Cmd::texture_update_3d(id, rect, z_depth, bytes));
+    }
+
+    /// A contiguous box of a retained volume.
+    ///
+    /// # Safety
+    /// The bytes must stay alive and unchanged until this batch has been submitted.
+    pub unsafe fn texture_update_3d_borrowed(&mut self, id: Id, rect: [u32; 4], z_depth: [u16; 2], bytes: &[u8]) {
+        assert!(u32::try_from(bytes.len()).is_ok(), "split volume uploads before encoding");
+        self.push(Cmd::texture_update_3d(id, rect, z_depth, unsafe { Slice::from_bytes(bytes) }));
     }
 
     /// One ordered buffer-read request; only its range metadata is copied into the command.
@@ -664,6 +1002,25 @@ impl CmdWriter {
             i.write(&mut self.arena);
         }
         self.range_from(off)
+    }
+
+    /// Sets the colour attachments of `pass` to `slots` (at most [`MAX_COLOR_ATTACHMENTS`]): the
+    /// first four in the pass, the rest in a [`PassColorExtra`] record in the arena (what
+    /// [`pass_colors`] reads back).
+    pub fn put_pass_colors(&mut self, pass: &mut Pass, slots: &[ColorSlot]) {
+        assert!(slots.len() <= MAX_COLOR_ATTACHMENTS, "CmdWriter: {} colour attachments", slots.len());
+        let mut extra = PassColorExtra::default();
+        // the inline slots past `slots` are cleared: a pass written again keeps none of before
+        for i in slots.len()..4 {
+            (pass.color[i], pass.load[i], pass.clear[i], pass.layer[i], pass.color_mip[i]) = (Id::NONE, 0, [0.0; 4], 0, 0);
+        }
+        for (i, c) in slots.iter().enumerate() {
+            match i.checked_sub(4) {
+                None => (pass.color[i], pass.load[i], pass.clear[i], pass.layer[i], pass.color_mip[i]) = (c.id, c.load, c.clear, c.layer, c.mip),
+                Some(k) => (extra.color[k], extra.load[k], extra.clear[k], extra.layer[k], extra.color_mip[k]) = (c.id, c.load, c.clear, c.layer, c.mip),
+            }
+        }
+        pass.color_extra = if slots.len() > 4 { self.put_items(&[extra]) } else { Range::default() };
     }
 
     /// Copies (first, count) pairs into the arena at an 8-aligned offset and returns their
@@ -710,10 +1067,7 @@ impl CmdWriter {
         self.range_from(off)
     }
 
-    /// Builds the `PipelineCreate` blob (header, code, bindings, vertex layout) into the arena.
-    /// The ranges in `desc` are filled in; the returned range is what `pipeline_create` takes as
-    /// `desc` (use [`CmdWriter::pipeline_create`] with the blob's bytes instead of calling this
-    /// directly).
+    /// Builds the `PipelineCreate` blob (header, code, bindings, vertex layout) into a byte Vec.
     pub fn pipeline_blob(desc: PipelineDesc, code: &[u8], bindings: &[u32], vertex_layout: &[u32]) -> Vec<u8> {
         let mut d = desc;
         let mut at = PipelineDesc::SIZE as u32;
@@ -730,18 +1084,120 @@ impl CmdWriter {
         out
     }
 
+    /// Builds a `PipelineCreate` blob with an appended extended [`RenderStateDesc`] payload
+    /// and sets `pipeline_flags::EXTENDED_STATE`.
+    pub fn pipeline_blob_with_state(
+        mut desc: PipelineDesc,
+        code: &[u8],
+        bindings: &[u32],
+        vertex_layout: &[u32],
+        state: &RenderStateDesc,
+    ) -> Vec<u8> {
+        desc.flags |= pipeline_flags::EXTENDED_STATE;
+        let mut at = PipelineDesc::SIZE as u32;
+        desc.code = Range { off: at, len: code.len() as u32 };
+        at += code.len() as u32;
+        desc.bindings = Range { off: at, len: bindings.len() as u32 * 4 };
+        at += bindings.len() as u32 * 4;
+        desc.vertex_layout = Range { off: at, len: vertex_layout.len() as u32 * 4 };
+        at += vertex_layout.len() as u32 * 4;
+        desc.render_state = Range { off: at, len: RenderStateDesc::SIZE as u32 };
+        let mut out = Vec::with_capacity(at as usize + RenderStateDesc::SIZE);
+        desc.write(&mut out);
+        out.extend_from_slice(code);
+        bindings.iter().for_each(|v| w32(&mut out, *v));
+        vertex_layout.iter().for_each(|v| w32(&mut out, *v));
+        state.write(&mut out);
+        out
+    }
+
+    /// Encodes a `TextureCopy` command from a typed [`TextureCopyParams`].
+    pub fn texture_copy_params(&mut self, src: Id, dst: Id, params: TextureCopyParams) {
+        let mut bytes = Vec::with_capacity(TextureCopyParams::SIZE);
+        params.write(&mut bytes);
+        self.texture_copy(src, dst, &bytes);
+    }
+
     fn range_from(&self, off: usize) -> Range {
         Range { off: off as u32, len: (self.arena.len() - off) as u32 }
     }
 
     // ---- frames
 
+    pub fn set_uniform_align(&mut self, align: u32) {
+        assert!(self.open_frame.is_none(), "uniform alignment changed inside a frame");
+        assert!(align.is_power_of_two() && (16..=256).contains(&align));
+        self.uniform_align = align;
+    }
+
+    pub fn uniform_align(&self) -> u32 {
+        if self.uniform_align == 0 { 256 } else { self.uniform_align }
+    }
+
+    /// Appends an already aligned stream and returns its packet-relative base.
+    pub fn put_uniform_stream(&mut self, aligned_bytes: &[u8]) -> u32 {
+        assert_eq!(aligned_bytes.len() % self.uniform_align() as usize, 0);
+        let base = self.open_frame.as_ref().expect("uniform stream outside a frame").uniform_base;
+        let off = (self.uniforms.len() - base).try_into().unwrap();
+        self.uniforms.extend_from_slice(aligned_bytes);
+        off
+    }
+
+    /// Takes an aligned stream and returns its packet-relative base. If the writer's uniform
+    /// buffer is empty, the two buffers swap. Otherwise the bytes are appended and the source
+    /// is cleared, retaining its capacity.
+    pub fn take_uniform_stream(&mut self, aligned_bytes: &mut Vec<u8>) -> u32 {
+        let align = self.uniform_align() as usize;
+        assert_eq!(aligned_bytes.len() & (align - 1), 0);
+        let base = self.open_frame.as_ref().expect("uniform stream outside a frame").uniform_base;
+        let off = (self.uniforms.len() - base).try_into().unwrap();
+        if self.uniforms.is_empty() {
+            std::mem::swap(&mut self.uniforms, aligned_bytes);
+        } else {
+            self.uniforms.extend_from_slice(aligned_bytes);
+            aligned_bytes.clear();
+        }
+        off
+    }
+
+    pub fn put_uniform_bytes(&mut self, bytes: &[u8]) -> Range {
+        if bytes.is_empty() { return Range::default(); }
+        let base = self.open_frame.as_ref().expect("uniform block outside a frame").uniform_base;
+        let start = self.uniforms.len();
+        let range = Range { off: (start - base).try_into().unwrap(), len: bytes.len().try_into().unwrap() };
+        let mask = self.uniform_align() as usize - 1;
+        let stride = (bytes.len().max(16) + mask) & !mask;
+        self.uniforms.reserve(stride);
+        self.uniforms.extend_from_slice(bytes);
+        self.uniforms.resize(start + stride, 0);
+        range
+    }
+
+    pub fn put_uniform<T: Scalar>(&mut self, slice: &[T]) -> Range {
+        // SAFETY: Scalar has no padding. The bytes borrow the slice until the copy returns.
+        self.put_uniform_bytes(unsafe { std::slice::from_raw_parts(slice.as_ptr().cast(), std::mem::size_of_val(slice)) })
+    }
+
+    pub fn put_pass_views_uniforms(&mut self, views: &[&[u8]]) -> (Range, u32) {
+        let Some((first, rest)) = views.split_first() else { return (Range::default(), 0) };
+        let range = self.put_uniform_bytes(first);
+        if rest.is_empty() { return (range, 0); }
+        for view in rest {
+            assert_eq!(view.len(), first.len(), "pass views must have equal-sized uniforms");
+            self.put_uniform_bytes(view);
+        }
+        if range.is_empty() { return (Range::default(), 0); }
+        (range, range.len.max(16).next_multiple_of(self.uniform_align()))
+    }
+
     /// Starts a FramePacket; passes and draws follow, then [`CmdWriter::frame_end`].
     pub fn frame_begin(&mut self, frame: u64, meta: FrameMeta) {
         assert!(self.open_frame.is_none(), "CmdWriter: frame_begin inside a frame");
         self.open_frame = Some(OpenFrame {
+            uniform_base: self.uniforms.len(),
             frame, meta, pass0: self.passes.len() as u32, draw0: self.draws.len() as u32,
-            layer0: self.layers.len() as u32, pass_draw0: None, split_pass: None, segment_draw0: 0,
+            layer0: self.layers.len() as u32, pass_draw0: None, pass_ext0: self.draw_exts.len(),
+            split_pass: None, segment_draw0: 0,
         });
     }
 
@@ -755,11 +1211,24 @@ impl CmdWriter {
     fn close_pass(&mut self) {
         let f = self.open_frame.as_mut().expect("CmdWriter: no open frame");
         if let Some(d0) = f.pass_draw0.take() {
+            let ext0 = f.pass_ext0;
             if f.split_pass == Some(self.passes.len() - 1) {
                 self.layers.push(Layer { draws: Range { off: f.segment_draw0, len: self.draws.len() as u32 - f.segment_draw0 }, ..Default::default() });
             }
+            let draw_exts = if self.draw_exts.len() > ext0 {
+                let off = self.arena.len();
+                for ext in &self.draw_exts[ext0..] {
+                    ext.write(&mut self.arena);
+                }
+                self.range_from(off)
+            } else {
+                Range::default()
+            };
             let last = self.passes.last_mut().expect("open pass");
             last.draws = Range { off: d0, len: self.draws.len() as u32 - d0 };
+            if last.draw_exts.is_empty() && !draw_exts.is_empty() {
+                last.draw_exts = draw_exts;
+            }
         }
     }
 
@@ -767,13 +1236,24 @@ impl CmdWriter {
     pub fn pass(&mut self, pass: Pass) {
         self.close_pass();
         let d0 = self.draws.len() as u32;
-        self.open_frame.as_mut().expect("CmdWriter: pass outside a frame").pass_draw0 = Some(d0);
+        let ext0 = self.draw_exts.len();
+        let f = self.open_frame.as_mut().expect("CmdWriter: pass outside a frame");
+        f.pass_draw0 = Some(d0);
+        f.pass_ext0 = ext0;
         self.passes.push(pass);
     }
 
     pub fn draw(&mut self, draw: Draw) {
         assert!(self.open_frame.as_ref().is_some_and(|f| f.pass_draw0.is_some()), "CmdWriter: draw outside a pass");
         self.draws.push(draw);
+    }
+
+    /// Appends a draw together with an extended 3D [`DrawExt`] record (fills `ext.draw_index`).
+    pub fn draw_ext(&mut self, draw: Draw, mut ext: DrawExt) {
+        let d0 = self.open_frame.as_ref().and_then(|f| f.pass_draw0).expect("CmdWriter: draw_ext outside a pass");
+        ext.draw_index = self.draws.len() as u32 - d0;
+        self.draws.push(draw);
+        self.draw_exts.push(ext);
     }
 
     pub fn pass_has_native_layers(&self) -> bool {
@@ -865,6 +1345,7 @@ impl CmdWriter {
         let packet = self.frames.len() as u32;
         self.frames.push(FramePacket {
             frame: f.frame,
+            uniforms: Range { off: f.uniform_base.try_into().unwrap(), len: (self.uniforms.len() - f.uniform_base).try_into().unwrap() },
             passes: Range { off: f.pass0, len: self.passes.len() as u32 - f.pass0 },
             draws: Range { off: f.draw0, len: self.draws.len() as u32 - f.draw0 },
             layers: Range { off: f.layer0, len: self.layers.len() as u32 - f.layer0 },
@@ -883,6 +1364,7 @@ impl CmdWriter {
                 session: self.session,
                 cmds: Slice::of(&self.cmds),
                 arena: Slice::from_bytes(&self.arena),
+                uniforms: Slice::from_bytes(&self.uniforms),
                 frames: Slice::of(&self.frames),
                 passes: Slice::of(&self.passes),
                 draws: Slice::of(&self.draws),
@@ -894,22 +1376,26 @@ impl CmdWriter {
     /// Empties the writer for the next turn, keeping every allocation.
     pub fn clear(&mut self) {
         self.cmds.clear();
+        self.uniforms.clear();
         self.arena.clear();
-        self.uploads.clear();
+        self.uploads.clear(false);
+        self.volume_uploads.clear(true);
+        self.owned_uploads.clear();
         self.frames.clear();
         self.passes.clear();
         self.draws.clear();
+        self.draw_exts.clear();
         self.layers.clear();
         self.input_draws.clear();
         self.input_rects.clear();
         self.open_frame = None;
     }
 
-    /// Capacities (cmds, arena bytes, frames, passes, draws, layers, upload bytes): tests show a
+    /// Capacities (cmds, arena bytes, uniforms, frames, passes, draws, layers, upload bytes): tests show a
     /// steady state does not grow.
-    pub fn capacities(&self) -> [usize; 7] {
-        let uploads = self.uploads.chunks.iter().map(Vec::capacity).sum();
-        [self.cmds.capacity(), self.arena.capacity(), self.frames.capacity(), self.passes.capacity(), self.draws.capacity(), self.layers.capacity(), uploads]
+    pub fn capacities(&self) -> [usize; 8] {
+        let uploads = self.uploads.chunks.iter().chain(&self.volume_uploads.chunks).map(Vec::capacity).sum();
+        [self.cmds.capacity(), self.arena.capacity(), self.uniforms.capacity(), self.frames.capacity(), self.passes.capacity(), self.draws.capacity(), self.layers.capacity(), uploads]
     }
 }
 
@@ -929,6 +1415,7 @@ pub struct CmdView<'a> {
     pub session: u32,
     pub cmds: &'a [Cmd],
     pub arena: &'a [u8],
+    pub uniforms: &'a [u8],
     pub frames: &'a [FramePacket],
     pub passes: &'a [Pass],
     pub draws: &'a [Draw],
@@ -946,6 +1433,7 @@ impl CmdBuf {
             session: self.session,
             cmds: self.cmds.as_slice()?,
             arena: self.arena.as_bytes(),
+            uniforms: self.uniforms.as_bytes(),
             frames: self.frames.as_slice()?,
             passes: self.passes.as_slice()?,
             draws: self.draws.as_slice()?,
@@ -962,12 +1450,19 @@ pub struct EventQueue {
     events: VecDeque<RawEvent>,
     arena: Vec<u8>,
     now_ns: u64,
-    /// events delivered with a payload cut because the caller's arena was too small
+    /// events delivered without their whole payload because the caller's arena stayed too small
+    /// after `PayloadSize` (lease records must fit whole)
     pub truncated: u64,
     leases: std::collections::HashSet<u64>,
+    /// the front event (tag, payload range) `drain_into` announced with `PayloadSize`
+    announced: Option<(u16, u32, u32)>,
+    /// the display beat the newest `FrameReady` predicted (HAL ns), 0 before one did
+    beat_ns: u64,
 }
 
+#[relax_api::relax_api(marked)]
 impl EventQueue {
+    #[relax_api::relax_api(loader = "the HAL's backends queue leases: JIT code receives them as events")]
     pub fn buffer_leases(&mut self, req: u32, status: u32, leases: Vec<crate::lease::Lease>) {
         let mut records = Vec::with_capacity(leases.len() * crate::lease::Record::SIZE);
         for lease in leases {
@@ -976,6 +1471,23 @@ impl EventQueue {
             record.write(&mut records);
         }
         self.buffer_lease_records(req, status, &records);
+    }
+
+    #[relax_api::relax_api(loader = "the HAL's backends queue readbacks: JIT code receives them as events")]
+    pub fn readback(&mut self, req: u32, status: u32, rect: [u32; 4], lease: Option<crate::lease::Lease>) {
+        let mut records = Vec::new();
+        if let Some(lease) = lease {
+            let record = lease.into_record();
+            self.leases.insert(record.token);
+            record.write(&mut records);
+        }
+        self.readback_record(req, status, rect, &records);
+    }
+
+    fn delivered_leases(leases: &mut std::collections::HashSet<u64>, tag: u16, payload: &[u8]) {
+        if matches!(tag, crate::events::event_tag::BufferLeases | crate::events::event_tag::Readback) {
+            for record in payload.chunks_exact(crate::lease::Record::SIZE).map(crate::lease::Record::read) { leases.remove(&record.token); }
+        }
     }
 
     pub fn new() -> EventQueue {
@@ -990,6 +1502,11 @@ impl EventQueue {
     pub fn push(&mut self, mut e: RawEvent) {
         if e.time_ns == 0 {
             e.time_ns = self.now_ns;
+        }
+        if e.tag == crate::events::event_tag::FrameReady {
+            if let Some(HalEvent::FrameReady { next_ns, .. }) = e.decode(&[]) {
+                if next_ns != 0 { self.beat_ns = next_ns; }
+            }
         }
         if e.tag == crate::events::event_tag::ChildFrame {
             // Append the replacement after intervening surface announcements, so a resize's
@@ -1015,6 +1532,34 @@ impl EventQueue {
         self.push(e);
     }
 
+    pub(crate) fn discard_pending(&mut self, tag: u16) -> Option<Range> {
+        let at = self.events.iter().rposition(|event| event.tag == tag)?;
+        self.events.remove(at).map(|event| event.data)
+    }
+
+    /// A reader can drain just part of a pump. Reuse the undelivered sample's arena space
+    /// and put its replacement after any intervening status events.
+    pub(crate) fn push_latest_with_payload(&mut self, mut event: RawEvent, payload: &[u8]) {
+        if let Some(range) = self.discard_pending(event.tag) {
+            let offset = range.off as usize;
+            if range.len as usize == payload.len() {
+                if let Some(slot) = self.arena.get_mut(offset..offset.saturating_add(payload.len())) {
+                    slot.copy_from_slice(payload);
+                    event.data = range;
+                    self.push(event);
+                    return;
+                }
+            }
+        }
+        self.push_with_payload(event, payload);
+    }
+
+    /// The display beat the newest `FrameReady` of this queue predicted (HAL ns), 0 before one
+    /// did: the phase of the session's display clock.
+    pub fn beat_ns(&self) -> u64 {
+        self.beat_ns
+    }
+
     pub fn len(&self) -> usize {
         self.events.len()
     }
@@ -1030,12 +1575,11 @@ impl EventQueue {
             let start = event.data.off as usize;
             let payload = start.checked_add(event.data.len as usize)
                 .and_then(|end| self.arena.get(start..end)).unwrap_or(&[]);
-            if event.tag == crate::events::event_tag::BufferLeases {
-                for record in payload.chunks_exact(crate::lease::Record::SIZE).map(crate::lease::Record::read) { self.leases.remove(&record.token); }
-            }
+            Self::delivered_leases(&mut self.leases, event.tag, payload);
             deliver(event, payload);
         }
         self.arena.clear();
+        self.announced = None;
     }
 
     /// Moves every event of `other` to the end of this queue (payloads follow into this arena).
@@ -1053,35 +1597,85 @@ impl EventQueue {
         other.arena.clear();
     }
 
+    /// Moves every event of `other` behind this queue's as [`EventQueue::push`] queues them: a
+    /// newer `ChildFrame` of a child window replaces the older one and an `@latest` sample the
+    /// older sample. A `PayloadSize` announcement of `other`'s front event holds when that event
+    /// becomes this queue's front; events pushed from now on take the newer of the two times.
+    pub(crate) fn merge(&mut self, other: &mut EventQueue) {
+        if self.events.is_empty() {
+            self.arena.clear();
+            self.announced = None;
+        }
+        let front = self.events.is_empty();
+        self.now_ns = self.now_ns.max(other.now_ns);
+        let announced = other.announced.take();
+        let EventQueue { events, arena, leases, .. } = other;
+        for (i, e) in events.drain(..).enumerate() {
+            let a = e.data.off as usize;
+            let payload = a.checked_add(e.data.len as usize).and_then(|end| arena.get(a..end)).unwrap_or(&[]);
+            let held = front && i == 0 && announced == Some((e.tag, e.data.off, e.data.len));
+            if Self::LATEST_TAGS.contains(&e.tag) {
+                self.push_latest_with_payload(e, payload);
+            } else {
+                self.push_with_payload(e, payload);
+            }
+            if held {
+                self.announced = self.events.front().map(|f| (f.tag, f.data.off, f.data.len));
+            }
+        }
+        self.leases.extend(leases.drain());
+        arena.clear();
+    }
+
     /// A quit request is queued here, not yet delivered.
     pub fn quit_queued(&self) -> bool {
+        self.lifecycle_queued(lifecycle::QUIT_REQUESTED)
+    }
+
+    /// A lifecycle event of this kind is queued here, not yet delivered.
+    pub fn lifecycle_queued(&self, kind: u32) -> bool {
         self.events.iter().any(|e| e.tag == crate::events::event_tag::Lifecycle
-            && matches!(e.decode(&[]), Some(HalEvent::Lifecycle { kind: lifecycle::QUIT_REQUESTED })))
+            && matches!(e.decode(&[]), Some(HalEvent::Lifecycle { kind: k }) if k == kind))
     }
 
     /// Moves queued events into the caller's buffer while they fit (events and arena); returns
-    /// how many were delivered. An event whose payload alone exceeds an empty arena is delivered
-    /// with the payload cut (counted in `truncated`), never stuck.
+    /// how many were delivered. An event whose payload alone exceeds the caller's arena is
+    /// announced first, alone in its pump (`PayloadSize`), and held for the next pump, which
+    /// takes it whole from an arena the caller grew. A caller that pumps again with the same
+    /// arena gets its payload cut, loudly (logged with both sizes, counted in
+    /// `truncated`). Buffer and texture lease records must fit whole and are never cut;
+    /// every other event advances even when its payload is cut.
     pub fn drain_into(&mut self, out: &mut EventBuf) -> u32 {
         let mut n = 0u32;
         let mut used = 0usize;
         while n < out.cap {
-            let Some(e) = self.events.front() else { break };
+            let Some(&front) = self.events.front() else { break };
+            let mut e = front;
             let a = e.data.off as usize;
-            let payload = a.checked_add(e.data.len as usize).and_then(|end| self.arena.get(a..end)).unwrap_or(&[]);
-            let mut len = payload.len();
-            if used + len > out.arena_cap as usize {
+            let mut payload = a.checked_add(e.data.len as usize).and_then(|end| self.arena.get(a..end)).unwrap_or(&[]);
+            if used + payload.len() > out.arena_cap as usize {
                 if n > 0 {
                     break;
                 }
-                assert_ne!(e.tag, crate::events::event_tag::BufferLeases, "buffer lease records must never be truncated");
-                len = out.arena_cap as usize;
+                let key = (e.tag, e.data.off, e.data.len);
+                if self.announced != Some(key) {
+                    self.announced = Some(key);
+                    let mut size = RawEvent::payload_size(payload.len() as u32);
+                    size.time_ns = e.time_ns;
+                    // SAFETY: the caller's EventBuf names `cap` events it owns for this call
+                    // (hal_pump contract); 0 < cap
+                    unsafe { out.events.write(size); }
+                    out.arena_len = 0;
+                    return 1;
+                }
+                assert!(!matches!(e.tag, crate::events::event_tag::BufferLeases | crate::events::event_tag::Readback), "lease records must never be truncated");
                 self.truncated += 1;
+                let name = crate::events::EVENT_TABLE.iter().find(|t| t.0 == e.tag).map_or("?", |t| t.1);
+                eprintln!("[hal] event {name}: its {} byte payload does not fit the caller's event arena of {} bytes, which did not grow after PayloadSize: it is cut", payload.len(), out.arena_cap);
+                payload = &payload[..out.arena_cap as usize];
             }
-            if e.tag == crate::events::event_tag::BufferLeases {
-                for record in payload.chunks_exact(crate::lease::Record::SIZE).map(crate::lease::Record::read) { self.leases.remove(&record.token); }
-            }
-            let mut e = *e;
+            let len = payload.len();
+            Self::delivered_leases(&mut self.leases, e.tag, payload);
             // SAFETY: the caller's EventBuf names `cap` events and `arena_cap` bytes it owns
             // for this call (hal_pump contract); n < cap and used + len <= arena_cap
             unsafe {
@@ -1094,6 +1688,7 @@ impl EventQueue {
             used += len;
             n += 1;
             self.events.pop_front();
+            self.announced = None;
         }
         out.arena_len = used as u32;
         if self.events.is_empty() {
@@ -1146,6 +1741,91 @@ impl EventStore {
     pub fn reader(&self, n: u32, arena_len: u32) -> EventReader<'_> {
         EventReader { events: &self.events[..(n as usize).min(self.events.len())], arena: &self.arena[..(arena_len as usize).min(self.arena.len())], at: 0 }
     }
+
+    /// Pumps events from the process-wide HAL (`hal_pump`) and yields each decoded event with its
+    /// owned readback leases (`Readback` -> 0..=1 [`crate::lease::Held`], `BufferLeases` -> 0..=N
+    /// [`crate::lease::Held`]). Safe for `#![forbid(unsafe_code)]` callers and JIT-compiled code.
+    pub fn pump_hal_events(
+        &mut self,
+        timeout_ns: u64,
+        on_event: impl FnMut(u64, HalEvent<'_>, Vec<crate::lease::Held>),
+    ) -> u32 {
+        // SAFETY: `crate::hal_pump` writes only events and lease records minted by the HAL
+        // in this process for `self.session`.
+        unsafe { self.pump_with(|t, buf| crate::hal_pump(t, buf), timeout_ns, on_event) }
+    }
+
+    /// # Safety
+    /// `pump` must write into `EventBuf` only events and lease records minted by the HAL in this
+    /// process for `self.session`.
+    unsafe fn pump_with(
+        &mut self,
+        mut pump: impl FnMut(u64, &mut EventBuf) -> u32,
+        timeout_ns: u64,
+        mut on_event: impl FnMut(u64, HalEvent<'_>, Vec<crate::lease::Held>),
+    ) -> u32 {
+        let mut buf = self.buf();
+        let mut n = pump(timeout_ns, &mut buf);
+        let mut arena_len = buf.arena_len;
+        if n == 1 {
+            if let Some(HalEvent::PayloadSize { bytes }) = self.events[0].decode(&self.arena[..0]) {
+                let target = (bytes as usize).min(128 << 20);
+                if target > self.arena.len() {
+                    self.arena.resize(target, 0);
+                    let mut buf2 = self.buf();
+                    n = pump(0, &mut buf2);
+                    arena_len = buf2.arena_len;
+                }
+            }
+        }
+        let count = (n as usize).min(self.events.len());
+        let arena = &self.arena[..(arena_len as usize).min(self.arena.len())];
+        for raw in &self.events[..count] {
+            let Some(ev) = raw.decode(arena) else { continue };
+            let mut held = Vec::new();
+            match ev {
+                HalEvent::Readback { lease, .. } => {
+                    if lease.len() == crate::lease::Record::SIZE {
+                        // SAFETY: `raw` and `arena` were just written by `pump` for this session
+                        // and each record is taken exactly once here.
+                        if let Some(h) = unsafe { crate::lease::Held::from_payload(lease) } {
+                            held.push(h);
+                        }
+                    }
+                }
+                HalEvent::BufferLeases { records, .. } => {
+                    for chunk in records.chunks_exact(crate::lease::Record::SIZE) {
+                        // SAFETY: `raw` and `arena` were just written by `pump` for this session
+                        // and each record is taken exactly once here.
+                        if let Some(h) = unsafe { crate::lease::Held::from_payload(chunk) } {
+                            held.push(h);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            on_event(raw.time_ns, ev, held);
+        }
+        n
+    }
+}
+
+#[relax_api::relax_api]
+impl EventStore {
+    /// Pumps events from `hal` and yields each decoded event with its owned readback leases
+    /// (`Readback` -> 0..=1 [`crate::lease::Held`], `BufferLeases` -> 0..=N [`crate::lease::Held`]).
+    /// Leases are minted exclusively by `hal.pump` into this store's private arena and released
+    /// automatically when dropped, allowing `#![forbid(unsafe_code)]` callers to consume readbacks.
+    #[relax_api::relax_api(loader = "JIT code pumps with `makepad_hal::hal_pump`")]
+    pub fn pump_events(
+        &mut self,
+        hal: &crate::Hal,
+        timeout_ns: u64,
+        on_event: impl FnMut(u64, HalEvent<'_>, Vec<crate::lease::Held>),
+    ) -> u32 {
+        // SAFETY: `hal.pump` writes only events and lease records minted by this HAL for `self.session`.
+        unsafe { self.pump_with(|t, buf| hal.pump(t, buf), timeout_ns, on_event) }
+    }
 }
 
 /// Iterates the delivered events as [`HalEvent`]s; events with an unknown tag are skipped and counted.
@@ -1172,5 +1852,21 @@ impl<'a> Iterator for EventReader<'a> {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn a_queued_lifecycle_event_is_found_by_its_kind() {
+        let mut q = EventQueue::new();
+        assert!(!q.lifecycle_queued(lifecycle::BACKGROUND));
+        q.lifecycle(lifecycle::BACKGROUND);
+        assert!(q.lifecycle_queued(lifecycle::BACKGROUND));
+        assert!(!q.lifecycle_queued(lifecycle::DESTROYED) && !q.quit_queued());
+        q.lifecycle(lifecycle::QUIT_REQUESTED);
+        assert!(q.quit_queued());
     }
 }

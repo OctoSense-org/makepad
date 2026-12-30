@@ -52,21 +52,45 @@
 //! interleaved with video or in one block at the end for short clips.
 
 pub mod annex_b;
+mod audio_stream_decoder;
+mod audio_stream_encoder;
 pub mod color;
 pub mod hevc_config;
 pub mod mp4_first_frame;
 pub mod nv12;
+#[cfg(any(test, target_vendor = "apple"))]
+mod nv12_plane_layout;
+// The avcC writer reads the H.264 SPS's format fields.
+mod sps;
+#[cfg(any(test, all(target_vendor = "apple", not(makepad_os))))]
+mod web_video_format;
 pub mod stream_debug;
 pub mod stream_decoder;
 pub mod stream_encoder;
 pub mod surface;
 
+pub use audio_stream_decoder::{AudioStreamDecoder, CloseRequest};
+pub use audio_stream_encoder::AacStreamEncoder;
 pub use color::{VideoColor, VideoColorUniforms, VideoMatrix, VideoPrimaries, VideoRange, VideoTransfer};
 pub use stream_decoder::{DecodedFrame, DecodedPicture, PicturePlane, VideoStreamDecoder};
 pub use stream_encoder::{EncodeTimings, EncodedPacket, EncoderCaps, QpGrid, StreamTile, StreamTuning, StreamVideoCodec, VideoStreamEncoder, VideoStreamEncoderOptions};
 pub use surface::{completion_notified, CompletionSource, GpuCompletion, SurfaceFormat, SurfaceHandle, SurfaceKind, SyncFile};
 
 use std::fmt;
+
+/// Whether both VP8 packet directions are installed. The first call loads
+/// the codec runtime, so prime the cache on a worker before negotiation.
+pub fn vp8_available() -> bool {
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
+    {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAILABLE.get_or_init(|| linux_gst_sys::LibGst::get().is_some_and(|gst| {
+            ["appsrc", "videoconvert", "vp8enc", "vp8dec", "appsink"].iter().all(|name| gst.has_element(name))
+        }))
+    }
+    #[cfg(not(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))))]
+    { false }
+}
 
 /// Codec for the encoded video stream. H.265/HEVC is the primary target
 /// (hardware-decodable on Quest-class devices, ~40% smaller); H.264 is the
@@ -193,10 +217,12 @@ mod windows_encoder;
 mod windows_decoder;
 #[cfg(target_os = "windows")]
 mod windows_mft;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(makepad_os)))]
 mod windows_stream_encoder;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(makepad_os)))]
 mod windows_stream_decoder;
+#[cfg(target_os = "windows")]
+mod windows_audio_stream_decoder;
 #[cfg(target_os = "windows")]
 use windows_decoder::WindowsVideoFileDecoder as OsVideoFileDecoder;
 #[cfg(target_os = "windows")]
@@ -204,6 +230,8 @@ use windows_encoder::WindowsVideoFileEncoder as OsVideoFileEncoder;
 
 #[cfg(target_vendor = "apple")]
 mod apple_decoder;
+#[cfg(target_os = "macos")]
+mod apple_audio_stream_decoder;
 #[cfg(target_vendor = "apple")]
 mod apple_encoder;
 #[cfg(target_vendor = "apple")]
@@ -217,9 +245,9 @@ pub use apple_bgra_reader::BgraFrameReader;
 // Pure Rust and portable: the still writers that get bitstreams, not files (Apple, Android).
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 mod mp4_single_frame;
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", not(makepad_os)))]
 mod apple_stream_encoder;
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", not(makepad_os)))]
 mod apple_stream_decoder;
 #[cfg(target_vendor = "apple")]
 use apple_decoder::MacosVideoFileDecoder as OsVideoFileDecoder;
@@ -231,24 +259,35 @@ use apple_encoder::MacosVideoFileEncoder as OsVideoFileEncoder;
 // installs. Same facade, same NV12 converters — see linux_encoder.rs /
 // linux_decoder.rs for the stated limitations. WRITTEN-UNTESTED: awaiting
 // the fleet's Linux verification pass.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 mod linux_gst_sys;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 mod linux_encoder;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 mod linux_decoder;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 mod linux_stream_decoder;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
+mod linux_stream_encoder;
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 use linux_decoder::LinuxVideoFileDecoder as OsVideoFileDecoder;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 use linux_encoder::LinuxVideoFileEncoder as OsVideoFileEncoder;
 
 // Linux's and Android's stream encoders are the HAL's (Vulkan Video; MediaCodec), one op set.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
 mod hal_stream_encoder;
 #[cfg(target_os = "android")]
 mod hal_stream_decoder;
+
+#[cfg(any(makepad_os, all(test, feature = "makepados-bridge")))]
+mod makepados_hwenc;
+#[cfg(any(makepad_os, feature = "makepados-bridge"))]
+mod makepados_hwdec;
+#[cfg(any(makepad_os, feature = "makepados-bridge"))]
+pub mod makepados_stream_decoder;
+#[cfg(any(makepad_os, feature = "makepados-bridge"))]
+pub mod makepados_stream_encoder;
 
 // Android arm: NDK MediaExtractor + MediaCodec in the HAL host, reached through its ops.
 #[cfg(target_os = "android")]
@@ -256,7 +295,7 @@ mod android_decoder;
 #[cfg(target_os = "android")]
 use android_decoder::AndroidVideoFileDecoder as OsVideoFileDecoder;
 
-#[cfg(not(any(target_os = "windows", target_vendor = "apple", target_os = "linux")))]
+#[cfg(not(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))))]
 const UNSUPPORTED: &str = "video file codec is not implemented on this platform yet";
 
 // ---------------------------------------------------------------------------
@@ -267,7 +306,7 @@ const UNSUPPORTED: &str = "video file codec is not implemented on this platform 
 pub use apple_texture_intake::GpuPicture;
 
 /// A picture ready for the encoder, in GPU memory (see [`GpuPictureMaker`]).
-#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows")))]
 pub struct GpuPicture {
     pub width: u32,
     pub height: u32,
@@ -275,7 +314,7 @@ pub struct GpuPicture {
 
 /// Linux: a picture is the region read back from the shared texture once, as
 /// NV12 (the Linux encoder, x264, takes CPU memory anyway).
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 pub struct GpuPicture {
     pub width: u32,
     pub height: u32,
@@ -314,9 +353,9 @@ impl GpuPictureMaker {
         return Ok(GpuPictureMaker { intake: apple_texture_intake::TextureIntake::new()? });
         #[cfg(target_os = "windows")]
         makepad_hal::shared_texture::prepare();
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows"))]
         return Ok(GpuPictureMaker {});
-        #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows")))]
         return Err(VideoFileError::new("GPU pictures are not implemented on this platform yet"));
     }
 
@@ -359,13 +398,13 @@ impl GpuPictureMaker {
         }
         #[cfg(target_vendor = "apple")]
         return unsafe { self.intake.picture(handle, region) };
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         return read_picture(handle, region);
         #[cfg(target_os = "windows")]
         return makepad_hal::shared_texture::picture(handle, region)
             .map(|texture| GpuPicture { width: region[2], height: region[3], texture })
             .map_err(|e| VideoFileError::new(format!("picture of shared texture {handle:#x}: {e}")));
-        #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows")))]
         {
             let _ = handle;
             return Err(VideoFileError::new("GPU pictures are not implemented on this platform yet"));
@@ -375,13 +414,13 @@ impl GpuPictureMaker {
 
 /// The region's BGRA pixels of a shared texture. Linux: `handle` is a DMA-BUF
 /// registered with `makepad_hal::dmabuf::copy` (a frame ring's slot).
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 fn read_shared_bgra(handle: u64, region: [u32; 4], out: &mut [u8]) -> bool {
     makepad_hal::dmabuf::hal_dmabuf_read(handle, &region, out) == out.len() as i64
 }
 
 /// A picture of a shared texture's region, read back once and made NV12.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 fn read_picture(handle: u64, region: [u32; 4]) -> Result<GpuPicture, VideoFileError> {
     let (width, height) = (region[2], region[3]);
     let mut bgra = vec![0u8; width as usize * height as usize * 4];
@@ -397,7 +436,7 @@ fn read_picture(handle: u64, region: [u32; 4]) -> Result<GpuPicture, VideoFileEr
 }
 
 /// Nearest-sample an NV12 picture to `width` x `height` (both even).
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 fn nv12_resample(src: &[u8], sw: u32, sh: u32, width: u32, height: u32) -> Vec<u8> {
     let (sw, sh, w, h) = (sw as usize, sh as usize, width as usize, height as usize);
     let mut out = vec![0u8; nv12::nv12_frame_size(width, height)];
@@ -426,7 +465,7 @@ fn nv12_resample(src: &[u8], sw: u32, sh: u32, width: u32, height: u32) -> Vec<u
 
 pub struct VideoFileEncoder {
     options: VideoFileEncoderOptions,
-    #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))))]
     os: OsVideoFileEncoder,
 }
 
@@ -495,13 +534,13 @@ impl VideoFileEncoder {
             let os = OsVideoFileEncoder::new_with(path, &options, fragment_interval_secs)?;
             return Ok(Self { options, os });
         }
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        #[cfg(any(target_os = "windows", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))))]
         {
             let _ = fragment_interval_secs;
             let os = OsVideoFileEncoder::new(path, &options)?;
             return Ok(Self { options, os });
         }
-        #[cfg(not(any(target_os = "windows", target_vendor = "apple", target_os = "linux")))]
+        #[cfg(not(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))))]
         {
             let _ = (path, fragment_interval_secs);
             return Err(VideoFileError::new(UNSUPPORTED));
@@ -515,9 +554,9 @@ impl VideoFileEncoder {
     /// The codec transform the platform selected for the video stream, when
     /// known. Resolved during `new`.
     pub fn video_transform(&self) -> Option<&VideoTransformInfo> {
-        #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux"))]
+        #[cfg(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))))]
         return self.os.video_transform();
-        #[cfg(not(any(target_os = "windows", target_vendor = "apple", target_os = "linux")))]
+        #[cfg(not(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))))]
         return None;
     }
 
@@ -534,9 +573,9 @@ impl VideoFileEncoder {
                 self.options.height
             )));
         }
-        #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux"))]
+        #[cfg(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))))]
         return self.os.push_frame_rgb(rgb, 3, pts_100ns);
-        #[cfg(not(any(target_os = "windows", target_vendor = "apple", target_os = "linux")))]
+        #[cfg(not(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))))]
         {
             let _ = pts_100ns;
             return Err(VideoFileError::new(UNSUPPORTED));
@@ -557,9 +596,9 @@ impl VideoFileEncoder {
                 self.options.height
             )));
         }
-        #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux"))]
+        #[cfg(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))))]
         return self.os.push_frame_rgb(rgba, 4, pts_100ns);
-        #[cfg(not(any(target_os = "windows", target_vendor = "apple", target_os = "linux")))]
+        #[cfg(not(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))))]
         {
             let _ = pts_100ns;
             return Err(VideoFileError::new(UNSUPPORTED));
@@ -576,9 +615,9 @@ impl VideoFileEncoder {
                 expected
             )));
         }
-        #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux"))]
+        #[cfg(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))))]
         return self.os.push_frame_nv12(nv12, pts_100ns);
-        #[cfg(not(any(target_os = "windows", target_vendor = "apple", target_os = "linux")))]
+        #[cfg(not(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))))]
         {
             let _ = pts_100ns;
             return Err(VideoFileError::new(UNSUPPORTED));
@@ -598,7 +637,7 @@ impl VideoFileEncoder {
                 .map_err(|e| VideoFileError::new(format!("picture to NV12: {e}")))?;
             return self.os.push_d3d11_texture(&nv12, pts_100ns);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         {
             let (w, h) = (self.options.width, self.options.height);
             if picture.width == w && picture.height == h {
@@ -607,7 +646,7 @@ impl VideoFileEncoder {
             let scaled = nv12_resample(&picture.nv12, picture.width, picture.height, w, h);
             return self.os.push_frame_nv12(&scaled, pts_100ns);
         }
-        #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows")))]
         {
             let _ = (picture, pts_100ns);
             return Err(VideoFileError::new("GPU pictures are not implemented on this platform yet"));
@@ -625,12 +664,12 @@ impl VideoFileEncoder {
     pub fn push_frame_shared_texture(&mut self, handle: u64, region: [u32; 4], pts_100ns: Option<i64>) -> Result<(), VideoFileError> {
         #[cfg(target_vendor = "apple")]
         return self.os.push_shared_texture(handle, region, pts_100ns);
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows"))]
         {
             let picture = GpuPictureMaker::new()?.picture(handle, region)?;
             return self.push_gpu_picture(&picture, pts_100ns);
         }
-        #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows")))]
         {
             let _ = (handle, region, pts_100ns);
             return Err(VideoFileError::new("encoding from a shared texture is not implemented on this platform yet"));
@@ -714,17 +753,17 @@ impl VideoFileEncoder {
                 audio.channels
             )));
         }
-        #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux"))]
+        #[cfg(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))))]
         return self.os.push_audio_i16(samples);
-        #[cfg(not(any(target_os = "windows", target_vendor = "apple", target_os = "linux")))]
+        #[cfg(not(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))))]
         return Err(VideoFileError::new(UNSUPPORTED));
     }
 
     /// Flush and finalize the container. Must be called for a playable mp4.
     pub fn finish(mut self) -> Result<(), VideoFileError> {
-        #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux"))]
+        #[cfg(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))))]
         return self.os.finish();
-        #[cfg(not(any(target_os = "windows", target_vendor = "apple", target_os = "linux")))]
+        #[cfg(not(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))))]
         {
             let _ = &mut self;
             return Err(VideoFileError::new(UNSUPPORTED));
@@ -781,10 +820,26 @@ impl DecodedVideoFrame {
 /// file anywhere. Windows reads the container through a Media Foundation
 /// source reader over an in-RAM byte stream (hardware transforms enabled,
 /// same path as [`VideoFileDecoder::open`]); macOS demuxes the first sample
-/// with [`mp4_first_frame`] and feeds it to the VideoToolbox stream decoder.
+/// with [`mp4_first_frame`] and feeds it to the VideoToolbox stream decoder;
+/// Linux demuxes it the same way and decodes it on an idle GStreamer stream
+/// decoder (a pipeline that stays up from picture to picture).
 pub fn decode_first_frame_from_bytes(bytes: &[u8]) -> Result<DecodedVideoFrame, VideoFileError> {
+    decode_first_frame_from_bytes_with(bytes, &CloseRequest::default())
+}
+
+/// Decode the first picture, allowing the owner to cancel a wait on a Linux still decoder.
+pub fn decode_first_frame_from_bytes_with(bytes: &[u8], close: &CloseRequest) -> Result<DecodedVideoFrame, VideoFileError> {
+    // On Apple this checks before demux and decode. Once inside VideoToolbox its
+    // synchronous frame wait cannot be interrupted.
+    #[cfg(any(target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))))]
+    if close.is_closed() {
+        return Err(VideoFileError::new("still decoder closed"));
+    }
+    #[cfg(not(any(target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))))]
+    let _ = close;
     #[cfg(target_os = "windows")]
     {
+        // The Media Foundation file reader has no cancellation check.
         let mut decoder = VideoFileDecoder::open_bytes(bytes)?;
         return decoder
             .next_frame()?
@@ -811,6 +866,10 @@ pub fn decode_first_frame_from_bytes(bytes: &[u8]) -> Result<DecodedVideoFrame, 
             color: au.color,
         });
     }
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
+    {
+        return decode_still(&mp4_first_frame::first_access_unit(bytes)?, close);
+    }
     #[cfg(target_os = "android")]
     {
         let au = mp4_first_frame::first_access_unit(bytes)?;
@@ -820,7 +879,7 @@ pub fn decode_first_frame_from_bytes(bytes: &[u8]) -> Result<DecodedVideoFrame, 
         let nv12 = android_hevc::decode(&au.annex_b, au.width, au.height)?;
         return Ok(DecodedVideoFrame { pts_100ns: 0, width: au.width, height: au.height, nv12, color: au.color });
     }
-    #[cfg(not(any(target_os = "windows", target_vendor = "apple", target_os = "android")))]
+    #[cfg(not(any(target_os = "windows", target_vendor = "apple", target_os = "android", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))))]
     {
         let _ = bytes;
         Err(VideoFileError::new(
@@ -829,8 +888,23 @@ pub fn decode_first_frame_from_bytes(bytes: &[u8]) -> Result<DecodedVideoFrame, 
     }
 }
 
-/// The first video frame of a file: what a still reader wants.
+/// Linux: a single picture's access unit decoded on an idle stream decoder.
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
+fn decode_still(au: &mp4_first_frame::FirstAccessUnit, close: &CloseRequest) -> Result<DecodedVideoFrame, VideoFileError> {
+    let frame = linux_stream_decoder::decode_still(au, close)?;
+    // the stream decoder delivers the stream's own range
+    Ok(DecodedVideoFrame { pts_100ns: 0, width: frame.width, height: frame.height, nv12: frame.nv12, color: au.color })
+}
+
+/// The first video frame of a file: what a still reader wants. On Linux an
+/// mp4/mov of H.264 or HEVC is demuxed here (its `moov` and first sample
+/// read, the media data left on disk) and decoded on an idle stream decoder;
+/// any other file goes through a file pipeline, whose demuxers read it.
 pub fn decode_first_frame_from_file(path: &str) -> Result<DecodedVideoFrame, VideoFileError> {
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
+    if let Ok(au) = mp4_first_frame::first_access_unit_from_file(path) {
+        return decode_still(&au, &CloseRequest::default());
+    }
     let mut decoder = VideoFileDecoder::open(path)?;
     decoder.next_frame()?.ok_or_else(|| VideoFileError::new(format!("no frame in {path}")))
 }
@@ -885,17 +959,17 @@ pub struct DecodedAudioChunk {
 }
 
 pub struct VideoFileDecoder {
-    #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
     os: OsVideoFileDecoder,
     /// Where [`VideoFileDecoder::seek`]'s discard loop stopped: the frame and
     /// chunk it kept, handed to the next `next_frame`/`next_audio` call. Held
     /// here rather than in each backend so the "first at or after the target"
     /// rule is written once and cannot drift between platforms.
-    #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
     pending_video: Option<DecodedVideoFrame>,
-    #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
     pending_audio: Option<DecodedAudioChunk>,
-    #[cfg(not(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android")))]
+    #[cfg(not(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android")))]
     info: VideoFileInfo,
 }
 
@@ -904,7 +978,7 @@ impl VideoFileDecoder {
     /// opener here wants a picture and refuses a file with none; for a
     /// file that has only sound, see [`Self::open_audio`].
     pub fn open(path: &str) -> Result<Self, VideoFileError> {
-        #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android"))]
+        #[cfg(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
         {
             let os = OsVideoFileDecoder::open(path)?;
             return Ok(Self {
@@ -913,7 +987,7 @@ impl VideoFileDecoder {
                 pending_audio: None,
             });
         }
-        #[cfg(not(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android")))]
+        #[cfg(not(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android")))]
         {
             let _ = path;
             return Err(VideoFileError::new(UNSUPPORTED));
@@ -933,7 +1007,7 @@ impl VideoFileDecoder {
         // decoder is built for every Apple target, not macOS alone. Guarded
         // by `target_os = "macos"` this fell through to `UNSUPPORTED` on
         // iOS and tvOS, a constant those targets do not have.
-        #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android"))]
+        #[cfg(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
         {
             let os = OsVideoFileDecoder::open_audio(path)?;
             return Ok(Self {
@@ -942,7 +1016,7 @@ impl VideoFileDecoder {
                 pending_audio: None,
             });
         }
-        #[cfg(not(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android")))]
+        #[cfg(not(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android")))]
         {
             let _ = path;
             return Err(VideoFileError::new(UNSUPPORTED));
@@ -964,35 +1038,35 @@ impl VideoFileDecoder {
     }
 
     pub fn info(&self) -> &VideoFileInfo {
-        #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android"))]
+        #[cfg(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
         return self.os.info();
-        #[cfg(not(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android")))]
+        #[cfg(not(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android")))]
         return &self.info;
     }
 
     /// Pull the next decoded video frame; `Ok(None)` at end of stream.
     pub fn next_frame(&mut self) -> Result<Option<DecodedVideoFrame>, VideoFileError> {
-        #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android"))]
+        #[cfg(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
         {
             if let Some(frame) = self.pending_video.take() {
                 return Ok(Some(frame));
             }
             return self.os.next_frame();
         }
-        #[cfg(not(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android")))]
+        #[cfg(not(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android")))]
         return Err(VideoFileError::new(UNSUPPORTED));
     }
 
     /// Pull the next decoded PCM audio chunk; `Ok(None)` at end of stream.
     pub fn next_audio(&mut self) -> Result<Option<DecodedAudioChunk>, VideoFileError> {
-        #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android"))]
+        #[cfg(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
         {
             if let Some(chunk) = self.pending_audio.take() {
                 return Ok(Some(chunk));
             }
             return self.os.next_audio();
         }
-        #[cfg(not(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android")))]
+        #[cfg(not(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android")))]
         return Err(VideoFileError::new(UNSUPPORTED));
     }
 
@@ -1015,7 +1089,7 @@ impl VideoFileDecoder {
     /// [`next_frame`]: VideoFileDecoder::next_frame
     /// [`next_audio`]: VideoFileDecoder::next_audio
     pub fn seek(&mut self, pts_100ns: i64) -> Result<(), VideoFileError> {
-        #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android"))]
+        #[cfg(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
         {
             let target = pts_100ns.max(0);
             // Anything held from a previous seek belongs to the old position.
@@ -1050,7 +1124,7 @@ impl VideoFileDecoder {
             }
             return Ok(());
         }
-        #[cfg(not(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android")))]
+        #[cfg(not(any(target_os = "windows", target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android")))]
         {
             let _ = pts_100ns;
             return Err(VideoFileError::new(UNSUPPORTED));
@@ -1133,6 +1207,12 @@ pub fn encode_intra_frame_mp4(
 /// and read back. It pays the container machinery the Apple path avoids,
 /// but the bytes mean the same thing to every decoder, which is what a
 /// tile tape needs — the tape format is not a platform's.
+///
+/// The frame's budget is `bitrate_bps` over `fps`. The file encoders take a
+/// rate per second, within a range made for streams (x265enc's ends at
+/// 102.4 Mbit/s, which a large still asked at 30 frames a second exceeds
+/// several times over), so the still goes in at one frame a second with its
+/// whole budget as the rate.
 #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
 pub fn encode_intra_frame_mp4(
     nv12: &[u8],
@@ -1151,9 +1231,9 @@ pub fn encode_intra_frame_mp4(
         codec,
         width,
         height,
-        fps_num: fps.max(1),
+        fps_num: 1,
         fps_den: 1,
-        video_bitrate_bps: bitrate_bps,
+        video_bitrate_bps: bitrate_bps / fps.max(1),
         audio: None,
         keyframe_only: true,
         ..Default::default()
@@ -1182,43 +1262,127 @@ pub fn encode_intra_frame_mp4(
     Ok(bytes)
 }
 
-#[cfg(all(test, any(target_vendor = "apple", target_os = "android", target_os = "linux", target_os = "windows")))]
+#[cfg(all(test, any(target_vendor = "apple", target_os = "android", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows")))]
 mod intra_frame_tests {
     use super::*;
 
-    /// One frame in, one decodable frame of the same size out — on whichever
-    /// platform runs the test (the Apple session path or the file-encoder
-    /// path), so a tape baked on one machine reads on another.
+    /// One frame in, one decodable frame of the same size and pixels out — on
+    /// whichever platform runs the test (the Apple session path or the
+    /// file-encoder path), so a tape baked on one machine reads on another.
+    /// 130x66 has rows that are not a multiple of 4 bytes, which a decoder
+    /// lays out padded (GStreamer's default NV12 layout): the picture must
+    /// come back unsheared, its chroma read from where its plane starts.
     #[test]
     fn single_frame_round_trips_through_the_platform_decoder() {
-        let (w, h) = (64u32, 48u32);
-        let mut nv12 = vec![0u8; nv12::nv12_frame_size(w, h)];
+        for (w, h) in [(64u32, 48u32), (130, 66)] {
+            let wu = w as usize;
+            let mut nv12 = vec![0u8; nv12::nv12_frame_size(w, h)];
+            for y in 0..h as usize {
+                for x in 0..wu {
+                    nv12[y * wu + x] = (16 + (x * 219) / (wu - 1)) as u8;
+                }
+            }
+            for v in &mut nv12[(w * h) as usize..] {
+                *v = 128;
+            }
+            let bytes = encode_intra_frame_mp4(&nv12, w, h, 30, 2_000_000, VideoFileCodec::H265).expect("encode");
+            assert!(bytes.len() > 64, "{w}x{h}: {} bytes", bytes.len());
+            assert!(
+                bytes.windows(4).any(|b| b == b"ftyp") && bytes.windows(4).any(|b| b == b"moov"),
+                "{w}x{h}: not an mp4 container"
+            );
+            let path = std::env::temp_dir().join(format!("makepad-intra-test-{}-{w}x{h}.mp4", std::process::id()));
+            std::fs::write(&path, &bytes).expect("write");
+            let text = path.to_string_lossy().to_string();
+            let decoded = (|| {
+                let mut dec = VideoFileDecoder::open(&text)?;
+                let frame = dec.next_frame()?.ok_or_else(|| VideoFileError::new("no frame"))?;
+                let second = dec.next_frame()?;
+                Ok::<_, VideoFileError>((frame, second.is_none()))
+            })();
+            // The still readers (an idle stream decoder on Linux, the same one across both
+            // sizes) give the file pipeline's picture.
+            let from_file = decode_first_frame_from_file(&text);
+            let from_bytes = decode_first_frame_from_bytes(&bytes);
+            let _ = std::fs::remove_file(&path);
+            let (frame, single) = decoded.unwrap_or_else(|e| panic!("{w}x{h}: decode: {e:?}"));
+            for (name, still) in [("file", from_file), ("bytes", from_bytes)] {
+                let still = still.unwrap_or_else(|e| panic!("{w}x{h}: still from {name}: {e:?}"));
+                assert_eq!((still.width, still.height), (w, h), "{w}x{h}: still from {name}: size");
+                let worst = still.nv12.iter().zip(&frame.nv12).map(|(a, b)| a.abs_diff(*b)).max();
+                assert!(still.nv12.len() == frame.nv12.len() && worst <= Some(2), "{w}x{h}: still from {name} differs by up to {worst:?}");
+            }
+            assert_eq!((frame.width, frame.height), (w, h), "size");
+            assert!(single, "{w}x{h}: exactly one frame");
+            assert_eq!(frame.nv12.len(), nv12.len(), "{w}x{h}: tight NV12");
+            // Every luma row keeps the ramp (a stride error shifts each row further), and the
+            // chroma plane is neutral grey (read from the luma plane's padding it would not be).
+            let worst_luma = (0..(w * h) as usize).map(|i| frame.nv12[i].abs_diff(nv12[i])).max().unwrap();
+            assert!(worst_luma <= 12, "{w}x{h}: luma off by up to {worst_luma}");
+            let worst_chroma = frame.nv12[(w * h) as usize..].iter().map(|v| v.abs_diff(128)).max().unwrap();
+            assert!(worst_chroma <= 6, "{w}x{h}: chroma off grey by up to {worst_chroma}");
+        }
+    }
+
+    #[cfg(not(target_os = "android"))] // The Android still decoder supports HEVC only.
+    #[test]
+    fn first_frame_of_a_long_gop_h264_recording() {
+        let (width, height) = (64, 48);
+        let codec = VideoFileCodec::H264;
+        let options = VideoFileEncoderOptions { codec, width, height, keyframe_only: false, ..Default::default() };
+        let luma_len = (width * height) as usize;
+        let mut first = vec![128u8; nv12::nv12_frame_size(width, height)];
+        first[..luma_len].fill(48);
+        let mut later = first.clone();
+        later[..luma_len].fill(192);
+
+        let path = std::env::temp_dir().join(format!("makepad-long-gop-test-{}.mp4", std::process::id()));
+        let mut encoder = VideoFileEncoder::new(&path.to_string_lossy(), options).expect("open H.264 encoder");
+        encoder.push_frame_nv12(&first, None).expect("push first frame");
+        for _ in 1..8 {
+            encoder.push_frame_nv12(&later, None).expect("push later frame");
+        }
+        encoder.finish().expect("finish recording");
+        let bytes = std::fs::read(&path).expect("read recording");
+        let from_file = decode_first_frame_from_file(&path.to_string_lossy());
+        std::fs::remove_file(path).expect("remove recording");
+
+        let check = |source: &str, result: Result<DecodedVideoFrame, VideoFileError>, expected: &[u8]| {
+            let frame = result.unwrap_or_else(|e| panic!("{source}: {e}"));
+            assert_eq!((frame.width, frame.height), (width, height), "{source}: dimensions");
+            assert_eq!(frame.nv12.len(), expected.len(), "{source}: NV12 length");
+            let worst = frame.nv12.iter().zip(expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(worst <= 8, "{source}: NV12 differs from the pushed picture by up to {worst}");
+        };
+        check("long GOP from file", from_file, &first);
+        check("long GOP from bytes", decode_first_frame_from_bytes(&bytes), &first);
+
+        let intra = encode_intra_frame_mp4(&later, width, height, 30, 2_000_000, codec).expect("encode intra still");
+        check("subsequent intra still", decode_first_frame_from_bytes(&intra), &later);
+    }
+
+    /// A still's budget is its rate over its frame rate, whatever the two: one asked at 30
+    /// frames a second (a rate several times past the encoder's range) comes out the size of
+    /// the same budget asked at one frame a second, not cut down to what the range allows.
+    #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+    #[test]
+    fn a_still_gets_its_whole_budget_at_any_frame_rate() {
+        let (w, h) = (1024u32, 768u32);
+        // Gradients under fine grain: a picture that takes every bit it is given.
+        let mut frame = vec![128u8; nv12::nv12_frame_size(w, h)];
+        let mut s = 0x2545_f491u32;
         for y in 0..h as usize {
             for x in 0..w as usize {
-                nv12[y * w as usize + x] = ((x * 255) / (w as usize - 1)) as u8;
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                frame[y * w as usize + x] = (16 + (x * 150) / w as usize + (y * 40) / h as usize + (s % 24) as usize) as u8;
             }
         }
-        for v in &mut nv12[(w * h) as usize..] {
-            *v = 128;
-        }
-        let bytes = encode_intra_frame_mp4(&nv12, w, h, 30, 2_000_000, VideoFileCodec::H265).expect("encode");
-        assert!(bytes.len() > 64, "{} bytes", bytes.len());
-        assert!(
-            bytes.windows(4).any(|b| b == b"ftyp") && bytes.windows(4).any(|b| b == b"moov"),
-            "not an mp4 container"
-        );
-        let path = std::env::temp_dir().join(format!("makepad-intra-test-{}.mp4", std::process::id()));
-        std::fs::write(&path, &bytes).expect("write");
-        let text = path.to_string_lossy().to_string();
-        let decoded = (|| {
-            let mut dec = VideoFileDecoder::open(&text)?;
-            let frame = dec.next_frame()?.ok_or_else(|| VideoFileError::new("no frame"))?;
-            let second = dec.next_frame()?;
-            Ok::<_, VideoFileError>(((frame.width, frame.height), second.is_none()))
-        })();
-        let _ = std::fs::remove_file(&path);
-        let (size, single) = decoded.expect("decode");
-        assert_eq!(size, (w, h));
-        assert!(single, "exactly one frame");
+        let budget = 10_000_000;
+        let size = |fps: u32| encode_intra_frame_mp4(&frame, w, h, fps, budget * fps, VideoFileCodec::H265).expect("encode").len();
+        let (one, thirty) = (size(1), size(30));
+        println!("a {w}x{h} still with a {budget} bit budget: {one} bytes asked at 1 fps, {thirty} at 30 fps");
+        assert!(thirty as f64 > one as f64 * 0.85 && (thirty as f64) < one as f64 * 1.15, "1 fps: {one} bytes, 30 fps: {thirty}");
     }
 }

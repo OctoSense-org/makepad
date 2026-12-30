@@ -495,16 +495,19 @@ pub fn define_html_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
                         return NIL;
                     }
                     let arr = vm.bx.heap.new_array();
+                    if vm.bx.heap.allocation_error_pending { return NIL; }
                     let trap = vm.bx.threads.cur_ref().trap.pass();
                     for &(s, _e) in &matches {
                         if let Some(val) =
                             get_attr(&backing.decoded, &backing.nodes, s as usize, attr_id)
                         {
                             let sv = vm.bx.heap.new_string_from_str(val);
+                            if vm.bx.heap.allocation_error_pending { return NIL; }
                             vm.bx.heap.array_push(arr, sv, trap);
                         } else {
                             vm.bx.heap.array_push(arr, NIL, trap);
                         }
+                        if vm.bx.heap.allocation_error_pending { return NIL; }
                     }
                     arr.into()
                 }
@@ -528,6 +531,7 @@ pub fn define_html_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
                         return vm.bx.heap.new_string_from_str(&owned);
                     }
                     let arr = vm.bx.heap.new_array();
+                    if vm.bx.heap.allocation_error_pending { return NIL; }
                     let trap = vm.bx.threads.cur_ref().trap.pass();
                     for &(s, e) in &matches {
                         let slice =
@@ -543,7 +547,9 @@ pub fn define_html_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
                             );
                             vm.bx.heap.new_string_from_str(&owned)
                         };
+                        if vm.bx.heap.allocation_error_pending { return NIL; }
                         vm.bx.heap.array_push(arr, sv, trap);
+                        if vm.bx.heap.allocation_error_pending { return NIL; }
                     }
                     arr.into()
                 }
@@ -574,12 +580,12 @@ pub fn define_html_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
     );
 
     // html.attr(name) -> string or nil
-    native.add_type_method(
+    native.add_type_method_fn(
         heap,
         html_type.to_redux(),
         id!(attr),
         &[(id!(name), NIL)],
-        move |vm, args| {
+        |vm, args| {
             let sself = script_value!(vm, args.self);
             let name_val = script_value!(vm, args.name);
             let attr_name = if let Some(r) = vm.bx.heap.string_with(name_val, |_, s| s.to_string())
@@ -649,6 +655,7 @@ pub fn define_html_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
                 };
 
             let arr = vm.bx.heap.new_array();
+            if vm.bx.heap.allocation_error_pending { return NIL; }
             let trap = vm.bx.threads.cur_ref().trap.pass();
             for range in &ranges {
                 let sub = ScriptHtmlDoc {
@@ -659,6 +666,7 @@ pub fn define_html_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
                 };
                 let h = vm.bx.heap.new_handle(html_type, Box::new(sub));
                 vm.bx.heap.array_push(arr, h.into(), trap);
+                if vm.bx.heap.allocation_error_pending { return NIL; }
             }
             arr.into()
         },

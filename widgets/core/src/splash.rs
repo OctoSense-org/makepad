@@ -1,13 +1,18 @@
+//! Guest source must enter the VM with an empty cargo manifest directory. Add
+//! each new source entry point to `guest_funnels::GUEST_FUNNELS` below.
+
 use crate::{
+    gauss_view::CaptureGauss,
     makepad_derive_widget::*,
     makepad_draw::*,
     view::View,
     widget::*,
     widget_async::{
-        splash_theme, splash_theme_generation, splash_theme_script, CxSplashVmExt, SplashTheme,
-        SplashThemeScript, SplashVmId, MAIN_SPLASH_VM_ID, WIDGET_SCRIPT_INSTRUCTION_LIMIT,
+        splash_theme, splash_theme_generation, splash_theme_script, CxSplashVmExt, HostGrants, SplashTheme,
+        SplashThemeScript, SplashVmConfig, SplashVmId, MAIN_SPLASH_VM_ID,
     },
     widget_tree::CxWidgetExt,
+    IsolateWidgets,
 };
 
 // FORK PORT: the isolate `agent`/`sys` modules live in splash_agent.rs.
@@ -26,21 +31,43 @@ script_mod! {
     }
 }
 
+/// Where the last body evaluation spent its time, in milliseconds: running the source (tokenize,
+/// parse and the interpreter) and building or reapplying its widget tree from the result.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct SplashEvalTimes {
+    pub source_ms: f64,
+    pub instantiate_ms: f64,
+}
+
 #[derive(Script, WidgetRef, WidgetRegister)]
 pub struct Splash {
     #[uid]
     uid: WidgetUid,
     #[source]
     source: ScriptObjectRef,
-    #[deref]
+    /// The slot the host gives the body (`Splash{width: Fill height: Fill}`): the host's
+    /// promise about the space the Splash takes, kept whatever the body's root view says.
+    #[walk]
+    walk: Walk,
+    /// The body's root view. Once the body has run, the isolate made it and everything in it,
+    /// in its own heap, and applies it in its own VM; the host's applies (a live edit walks
+    /// the host's tree in the host's VM) reach only the fields around it. Before a body runs,
+    /// and after [`Self::stop`], an empty view of the host's.
+    #[new]
     pub view: View,
     #[live]
     body: ArcStringMut,
     #[live]
     allow_net: bool,
-    /// Host-only, inherited restriction on external I/O. Never script-settable.
+    /// Host-only grant override, taking precedence over `allow_net`.
     #[rust]
-    host_io_only: bool,
+    host_grants: Option<HostGrants>,
+    /// Widget modules the host selects before creating the isolate.
+    #[rust]
+    isolate_widgets: IsolateWidgets,
+    /// Effective persistent grants after intersection with the enclosing VM.
+    #[rust(HostGrants::NONE)]
+    granted: HostGrants,
     /// The app's private storage directory — the root of its jailed `fs`
     /// module (see splash_storage.rs). None (the default) = every storage
     /// call errors, which is right for previews/validation-less contexts.
@@ -48,15 +75,18 @@ pub struct Splash {
     sandbox_dir: Option<std::path::PathBuf>,
     #[rust]
     vm_id: SplashVmId,
+    /// A child may return a DrawStep with its turtles still open. Keep the
+    /// mark from before its first step until the whole walk has finished.
+    #[rust]
+    draw_start: Option<SplashDrawStart>,
     /// Index of this Splash's script body in its isolate's bodies list, cached
     /// at eval time so host->script calls don't depend on re-deriving the
     /// pointer-based ScriptMod identity (the struct could in principle move
     /// between eval and a later call).
     #[rust]
     body_id: Option<u16>,
-    /// Host-trusted identity carried on every `host.request` this isolate
-    /// makes (see splash_host.rs). None = requests arrive untagged, which a
-    /// policy-enforcing host treats as deniable — right for previews.
+    /// The embedder's identity tag for this host client. With no tag,
+    /// `host.request` returns a script error.
     #[rust]
     host_tag: Option<String>,
     /// Granted-capability names `host.capabilities()` reports. Informational
@@ -124,6 +154,18 @@ pub struct Splash {
     /// of evaluating the body a second time in a throwaway isolate to find out.
     #[rust]
     last_errors: Vec<String>,
+    /// The located errors of the last evaluation of the body, kept when it stopped the isolate,
+    /// each at its line in the body (from 1): a host shows the body's own line and message.
+    #[rust]
+    last_error_records: Vec<makepad_script::ScriptErrorRecord>,
+    #[rust]
+    last_eval_times: SplashEvalTimes,
+    /// Whether the view has already been replaced with the host's stop label.
+    /// The reason and the decision to allow execution belong to the VM.
+    #[rust]
+    showing_stop: bool,
+    #[rust]
+    checked_stop_generation: u64,
     /// `mod.*` entries the body introduced (its persistent models, e.g.
     /// `mod.state`). A style reapply restores them after the body's re-run, as
     /// `!vm.is_reload()`-guarded application state survives a style reload.
@@ -147,6 +189,37 @@ struct StyledTheme {
     script: Option<std::rc::Rc<SplashThemeScript>>,
     pin: Option<SplashTheme>,
     generation: u64,
+}
+
+struct SplashDrawStart {
+    redraw_id: u64,
+    draw: cx_2d::DrawUnwindMark,
+    captures: usize,
+    dispatch: SplashDispatchMark,
+}
+
+struct SplashDispatchMark {
+    accessibility: Option<makepad_platform::a11y::A11yUnwindMark>,
+    scroll: [u32; 2],
+    ime_scope: u64,
+}
+
+impl SplashDispatchMark {
+    fn new(cx: &Cx) -> Self {
+        Self {
+            accessibility: cx.a11y.on.then(|| cx.a11y.unwind_mark()),
+            scroll: cx.scroll_container_depth(),
+            ime_scope: cx.ime_scope,
+        }
+    }
+
+    fn unwind(self, cx: &mut Cx) {
+        if let Some(mark) = self.accessibility {
+            cx.a11y.unwind_to(mark);
+        }
+        cx.unwind_scroll_containers_to(self.scroll);
+        cx.ime_scope = self.ime_scope;
+    }
 }
 
 impl ScriptHook for Splash {
@@ -183,7 +256,7 @@ fn splash_prefix(allow_net: bool) -> String {
     prefix.push_str("let fs = mod.fs\nlet host = mod.host\nView{height:Fit, ");
     prefix
 }
-const SPLASH_EVAL_INSTRUCTION_LIMIT: usize = 200_000;
+
 
 impl Splash {
     /// Stable identity for the streaming script body, based on pointer address.
@@ -253,7 +326,7 @@ impl Splash {
         let heap_key = cx.with_script_vm_id(self.vm_id, |vm| vm.heap_key());
         stop_script_timers(cx, &isolate_timer_ids(cx, heap_key));
         self.startup_timers.clear();
-        crate::splash_host::forget_callbacks(heap_key);
+        crate::splash_host::forget_requests(heap_key);
 
         let (theme, script) = (self.styled.theme, self.styled.script.clone());
         let vm_id = self.vm_id;
@@ -293,18 +366,80 @@ impl Splash {
 
     fn eval_body(&mut self, cx: &mut Cx) {self.eval_styled_body(cx,false);}
 
+    fn ensure_isolate(&mut self, cx: &mut Cx) {
+        if self.vm_id == MAIN_SPLASH_VM_ID {
+            self.showing_stop = false;
+            let requested = self.host_grants.unwrap_or(if self.allow_net {
+                HostGrants::NETWORK
+            } else {
+                HostGrants::NONE
+            });
+            self.styled = self.current_style();
+            self.vm_id = cx.alloc_splash_vm_with_config(SplashVmConfig {
+                grants: requested,
+                widgets: self.isolate_widgets,
+                theme: self.theme,
+                ..SplashVmConfig::default()
+            });
+            // GC needs the owner even if preparation is cancelled or body evaluation fails.
+            crate::widget_async::bind_splash_isolate_root(cx, self.vm_id, self.uid);
+            self.granted = crate::widget_async::splash_vm_grants(cx, self.vm_id);
+        }
+    }
+
+    /// Choose the widget modules this isolate carries, before allocating it.
+    pub fn set_isolate_widgets(&mut self, widgets: IsolateWidgets) {
+        assert!(self.vm_id == MAIN_SPLASH_VM_ID, "set_isolate_widgets must precede isolate allocation");
+        self.isolate_widgets = widgets;
+    }
+
+    /// Allocate the isolate once with its selected grants, widgets and theme. Even the first
+    /// isolate of a shape can register its UI a unit at a time with [`Self::step_isolate_ui`].
+    /// Entering that isolate early finishes registration and learns the keys for later isolates.
+    pub fn prepare_isolate(&mut self, cx: &mut Cx) {
+        self.ensure_isolate(cx);
+    }
+
+    /// Run one unit of lazy UI registration. Returns true while more units remain.
+    pub fn step_isolate_ui(&mut self, cx: &mut Cx) -> bool {
+        self.vm_id != MAIN_SPLASH_VM_ID && cx.step_isolate_ui(self.vm_id)
+    }
+
+    /// Stop and release the isolate, including one prepared before any body was set.
+    pub fn retire(&mut self, cx: &mut Cx) {
+        if self.vm_id != MAIN_SPLASH_VM_ID || self.showing_stop {
+            self.body.set("");
+            self.stop(cx);
+            self.redraw(cx);
+        }
+    }
+
+    /// Read the original reason and counters, including after the stop label is visible.
+    pub fn vm_policy<'a>(&self, cx: &'a Cx) -> Option<&'a makepad_script::ScriptVmPolicy> {
+        if self.vm_id == MAIN_SPLASH_VM_ID { return None; }
+        Some(crate::widget_async::splash_vm_base(cx, self.vm_id)?.policy())
+    }
+
+    /// Install the host policy before loading the guest body. This creates the isolate
+    /// if necessary so the configuration and counters have a single owner.
+    pub fn set_vm_policy(&mut self, cx: &mut Cx, policy: makepad_script::ScriptVmPolicy) -> Result<(), makepad_script::Poison> {
+        self.ensure_isolate(cx);
+        cx.with_script_vm_id(self.vm_id, |vm| {
+            if !vm.bx.is_poisoned() { crate::widget_async::finish_isolate_ui(vm); }
+            vm.bx.set_policy(policy).map_err(Clone::clone)
+        })
+    }
+
+    /// Guest source on initial load, live reload and restyle. Keep every entry in
+    /// the `guest_funnels::GUEST_FUNNELS` provenance test below.
     fn eval_styled_body(&mut self,cx:&mut Cx,preserve:bool) {
-        let body = self.body.as_ref();
-        if body.is_empty() {
+        if self.show_poison(cx) || self.body.as_ref().is_empty() {
             return;
         }
+        self.ensure_isolate(cx);
+        let body = self.body.as_ref();
         self.reloaded_at = cx.reload_generation;
 
-        if self.vm_id == MAIN_SPLASH_VM_ID {
-            self.host_io_only |= cx.script_data.std.host_io_only();
-            self.styled = self.current_style();
-            self.vm_id = cx.alloc_splash_vm_with_theme(self.allow_net, self.host_io_only, self.theme);
-        }
         // (Re)bind this isolate's storage jail and host-bridge identity.
         // Keyed by heap so the script can neither read nor retarget them.
         let heap_key = cx.with_script_vm_id(self.vm_id, |vm| vm.heap_key());
@@ -313,15 +448,12 @@ impl Splash {
         crate::splash_host::set_caps_for_heap(heap_key, self.host_caps.clone());
         crate::splash_host::set_prompts_for_heap(heap_key, self.host_prompts);
         crate::splash_storage::set_quota_for_heap(heap_key, self.storage_quota);
-        if let Some(bytes) = self.memory_bytes {
-            cx.with_script_vm_id(self.vm_id, |vm| vm.bx.heap.set_max_heap_bytes(Some(bytes)));
-        }
         cx.set_splash_vm_time_budget(self.vm_id, self.time_budget);
         self.apply_policy(heap_key);
 
         let body_key = self.body_key();
         // Full code string: prefix + body (no closing - parser auto-closes)
-        let prefix = splash_prefix(self.allow_net);
+        let prefix = splash_prefix(self.granted.contains(HostGrants::NETWORK));
         let code = format!("{}{}", prefix, body);
 
         // Identity is stable (same module_path each call) AND the location
@@ -330,7 +462,7 @@ impl Splash {
         let script_mod = ScriptMod::new("", &self.body_key(), &self.source_label(), 0, 0, "", &[]);
 
         let vm_id = self.vm_id;
-        let sheet=if self.host_io_only {None} else {self.stylesheet.clone()};
+        let sheet = self.stylesheet.clone();
         let loader=if sheet.is_some() {crate::widget_async::isolate_loader(cx,vm_id)} else {None};
         let (theme, script) = (self.styled.theme, self.styled.script.clone());
         self.style_pending=false;
@@ -353,6 +485,8 @@ impl Splash {
         let mut new_view = None;
         let mut body_modules_out = Vec::new();
         let mut errors_out = vec!["the script crashed its isolate".to_string()];
+        let mut records_out = Vec::new();
+        let mut times = SplashEvalTimes::default();
         crate::widget_async::contain_isolate_panic("app source eval", || {
             // An isolate whose library is not registered yet takes the sheet into the
             // registration itself: once, styled, instead of the stock library and then this.
@@ -368,21 +502,31 @@ impl Splash {
                     }
                 });
             }
-            let (view, body_modules, errors) = cx.with_script_vm_id(vm_id, |vm| {
+            let (view, body_modules, errors, records) = cx.with_script_vm_id(vm_id, |vm| {
+                if let Some(bytes) = self.memory_bytes {
+                    // Later isolates register UI lazily. Finish the trusted registration
+                    // before metering guest allocations, as on the first mount. The cap
+                    // includes the registered library and is in force before guest code.
+                    vm.expand_lazy_key(id!(prelude));
+                    vm.bx.heap.set_max_heap_bytes(Some(bytes));
+                }
                 // Everything on `mod` that is not the body's own; whatever the run
                 // adds beyond this is the body's.
                 let mut known = module_keys(vm);
                 known.retain(|key| !body_modules.contains(key));
                 let saved = if preserve { snapshot_modules(vm, &body_modules) } else { Vec::new() };
                 vm.capture_errors();
-                let value = vm.with_instruction_limit(SPLASH_EVAL_INSTRUCTION_LIMIT as u64, |vm| {
+                let source_start = crate::makepad_platform::monotonic_seconds();
+                let value = vm.with_callback_fuel(|vm| {
                     if preserve {
                         vm.with_reload(|vm| vm.eval_with_append_source(script_mod, &code, NIL.into()))
                     } else {
                         vm.eval_with_append_source(script_mod, &code, NIL.into())
                     }
                 });
+                times.source_ms = (crate::makepad_platform::monotonic_seconds() - source_start) * 1000.;
                 crate::splash_policy::charge(heap_key, vm.last_limit_consumed());
+                if vm.bx.is_poisoned() { return (None, Vec::new(), Vec::new(), vm.take_error_records()); }
                 if preserve {
                     restore_modules(vm, saved);
                 }
@@ -390,7 +534,8 @@ impl Splash {
                     .into_iter()
                     .filter(|key| !known.contains(key))
                     .collect();
-                let mut errors = vm.take_errors();
+                let records = vm.take_error_records();
+                let mut errors: Vec<String> = records.iter().map(|record| record.text().to_owned()).collect();
                 for e in &errors {
                     log!("splash: {}", e);
                 }
@@ -398,12 +543,13 @@ impl Splash {
                     errors.push("script has no root widget (e.g. View{...}) as its final expression".to_string());
                 }
                 let view = if !value.is_err() && !value.is_nil() {
-                    if preserve {
-                        let walk=self.view.walk;
+                    let instantiate_start = crate::makepad_platform::monotonic_seconds();
+                    let view = if preserve {
                         self.view.script_apply(vm,&Apply::ScriptReapply,&mut Scope::empty(),value);
-                        self.view.walk=walk;
                         None
-                    } else {Some(View::script_from_value(vm, value))}
+                    } else {Some(View::script_from_value(vm, value))};
+                    times.instantiate_ms = (crate::makepad_platform::monotonic_seconds() - instantiate_start) * 1000.;
+                    view
                 } else {
                     // A body that fails to evaluate leaves the Splash showing
                     // its previous view — or nothing at all. Say so: a silent
@@ -417,12 +563,26 @@ impl Splash {
                     }
                     None
                 };
-                (view, body_modules, errors)
+                (view, body_modules, errors, records)
             });
             new_view = view;
             body_modules_out = body_modules;
             errors_out = errors;
+            records_out = records;
         });
+        self.last_eval_times = times;
+        // Kept through a stop: the stop's reason has no location, these do. Their lines
+        // become the body's own, counted from 1, past the prefix's.
+        let prefix_lines = if self.granted.contains(HostGrants::NETWORK) { SPLASH_NET_PREFIX_LINES } else { SPLASH_PREFIX_LINES };
+        // A record is the provided crate's: it is read through its view and rebuilt, never
+        // reached into.
+        self.last_error_records = records_out.iter().map(|record| {
+            let view = record.view();
+            if !view.has_loc { return record.clone() }
+            let at = makepad_script::vm_api::ScriptLineCol { line: (view.line + 1).saturating_sub(prefix_lines).max(1), col: view.col };
+            makepad_script::ScriptErrorRecord::from_parts(Some(view.file), &at, view.message, view.text)
+        }).collect();
+        if self.show_poison(cx) { return; }
         self.last_errors = errors_out;
         self.body_modules = body_modules_out;
         self.startup_timers = isolate_timer_ids(cx, heap_key)
@@ -430,14 +590,7 @@ impl Splash {
             .filter(|id| !timers_before.contains(id))
             .collect();
 
-        if let Some(mut view) = new_view {
-            // The HOST owns this widget's slot in its tree: `Splash{width: Fill
-            // height: Fill}` is a promise about the space the Splash occupies,
-            // and rebuilding the body from script must not silently take it
-            // away. Without this the freshly-minted view arrives with the
-            // Splash type-default walk (Fill/Fit) and a host asking for a
-            // full-height Splash gets a zero-height one that draws nothing.
-            view.walk = self.view.walk;
+        if let Some(view) = new_view {
             // Cache the body index for host->script calls (call_script_fn etc).
             self.body_id = cx.with_script_vm_id(vm_id, |vm| vm.body_by_module_path(&body_key));
             // Redraw where the OLD view was drawn: the new view has no area yet,
@@ -530,15 +683,73 @@ impl Splash {
     /// stops the isolate's timers and drops its storage-jail binding. A later
     /// non-empty `set_text` allocates a fresh isolate as usual.
     fn stop(&mut self, cx: &mut Cx) {
-        if self.vm_id == MAIN_SPLASH_VM_ID {
-            return; // nothing running
+        if self.showing_stop || self.vm_id == MAIN_SPLASH_VM_ID {
+            self.last_errors.clear(); // clear the stopped box along with its message
+            self.last_error_records.clear();
         }
-        // The host's walk stays (`Splash{height: Fit}` in a scroll view): the
-        // next body's view takes it from here, and a blank default would make
-        // it Fill, the scroll view's height, so nothing past it could scroll.
-        let walk = self.view.walk;
+        self.showing_stop = false;
         self.view = cx.with_vm(|vm| View::script_from_value(vm, NIL.into()));
-        self.view.walk = walk;
+        self.release_isolate(cx);
+    }
+
+    fn stop_after_panic(&mut self, cx: &mut Cx) {
+        self.show_stopped_view(cx, None);
+        self.release_isolate(cx);
+    }
+
+    fn pending_stop(&mut self, cx: &Cx) -> Option<(usize, String)> {
+        let generation = crate::widget_async::splash_stop_generation();
+        if generation == self.checked_stop_generation || self.vm_id == MAIN_SPLASH_VM_ID {
+            return None;
+        }
+        if !crate::widget_async::splash_stop_notified(cx, self.vm_id) {
+            self.checked_stop_generation = generation;
+            return None;
+        }
+        let vm = crate::widget_async::splash_vm_base(cx, self.vm_id)?;
+        self.checked_stop_generation = generation;
+        vm.poisoned().map(|reason| (vm.heap_ref().heap_key(), reason.to_string()))
+    }
+
+    fn show_poison(&mut self, cx: &mut Cx) -> bool {
+        if self.showing_stop { return self.vm_id != MAIN_SPLASH_VM_ID; }
+        let Some(stopped) = self.pending_stop(cx) else { return false };
+        self.stop_after_poison(cx, stopped);
+        true
+    }
+
+    fn stop_after_poison(&mut self, cx: &mut Cx, (heap, message): (usize, String)) {
+        stop_script_timers(cx, &isolate_timer_ids(cx, heap));
+        crate::widget_async::discard_stopped_work(cx, self.vm_id);
+        self.show_stopped_view(cx, Some(message));
+    }
+
+    fn show_stopped_view(&mut self, cx: &mut Cx, reason: Option<String>) {
+        self.last_errors = vec!["this app stopped".to_owned()];
+        self.last_errors.extend(reason);
+        // Build the replacement in the host VM. The reason is label data.
+        self.view = cx.with_vm(|vm| {
+            let value = vm.eval(makepad_script::script! {
+                use mod.prelude.widgets.*
+                View{
+                    show_bg: true
+                    draw_bg.color: theme.color_bg_app
+                    align: Align{x: 0.5 y: 0.5}
+                    Label{text: "this app stopped"}
+                }
+            });
+            View::script_from_value(vm, value)
+        });
+        if self.last_errors.len() == 2 {
+            self.view.children[0].1.set_text(cx, &self.last_errors.join("\n"));
+        }
+        self.showing_stop = true;
+        cx.widget_tree_mark_dirty(self.uid);
+        cx.redraw_all();
+    }
+
+    fn release_isolate(&mut self, cx: &mut Cx) {
+        self.draw_start = None;
         self.body_id = None;
         cx.stop_timer(self.tick_timer);
         self.tick_timer = Timer::default();
@@ -548,6 +759,7 @@ impl Splash {
         self.body_modules.clear();
         crate::widget_async::mark_splash_isolate_dead(self.vm_id);
         self.vm_id = MAIN_SPLASH_VM_ID;
+        self.granted = HostGrants::NONE;
         // Reclaim now (Cx is in hand and nothing runs in the isolate) so the
         // timers stop immediately rather than lingering to the next pump.
         crate::widget_async::gc_dead_splash_isolates(cx);
@@ -631,30 +843,22 @@ fn restore_modules(vm: &mut ScriptVm, saved: Vec<(LiveId, ScriptValue, Option<Sc
 /// not heap growth, so a hostile script can still allocate aggressively within
 /// its instruction limit; and top-level side effects (e.g. `start_interval`) run and live
 /// until the marked-dead isolate is reclaimed by `gc_dead_splash_isolates`.
-pub fn validate_splash_body(cx: &mut Cx, body: &str, allow_net: bool) -> Vec<String> {
-    validate_splash_body_with_io(cx, body, allow_net, false)
-}
-
-/// Validate untrusted source with all external I/O confined to the host bridge.
 ///
-/// The throwaway isolate has a fresh, empty filesystem jail and no host
-/// identity. Its files and queued bridge requests are discarded on completion.
-pub fn validate_splash_body_with_host_io(cx: &mut Cx, body: &str) -> Vec<String> {
-    validate_splash_body_with_io(cx, body, false, true)
-}
-
-fn validate_splash_body_with_io(cx: &mut Cx, body: &str, allow_net: bool, host_io_only: bool) -> Vec<String> {
-    let vm_id = cx.alloc_splash_vm_with_io(allow_net, host_io_only);
+/// This guest entry is exercised by `guest_funnels::GUEST_FUNNELS`.
+pub fn validate_splash_body(cx: &mut Cx, body: &str, allow_net: bool) -> Vec<String> {
+    let requested = if allow_net { HostGrants::NETWORK } else { HostGrants::NONE };
+    let vm_id = cx.alloc_splash_vm_with_grants(requested, None);
     // Boot-time storage checks see a fresh jail; validation never opens the
     // app's retained files. Only an exclusively created directory is owned.
     let scratch = ValidationScratch::new(vm_id);
     #[cfg(test)]
     LAST_VALIDATION_JAIL.with_borrow_mut(|jail| *jail = scratch.as_ref().map(|scratch| scratch.0.clone()));
-    let heap_key = cx.with_script_vm_id(vm_id, |vm| vm.heap_key());
+    let (heap_key, granted) = cx.with_script_vm_id(vm_id, |vm| (vm.heap_key(), vm.cx().script_data.std.grants()));
+    crate::splash_host::set_tag_for_heap(heap_key, Some("validation".into()));
     if let Some(scratch) = &scratch {
         crate::splash_storage::set_root_for_heap(heap_key, Some(scratch.0.clone()));
     }
-    let prefix = splash_prefix(allow_net);
+    let prefix = splash_prefix(granted.contains(HostGrants::NETWORK));
     let code = format!("{}{}", prefix, body);
     let script_mod = ScriptMod::new("", &format!("splash-validate#{}", vm_id.0), "splash:validating", 0, 0, "", &[]);
     let mut errors_out = vec!["the script crashed its isolate during validation".to_string()];
@@ -663,7 +867,7 @@ fn validate_splash_body_with_io(cx: &mut Cx, body: &str, allow_net: bool, host_i
         // Capture instead of logging: mid-eval errors otherwise go straight to
         // the error log (see `ScriptVm::take_errors`) and can't be returned.
         vm.capture_errors();
-        let value = vm.with_instruction_limit(SPLASH_EVAL_INSTRUCTION_LIMIT as u64, |vm| {
+        let value = vm.with_callback_fuel(|vm| {
             vm.eval_with_append_source(script_mod, &code, NIL.into())
         });
         let mut errors = vm.take_errors();
@@ -743,8 +947,8 @@ impl WidgetNode for Splash {
         self.uid
     }
 
-    fn walk(&mut self, cx: &mut Cx) -> Walk {
-        self.view.walk(cx)
+    fn walk(&mut self, _cx: &mut Cx) -> Walk {
+        self.walk
     }
 
     fn area(&self) -> Area {
@@ -761,6 +965,16 @@ impl WidgetNode for Splash {
 
     fn cancel_children_impl(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) -> bool {
         self.view.visit_cancel(visit)
+    }
+
+    /// The body is another program: its widgets were made by the isolate, in the isolate's
+    /// heap, and their names are the body's own. A lookup by name from the host's tree stops
+    /// here, so a host name never answers with a body widget -- whose script objects the
+    /// host's VM cannot use -- in place of the host's own or of nothing. The host reaches the
+    /// body by a path through the Splash (`ids!(splash.label)`) or from the Splash itself, and
+    /// the body's `ui.` handles search from the Splash, as before.
+    fn search_scope(&self) -> bool {
+        true
     }
 }
 
@@ -781,45 +995,96 @@ impl Widget for Splash {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        if self.allow_net {
-            if let Event::NetworkResponses(responses) = event {
-                crate::widget_async::handle_splash_network_responses(cx, self.vm_id, responses);
-            }
+        if self.show_poison(cx) { return; }
+        if self.vm_id == MAIN_SPLASH_VM_ID {
+            return self.view.handle_event(cx, event, scope);
         }
-        if self.vm_id != MAIN_SPLASH_VM_ID {
-            self.handle_live_pumps(cx, event);
-        }
-        if self.host_io_only && matches!(event, Event::TextCopy(_) | Event::TextCut(_)) {
+        self.handle_live_pumps(cx, event);
+        if !self.granted.contains(HostGrants::CLIPBOARD) && matches!(event, Event::TextCopy(_) | Event::TextCut(_)) {
             return;
         }
-        if self.host_io_only {
+        let mark = SplashDispatchMark::new(cx);
+        // A panicking child's capture_actions can drop the buffer it swapped out.
+        let pending = (!cx.new_actions.is_empty()).then(|| std::mem::take(&mut cx.new_actions));
+        let mut stopped = None;
+        let ok = crate::widget_async::contain_isolate_panic("widget event", || {
+            if self.granted.contains(HostGrants::NETWORK) {
+                if let Event::NetworkResponses(responses) = event {
+                    crate::widget_async::handle_splash_network_responses(cx, self.vm_id, responses);
+                    stopped = self.pending_stop(cx);
+                    if stopped.is_some() { return; }
+                }
+            }
             crate::widget_async::with_isolate(cx, self.vm_id, |cx| {
                 self.view.handle_event(cx, event, scope);
             });
-        } else {
-            self.view.handle_event(cx, event, scope);
+        });
+        let stopped = stopped.or_else(|| self.pending_stop(cx));
+        if !ok || stopped.is_some() {
+            cx.new_actions.clear();
+        }
+        if let Some(mut pending) = pending {
+            pending.append(&mut cx.new_actions);
+            cx.new_actions = pending;
+        }
+        if !ok || stopped.is_some() {
+            mark.unwind(cx);
+            if let Some(reason) = stopped { self.stop_after_poison(cx, reason); } else { self.stop_after_panic(cx); }
         }
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        if self.show_poison(cx) {
+            if let Some(start) = self.draw_start.take().filter(|s| s.redraw_id == cx.redraw_id()) {
+                cx.unwind_to(start.draw);
+                CaptureGauss::unwind_scope_to(cx, start.captures);
+                start.dispatch.unwind(cx);
+            }
+            return self.view.draw_walk(cx, scope, walk);
+        }
         if self.vm_id != MAIN_SPLASH_VM_ID && self.needs_restyle() {
             self.restyle_theme(cx);
         }
-        if self.style_pending && self.vm_id!=MAIN_SPLASH_VM_ID && !self.host_io_only {self.eval_styled_body(cx,true);}
+        if self.style_pending && self.vm_id != MAIN_SPLASH_VM_ID {
+            self.eval_styled_body(cx, true);
+        }
         // A live edit: the isolate registers its UI again (its reload pass, on this first entry)
         // and the body runs again on it, as a restyle runs it, so the edited widgets draw.
         if self.vm_id != MAIN_SPLASH_VM_ID && self.reloaded_at != cx.reload_generation {
             self.eval_styled_body(cx, true);
         }
-        //let tree = self.view.widget_tree();
-        //cx.with_vm(|vm| {
-        //    log!("{}", tree.display(vm.heap()));
-        //});
-        if self.host_io_only {
-            crate::widget_async::with_isolate(cx, self.vm_id, |cx| {
+        if self.vm_id == MAIN_SPLASH_VM_ID || self.show_poison(cx) {
+            return self.view.draw_walk(cx, scope, walk);
+        }
+        let start = self.draw_start.take()
+            .filter(|start| start.redraw_id == cx.redraw_id())
+            .unwrap_or_else(|| SplashDrawStart {
+                redraw_id: cx.redraw_id(),
+                draw: cx.unwind_mark(),
+                captures: CaptureGauss::scope_depth(cx),
+                dispatch: SplashDispatchMark::new(cx),
+            });
+        let text_owner = cx.text_runs.as_ref().map_or(0, |runs| runs.owner);
+        let draw_owner = cx.draw_owners.as_ref().map_or(0, |owners| owners.current);
+        let mut step = DrawStep::done();
+        let ok = crate::widget_async::contain_isolate_panic("widget draw", || {
+            step = crate::widget_async::with_isolate(cx, self.vm_id, |cx| {
                 self.view.draw_walk(cx, scope, walk)
-            })
+            });
+        });
+        let stopped = self.pending_stop(cx);
+        if ok && stopped.is_none() {
+            if step.is_step() {
+                self.draw_start = Some(start);
+            }
+            step
         } else {
+            cx.unwind_to(start.draw);
+            CaptureGauss::unwind_scope_to(cx, start.captures);
+            cx.exit_text_owner(text_owner);
+            cx.exit_draw_owner(draw_owner);
+            start.dispatch.unwind(cx);
+            if let Some(reason) = stopped { self.stop_after_poison(cx, reason); } else { self.stop_after_panic(cx); }
             self.view.draw_walk(cx, scope, walk)
         }
     }
@@ -828,6 +1093,8 @@ impl Widget for Splash {
         self.body.as_ref().to_string()
     }
 
+    /// Receives guest text from widget hosts, including Markdown's `runsplash`
+    /// fence. Keep new handoffs in `guest_funnels::GUEST_FUNNELS`.
     fn set_text(&mut self, cx: &mut Cx, v: &str) {
         if self.body.as_ref() != v {
             self.body.set(v);
@@ -868,8 +1135,8 @@ impl Splash {
             if fnval.is_nil() || fnval.is_err() {
                 return false;
             }
-            vm.with_instruction_limit(WIDGET_SCRIPT_INSTRUCTION_LIMIT as u64, |vm| {
-                vm.call(fnval, args);
+            vm.with_callback_fuel(|vm| {
+                vm.call(fnval, args)
             });
             crate::splash_policy::charge(vm.heap_key(), vm.last_limit_consumed());
             true
@@ -893,12 +1160,9 @@ impl Splash {
             if fnval.is_nil() || fnval.is_err() {
                 return false;
             }
-            let vals: Vec<ScriptValue> = args
-                .iter()
-                .map(|s| vm.new_string_with(|_vm, out| out.push_str(s)))
-                .collect();
-            vm.with_instruction_limit(WIDGET_SCRIPT_INSTRUCTION_LIMIT as u64, |vm| {
-                vm.call(fnval, &vals);
+            vm.with_callback_fuel(|vm| {
+                let vals: Vec<ScriptValue> = args.iter().map(|s| vm.new_string(s)).collect();
+                vm.call(fnval, &vals)
             });
             crate::splash_policy::charge(vm.heap_key(), vm.last_limit_consumed());
             true
@@ -907,15 +1171,15 @@ impl Splash {
         called
     }
 
-    /// Require all external I/O to go through `host.request`.
-    ///
-    /// Call before `set_text`. This host-owned restriction cannot be disabled
-    /// after selection, including by nested Splash widgets or `allow_net: true`.
-    /// Raw sockets, HTTP, listeners, browser widgets, resource path/URL loading,
-    /// media sources, clipboard copying, and drag export are unavailable.
-    pub fn set_host_io_only(&mut self, enabled: bool) {
-        assert!(self.vm_id == MAIN_SPLASH_VM_ID, "set_host_io_only must precede set_text");
-        self.host_io_only |= enabled;
+    /// Set the persistent capabilities requested for this isolate, overriding `allow_net`.
+    /// Set them before `set_text` or `set_vm_policy`. Repeating the same request is safe.
+    /// The enclosing VM's persistent grants limit the capabilities the isolate receives.
+    pub fn set_grants(&mut self, grants: HostGrants) {
+        if self.host_grants == Some(grants) {
+            return;
+        }
+        assert!(self.vm_id == MAIN_SPLASH_VM_ID, "set_grants must precede isolate allocation");
+        self.host_grants = Some(grants);
     }
 
     /// Sets whether this Splash's isolate gets the networking runtime. Must be
@@ -938,9 +1202,8 @@ impl Splash {
         }
     }
 
-    /// Assigns the host-trusted identity for this app's `host.request` calls.
-    /// Call BEFORE set_text so boot-time requests already carry it; takes
-    /// effect immediately when the isolate is live.
+    /// Registers this Splash as a host client. Pass a tag before `set_text`
+    /// to allow boot-time requests. Passing `None` disables further requests.
     pub fn set_host_tag(&mut self, cx: &mut Cx, tag: Option<String>) {
         self.host_tag = tag.clone();
         if self.vm_id != MAIN_SPLASH_VM_ID {
@@ -1042,7 +1305,7 @@ impl Splash {
     /// request to a specific widget (e.g. to skip an IPC sender's own isolate
     /// when fanning a message out).
     pub fn isolate_heap_key(&mut self, cx: &mut Cx) -> Option<usize> {
-        if self.vm_id == MAIN_SPLASH_VM_ID {
+        if self.vm_id == MAIN_SPLASH_VM_ID || crate::widget_async::splash_poisoned(cx, self.vm_id) {
             return None;
         }
         Some(cx.with_script_vm_id(self.vm_id, |vm| vm.heap_key()))
@@ -1055,6 +1318,7 @@ impl Splash {
         if self.vm_id == MAIN_SPLASH_VM_ID {
             return;
         }
+        if crate::widget_async::splash_poisoned(cx, self.vm_id) { return; }
         cx.with_script_vm_id(self.vm_id, |vm| {
             vm.set_injected_global(key, value);
         });
@@ -1067,7 +1331,7 @@ impl Splash {
     /// ended in, since a `let`/`fn` that shadows a prelude name opens a
     /// child scope the module scope cannot see into.
     fn body_scope(&mut self, cx: &mut Cx) -> Option<ScriptObject> {
-        if self.vm_id == MAIN_SPLASH_VM_ID {
+        if self.vm_id == MAIN_SPLASH_VM_ID || crate::widget_async::splash_poisoned(cx, self.vm_id) {
             return None;
         }
         let body_key = self.body_key();
@@ -1082,6 +1346,39 @@ impl Splash {
 }
 
 impl SplashRef {
+    /// See [`Splash::set_isolate_widgets`].
+    pub fn set_isolate_widgets(&self, widgets: IsolateWidgets) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.set_isolate_widgets(widgets);
+        }
+    }
+
+    /// See [`Splash::prepare_isolate`].
+    pub fn prepare_isolate(&self, cx: &mut Cx) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.prepare_isolate(cx);
+        }
+    }
+
+    /// See [`Splash::step_isolate_ui`].
+    pub fn step_isolate_ui(&self, cx: &mut Cx) -> bool {
+        self.borrow_mut().is_some_and(|mut inner| inner.step_isolate_ui(cx))
+    }
+
+    /// See [`Splash::retire`].
+    pub fn retire(&self, cx: &mut Cx) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.retire(cx);
+        }
+    }
+
+    /// See [`Splash::set_grants`].
+    pub fn set_grants(&self, grants: HostGrants) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.set_grants(grants);
+        }
+    }
+
     pub fn set_text(&self, cx: &mut Cx, v: &str) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.set_text(cx, v);
@@ -1129,9 +1426,20 @@ impl SplashRef {
         self.borrow_mut().map(|mut inner| inner.instructions_used(cx)).unwrap_or(0)
     }
 
-    /// What the last evaluation of the body reported (empty: it evaluated to a view).
+    /// Errors from the last body evaluation, or the reason its widget tree stopped.
     pub fn last_errors(&self) -> Vec<String> {
         self.borrow().map(|inner| inner.last_errors.clone()).unwrap_or_default()
+    }
+
+    /// Where the last body evaluation spent its time.
+    pub fn last_eval_times(&self) -> SplashEvalTimes {
+        self.borrow().map(|inner| inner.last_eval_times).unwrap_or_default()
+    }
+
+    /// The located errors of the last evaluation of the body, kept through a stop, each at its
+    /// line in the body, counted from 1.
+    pub fn last_error_records(&self) -> Vec<makepad_script::ScriptErrorRecord> {
+        self.borrow().map(|inner| inner.last_error_records.clone()).unwrap_or_default()
     }
 
     /// See [`Splash::set_theme`].
@@ -1212,380 +1520,37 @@ impl SplashRef {
 }
 
 #[cfg(test)]
-mod style_tests {
-    use super::*;
-    use crate::desktop_style::{self, DesktopStyle, StyleSheet};
-    #[test]
-    fn embedded_splash_restyles_its_isolate_without_replacing_edits() {
-        let mut cx=Cx::new(Box::new(|_,_|{}));
-        let mut splash=cx.with_vm(|vm| {
-            crate::script_mod(vm);
-            let value=vm.eval(makepad_script::script! {use mod.widgets.* Splash{}});
-            Splash::script_from_value(vm,value)
-        });
-        splash.set_text(&mut cx,"field := TextInput{text: \"original\"}");
-        let field=splash.view.children.iter().find(|(id,_)|*id==id!(field)).unwrap().1.clone();
-        let uid=field.widget_uid();
-        field.clone().set_text(&mut cx,"edited document");
-        cx.with_vm(|vm| {
-            desktop_style::install(vm,StyleSheet::load(DesktopStyle::Macos.sheet(true)));
-            let source=splash.script_source();
-            splash.script_apply(vm,&Apply::ScriptReapply,&mut Scope::empty(),source.into());
-        });
-        splash.eval_styled_body(&mut cx,true);
-        let field=splash.view.children.iter().find(|(id,_)|*id==id!(field)).unwrap().1.clone();
-        assert_eq!(field.widget_uid(),uid);
-        assert_eq!(field.text(),"edited document");
-        cx.with_script_vm_id(splash.vm_id,|vm| {
-            let theme=vm.module(id!(theme));
-            assert_eq!(vm.value(theme,id!(color_bg_app)).as_color(),Some(0x28282aff));
-        });
-        splash.stop(&mut cx);
-    }
-
-    fn new_splash(cx: &mut Cx) -> Splash {
-        cx.with_vm(|vm| {
-            crate::script_mod(vm);
-            let value = vm.eval(makepad_script::script! {use mod.widgets.* Splash{}});
-            Splash::script_from_value(vm, value)
-        })
-    }
-
-    /// What a host does on a style change: install the sheet, reapply the
-    /// Splash (which notices the new sheet), then let it restyle its isolate.
-    fn restyle(cx: &mut Cx, splash: &mut Splash, style: DesktopStyle, dark: bool) {
-        cx.with_vm(|vm| {
-            desktop_style::install(vm, StyleSheet::load(style.sheet(dark)));
-            let source = splash.script_source();
-            splash.script_apply(vm, &Apply::ScriptReapply, &mut Scope::empty(), source.into());
-        });
-        splash.eval_styled_body(cx, true);
-    }
-
-    /// A sheet's theme half loads its fonts through `crate_resource`, and an
-    /// isolate is stripped of the resource loader before its body first runs.
-    /// Without the loader the font member is left without a file and the
-    /// isolate's text falls through to the next member of the family.
-    #[test]
-    fn a_restyle_loads_the_fonts_its_sheet_names_and_leaves_the_body_no_loader() {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        let mut splash = new_splash(&mut cx);
-        splash.set_text(&mut cx, "label := Label{text: \"under a sheet\"}");
-        restyle(&mut cx, &mut splash, DesktopStyle::Ios, false);
-        cx.with_script_vm_id(splash.vm_id, |vm| {
-            let theme = vm.module(id!(theme));
-            let font = vm.value(theme, id!(font_regular)).as_object().unwrap();
-            let family = vm.value(font, id!(font_family)).as_object().unwrap();
-            let member = vm.value(family, id!(latin)).as_object().unwrap();
-            let res = vm.value(member, id!(res));
-            assert!(res.as_handle().is_some(), "the sheet's font member has no file: {:?}", res);
-            let modules = vm.modules();
-            assert!(vm.value(modules, id!(res)).is_nil(), "the body can reach the resource loader");
-        });
-        splash.stop(&mut cx);
-    }
-
-    #[test]
-    fn style_reapply_does_not_stack_startup_timers() {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        let mut splash = new_splash(&mut cx);
-        splash.set_text(
-            &mut cx,
-            "mod.std.start_interval(60.0, || {})\nlabel := Label{text: \"tick\"}",
-        );
-        let heap = splash.isolate_heap_key(&mut cx).unwrap();
-        let timers = |cx: &Cx| {
-            cx.script_data
-                .timers
-                .timers
-                .iter()
-                .filter(|t| t.callback.heap_key() == heap)
-                .count()
-        };
-        assert_eq!(timers(&cx), 1);
-        assert_eq!(splash.startup_timers.len(), 1);
-        restyle(&mut cx, &mut splash, DesktopStyle::Macos, true);
-        assert_eq!(
-            timers(&cx),
-            1,
-            "a style change re-arms the body's interval instead of stacking a second one"
-        );
-        restyle(&mut cx, &mut splash, DesktopStyle::Windows, false);
-        assert_eq!(timers(&cx), 1);
-        assert_eq!(splash.startup_timers.len(), 1);
-        splash.stop(&mut cx);
-        assert_eq!(timers(&cx), 0);
-    }
-
-    #[test]
-    fn style_reapply_keeps_body_module_state() {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        let mut splash = new_splash(&mut cx);
-        splash.set_text(
-            &mut cx,
-            "mod.state = {count: 0}\nfn bump() { mod.state.count += 1 }\nlabel := Label{text: \"x\"}",
-        );
-        let count = |cx: &mut Cx, splash: &mut Splash| {
-            cx.with_script_vm_id(splash.vm_id, |vm| {
-                let state = vm.module(id!(state));
-                vm.value(state, id!(count)).as_f64()
-            })
-        };
-        assert!(splash.call_script_fn(&mut cx, id!(bump), &[]));
-        assert_eq!(count(&mut cx, &mut splash), Some(1.0));
-        assert!(splash.body_modules.contains(&id!(state)), "{:?}", splash.body_modules);
-        restyle(&mut cx, &mut splash, DesktopStyle::Macos, true);
-        assert_eq!(
-            count(&mut cx, &mut splash),
-            Some(1.0),
-            "the body's `mod.state` must survive a style change, not restart at its literal"
-        );
-        // The re-run's redefined `fn` works against the restored state.
-        assert!(splash.call_script_fn(&mut cx, id!(bump), &[]));
-        assert_eq!(count(&mut cx, &mut splash), Some(2.0));
-        splash.stop(&mut cx);
-    }
-}
+#[path = "splash_prepared_isolate_tests.rs"]
+mod prepared_isolate_tests;
 
 #[cfg(test)]
-mod host_io_validation_tests {
-    use super::*;
-
-    #[test]
-    fn validation_scratch_is_removed_on_drop() {
-        let scratch = ValidationScratch::new(MAIN_SPLASH_VM_ID).unwrap();
-        let path = scratch.0.clone();
-        std::fs::write(path.join("private.json"), "private").unwrap();
-        assert!(path.join("private.json").exists());
-        drop(scratch);
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn host_io_validation_blocks_resources_and_has_only_empty_storage() {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.with_vm(crate::script_mod);
-        assert!(validate_splash_body_with_host_io(&mut cx, "Label{text: \"safe\"}").is_empty());
-        assert!(!validate_splash_body_with_host_io(&mut cx, "let resource = http_resource(\"http://127.0.0.1:9/private\")").is_empty());
-        assert!(!validate_splash_body_with_host_io(&mut cx, "let resource = file_resource(\"/private\")").is_empty());
-        let source = r#"use mod.std.assert
-            assert(!fs.exists("/items.json"))
-            fs.write("/items.json", "validation only")
-            assert(fs.read("/items.json") == "validation only")
-            Label{text: "safe"}
-        "#;
-        let errors = validate_splash_body_with_host_io(&mut cx, source);
-        assert!(errors.is_empty(), "{errors:?}");
-        let errors = validate_splash_body_with_host_io(&mut cx, source);
-        assert!(errors.is_empty(), "a second validation must have fresh storage: {errors:?}");
-    }
-
-    #[test]
-    fn host_io_validation_removes_its_storage_and_host_requests() {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.with_vm(crate::script_mod);
-        let source = r#"fs.write("/items.json", "validation only")
-            mod.host.request("network.http", {url: "https://example.invalid/"}, fn(result) {})
-            Label{text: "safe"}
-        "#;
-        let errors = validate_splash_body_with_host_io(&mut cx, source);
-        assert!(errors.is_empty(), "{errors:?}");
-        let jail = LAST_VALIDATION_JAIL.with_borrow_mut(Option::take).expect("validation had a jail");
-        assert!(!jail.exists(), "validation left its jail behind");
-        assert!(crate::splash_host::take_splash_host_requests().is_empty(), "validation leaked a host request");
-    }
-}
+#[path = "splash_panic_tests.rs"]
+mod panic_tests;
 
 #[cfg(test)]
-mod prefix_tests {
-    /// The reported-line offsets match the prefix the UI domain makes.
-    #[test]
-    fn the_prefix_line_counts_match_the_domain_prefix() {
-        assert_eq!(super::splash_prefix(false).matches('\n').count() as u32, super::SPLASH_PREFIX_LINES);
-        assert_eq!(super::splash_prefix(true).matches('\n').count() as u32, super::SPLASH_NET_PREFIX_LINES);
-    }
-}
+#[path = "splash_style_tests.rs"]
+mod style_tests;
 
 #[cfg(test)]
-mod theme_tests {
-    use super::*;
-    use crate::splash_host::{splash_host_respond, take_splash_host_requests, SplashRespondOutcome};
-    use crate::widget_async::{set_splash_theme, set_splash_theme_script, SplashThemeScript};
+#[path = "splash_live_edit_tests.rs"]
+mod live_edit_tests;
 
-    fn host_script(title: &str) -> SplashThemeScript {
-        SplashThemeScript {
-            theme: format!("mod.theme.test_title = {title}"),
-            widgets: String::new(),
-        }
-    }
+#[cfg(test)]
+#[path = "splash_guest_funnels_tests.rs"]
+pub(crate) mod guest_funnels;
 
-    fn new_splash(cx: &mut Cx) -> Splash {
-        cx.with_vm(|vm| {
-            crate::script_mod(vm);
-            let value = vm.eval(makepad_script::script! {use mod.widgets.* Splash{}});
-            Splash::script_from_value(vm, value)
-        })
-    }
+#[cfg(test)]
+#[path = "splash_host_io_validation_tests.rs"]
+mod host_io_validation_tests;
 
-    fn module_value(cx: &mut Cx, splash: &Splash, module: LiveId, key: LiveId) -> ScriptValue {
-        cx.with_script_vm_id(splash.vm_id, |vm| {
-            let module = vm.module(module);
-            vm.value(module, key)
-        })
-    }
+#[cfg(test)]
+#[path = "splash_prefix_tests.rs"]
+mod prefix_tests;
 
-    /// The isolate's `theme.test_title`, once its theme proves intact.
-    fn theme_token(cx: &mut Cx, splash: &Splash) -> Option<u32> {
-        assert!(module_value(cx, splash, id!(theme), id!(beveling)).as_f64().is_some(), "the host script lost the theme's own values");
-        module_value(cx, splash, id!(theme), id!(test_title)).as_color()
-    }
+#[cfg(test)]
+#[path = "splash_theme_tests.rs"]
+mod theme_tests;
 
-    /// The token as the body's own functions see it.
-    fn seen_token(cx: &mut Cx, splash: &mut Splash) -> Option<u32> {
-        assert!(splash.call_script_fn(cx, id!(record), &[]));
-        module_value(cx, splash, id!(state), id!(seen)).as_color()
-    }
-
-    fn is_on_theme(cx: &mut Cx, splash: &Splash, theme: LiveId) -> bool {
-        cx.with_script_vm_id(splash.vm_id, |vm| {
-            let themes = vm.module(id!(themes));
-            vm.value(themes, theme).as_object() == Some(vm.module(id!(theme)))
-        })
-    }
-
-    fn timers(cx: &Cx, heap: usize) -> usize {
-        cx.script_data.timers.timers.iter().filter(|t| t.callback.heap_key() == heap).count()
-    }
-
-    /// Restyles an isolate the host's change left stale, returning the script errors that raised.
-    fn restyle(cx: &mut Cx, splash: &mut Splash) -> Vec<String> {
-        assert!(splash.needs_restyle(), "the host's change must restyle the isolate");
-        cx.with_script_vm_id(splash.vm_id, |vm| vm.capture_errors());
-        splash.restyle_theme(cx);
-        cx.with_script_vm_id(splash.vm_id, |vm| {
-            let mut errors = vm.take_errors();
-            // Every eval of a body raises this as the parser auto-closes the prefix's
-            // open `View{`; outside a capture, Splash silences it.
-            errors.retain(|error| !error.contains("pop_stack_value on empty stack"));
-            errors
-        })
-    }
-
-    const BODY: &str = "mod.state = {seen: nil, count: 0}\n\
-        fn record() { mod.state.seen = theme.test_title; }\n\
-        fn bump() { mod.state.count += 1 }\n\
-        field := TextInput{text: \"original\"}\n\
-        label := Label{text: \"x\" draw_text +: {color: theme.test_title}}";
-
-    #[test]
-    fn running_isolate_restyles_to_a_new_host_script() {
-        set_splash_theme_script(host_script("#x112233"));
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        let mut splash = new_splash(&mut cx);
-        splash.set_text(&mut cx, BODY);
-        assert_eq!(theme_token(&mut cx, &splash), Some(0x112233ff));
-        assert_eq!(seen_token(&mut cx, &mut splash), Some(0x112233ff));
-        assert!(!splash.needs_restyle());
-
-        assert!(splash.call_script_fn(&mut cx, id!(bump), &[]));
-        let field = splash.view.children.iter().find(|(id, _)| *id == id!(field)).unwrap().1.clone();
-        let uid = field.widget_uid();
-        field.clone().set_text(&mut cx, "edited");
-
-        set_splash_theme_script(host_script("#x445566"));
-        assert_eq!(restyle(&mut cx, &mut splash), Vec::<String>::new());
-        assert!(!splash.needs_restyle());
-        assert_eq!(theme_token(&mut cx, &splash), Some(0x445566ff));
-        assert_eq!(seen_token(&mut cx, &mut splash), Some(0x445566ff), "the body must run again on the new theme");
-        assert_eq!(module_value(&mut cx, &splash, id!(state), id!(count)).as_f64(), Some(1.0), "`mod.state` must survive");
-        let field = splash.view.children.iter().find(|(id, _)| *id == id!(field)).unwrap().1.clone();
-        assert_eq!(field.widget_uid(), uid);
-        assert_eq!(field.text(), "edited");
-        splash.stop(&mut cx);
-    }
-
-    #[test]
-    fn switching_away_and_back_restyles_nothing() {
-        set_splash_theme(SplashTheme::Light);
-        set_splash_theme_script(host_script("#x112233"));
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        let mut splash = new_splash(&mut cx);
-        splash.set_text(&mut cx, BODY);
-
-        set_splash_theme(SplashTheme::Dark);
-        set_splash_theme(SplashTheme::Light);
-        set_splash_theme_script(host_script("#x445566"));
-        set_splash_theme_script(host_script("#x112233"));
-        assert!(!splash.needs_restyle(), "the same theme and script as before need no restyle");
-
-        set_splash_theme(SplashTheme::Dark);
-        assert_eq!(restyle(&mut cx, &mut splash), Vec::<String>::new());
-        assert!(is_on_theme(&mut cx, &splash, id!(dark)));
-        splash.stop(&mut cx);
-    }
-
-    #[test]
-    fn restyle_drops_the_previous_runs_timers_and_requests() {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        let mut splash = new_splash(&mut cx);
-        splash.set_host_tag(&mut cx, Some("restyle-test".into()));
-        splash.set_text(
-            &mut cx,
-            "fn later() { mod.std.start_timeout(60.0, || {}) }\n\
-             host.request(\"test.boot\", {}, fn(r) {})\n\
-             label := Label{text: \"x\"}",
-        );
-        let heap = splash.isolate_heap_key(&mut cx).unwrap();
-        assert!(splash.call_script_fn(&mut cx, id!(later), &[]));
-        assert_eq!(timers(&cx, heap), 1);
-        let boot: Vec<_> = take_splash_host_requests().into_iter().filter(|r| r.heap_key == heap).collect();
-        assert_eq!(boot.len(), 1);
-
-        set_splash_theme_script(host_script("#x010203"));
-        assert_eq!(restyle(&mut cx, &mut splash), Vec::<String>::new());
-        assert_eq!(timers(&cx, heap), 0, "a handler's timer from the last run must not outlive it");
-        assert!(matches!(
-            splash_host_respond(&mut cx, heap, boot[0].req_id, Ok("null")),
-            SplashRespondOutcome::NoCallback
-        ), "the last run's pending request must not call back into the new one");
-        let rerun: Vec<_> = take_splash_host_requests().into_iter().filter(|r| r.heap_key == heap).collect();
-        assert_eq!(rerun.len(), 1, "the body's boot request is made again");
-        splash.stop(&mut cx);
-    }
-
-    #[test]
-    fn pinned_isolate_keeps_its_stock_theme() {
-        set_splash_theme_script(host_script("#x112233"));
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        let mut splash = new_splash(&mut cx);
-        splash.set_theme(&mut cx, Some(SplashTheme::Light));
-        splash.set_text(&mut cx, "label := Label{text: \"x\"}");
-        assert_eq!(theme_token(&mut cx, &splash), None, "a pinned isolate gets no host script");
-        assert!(is_on_theme(&mut cx, &splash, id!(light)));
-
-        set_splash_theme_script(host_script("#x445566"));
-        assert!(!splash.needs_restyle(), "the host's changes leave a pinned isolate alone");
-
-        splash.set_theme(&mut cx, None);
-        assert_eq!(restyle(&mut cx, &mut splash), Vec::<String>::new());
-        assert!(is_on_theme(&mut cx, &splash, id!(dark)), "unpinned, it takes the host's theme");
-        assert_eq!(theme_token(&mut cx, &splash), Some(0x445566ff));
-        splash.stop(&mut cx);
-    }
-
-    #[test]
-    fn restricted_isolate_restyles_too() {
-        set_splash_theme_script(host_script("#x112233"));
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        let mut splash = new_splash(&mut cx);
-        splash.set_host_io_only(true);
-        splash.set_text(&mut cx, BODY);
-        assert_eq!(seen_token(&mut cx, &mut splash), Some(0x112233ff));
-
-        set_splash_theme_script(host_script("#x445566"));
-        // Registering the widgets again needs the resources the trusted boot loaded.
-        assert_eq!(restyle(&mut cx, &mut splash), Vec::<String>::new());
-        assert_eq!(seen_token(&mut cx, &mut splash), Some(0x445566ff));
-        splash.stop(&mut cx);
-    }
-}
+#[cfg(test)]
+#[path = "splash_tests.rs"]
+mod g1_guard_tests;

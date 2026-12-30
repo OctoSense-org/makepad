@@ -7,8 +7,22 @@ pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 /// Messages retained per session; overflow refuses the send (start a new
 /// session) rather than silently dropping context.
 pub const MAX_MESSAGES: usize = 128;
-/// Serialized tool arguments / results.
-pub const MAX_TOOL_JSON_BYTES: usize = 16 * 1024;
+/// Serialized tool arguments, matching ai-services::wire::MAX_ARGS_BYTES:
+/// the remote OPEN frame's 1 MiB minus its four-byte chan/kind/flags header.
+/// Remote calls also check their actual service/routing fields before sending.
+/// Only actual input is allocated; this ceiling does not size any buffer.
+pub const MAX_TOOL_JSON_BYTES: usize = (1 << 20) - 4;
+/// Recommended per-page budget for tools that split or paginate large replies
+/// (matching `ai-services::wire::MAX_RESULT_BYTES`), keeping chat context lean.
+/// This is a soft target for paginating tools, not a provider hard cap:
+/// `continue_function` in the native API providers accepts tool results up to
+/// [`MAX_TOOL_JSON_BYTES`] + 64 bytes (matching `MAX_RESULT_WIRE_BYTES` plus
+/// error prefixes).
+pub const MAX_TOOL_RESULT_BYTES: usize = 16 * 1024;
+
+pub fn tool_arguments_too_large(bytes: usize) -> String {
+    format!("the encoded call is {bytes} bytes; one call carries {MAX_TOOL_JSON_BYTES} (including routing fields). Send a smaller first part, then append the rest with the service's edit tool.")
+}
 /// One streaming delta.
 pub const MAX_DELTA_BYTES: usize = 4 * 1024;
 
@@ -70,7 +84,12 @@ pub fn sanitize_public_error(message: &str) -> String {
     }
 }
 
-/// The three chat providers. Deliberately no `Auto` variant: provider
+/// A cloud CLI offered by a fleet hub. Automatic local-model selection skips these.
+pub fn is_fleet_cli(backend: &str) -> bool {
+    matches!(backend, crate::claude_cli::BACKEND | crate::codex_hub::MODEL_ID)
+}
+
+/// The chat providers. Deliberately no `Auto` variant: provider
 /// choice is user/state-explicit, and unavailability is surfaced, never
 /// routed around.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +101,8 @@ pub enum ProviderKind {
     /// [`ProviderKind::FleetQwen`], but the model runs at Anthropic, so it
     /// is [`Locality::Cloud`].
     FleetClaude,
+    /// Codex on a fleet hub, with textual calls executed by the requesting app.
+    FleetCodex,
     /// OpenAI Responses API (`gpt-5.6` by default).
     OpenAi,
     /// xAI Grok Responses API (`grok-4.5` by default).
@@ -94,6 +115,9 @@ pub enum ProviderKind {
     CodexCli,
     /// The `grok` CLI on the broker host ([`crate::providers::grok_cli`]).
     GrokCli,
+    /// The Antigravity `agy` CLI on the broker host
+    /// ([`crate::providers::agy_cli`]).
+    AgyCli,
 }
 
 /// Where the model actually runs. `Local` = our own ai-hub fleet on the
@@ -119,25 +143,29 @@ impl Locality {
 impl ProviderKind {
     /// Every kind the broker can be asked for, in the order the providers
     /// route lists them.
-    pub const ALL: [ProviderKind; 7] = [
+    pub const ALL: [ProviderKind; 9] = [
         ProviderKind::FleetQwen,
         ProviderKind::FleetClaude,
+        ProviderKind::FleetCodex,
         ProviderKind::OpenAi,
         ProviderKind::Grok,
         ProviderKind::ClaudeCli,
         ProviderKind::CodexCli,
         ProviderKind::GrokCli,
+        ProviderKind::AgyCli,
     ];
 
     pub fn slug(&self) -> &'static str {
         match self {
             ProviderKind::FleetQwen => "fleet-qwen",
             ProviderKind::FleetClaude => "fleet-claude",
+            ProviderKind::FleetCodex => "fleet-codex",
             ProviderKind::OpenAi => "openai",
             ProviderKind::Grok => "grok",
             ProviderKind::ClaudeCli => "claude-cli",
             ProviderKind::CodexCli => "codex-cli",
             ProviderKind::GrokCli => "grok-cli",
+            ProviderKind::AgyCli => "agy-cli",
         }
     }
 
@@ -145,11 +173,13 @@ impl ProviderKind {
         match s {
             "fleet-qwen" => Some(ProviderKind::FleetQwen),
             "fleet-claude" => Some(ProviderKind::FleetClaude),
+            "fleet-codex" => Some(ProviderKind::FleetCodex),
             "openai" => Some(ProviderKind::OpenAi),
             "grok" => Some(ProviderKind::Grok),
             "claude-cli" => Some(ProviderKind::ClaudeCli),
             "codex-cli" => Some(ProviderKind::CodexCli),
             "grok-cli" => Some(ProviderKind::GrokCli),
+            "agy-cli" => Some(ProviderKind::AgyCli),
             _ => None,
         }
     }
@@ -163,7 +193,7 @@ impl ProviderKind {
 
     /// A vendor CLI on the broker host (no key anywhere in our stack).
     pub fn is_cli(self) -> bool {
-        matches!(self, ProviderKind::ClaudeCli | ProviderKind::CodexCli | ProviderKind::GrokCli)
+        matches!(self, ProviderKind::ClaudeCli | ProviderKind::CodexCli | ProviderKind::GrokCli | ProviderKind::AgyCli)
     }
 
     /// Native function calling (OpenAI / Grok APIs). Fleet Qwen and the

@@ -8,6 +8,10 @@
 //! in the strip when the buttons leave room for it, else in the widest gap they leave, cut with
 //! an ellipsis. The strip is the window's drag region (`Boot::drag_answer`).
 //!
+//! Over the app's frame (the window layer, once the app has shown it) the strip is the app's own
+//! caption (`WindowCaption`), drawn sharp from that frame, never this one: one caption through
+//! the layer's crossfades, the one that takes the window's input.
+//!
 //! Under a makepad window manager (`info_flags::WM_HOSTED`) the window's controls are the WM's,
 //! as the app's own caption draws them (widgets' `resolve_chrome`, one table:
 //! `makepad_hal::WindowControls`): in a macOS-like family the traffic lights at the strip's
@@ -153,22 +157,13 @@ pub fn title(text: &mut Text, caption: &Caption, window: f32, parts: &[(String, 
     let mut shaped: Vec<(Arc<Shaped>, Line)> = Vec::new();
     let mut total = 0.0;
     for (i, (value, style)) in parts.iter().enumerate() {
-        let run = text.shape(value, style.size, 1.0e4, style.height);
+        let run = if i == 0 {
+            text.single_line(value, style.size, room, style.height)
+        } else {
+            text.shape(value, style.size, f32::INFINITY, style.height)
+        };
         let gap = if i == 0 { 0.0 } else { PART_GAP };
         if total + gap + run.width > room {
-            if i == 0 {
-                let mut chars: Vec<char> = value.chars().collect();
-                while !chars.is_empty() {
-                    chars.pop();
-                    let cut: String = chars.iter().collect::<String>().trim_end().to_string() + "…";
-                    let run = text.shape(&cut, style.size, 1.0e4, style.height);
-                    if run.width <= room {
-                        total = run.width;
-                        shaped.push((run, *style));
-                        break;
-                    }
-                }
-            }
             break;
         }
         total += gap + run.width;

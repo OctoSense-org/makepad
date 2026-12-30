@@ -1,0 +1,34 @@
+[package]
+name = "makepad-web-wpt"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust WPT-compatible CSS conformance runner (reftests, check-layout, testharness) for the MakepadOS Web Browser"
+license = "MIT OR Apache-2.0"
+default-run = "wpt-css"
+
+[features]
+default = []
+cts-3d = ["makepad-web-runtime/web-3d", "makepad-web-runtime/audio", "makepad-web-runtime/rtc", "dep:makepad-web-gpu-core", "dep:makepad-web-media-host", "dep:makepad-web-rtc"]
+
+[dependencies]
+makepad-fast-inflate = { path = "../../fast_inflate" }
+makepad-image-decode = { path = "../../image_decode" }
+makepad-web-types = { path = "../types" }
+makepad-web-net = { path = "../net" }
+makepad-web-dom = { path = "../dom" }
+makepad-web-css = { path = "../css" }
+makepad-web-layout = { path = "../layout" }
+makepad-web-paint = { path = "../paint" }
+makepad-web-runtime = { path = "../runtime" }
+makepad-web-gpu-core = { path = "../gpu_core", optional = true }
+makepad-web-media-host = { path = "../media_host", optional = true }
+makepad-web-rtc = { path = "../rtc", optional = true }
+
+[[bin]]
+name = "wpt-css"
+path = "src/bin/wpt_css.rs"
+
+[[bin]]
+name = "cts-web"
+path = "src/bin/cts_web.rs"
+required-features = ["cts-3d"]

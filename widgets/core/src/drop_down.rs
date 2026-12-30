@@ -3,7 +3,7 @@ use {
         animator::{Animate, Animator, AnimatorImpl},
         makepad_derive_widget::*,
         makepad_draw::*,
-        popup_menu::{PopupMenu, PopupMenuAction},
+        popup_menu::{PopupMenu, PopupMenuAction, PopupMenuPlace},
         widget::*,
         widget_async::CxSplashVmExt,
     },
@@ -518,6 +518,16 @@ pub struct DropDown {
     #[live]
     labels: Vec<String>,
 
+    /// The labels bound to the shared popup's row widgets on this dropdown's last popup draw.
+    #[rust]
+    drawn_labels: Vec<String>,
+
+    /// The closed face's words per item, for items whose list label is too long for the face;
+    /// an item past its end shows its `labels` entry. The list, and the face's accessible
+    /// value, always use `labels`.
+    #[rust]
+    face_labels: Vec<String>,
+
     /// Icons parallel to `labels`, one per item. Short is fine: an item past
     /// the end of this list simply draws no icon, so a caller can give icons to
     /// the few entries that have one and leave the rest as words.
@@ -552,14 +562,26 @@ pub struct DropDown {
     #[live]
     popup_menu_position: PopupMenuPosition,
 
-    /// The tallest the open list may be, in points: past it the items
-    /// scroll inside the list, the chosen one brought into view as it opens.
-    /// 0 is no cap, every item drawn as it always was.
+    /// The tallest the open list may be, in points; 0 is no cap of its own.
+    /// Either way the list is no taller than the window has room for, and
+    /// past that its items scroll inside it, the chosen one brought into view
+    /// as it opens.
     #[live]
     popup_max_height: f64,
 
+    /// While the list is open, the row the arrow keys are on: shown, brought
+    /// into view, and chosen by Return. None is the chosen row.
+    #[rust]
+    keyed_item: Option<usize>,
+
     #[rust]
     is_active: bool,
+
+    /// The face's rect where the last frame settled it, read on the event
+    /// side while the list is open: the list is placed against it, since in
+    /// the draw the face stands where its parents have not aligned it yet.
+    #[rust]
+    settled_rect: Rect,
 
     #[rust]
     popup_anchor_transform: Option<PopupAnchorTransform>,
@@ -753,9 +775,9 @@ impl DropDown {
         // Nothing to call into if the isolate that minted it is gone.
         let Some(vm_id) = cx.script_ref_vm_id(&self.source) else { return };
         cx.with_script_vm_id(vm_id, |vm| {
-            let label = vm.new_string(&label);
-            vm.with_instruction_limit(crate::widget_async::WIDGET_SCRIPT_INSTRUCTION_LIMIT as u64, |vm| {
-                vm.call(ScriptValue::from(handler), &[ScriptValue::from(label)]);
+            vm.with_callback_fuel(|vm| {
+                let label = vm.new_string(&label);
+                vm.call(handler.into(), &[label])
             });
         });
     }
@@ -814,6 +836,8 @@ impl DropDown {
 
     pub fn set_active(&mut self, cx: &mut Cx) {
         self.is_active = true;
+        self.settled_rect = self.draw_bg.area().rect(cx);
+        self.keyed_item = None;
         self.draw_bg.redraw(cx);
         let global = cx.global::<PopupMenuGlobal>().clone();
         let mut map = global.map.borrow_mut();
@@ -821,6 +845,97 @@ impl DropDown {
         let node_id = LiveId(self.selected_item as u64).into();
         lb.init_select_item(node_id);
         cx.sweep_lock(self.draw_bg.area());
+    }
+
+    fn select_popup_item(&mut self, cx: &mut Cx, index: usize) {
+        self.selected_item = index;
+        cx.widget_action_with_data(&self.action_data, self.widget_uid(), DropDownAction::Select(index));
+        self.emit_change(cx);
+        self.set_closed(cx);
+    }
+
+    fn highlight_popup_item(&mut self, cx: &mut Cx, menu: &mut PopupMenu, index: usize) {
+        self.keyed_item = Some(index);
+        menu.key_to_item(cx, LiveId(index as u64).into());
+    }
+
+    fn popup_row_action(
+        &mut self,
+        cx: &mut Cx,
+        menu: &mut PopupMenu,
+        req: &a11y_tree::ActionRequest,
+    ) -> Option<a11y_tree::ActionResult> {
+        use a11y_tree::{ActionResult, Actions as A, NodeId};
+        if !matches!(req.action, A::PRESS | A::SELECT | A::TOGGLE) {
+            return None;
+        }
+        let (id, _) = menu.item_refs().find(|(_, row)| NodeId::widget(row.widget_uid().0) == req.node)?;
+        let index = id.0 as usize;
+        if req.action == A::TOGGLE {
+            return Some(ActionResult::Unsupported);
+        }
+        if self.labels != self.drawn_labels {
+            if req.action == A::PRESS {
+                log!("DropDown: ignored an accessible press because the popup labels changed since draw");
+            }
+            return Some(ActionResult::Unsupported);
+        }
+        if index >= self.labels.len() {
+            return Some(ActionResult::Unsupported);
+        }
+        if self.item_is_disabled(index) {
+            return Some(ActionResult::Disabled);
+        }
+        if req.action == A::SELECT {
+            self.highlight_popup_item(cx, menu, index);
+        } else {
+            self.select_popup_item(cx, index);
+        }
+        Some(ActionResult::Handled)
+    }
+
+    /// A key while the list is open. The arrows, Home, End and the page keys
+    /// move the row the keys are on and bring it into view, without choosing
+    /// it; Return or Space chooses it and shuts the list; Escape shuts the
+    /// list and keeps the choice it had.
+    fn key_in_open_list(&mut self, cx: &mut Cx, key: KeyCode) {
+        let n = self.labels.len();
+        let at = self.keyed_item.unwrap_or(self.selected_item).min(n.saturating_sub(1));
+        let page = {
+            let global = cx.global::<PopupMenuGlobal>().clone();
+            let map = global.map.borrow();
+            map.get(&self.popup_menu_key()).map_or(1, |menu| menu.page_rows())
+        };
+        let open = |index: &usize| !self.item_is_disabled(*index);
+        let to = match key {
+            KeyCode::ArrowUp => (0..at).rev().find(open),
+            KeyCode::ArrowDown => (at + 1..n).find(open),
+            KeyCode::PageUp => (at.saturating_sub(page)..at).find(open),
+            KeyCode::PageDown => (at + 1..=(at + page).min(n.saturating_sub(1))).rev().find(open),
+            KeyCode::Home => (0..n).find(open),
+            KeyCode::End => (0..n).rev().find(open),
+            KeyCode::ReturnKey | KeyCode::NumpadEnter | KeyCode::Space => {
+                if let Some(index) = self.keyed_item.filter(|index| *index < n && open(index)) {
+                    self.selected_item = index;
+                    cx.widget_action_with_data(&self.action_data, self.widget_uid(), DropDownAction::Select(index));
+                    self.emit_change(cx);
+                }
+                self.set_closed(cx);
+                return;
+            }
+            KeyCode::Escape => {
+                self.set_closed(cx);
+                return;
+            }
+            _ => None,
+        };
+        if let Some(index) = to {
+            let global = cx.global::<PopupMenuGlobal>().clone();
+            let mut map = global.map.borrow_mut();
+            if let Some(menu) = map.get_mut(&self.popup_menu_key()) {
+                self.highlight_popup_item(cx, menu, index);
+            }
+        }
     }
 
     pub fn set_closed(&mut self, cx: &mut Cx) {
@@ -887,7 +1002,7 @@ impl DropDown {
         if !(self.icon_only && has_icon) {
             if self.mixed {
                 self.draw_text.draw_walk(cx, Walk::fit(), Align::default(), "—");
-            } else if let Some(val) = self.labels.get(self.selected_item) {
+            } else if let Some(val) = self.face_labels.get(self.selected_item).or_else(|| self.labels.get(self.selected_item)) {
                 // A label set to ellipsize takes the room the face leaves it
                 // (its padding keeps the chevron clear) and ends in "…".
                 let walk = if self.draw_text.text_overflow == crate::makepad_draw::shader::draw_text::TextOverflow::Ellipsis {
@@ -915,7 +1030,24 @@ impl DropDown {
             popup_menu.tree_parent = self.uid;
             popup_menu.icon_column = !self.icons.is_empty();
             popup_menu.max_height = self.popup_max_height;
-            popup_menu.begin(cx);
+            let area = self.settled_rect;
+            let anchor = self
+                .popup_anchor_transform
+                .map(|transform| transform.rect(area))
+                .unwrap_or(area);
+            // The list is placed from the window's origin at where the face settled (the event
+            // side's rect), not shifted off the face's area: inside a popover the face is drawn at
+            // the popover's unplaced origin and the popover's move does not carry a list hung off
+            // it, which then opened at the window's far edge.
+            let origin = Rect::default();
+            popup_menu.begin(
+                cx,
+                match self.popup_menu_position {
+                    PopupMenuPosition::OnSelected => PopupMenuPlace::OnItem,
+                    PopupMenuPosition::BelowInput => PopupMenuPlace::Below { anchor },
+                },
+                origin,
+            );
             popup_menu.fit_width_to_items(
                 cx,
                 self.labels.iter().enumerate().map(|(i, label)| {
@@ -941,15 +1073,10 @@ impl DropDown {
                         );
                     }
 
-                    let area = self.draw_bg.area().rect(cx);
-                    let anchor = self
-                        .popup_anchor_transform
-                        .map(|transform| transform.rect(area))
-                        .unwrap_or(area);
-                    let shift = anchor.pos - area.pos;
+                    let shift = anchor.pos;
                     match item_pos {
-                        Some(item_pos) => popup_menu.end_at_item(cx, self.draw_bg.area(), shift, item_pos),
-                        None => popup_menu.end(cx, self.draw_bg.area(), shift),
+                        Some(item_pos) => popup_menu.end_at_item(cx, Area::Empty, shift, item_pos),
+                        None => popup_menu.end(cx, Area::Empty, shift),
                     }
                 }
                 PopupMenuPosition::BelowInput => {
@@ -965,15 +1092,13 @@ impl DropDown {
                         );
                     }
 
-                    let area = self.draw_bg.area().rect(cx);
-                    let anchor = self
-                        .popup_anchor_transform
-                        .map(|transform| transform.rect(area))
-                        .unwrap_or(area);
-                    let shift = anchor.pos - area.pos + dvec2(0.0, anchor.size.y);
+                    let shift = anchor.pos + dvec2(0.0, anchor.size.y);
 
-                    popup_menu.end(cx, self.draw_bg.area(), shift);
+                    popup_menu.end(cx, Area::Empty, shift);
                 }
+            }
+            if self.drawn_labels != self.labels {
+                self.drawn_labels.clone_from(&self.labels);
             }
         }
     }
@@ -1158,6 +1283,11 @@ impl Widget for DropDown {
         if !self.visible && event.requires_visibility() {
             return;
         }
+        if self.is_active {
+            // Between frames every rect is final: a face that moved while its
+            // list is open (a window resized) has the list follow it.
+            self.settled_rect = self.draw_bg.area().rect(cx);
+        }
         let uid = self.widget_uid();
         let opening_release = self.opening_digit.and_then(|digit| match event {
             Event::MouseUp(e) if digit == live_id!(mouse).into() && e.button == MouseButton::PRIMARY => {
@@ -1192,7 +1322,12 @@ impl Widget for DropDown {
             let global = cx.global::<PopupMenuGlobal>().clone();
             let mut map = global.map.borrow_mut();
             let menu = map.get_mut(&self.popup_menu_key()).unwrap();
-            let mut close = false;
+            if let Event::A11yAction(req) = event {
+                if let Some(result) = self.popup_row_action(cx, menu, req) {
+                    cx.a11y.record_action(req.req, result);
+                    return;
+                }
+            }
             let popup_event = self
                 .popup_anchor_transform
                 .and_then(|transform| transform_popup_event(event, transform));
@@ -1229,27 +1364,13 @@ impl Widget for DropDown {
                         if index >= self.labels.len() || self.item_is_disabled(index) {
                             return;
                         }
-                        self.selected_item = index;
-                        cx.widget_action_with_data(
-                            &self.action_data,
-                            uid,
-                            DropDownAction::Select(self.selected_item),
-                        );
-                        self.emit_change(cx);
-                        self.draw_bg.redraw(cx);
-                        close = true;
+                        self.select_popup_item(cx, index);
                     }
                     _ => (),
                 },
             );
             if let Some(index) = opening_choice {
-                self.selected_item = index;
-                cx.widget_action_with_data(&self.action_data, uid, DropDownAction::Select(index));
-                self.emit_change(cx);
-                close = true;
-            }
-            if close {
-                self.set_closed(cx);
+                self.select_popup_item(cx, index);
             }
 
             // The open menu sits on top, so a scroll over it leaves what's under it alone.
@@ -1296,6 +1417,10 @@ impl Widget for DropDown {
             Hit::KeyFocus(_) => {
                 self.animator_play(cx, ids!(focus.on));
             }
+            Hit::KeyDown(ke) if !self.disabled(cx) && self.is_active => {
+                self.pointer_focus = false;
+                self.key_in_open_list(cx, ke.key_code);
+            }
             Hit::KeyDown(ke) if !self.disabled(cx) => {
                 self.pointer_focus = false;
                 self.draw_bg.redraw(cx);
@@ -1338,7 +1463,7 @@ impl Widget for DropDown {
                 if self.animator_in_state(cx, ids!(disabled.off)) {
                     self.pointer_focus = true;
                     self.draw_bg.redraw(cx);
-                    cx.set_key_focus(self.draw_bg.area());
+                    cx.set_key_focus_from_user(self.draw_bg.area());
                     self.animator_play(cx, ids!(hover.down));
                     if !self.is_active {
                         self.opening_digit = Some(fe.digit_id);
@@ -1413,6 +1538,23 @@ impl DropDownRef {
         if let Some(mut inner) = self.borrow_mut() {
             inner.labels = labels;
             inner.draw_bg.redraw(cx);
+        }
+    }
+
+    /// Whether the list holds exactly `labels`. `labels` is a design field: a re-run of the
+    /// design puts the design's own list back, so a host that sets the list at run time checks
+    /// what it shows rather than what it last set.
+    pub fn has_labels(&self, labels: &[String]) -> bool {
+        self.borrow().is_some_and(|inner| inner.labels == labels)
+    }
+
+    /// The closed face's words per item (`face_labels`); empty: the face shows `labels`.
+    pub fn set_face_labels(&self, cx: &mut Cx, face_labels: Vec<String>) {
+        if let Some(mut inner) = self.borrow_mut() {
+            if inner.face_labels != face_labels {
+                inner.face_labels = face_labels;
+                inner.draw_bg.redraw(cx);
+            }
         }
     }
 
@@ -1522,631 +1664,17 @@ impl DropDownRef {
 }
 
 #[cfg(test)]
-mod outside_press_tests {
-    use super::*;
-    use crate::button::ButtonAction;
-    use crate::makepad_draw::cx_draw::CxDraw;
-    use std::cell::Cell;
-
-    const SIZE: DVec2 = DVec2 { x: 800.0, y: 600.0 };
-
-    struct Target {
-        pass: DrawPass,
-        draw_list: DrawList2d,
-        overlay: Overlay,
-    }
-
-    impl Target {
-        fn new(cx: &mut Cx) -> Self {
-            let overlay = cx.with_vm(|vm| Overlay::script_new(vm));
-            Target { pass: DrawPass::new(cx), draw_list: DrawList2d::new(cx), overlay }
-        }
-
-        fn draw(&mut self, cx: &mut Cx, root: &WidgetRef) {
-            self.pass.set_size(cx, SIZE);
-            let event = DrawEvent::default();
-            let mut draw = CxDraw::new(cx, &event);
-            let mut cx2d = Cx2d::new(&mut draw);
-            cx2d.begin_pass(&self.pass, None);
-            self.draw_list.begin_always(&mut cx2d);
-            self.overlay.begin(&mut cx2d);
-            cx2d.begin_root_turtle(SIZE, Layout::flow_down());
-            root.draw_all(&mut cx2d, &mut Scope::empty());
-            cx2d.end_pass_sized_turtle();
-            self.overlay.end(&mut cx2d);
-            self.draw_list.end(&mut cx2d);
-            cx2d.end_pass(&self.pass);
-        }
-    }
-
-    fn press(abs: DVec2) -> Event {
-        Event::MouseDown(MouseDownEvent {
-            abs,
-            button: MouseButton::PRIMARY,
-            window_id: WindowId(1, 1),
-            modifiers: KeyModifiers::default(),
-            handled: Cell::new(Area::Empty),
-            time: 0.0,
-        })
-    }
-
-    fn release(abs: DVec2) -> Event {
-        Event::MouseUp(MouseUpEvent {
-            abs,
-            button: MouseButton::PRIMARY,
-            window_id: WindowId(1, 1),
-            modifiers: KeyModifiers::default(),
-            time: 0.0,
-        })
-    }
-
-    /// A press and its release through the whole page, in tree order, and
-    /// whether the button heard the press.
-    fn click(cx: &mut Cx, root: &WidgetRef, at: DVec2, button: &WidgetRef) -> bool {
-        let mut heard = false;
-        for event in [press(at), release(at)] {
-            let actions = cx.capture_actions(|cx| root.handle_event(cx, &event, &mut Scope::empty()));
-            heard |= actions
-                .iter()
-                .filter_map(|action| action.as_widget_action())
-                .any(|action| {
-                    action.widget_uid == button.widget_uid()
-                        && matches!(action.cast::<ButtonAction>(), ButtonAction::Pressed(_))
-                });
-        }
-        heard
-    }
-
-    fn middle(cx: &Cx, widget: &WidgetRef) -> DVec2 {
-        let rect = widget.area().rect(cx);
-        assert!(rect.size.x > 0.0, "not drawn");
-        rect.pos + rect.size * 0.5
-    }
-
-    /// An open list closes on a press
-    /// outside it, and the press goes no further: a button walked after the
-    /// list does not hear it, though the list's lock is gone by the time
-    /// the button is walked. The next press reaches the button.
-    ///
-    /// The list has a button of its own, and opens from Rust: with no
-    /// event loop here to end a capture on release, a widget that once took
-    /// a press would take every later one.
-    #[test]
-    fn a_press_outside_an_open_list_closes_it_and_reaches_nothing_after_it() {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.init_cx_os();
-        cx.with_vm(crate::script_mod);
-        let root = cx.with_vm(|vm| {
-            let value = crate::script_eval!(vm, {
-                use mod.prelude.widgets.*
-                use mod.widgets.*
-                View{
-                    width: Fill
-                    height: Fill
-                    flow: Down
-                    spacing: 20.
-                    // The lists before the buttons, as a page is walked
-                    // before the side panel beside it.
-                    event_order: EventOrder.Down
-                    pick := DropDown{width: 150.}
-                    after_pick := Button{width: 150. height: 40. margin: Inset{top: 200.} text: "after"}
-                }
-            });
-            WidgetRef::script_from_value(vm, value)
-        });
-        let labels = || vec!["One".to_string(), "Two".to_string(), "Three".to_string()];
-        root.drop_down(&cx, ids!(pick)).set_labels(&mut cx, labels());
-        let mut target = Target::new(&mut cx);
-        target.draw(&mut cx, &root);
-        let pick = root.widget(&cx, ids!(pick));
-        let is_active = |pick: &WidgetRef| pick.borrow::<DropDown>().unwrap().is_active;
-
-        let after = root.widget(&cx, ids!(after_pick));
-        let on_after = middle(&cx, &after);
-        pick.borrow_mut::<DropDown>().unwrap().set_active(&mut cx);
-        target.draw(&mut cx, &root);
-        assert!(is_active(&pick));
-        assert!(!click(&mut cx, &root, on_after, &after), "the button heard the press that closed the drop-down's list");
-        assert!(!is_active(&pick), "the press outside closed the drop-down's list");
-        assert_eq!(cx.sweep_lock_area(), None);
-        target.draw(&mut cx, &root);
-        assert!(click(&mut cx, &root, on_after, &after), "with the list closed the button hears its press");
-    }
-}
+#[path = "drop_down_outside_press_tests.rs"]
+mod outside_press_tests;
 
 #[cfg(test)]
-mod popup_cache_tests {
-    use super::*;
-    use crate::makepad_script::script;
-    use crate::makepad_platform::ScriptApply;
-
-    /// A module rebuild hands every dropdown a fresh popup template, and so
-    /// a fresh cache key. The menu built for the old key went on living in
-    /// the cache with its item template's tree and its draw list -- one more
-    /// per rebuild, for the life of the process. Now the last dropdown off a
-    /// key takes the menu with it, and a dropped dropdown does the same.
-    #[test]
-    fn a_dropdown_lets_go_of_the_menu_its_old_template_earned() {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.with_vm(|vm| crate::script_mod(vm));
-        let build = |cx: &mut Cx| {
-            cx.with_vm(|vm| {
-                vm.eval(script! {
-                    use mod.prelude.widgets.*
-                    DropDown{ popup_menu: PopupMenuFlat{} }
-                })
-            })
-        };
-        let first = build(&mut cx);
-        let mut widget = cx.with_vm(|vm| WidgetRef::script_from_value(vm, first));
-        assert_eq!(DropDown::popup_menu_cache_len(&mut cx), 1, "the first template earned no menu");
-        // The same widget applied from a second template object, which is
-        // what a rebuild does to every dropdown in the tree.
-        let second = build(&mut cx);
-        assert_ne!(first.as_object(), second.as_object(), "the second build is the same object; the test proves nothing");
-        cx.with_vm(|vm| widget.script_apply(vm, &Apply::ScriptReapply, &mut Scope::empty(), second));
-        assert_eq!(DropDown::popup_menu_cache_len(&mut cx), 1, "the old template's menu stayed in the cache");
-        drop(widget);
-        assert_eq!(DropDown::popup_menu_cache_len(&mut cx), 0, "a dropped dropdown left its menu behind");
-    }
-
-    /// Two dropdowns on one template share one menu, and it stays as long as
-    /// either of them stands on it.
-    #[test]
-    fn a_shared_menu_stays_until_the_last_dropdown_lets_go() {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.with_vm(|vm| crate::script_mod(vm));
-        let (a, b) = cx.with_vm(|vm| {
-            let value = vm.eval(script! {
-                use mod.prelude.widgets.*
-                View{ one := DropDown{} two := DropDown{} }
-            });
-            let root = WidgetRef::script_from_value(vm, value);
-            (root.clone(), root)
-        });
-        assert_eq!(DropDown::popup_menu_cache_len(&mut cx), 1, "two dropdowns on one template should share one menu");
-        drop(a);
-        assert_eq!(DropDown::popup_menu_cache_len(&mut cx), 1, "the menu went while a dropdown still stood on it");
-        drop(b);
-        assert_eq!(DropDown::popup_menu_cache_len(&mut cx), 0);
-    }
-}
+#[path = "drop_down_popup_cache_tests.rs"]
+mod popup_cache_tests;
 
 #[cfg(test)]
-mod anchor_tests {
-    use super::*;
-    use crate::makepad_script::script;
-    use crate::makepad_platform::event::{ScrollEvent, ScrollPhase};
-    use std::cell::Cell;
-
-    fn popup(cx: &mut Cx) -> PopupMenu {
-        cx.with_vm(|vm| {
-            let value = vm.eval(script! {
-                use mod.prelude.widgets.*
-                PopupMenu{}
-            });
-            PopupMenu::script_from_value(vm, value)
-        })
-    }
-
-    #[test]
-    fn popup_anchor_rect_applies_camera_scale_and_translation() {
-        let rect = Rect {
-            pos: dvec2(110.0, 70.0),
-            size: dvec2(80.0, 24.0),
-        };
-        let half = PopupAnchorTransform {
-            scale: 0.5,
-            translation: dvec2(20.0, -5.0),
-        }
-        .rect(rect);
-        assert_eq!(half.pos, dvec2(75.0, 30.0));
-        assert_eq!(half.size, dvec2(40.0, 12.0));
-
-        let double = PopupAnchorTransform {
-            scale: 2.0,
-            translation: dvec2(-30.0, 15.0),
-        }
-        .rect(rect);
-        assert_eq!(double.pos, dvec2(190.0, 155.0));
-        assert_eq!(double.size, dvec2(160.0, 48.0));
-
-        for transform in [
-            PopupAnchorTransform {
-                scale: 0.5,
-                translation: dvec2(20.0, -5.0),
-            },
-            PopupAnchorTransform {
-                scale: 2.0,
-                translation: dvec2(-30.0, 15.0),
-            },
-        ] {
-            let event = Event::Scroll(ScrollEvent {
-                window_id: WindowId(1, 1),
-                scroll: dvec2(8.0, -4.0),
-                abs: dvec2(110.0, 70.0),
-                modifiers: KeyModifiers::default(),
-                handled_x: Cell::new(false),
-                handled_y: Cell::new(false),
-                is_mouse: true,
-                time: 0.0,
-                phase: ScrollPhase::None,
-            });
-            assert!(matches!(
-                transform_popup_event(&event, transform),
-                Some(Event::Scroll(event))
-                    if event.abs == transform.point(dvec2(110.0, 70.0))
-                        && event.scroll == dvec2(8.0, -4.0) * transform.scale
-            ));
-        }
-    }
-
-    #[test]
-    fn popup_cache_can_retire_one_isolate_heap() {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.with_vm(crate::script_mod);
-        let global = cx.global::<PopupMenuGlobal>().clone();
-        let first = popup(&mut cx);
-        let second = popup(&mut cx);
-        {
-            let mut map = global.map.borrow_mut();
-            map.insert(
-                PopupMenuKey {
-                    heap: 11,
-                    template: ScriptValue::NIL,
-                },
-                first,
-            );
-            map.insert(
-                PopupMenuKey {
-                    heap: 22,
-                    template: ScriptValue::NIL,
-                },
-                second,
-            );
-        }
-        assert_eq!(DropDown::retire_popup_menus_for_heap(&mut cx, 11), 1);
-        let map = global.map.borrow();
-        assert!(!map.keys().any(|key| key.heap == 11));
-        assert!(map.keys().any(|key| key.heap == 22));
-    }
-}
+#[path = "drop_down_anchor_tests.rs"]
+mod anchor_tests;
 
 #[cfg(test)]
-mod popup_scroll_tests {
-    use super::*;
-    use crate::makepad_draw::cx_draw::CxDraw;
-    use crate::makepad_platform::event::{ScrollEvent, ScrollPhase};
-    use crate::scroll_bars::ScrollExtent;
-    use std::cell::Cell;
-
-    const SIZE: DVec2 = DVec2 { x: 800.0, y: 600.0 };
-    const WINDOW: WindowId = WindowId(1, 1);
-
-    /// A window-less pass with the overlay a window keeps, which is where
-    /// the list draws.
-    struct Target {
-        pass: DrawPass,
-        draw_list: DrawList2d,
-        overlay: Overlay,
-    }
-
-    impl Target {
-        fn new(cx: &mut Cx) -> Self {
-            let overlay = cx.with_vm(|vm| Overlay::script_new(vm));
-            Target { pass: DrawPass::new(cx), draw_list: DrawList2d::new(cx), overlay }
-        }
-
-        fn draw(&mut self, cx: &mut Cx, root: &WidgetRef) {
-            self.pass.set_size(cx, SIZE);
-            let event = DrawEvent::default();
-            let mut draw = CxDraw::new(cx, &event);
-            let mut cx2d = Cx2d::new(&mut draw);
-            cx2d.begin_pass(&self.pass, None);
-            self.draw_list.begin_always(&mut cx2d);
-            self.overlay.begin(&mut cx2d);
-            cx2d.begin_root_turtle(SIZE, Layout::flow_down());
-            root.draw_all(&mut cx2d, &mut Scope::empty());
-            cx2d.end_pass_sized_turtle();
-            self.overlay.end(&mut cx2d);
-            self.draw_list.end(&mut cx2d);
-            cx2d.end_pass(&self.pass);
-        }
-    }
-
-    /// A page holding one dropdown of a hundred items, its list capped at
-    /// 200 points or left as every dropdown was.
-    fn page(cx: &mut Cx, capped: bool) -> (WidgetRef, WidgetRef, Target) {
-        let root = cx.with_vm(|vm| {
-            let value = if capped {
-                crate::script_eval!(vm, {
-                    use mod.prelude.widgets.*
-                    use mod.widgets.*
-                    View{
-                        width: Fill
-                        height: Fill
-                        flow: Down
-                        pick := DropDown{width: 150. popup_max_height: 200.}
-                    }
-                })
-            } else {
-                crate::script_eval!(vm, {
-                    use mod.prelude.widgets.*
-                    use mod.widgets.*
-                    View{
-                        width: Fill
-                        height: Fill
-                        flow: Down
-                        pick := DropDown{width: 150.}
-                    }
-                })
-            };
-            WidgetRef::script_from_value(vm, value)
-        });
-        let labels = (0..100).map(|i| format!("Item {i}")).collect();
-        root.drop_down(cx, ids!(pick)).set_labels(cx, labels);
-        let mut target = Target::new(cx);
-        target.draw(cx, &root);
-        let pick = root.widget(cx, ids!(pick));
-        (root, pick, target)
-    }
-
-    fn open(cx: &mut Cx, root: &WidgetRef, pick: &WidgetRef, target: &mut Target) {
-        pick.borrow_mut::<DropDown>().unwrap().set_active(cx);
-        target.draw(cx, root);
-    }
-
-    fn is_open(pick: &WidgetRef) -> bool {
-        pick.borrow::<DropDown>().unwrap().is_active
-    }
-
-    /// The open list, read through the store every dropdown on the template
-    /// shares.
-    fn menu<R>(cx: &mut Cx, pick: &WidgetRef, f: impl FnOnce(&mut Cx, &PopupMenu) -> R) -> R {
-        let key = pick.borrow::<DropDown>().unwrap().popup_menu_key();
-        let global = cx.global::<PopupMenuGlobal>().clone();
-        let map = global.map.borrow();
-        f(cx, map.get(&key).expect("the dropdown has no list"))
-    }
-
-    fn menu_rect(cx: &mut Cx, pick: &WidgetRef) -> Rect {
-        menu(cx, pick, |cx, menu| menu.area().rect(cx))
-    }
-
-    fn extent(cx: &mut Cx, pick: &WidgetRef) -> ScrollExtent {
-        menu(cx, pick, |_, menu| menu.scroll_bars().extent())
-    }
-
-    fn row(cx: &mut Cx, pick: &WidgetRef, index: u64) -> Rect {
-        menu(cx, pick, |cx, menu| {
-            menu.item_refs()
-                .find(|(id, _)| *id == LiveId(index))
-                .map(|(_, item)| item.area().rect(cx))
-                .expect("the row was not drawn")
-        })
-    }
-
-    fn inside(inner: Rect, outer: Rect) -> bool {
-        inner.pos.y >= outer.pos.y - 0.01
-            && inner.pos.y + inner.size.y <= outer.pos.y + outer.size.y + 0.01
-            && inner.pos.x >= outer.pos.x - 0.01
-            && inner.pos.x + inner.size.x <= outer.pos.x + outer.size.x + 0.01
-    }
-
-    fn wheel(at: DVec2, dy: f64) -> Event {
-        Event::Scroll(ScrollEvent {
-            window_id: WINDOW,
-            scroll: dvec2(0.0, dy),
-            abs: at,
-            modifiers: KeyModifiers::default(),
-            handled_x: Cell::new(false),
-            handled_y: Cell::new(false),
-            is_mouse: true,
-            time: 0.0,
-            phase: ScrollPhase::None,
-        })
-    }
-
-    fn press(abs: DVec2) -> Event {
-        Event::MouseDown(MouseDownEvent {
-            abs,
-            button: MouseButton::PRIMARY,
-            window_id: WINDOW,
-            modifiers: KeyModifiers::default(),
-            handled: Cell::new(Area::Empty),
-            time: 1.0,
-        })
-    }
-
-    fn drag(abs: DVec2) -> Event {
-        Event::MouseMove(MouseMoveEvent {
-            abs,
-            lock_delta: DVec2::default(),
-            window_id: WINDOW,
-            modifiers: KeyModifiers::default(),
-            time: 1.1,
-            handled: Cell::new(Area::Empty),
-        })
-    }
-
-    fn release(abs: DVec2) -> Event {
-        Event::MouseUp(MouseUpEvent {
-            abs,
-            button: MouseButton::PRIMARY,
-            window_id: WINDOW,
-            modifiers: KeyModifiers::default(),
-            time: 1.2,
-        })
-    }
-
-    fn key(key_code: KeyCode) -> Event {
-        Event::KeyDown(KeyEvent { key_code, ..Default::default() })
-    }
-
-    /// Every choice the dropdown reported out of these events.
-    fn send(cx: &mut Cx, root: &WidgetRef, pick: &WidgetRef, events: &[Event]) -> Vec<usize> {
-        let mut chosen = Vec::new();
-        for event in events {
-            let actions = cx.capture_actions(|cx| root.handle_event(cx, event, &mut Scope::empty()));
-            chosen.extend(
-                actions
-                    .iter()
-                    .filter_map(|action| action.as_widget_action())
-                    .filter(|action| action.widget_uid == pick.widget_uid())
-                    .filter_map(|action| match action.cast::<DropDownAction>() {
-                        DropDownAction::Select(index) => Some(index),
-                        DropDownAction::None => None,
-                    }),
-            );
-        }
-        chosen
-    }
-
-    /// A hundred items capped at 200 points show in a scroll area: the list
-    /// is no taller than its cap and holds more than it shows, the wheel
-    /// moves the rows by the wheel's delta, and the last row can be reached.
-    #[test]
-    fn a_capped_list_scrolls_its_items_by_the_wheel() {
-        crate::on_test_cx(|| {
-            let mut cx = crate::checkout_test_cx();
-            let (root, pick, mut target) = page(&mut cx, true);
-            open(&mut cx, &root, &pick, &mut target);
-
-            let list = menu_rect(&mut cx, &pick);
-            assert!(
-                list.size.y > 0.0 && list.size.y <= 200.0 + 0.01,
-                "the list is {} points tall, past its cap of 200",
-                list.size.y
-            );
-            let shown = extent(&mut cx, &pick);
-            assert!(
-                shown.visible.y > 0.0 && shown.total.y > shown.visible.y,
-                "the list holds no more than it shows: {shown:?}"
-            );
-            assert_eq!(shown.pos.y, 0.0, "the first row is chosen, so the list starts at the top");
-            let first = row(&mut cx, &pick, 0);
-
-            let over_list = list.pos + list.size * 0.5;
-            let chosen = send(&mut cx, &root, &pick, &[wheel(over_list, 50.0)]);
-            assert!(chosen.is_empty(), "the wheel chose {chosen:?}");
-            assert_eq!(extent(&mut cx, &pick).pos.y, 50.0, "the wheel moved the list by its delta");
-            target.draw(&mut cx, &root);
-            assert_eq!(menu_rect(&mut cx, &pick), list, "the list moved instead of its rows");
-            let moved = row(&mut cx, &pick, 0);
-            assert!(
-                (moved.pos.y - (first.pos.y - 50.0)).abs() < 0.01,
-                "the rows did not move with the list: the first row went from {} to {}",
-                first.pos.y,
-                moved.pos.y
-            );
-
-            // All the way down: the last row comes into the list.
-            send(&mut cx, &root, &pick, &[wheel(over_list, 100_000.0)]);
-            let shown = extent(&mut cx, &pick);
-            assert_eq!(shown.pos.y, shown.total.y - shown.visible.y, "the wheel stops at the end");
-            target.draw(&mut cx, &root);
-            let list = menu_rect(&mut cx, &pick);
-            let last = row(&mut cx, &pick, 99);
-            assert!(inside(last, list), "the last row {last:?} is not inside the list {list:?}");
-            assert!(is_open(&pick), "scrolling closed the list");
-        });
-    }
-
-    /// A dropdown left uncapped draws every row as it always did: the list
-    /// is as tall as its rows and no scroll area is drawn.
-    #[test]
-    fn an_uncapped_list_draws_every_row_as_before() {
-        crate::on_test_cx(|| {
-            let mut cx = crate::checkout_test_cx();
-            let (root, pick, mut target) = page(&mut cx, false);
-            open(&mut cx, &root, &pick, &mut target);
-
-            let list = menu_rect(&mut cx, &pick);
-            let first = row(&mut cx, &pick, 0);
-            let last = row(&mut cx, &pick, 99);
-            assert!(
-                list.size.y >= last.pos.y + last.size.y - first.pos.y,
-                "the list ({} tall) does not hold all its rows",
-                list.size.y
-            );
-            assert_eq!(extent(&mut cx, &pick), ScrollExtent::default(), "a scroll area was drawn");
-        });
-    }
-
-    /// Opening brings the chosen row into view, however far down it is. The
-    /// arrow keys choose the next row up or down and shut the list, as they
-    /// always have, so the row they choose is the one the next opening
-    /// brings into view, from wherever the list was left.
-    #[test]
-    fn opening_a_capped_list_brings_the_chosen_row_into_view() {
-        crate::on_test_cx(|| {
-            let mut cx = crate::checkout_test_cx();
-            let (root, pick, mut target) = page(&mut cx, true);
-            pick.as_drop_down().set_selected_item(&mut cx, 80);
-            target.draw(&mut cx, &root);
-            open(&mut cx, &root, &pick, &mut target);
-
-            let list = menu_rect(&mut cx, &pick);
-            let chosen = row(&mut cx, &pick, 80);
-            assert!(inside(chosen, list), "the chosen row {chosen:?} is not in the list {list:?}");
-            assert!(
-                inside(list, Rect { pos: DVec2::default(), size: SIZE }),
-                "the list {list:?} left the window"
-            );
-
-            // Wheel the list to the top, away from the chosen row, then move
-            // the choice with the keyboard.
-            let over_list = list.pos + list.size * 0.5;
-            send(&mut cx, &root, &pick, &[wheel(over_list, -100_000.0)]);
-            target.draw(&mut cx, &root);
-            assert!(!inside(row(&mut cx, &pick, 80), menu_rect(&mut cx, &pick)), "the wheel left the chosen row in view");
-            cx.set_key_focus(pick.area());
-            cx.action(());
-            cx.handle_actions();
-            let chosen = send(&mut cx, &root, &pick, &[key(KeyCode::ArrowDown)]);
-            assert_eq!(chosen, vec![81], "the arrow key chose the next row down");
-            assert!(!is_open(&pick), "the arrow key shut the list, as it always has");
-            target.draw(&mut cx, &root);
-
-            open(&mut cx, &root, &pick, &mut target);
-            let list = menu_rect(&mut cx, &pick);
-            let chosen = row(&mut cx, &pick, 81);
-            assert!(inside(chosen, list), "reopened, the chosen row {chosen:?} is not in the list {list:?}");
-
-            // And back up: a row above the view is brought down into it.
-            pick.borrow_mut::<DropDown>().unwrap().set_closed(&mut cx);
-            pick.as_drop_down().set_selected_item(&mut cx, 3);
-            target.draw(&mut cx, &root);
-            open(&mut cx, &root, &pick, &mut target);
-            let list = menu_rect(&mut cx, &pick);
-            let chosen = row(&mut cx, &pick, 3);
-            assert!(inside(chosen, list), "the chosen row {chosen:?} above the view is not in the list {list:?}");
-        });
-    }
-
-    /// A drag on the scroll bar scrolls the list, though the dropdown holds
-    /// the pointer while its list is open. The press is the bar's: no row
-    /// under it is chosen, and the list stays open.
-    #[test]
-    fn a_drag_on_the_bar_scrolls_a_capped_list() {
-        crate::on_test_cx(|| {
-            let mut cx = crate::checkout_test_cx();
-            let (root, pick, mut target) = page(&mut cx, true);
-            open(&mut cx, &root, &pick, &mut target);
-            assert!(cx.sweep_lock_area().is_some(), "the open list holds the pointer");
-
-            let bar = menu(&mut cx, &pick, |cx, menu| menu.scroll_bars().bar_areas()[1].rect(cx));
-            assert!(bar.size.x > 0.0 && bar.size.y > 0.0, "no scroll bar was drawn");
-            let from = dvec2(bar.pos.x + bar.size.x * 0.5, bar.pos.y + 5.0);
-            let to = from + dvec2(0.0, 60.0);
-            cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, WINDOW));
-            let chosen = send(&mut cx, &root, &pick, &[press(from), drag(to), release(to)]);
-            cx.fingers.first_mouse_button = None;
-
-            assert!(chosen.is_empty(), "the drag chose {chosen:?}");
-            assert!(extent(&mut cx, &pick).pos.y > 0.0, "the drag on the bar did not scroll the list");
-            assert!(is_open(&pick), "the drag shut the list");
-            assert!(cx.sweep_lock_area().is_some(), "the list let go of the pointer");
-        });
-    }
-}
+#[path = "drop_down_tests.rs"]
+mod popup_scroll_tests;

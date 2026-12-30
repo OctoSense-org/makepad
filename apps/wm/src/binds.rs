@@ -14,9 +14,12 @@
 //!    it keeps the SUPER and SUPER+CTRL laws untouched. macOS eats a couple
 //!    of these itself (Cmd+Alt+Space is Finder search, Cmd+Alt+D the dock),
 //!    which is what the second way is for.
-//! 2. **SUPER+A as a one-shot prefix**: press it and the *next* key is read
-//!    on the SUPER+ALT layer. SUPER+A is unbound in every Omarchy binding
-//!    file, so nothing is lost.
+//! 2. **SUPER+A as a one-shot prefix**, in the Ctrl+Alt spelling only
+//!    (Ctrl+Alt+A): press it and the *next* key is read on the SUPER+ALT
+//!    layer. SUPER+A is unbound in every Omarchy binding file, and with the
+//!    Logo key SUPER+ALT is typed directly, so Logo+A stays the app's: Super
+//!    is the Mac-style editing key on Linux (select all), and a Mac's Cmd
+//!    arrives as Super over Desk Link.
 //!
 //! The cheat sheet (SUPER+K) renders the real combos for the current OS.
 
@@ -108,8 +111,6 @@ pub enum WmAction {
     ToggleBar,
     ThemeMenu,
     BackgroundNext,
-    /// SUPER+CTRL+S: the next window skin (none, holo, float, facet).
-    NextSkin,
     /// Nested-mode only: arm the SUPER+ALT layer for the next key.
     ArmAltLayer,
     /// F10 — the assistant's pane slides in or out (aicontrol decision 8:
@@ -117,14 +118,6 @@ pub enum WmAction {
     /// keymap row: it carries no Omarchy layer, so `main.rs` matches the
     /// bare key before the map.
     ToggleAi,
-    /// SUPER+CTRL+A / D: park the focus window in the left / right zone.
-    SpacewarpPark {
-        right: bool,
-    },
-    /// SUPER+CTRL+`: bring the next parked window to the centre.
-    SpacewarpCycle,
-    /// SUPER+DOWN: take the focus window off its shelf, back to a normal window.
-    SpacewarpUnshelf,
 }
 
 impl WmAction {
@@ -133,9 +126,9 @@ impl WmAction {
         use WmAction::*;
         match self {
             SpaceSlide(_) | SpaceJump(_) | SpaceNew | SpaceStrip | MoveToSpace(_) | MoveToSpaceSilent(_)
-            | FullscreenSpace | SpacewarpPark { .. } | SpacewarpCycle | SpacewarpUnshelf => "Spaces and shelves",
+            | FullscreenSpace => "Spaces",
             LaunchTerminal | LaunchBrowser | Menu | AppsMenu | SystemMenu | MenuRoute(_) | Keybindings
-            | ThemeMenu | BackgroundNext | NextSkin | ToggleBar | ToggleAi | CheatSheet | ArmAltLayer => "Shell",
+            | ThemeMenu | BackgroundNext | ToggleBar | ToggleAi | CheatSheet | ArmAltLayer => "Shell",
             ToggleVr | VrRecenter | VrDepth { .. } | VrLook(_) => "Glasses",
             ToggleGroup | MoveOutOfGroup | MoveIntoGroup(_) | GroupNext | GroupPrev | GroupActive(_) => "Groups",
             CloseWindow | CloseAllWindows | PopOut | ToggleFloat | ToggleScratchpad | MoveToScratchpad => "Windows",
@@ -276,13 +269,8 @@ pub fn keymap() -> Vec<Bind> {
         Bind { layer: SuperCtrl, key: KeyH, action: WmAction::MenuRoute("trigger.hardware"), help: "Hardware menu" },
         Bind { layer: SuperShift, key: Space, action: WmAction::ToggleBar, help: "Toggle top bar" },
         Bind { layer: SuperCtrl, key: Space, action: WmAction::BackgroundNext, help: "Background switcher" },
-        Bind { layer: SuperCtrl, key: KeyA, action: WmAction::SpacewarpPark { right: false }, help: "Park window in the left zone" },
-        Bind { layer: SuperCtrl, key: KeyD, action: WmAction::SpacewarpPark { right: true }, help: "Park window in the right zone" },
-        Bind { layer: Super, key: ArrowDown, action: WmAction::SpacewarpUnshelf, help: "Take the window off its shelf" },
-        Bind { layer: SuperCtrl, key: Backtick, action: WmAction::SpacewarpCycle, help: "Bring the next parked window to the centre" },
         Bind { layer: SuperShiftCtrl, key: Space, action: WmAction::ThemeMenu, help: "Theme menu" },
-        Bind { layer: SuperCtrl, key: KeyS, action: WmAction::NextSkin, help: "Window skin" },
-        // ---- nested-mode helper (see the module note).
+        // ---- nested-mode helper (see the module note): Ctrl+Alt+A only.
         Bind { layer: Super, key: KeyA, action: WmAction::ArmAltLayer, help: "Arm the SUPER+ALT layer for one key" },
     ];
     // SUPER+1..9 slide to space n (0 makes a new desktop); +SHIFT moves the
@@ -434,10 +422,20 @@ fn prefix_text(layer: Layer, spelling: Spelling) -> String {
     }
 }
 
+/// Whether a bind is read in this spelling: the SUPER+ALT prefix only in
+/// Ctrl+Alt's (with the Logo key SUPER+ALT is typed directly, and Logo+A is
+/// the app's select all).
+fn spelled(bind: &Bind, spelling: Spelling) -> bool {
+    bind.action != WmAction::ArmAltLayer || spelling == Spelling::CtrlAlt
+}
+
 /// Human-readable combo for the cheat sheet: the ⌘ spelling first, the
 /// Ctrl+Alt fallback in parentheses where they differ.
 pub fn combo_text(bind: &Bind) -> String {
     let key = key_text(bind.key);
+    if !spelled(bind, Spelling::Logo) {
+        return format!("{}+{}", prefix_text(bind.layer, Spelling::CtrlAlt), key);
+    }
     let first = format!("{}+{}", prefix_text(bind.layer, Spelling::Logo), key);
     if spellings().len() < 2 {
         return first;
@@ -455,16 +453,59 @@ pub fn match_bind(key_code: KeyCode, modifiers: &KeyModifiers) -> Option<WmActio
     match_bind_armed(key_code, modifiers, false)
 }
 
+/// Whether `action` on `layer` via the Logo (`Cmd`) key should stay with
+/// focused apps in `DesktopStyle::Macos` rather than triggering Omarchy
+/// workspace/tiling actions (which also collide with Desk Link's `Cmd+1` and
+/// leave macOS users stranded on an empty space with no way back).
+fn macos_logo_passes_to_app(bind: &Bind, spelling: Spelling) -> bool {
+    if spelling != Spelling::Logo || !matches!(bind.layer, Layer::Super | Layer::SuperShift) {
+        return false;
+    }
+    matches!(
+        bind.action,
+        WmAction::SpaceSlide(_)
+            | WmAction::SpaceJump(_)
+            | WmAction::SpaceNew
+            | WmAction::SpaceStrip
+            | WmAction::MoveToSpace(_)
+            | WmAction::MoveToSpaceSilent(_)
+            | WmAction::FullscreenSpace
+            | WmAction::ToggleScratchpad
+            | WmAction::MoveToScratchpad
+            | WmAction::ToggleSplit
+            | WmAction::TogglePseudo
+            | WmAction::ToggleFloat
+            | WmAction::PopOut
+            | WmAction::ToggleGroup
+            | WmAction::ToggleWorkspaceLayout
+            | WmAction::ResizePx { .. }
+            | WmAction::SwapDir(_)
+    )
+}
+
 /// As `match_bind`, with the one-shot SUPER+ALT prefix state.
 pub fn match_bind_armed(
     key_code: KeyCode,
     modifiers: &KeyModifiers,
     alt_armed: bool,
 ) -> Option<WmAction> {
+    match_bind_for_style(key_code, modifiers, alt_armed, false)
+}
+
+/// As `match_bind_armed`, respecting `DesktopStyle::Macos` so bare `Cmd` chords
+/// do not hijack standard macOS app shortcuts or slide onto empty spaces.
+pub fn match_bind_for_style(
+    key_code: KeyCode,
+    modifiers: &KeyModifiers,
+    alt_armed: bool,
+    macos_style: bool,
+) -> Option<WmAction> {
     let binds = keymap();
     for spelling in spellings() {
         for bind in &binds {
             if bind.key == key_code
+                && spelled(bind, *spelling)
+                && !(macos_style && macos_logo_passes_to_app(bind, *spelling))
                 && layer_matches(bind.layer, modifiers, alt_armed, *spelling)
             {
                 return Some(bind.action.clone());
@@ -565,7 +606,7 @@ mod tests {
         );
         assert_eq!(
             match_bind(KeyCode::KeyS, &mods(false, true, false, true)),
-            Some(WmAction::NextSkin)
+            None
         );
         // The Ctrl+Alt spelling keeps working for the chords macOS eats.
         assert_eq!(
@@ -594,6 +635,22 @@ mod tests {
             match_bind_armed(KeyCode::KeyS, &fallback_sup(), true),
             Some(WmAction::MoveToScratchpad)
         );
+    }
+
+    /// Super+A/C/V/X/Z and Super+Shift+Z are the focused app's editing keys
+    /// (select all, copy, paste, cut, undo, redo): no bind takes them. The
+    /// SUPER+ALT prefix stays on Ctrl+Alt+A.
+    #[test]
+    fn the_editing_keys_go_to_the_app() {
+        let logo = mods(false, false, false, true);
+        let shift_logo = mods(true, false, false, true);
+        for key in [KeyCode::KeyA, KeyCode::KeyC, KeyCode::KeyV, KeyCode::KeyX, KeyCode::KeyZ] {
+            assert_eq!(match_bind(key, &logo), None, "Logo+{key:?} is the app's");
+        }
+        assert_eq!(match_bind(KeyCode::KeyZ, &shift_logo), None, "Logo+Shift+Z is the app's redo");
+        assert_eq!(match_bind(KeyCode::KeyA, &fallback_sup()), Some(WmAction::ArmAltLayer));
+        let bind = keymap().into_iter().find(|b| b.action == WmAction::ArmAltLayer).unwrap();
+        assert_eq!(combo_text(&bind), "Ctrl+Alt+A", "the cheat sheet shows the one spelling");
     }
 
     #[test]
@@ -675,5 +732,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn macos_style_does_not_hijack_cmd_for_spaces_or_tiling() {
+        let cmd = mods(false, false, false, true);
+        let cmd_shift = mods(true, false, false, true);
+        let ctrl_alt = mods(false, true, true, false);
+        for key in [
+            KeyCode::Key0, KeyCode::Key1, KeyCode::Key2, KeyCode::Key9,
+            KeyCode::Tab, KeyCode::ArrowLeft, KeyCode::ArrowRight, KeyCode::ArrowUp,
+            KeyCode::KeyF, KeyCode::KeyS, KeyCode::Backtick, KeyCode::KeyT,
+            KeyCode::KeyG, KeyCode::KeyL, KeyCode::KeyP, KeyCode::KeyO,
+            KeyCode::Minus, KeyCode::Equals,
+        ] {
+            assert_eq!(match_bind_for_style(key, &cmd, false, true), None, "Cmd+{key:?} must stay with the app in macOS style");
+        }
+        assert_eq!(match_bind_for_style(KeyCode::Tab, &cmd_shift, false, true), None);
+        assert_eq!(match_bind_for_style(KeyCode::Key2, &cmd_shift, false, true), None);
+        assert_eq!(match_bind_for_style(KeyCode::Space, &cmd, false, true), Some(WmAction::Menu));
+        assert_eq!(match_bind_for_style(KeyCode::ReturnKey, &cmd, false, true), Some(WmAction::LaunchTerminal));
+        assert_eq!(match_bind_for_style(KeyCode::KeyW, &cmd, false, true), Some(WmAction::CloseWindow));
+        assert_eq!(match_bind_for_style(KeyCode::KeyQ, &cmd, false, true), Some(WmAction::CloseWindow));
+        assert_eq!(match_bind_for_style(KeyCode::Key1, &ctrl_alt, false, true), Some(WmAction::SpaceJump(0)));
+        assert_eq!(match_bind_for_style(KeyCode::ArrowLeft, &ctrl_alt, false, true), Some(WmAction::SpaceSlide(-1)));
     }
 }

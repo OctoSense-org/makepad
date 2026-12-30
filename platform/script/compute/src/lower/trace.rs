@@ -4,18 +4,21 @@
 //!
 //! A traced lowering keeps the calls and values where they can be read: it inlines every helper
 //! (none is a function of its own), lowers a helper whose one `return` is its last statement as
-//! that value (no wrapper), binds a `let` never assigned again to its value, and reads a call's
-//! value-typed places at the call. A kernel that is not traced lowers as ever.
+//! that value (no wrapper), binds a `let` never assigned again to its value (and one assigned
+//! again only by whole assignments in its own block, outside any branch, loop or function, to
+//! each value in turn, as a chain of lets would), and reads a call's value-typed places at the
+//! call, and an array of floats or vectors element by element (a local array written in the same
+//! block reads as the values written). A kernel that is not traced lowers as ever.
 use super::kernel::{Access, BufferDecl, KernelLowered, K_COUNT, K_PARAMS};
 use super::*;
 use crate::boundary::forever;
 use crate::ir;
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 use std::sync::Arc;
 
 /// What a value's definition is, as far as a reader of the AIR needs: a constant of the program,
-/// a read of the run's context (the same all through it), a read of memory, f32 arithmetic, or
-/// anything else (`args` are its operands).
+/// a read of the run's context (the same all through it), a read of memory, f32 arithmetic (the
+/// lesser and the greater of two among it), or anything else (`args` are its operands).
 #[relax_api(plain)]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +31,8 @@ pub enum TraceDefKind {
     Sub,
     Mul,
     Div,
+    Min,
+    Max,
     Other,
 }
 
@@ -52,6 +57,8 @@ pub enum TraceArgKind {
     Float,
     Vector,
     Other,
+    /// An array of floats or vectors: its elements' lanes in order, as the call read them.
+    Array,
 }
 
 /// A call's argument: a literal, or its lanes' values.
@@ -96,8 +103,14 @@ struct Noted {
     name: String,
     library: bool,
     params: Vec<String>,
-    args: Vec<V>,
+    args: Vec<NotedArg>,
     value: Val,
+}
+
+/// A noted call's argument: its value, or an array's elements' lanes.
+pub(super) enum NotedArg {
+    Value(V),
+    Array(Vec<Val>),
 }
 
 /// A traced lowering's notes.
@@ -145,23 +158,41 @@ pub(super) fn returns_in(e: &Expr) -> bool {
     }
 }
 
-impl Lowerer {
+impl Lowerer<'_> {
     /// In a traced lowering: a call's arguments with its value-typed places read, and a copy to
-    /// note. None: this lowering is not traced.
-    pub(super) fn traced_args(&mut self, vals: &mut [V]) -> Option<Vec<V>> {
+    /// note, an array of floats or vectors as its elements read at the call (a word the lowering
+    /// knows the value of reads as that value). None: this lowering is not traced.
+    pub(super) fn traced_args(&mut self, vals: &mut [V]) -> Option<Vec<NotedArg>> {
         self.trace.as_ref()?;
+        let mut noted = Vec::with_capacity(vals.len());
         for v in vals.iter_mut() {
             if let V::Place(p) = v {
                 let p = p.clone();
                 *v = self.read(&p);
+                if let T::Array(el, n) = &p.ty {
+                    if matches!(**el, T::F | T::Vec(_)) {
+                        let ew = self.words(el);
+                        let mut lanes = Vec::with_capacity((ew * n) as usize);
+                        for k in 0..*n {
+                            match self.read(&Place { ty: (**el).clone(), stat: p.stat + k * ew, ..p.clone() }) {
+                                V::F(x) => lanes.push(x),
+                                V::Vec(m, l) => lanes.extend_from_slice(&l[..m as usize]),
+                                _ => unreachable!("a float or vector element reads as its value"),
+                            }
+                        }
+                        noted.push(NotedArg::Array(lanes));
+                        continue;
+                    }
+                }
             }
+            noted.push(NotedArg::Value(v.clone()));
         }
-        Some(vals.to_vec())
+        Some(noted)
     }
 
     /// Notes a call of `f` that gave `v` (not one a constant's evaluation made: its values are a
     /// throwaway builder's).
-    pub(super) fn note_call(&mut self, f: &FnDecl, args: Vec<V>, v: &V) {
+    pub(super) fn note_call(&mut self, f: &FnDecl, args: Vec<NotedArg>, v: &V) {
         let library = f.span.start >= self.prelude_base;
         if let (false, Some(scope), V::F(value)) = (self.b.scratch, self.trace.as_mut(), v) {
             let params = f.params.iter().map(|(n, _)| n.clone()).collect();
@@ -186,12 +217,14 @@ fn block_defs(b: &[IS], vals: &[Ty], out: &mut Vec<TraceDef>) {
                     Op::Bin(Bin::SubF, a, b) => (TraceDefKind::Sub, [a.0, b.0, 0], 2),
                     Op::Bin(Bin::MulF, a, b) => (TraceDefKind::Mul, [a.0, b.0, 0], 2),
                     Op::Bin(Bin::DivF, a, b) => (TraceDefKind::Div, [a.0, b.0, 0], 2),
+                    Op::Bin(Bin::MinF, a, b) => (TraceDefKind::Min, [a.0, b.0, 0], 2),
+                    Op::Bin(Bin::MaxF, a, b) => (TraceDefKind::Max, [a.0, b.0, 0], 2),
                     Op::Bin(_, a, b) | Op::CmpF(_, a, b) | Op::CmpI(_, a, b) | Op::CmpD(_, a, b) => (TraceDefKind::Other, [a.0, b.0, 0], 2),
                     Op::Sel(a, b, c) | Op::Fma(_, a, b, c) => (TraceDefKind::Other, [a.0, b.0, c.0], 3),
                 };
                 out.push(TraceDef { val: v.0, args, argc, kind, float: float(v.0) });
             }
-            IS::Call { rets, .. } | IS::CallHost { rets, .. } => {
+            IS::Call { rets, .. } | IS::CallHost { rets, .. } | IS::Port { rets, .. } => {
                 out.extend(rets.iter().map(|r| TraceDef { val: r.0, args: [0; 3], argc: 0, kind: TraceDefKind::Memory, float: float(r.0) }));
             }
             _ => {}
@@ -241,7 +274,7 @@ impl KernelTrace {
         ir::validate(&program, &regions)?;
         let mut defs = Vec::new();
         block_defs(&program.body, &program.vals, &mut defs);
-        if let Some(IS::Loop { body, .. }) = program.body.last() {
+        if let Some(IS::Loop { body, .. }) = ir::unmarked(&program.body).next_back() {
             block_defs(body, &program.vals, &mut defs);
         }
         // SAFETY (all `forever` below): the views borrow the heap data of the strings and vectors
@@ -253,15 +286,17 @@ impl KernelTrace {
         let mut views = Vec::with_capacity(calls.len());
         for c in calls {
             let lanes: Vec<Vec<u32>> = c.args.iter().map(|a| match a {
-                V::F(x) => vec![x.0],
-                V::Vec(n, l) => l[..*n as usize].iter().map(|x| x.0).collect(),
+                NotedArg::Value(V::F(x)) => vec![x.0],
+                NotedArg::Value(V::Vec(n, l)) => l[..*n as usize].iter().map(|x| x.0).collect(),
+                NotedArg::Array(l) => l.iter().map(|x| x.0).collect(),
                 _ => Vec::new(),
             }).collect();
             let args: Vec<TraceArg<'static>> = c.args.iter().zip(&lanes).map(|(a, lanes)| {
                 let (kind, literal) = match a {
-                    V::Lit(x) => (TraceArgKind::Literal, *x),
-                    V::F(_) => (TraceArgKind::Float, 0.0),
-                    V::Vec(..) => (TraceArgKind::Vector, 0.0),
+                    NotedArg::Value(V::Lit(x)) => (TraceArgKind::Literal, *x),
+                    NotedArg::Value(V::F(_)) => (TraceArgKind::Float, 0.0),
+                    NotedArg::Value(V::Vec(..)) => (TraceArgKind::Vector, 0.0),
+                    NotedArg::Array(_) => (TraceArgKind::Array, 0.0),
                     _ => (TraceArgKind::Other, 0.0),
                 };
                 TraceArg { literal, lanes: unsafe { forever(&lanes[..]) }, kind }
@@ -294,14 +329,12 @@ impl KernelTrace {
         }
         let mut spare: Vec<Vec<u32>> = t.buffers.iter().map(|b| vec![0u32; b.stride.max(1) as usize]).collect();
         let bufs: Vec<ir::RawBuf> = t.buffers.iter().zip(&mut spare).map(|(b, own)| match b.name == buffer && !words.is_empty() {
-            true => ir::RawBuf { ptr: words.as_ptr() as *mut u32, len: words.len(), writable: false },
-            false => ir::RawBuf { ptr: own.as_mut_ptr(), len: own.len(), writable: b.access != Access::Read },
+            true => ir::RawBuf { elem: ir::Elem::Word, ptr: words.as_ptr() as *mut u32, len: words.len(), writable: false },
+            false => ir::RawBuf { elem: ir::Elem::Word, ptr: own.as_mut_ptr(), len: own.len(), writable: b.access != Access::Read },
         }).collect();
         let mut state = [0u32; 1];
         let mut mem = ir::Mem { ctx: &mut ctx, state: &mut state, shared: ir::Shared::Read(&t.shared), bufs: &bufs };
-        let zeros = [0f32; 1];
-        let (mut o0, mut o1) = ([0f32; 1], [0f32; 1]);
-        let mut io = ir::Io { ins: [&zeros, &zeros], outs: [&mut o0, &mut o1] };
+        let mut io = ir::Io::default();
         let mut scratch = vec![0u32; t.program.scratch_words()];
         ir::run(&t.program, &mut scratch, &mut mem, &mut io, 1);
         let n = values.len().min(t.values);

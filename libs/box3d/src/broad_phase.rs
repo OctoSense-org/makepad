@@ -68,6 +68,12 @@ pub struct BroadPhase {
     /// move_results. Not serialized by snapshots.
     pub(crate) pair_scratch: Vec<PairScratch>,
 
+    /// Transient candidates for waking sleepers after a shape edit.
+    wake_candidates: Vec<i32>,
+
+    /// Empty job returned by finish_tree_task for the next parallel rebuild.
+    rebuild_job_scratch: Option<Box<TreeRebuildJob>>,
+
     /// Tracks shape pairs that have a Contact.
     pub pair_set: crate::table::HashSet,
 
@@ -90,10 +96,11 @@ pub(crate) struct PairScratch {
 /// TAKES the two trees out of the world for the task's lifetime (so there is
 /// no aliasing at all: the task owns them) and finish_tree_task puts them
 /// back. Nothing queries these trees inside the overlap window.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct TreeRebuildJob {
     pub dynamic_tree: DynamicTree,
     pub kinematic_tree: DynamicTree,
+    pub hybrid_enabled: bool,
     /// PORT EXTENSION: take the refit path for the dynamic tree (see
     /// maintain_dynamic_tree). The kinematic tree is small and always rebuilt.
     pub use_refit: bool,
@@ -104,7 +111,7 @@ pub(crate) unsafe fn tree_rebuild_trampoline(context: *mut ()) {
     // SAFETY: the job is heap-boxed and owned by world.tree_rebuild_task until
     // finish_tree_task joins it; the box address is stable.
     let job = unsafe { &mut *(context as *mut TreeRebuildJob) };
-    maintain_dynamic_tree(&mut job.dynamic_tree, job.use_refit);
+    maintain_dynamic_tree(&mut job.dynamic_tree, job.hybrid_enabled, job.use_refit);
     dynamic_tree_rebuild(&mut job.kinematic_tree, false);
 }
 
@@ -117,6 +124,7 @@ pub fn finish_tree_task(world: &mut World) {
         world.task_system.finish(handle);
         world.broad_phase.trees[BodyType::Dynamic as usize] = std::mem::take(&mut job.dynamic_tree);
         world.broad_phase.trees[BodyType::Kinematic as usize] = std::mem::take(&mut job.kinematic_tree);
+        world.broad_phase.rebuild_job_scratch = Some(job);
     }
 }
 
@@ -144,9 +152,10 @@ use crate::container::array_remove_swap;
 use crate::core::NULL_INDEX;
 use crate::dynamic_tree::{
     dynamic_tree_create, dynamic_tree_create_proxy, dynamic_tree_cross_pairs, dynamic_tree_destroy_proxy,
-    dynamic_tree_enlarge_proxy, dynamic_tree_get_aabb, dynamic_tree_get_user_data, dynamic_tree_move_proxy,
-    dynamic_tree_query, dynamic_tree_rebuild, dynamic_tree_self_pairs, dynamic_tree_validate,
-    dynamic_tree_validate_no_enlarged, refit_and_clear_enlarged,
+    dynamic_tree_enlarge_proxy, dynamic_tree_ensure_rebuild_capacity, dynamic_tree_ensure_refit_capacity,
+    dynamic_tree_get_aabb, dynamic_tree_get_user_data, dynamic_tree_move_proxy, dynamic_tree_query,
+    dynamic_tree_rebuild, dynamic_tree_self_pairs, dynamic_tree_validate, dynamic_tree_validate_no_enlarged,
+    refit_and_clear_enlarged,
 };
 
 /// PORT EXTENSION — not in upstream C. Full median rebuilds between refits
@@ -158,7 +167,15 @@ const HYBRID_REBUILD_CADENCE: i32 = 8;
 /// pair query. `use_refit` (high-churn step, hybrid enabled) takes the cheap
 /// refit path with a periodic full rebuild for balance; otherwise this is
 /// exactly the upstream per-step median rebuild.
-fn maintain_dynamic_tree(tree: &mut DynamicTree, use_refit: bool) {
+fn maintain_dynamic_tree(tree: &mut DynamicTree, hybrid_enabled: bool, use_refit: bool) {
+    if hybrid_enabled {
+        // Keep both rebuild and refit scratch sized to proxy_count on every
+        // active step so a later cadence flip or churn transition never
+        // allocates when proxy_count has not grown.
+        let proxy_count = tree.proxy_count;
+        dynamic_tree_ensure_rebuild_capacity(tree, proxy_count);
+        dynamic_tree_ensure_refit_capacity(tree, proxy_count);
+    }
     if use_refit {
         if tree.rebuild_countdown <= 0 {
             dynamic_tree_rebuild(tree, false);
@@ -245,7 +262,12 @@ pub fn broad_phase_create_proxy(
     shape_index: i32,
     force_pair_creation: bool,
 ) -> i32 {
-    let proxy_id = dynamic_tree_create_proxy(&mut bp.trees[proxy_type as usize], aabb, category_bits, shape_index as u64);
+    let tree = &mut bp.trees[proxy_type as usize];
+    let proxy_id = dynamic_tree_create_proxy(tree, aabb, category_bits, shape_index as u64);
+    if proxy_type != BodyType::Static {
+        let proxy_count = tree.proxy_count;
+        dynamic_tree_ensure_rebuild_capacity(tree, proxy_count);
+    }
     let key = proxy_key(proxy_id, proxy_type);
     if proxy_type != BodyType::Static || force_pair_creation {
         buffer_move(bp, key);
@@ -365,40 +387,8 @@ fn filter_and_emit_pair(
         return;
     }
 
-    let shape_a = &world.shapes[shape_id_a as usize];
-    let shape_b = &world.shapes[shape_id_b as usize];
-    let body_id_a = shape_a.body_id;
-    let body_id_b = shape_b.body_id;
-
-    // Are the shapes on the same body?
-    if body_id_a == body_id_b {
+    if !shape_pair_passes_filters(world, custom_filter, shape_id_a, shape_id_b) {
         return;
-    }
-
-    // Sensors are handled elsewhere
-    if shape_a.sensor_index != NULL_INDEX || shape_b.sensor_index != NULL_INDEX {
-        return;
-    }
-
-    if !should_shapes_collide(shape_a.filter, shape_b.filter) {
-        return;
-    }
-
-    // Does a joint override collision?
-    if !crate::body::should_bodies_collide(world, body_id_a, body_id_b) {
-        return;
-    }
-
-    // Custom user filter
-    if shape_a.enable_custom_filtering || shape_b.enable_custom_filtering {
-        if let Some(fcn) = custom_filter.as_mut() {
-            let id_a = ShapeId { index1: shape_id_a + 1, world0: world.world_id, generation: shape_a.generation };
-            let id_b = ShapeId { index1: shape_id_b + 1, world0: world.world_id, generation: shape_b.generation };
-            let should_collide = fcn(id_a, id_b);
-            if !should_collide {
-                return;
-            }
-        }
     }
 
     // C claims a slot with an atomic fetch-add and ignores pairs beyond capacity.
@@ -414,6 +404,97 @@ fn filter_and_emit_pair(
         shape_index_b: shape_id_b,
         child_index,
     });
+}
+
+fn shape_pair_passes_filters(
+    world: &World,
+    custom_filter: &mut Option<Box<CustomFilterFcn>>,
+    shape_id_a: i32,
+    shape_id_b: i32,
+) -> bool {
+    let shape_a = &world.shapes[shape_id_a as usize];
+    let shape_b = &world.shapes[shape_id_b as usize];
+    let body_id_a = shape_a.body_id;
+    let body_id_b = shape_b.body_id;
+
+    // Are the shapes on the same body?
+    if body_id_a == body_id_b {
+        return false;
+    }
+
+    // Sensors are handled elsewhere
+    if shape_a.sensor_index != NULL_INDEX || shape_b.sensor_index != NULL_INDEX {
+        return false;
+    }
+
+    if !should_shapes_collide(shape_a.filter, shape_b.filter) {
+        return false;
+    }
+
+    // Does a joint override collision?
+    if !crate::body::should_bodies_collide(world, body_id_a, body_id_b) {
+        return false;
+    }
+
+    // Custom user filter
+    if shape_a.enable_custom_filtering || shape_b.enable_custom_filtering {
+        if let Some(fcn) = custom_filter.as_mut() {
+            let id_a = ShapeId { index1: shape_id_a + 1, world0: world.world_id, generation: shape_a.generation };
+            let id_b = ShapeId { index1: shape_id_b + 1, world0: world.world_id, generation: shape_b.generation };
+            let should_collide = fcn(id_a, id_b);
+            if !should_collide {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+/// Wake sleepers eligible to collide with the edited shape in one world-space
+/// region. An existing non-touching pair is eligible too.
+pub(crate) fn wake_sleeping_bodies_overlapping_shape(world: &mut World, shape_id: i32, bounds: AABB) {
+    use crate::dynamic_tree::{dynamic_tree_get_height, TREE_STACK_SIZE};
+    use crate::physics_world::FIRST_SLEEPING_SET;
+
+    let filter = world.shapes[shape_id as usize].filter;
+    let mask = if filter.group_index == 0 { filter.mask_bits } else { DEFAULT_MASK_BITS };
+    let mut candidates = std::mem::take(&mut world.broad_phase.wake_candidates);
+    candidates.clear();
+    for kind in [BodyType::Dynamic, BodyType::Kinematic] {
+        let tree = &world.broad_phase.trees[kind as usize];
+        let mut collect = |_: i32, data: u64| {
+            let other = &world.shapes[data as usize];
+            if world.bodies[other.body_id as usize].set_index >= FIRST_SLEEPING_SET {
+                candidates.push(other.id);
+            }
+            true
+        };
+        if dynamic_tree_get_height(tree) < TREE_STACK_SIZE as i32 {
+            dynamic_tree_query(tree, bounds, mask, false, &mut collect);
+        } else {
+            crate::core::log("Edit wake query is scanning leaves because the tree exceeds its traversal stack.");
+            for node in &tree.nodes {
+                if node.flags & crate::types::LEAF_NODE != 0
+                    && node.category_bits & mask != 0
+                    && aabb_overlaps(node.aabb, bounds)
+                {
+                    collect(0, node.user_data);
+                }
+            }
+        }
+    }
+    let mut custom_filter = world.custom_filter_fcn.take();
+    for &other in &candidates {
+        let body_id = world.shapes[other as usize].body_id;
+        if world.bodies[body_id as usize].set_index >= FIRST_SLEEPING_SET
+            && shape_pair_passes_filters(world, &mut custom_filter, other, shape_id)
+        {
+            crate::body::wake_body(world, body_id);
+        }
+    }
+    world.custom_filter_fcn = custom_filter;
+    world.broad_phase.wake_candidates = candidates;
 }
 
 // One tree query of the C b3FindPairsTask. Mirrors C's b3PairQueryCallback:
@@ -724,6 +805,9 @@ fn emit_dyn_kin(world: &World, out: &mut Vec<MovePair>, dyn_id: i32, kin_id: i32
 // deterministic contact-creation order. Single-threaded: this is an opt-in
 // accelerator for churn-heavy scenes on one worker; the per-mover path (which
 // filters inline in the query callback) stays the multi-threaded default.
+// NOT CALLED: update_broad_phase_pairs always runs the per-mover queries, so the
+// contact-creation order is the same for every worker count. Kept with its emit
+// rules until the batch traversal gets a worker-count-independent use or is removed.
 fn collect_batch_candidates(world: &mut World) {
     let mut out = std::mem::take(&mut world.broad_phase.batch_candidates);
     let mut stack = std::mem::take(&mut world.broad_phase.batch_stack);
@@ -806,9 +890,7 @@ pub fn update_broad_phase_pairs(world: &mut World) {
     let mut move_results = std::mem::take(&mut world.broad_phase.move_results);
     let mut pair_scratch = std::mem::take(&mut world.broad_phase.pair_scratch);
 
-    // Reuse the per-result pair list allocations from previous steps. The batch
-    // path filters serially into move_results[0], so move_count entries (>= 1
-    // here, since move_count == 0 returned early) covers both paths.
+    // Reuse the per-result pair list allocations from previous steps.
     if move_results.len() < move_count as usize {
         move_results.resize_with(move_count as usize, MoveResult::default);
     }
@@ -824,58 +906,15 @@ pub fn update_broad_phase_pairs(world: &mut World) {
     // Box<dyn FnMut> is not Sync (C requires the callback to be thread-safe).
     let mut custom_filter = world.custom_filter_fcn.take();
 
-    if use_refit_dynamic {
-        // PORT EXTENSION — not in upstream C. Batch BVTT path: three shared-tree
-        // traversals (dynamic self + dynamic×static + dynamic×kinematic) in
-        // place of the per-moved-proxy queries. Produces the IDENTICAL pair SET
-        // (debug-asserted below against the per-mover path — the hash cannot
-        // prove this since creation order, and thus contact ids, legitimately
-        // change). The candidates are canonically sorted before filtering, so
-        // the contact-creation order is deterministic run-to-run and matches
-        // across builds.
-        #[cfg(debug_assertions)]
-        let per_mover_keys = per_mover_pair_keys(&*world);
-
-        collect_batch_candidates(world);
-        // Take the candidates out to sort + consume them while the world is
-        // borrowed immutably by the filter.
-        let mut batch_candidates = std::mem::take(&mut world.broad_phase.batch_candidates);
-        // Canonical order → deterministic contact-creation order.
-        batch_candidates.sort_unstable_by_key(|p| (p.shape_index_a, p.shape_index_b, p.child_index));
-
-        let result = &mut move_results[0];
-        result.pair_list.clear();
-        for cand in &batch_candidates {
-            filter_and_emit_pair(
-                &*world,
-                &mut custom_filter,
-                result,
-                &pair_count,
-                move_pair_capacity,
-                cand.shape_index_a,
-                cand.shape_index_b,
-                cand.child_index,
-            );
-        }
-        world.broad_phase.batch_candidates = batch_candidates;
-
-        #[cfg(debug_assertions)]
-        {
-            let batch_keys: std::collections::BTreeSet<u64> = move_results[0]
-                .pair_list
-                .iter()
-                .map(|p| shape_pair_key(p.shape_index_a, p.shape_index_b, p.child_index))
-                .collect();
-            assert_eq!(
-                batch_keys, per_mover_keys,
-                "broad-phase hybrid: batch BVTT pair set differs from the per-mover set"
-            );
-        }
-    } else {
+    // Pair discovery always runs the per-mover queries, also on a refit step. A batch
+    // traversal of the refitted tree finds the same pair SET in another creation
+    // order, which shifts contact ids; taking it only on some worker counts would
+    // break bit-exact determinism between them. The hybrid keeps the refit win only.
+    {
         // C: b3ParallelFor(world, b3FindPairsTask, moveCount, 64, world, "pairs").
         let use_custom_filter = custom_filter.is_some();
         let effective_workers = if use_custom_filter { 1 } else { world.worker_count };
-
+    
         let results_slice = crate::sync::SyncSlice::new(&mut move_results[..move_count as usize]);
         let scratch_slice = crate::sync::SyncSlice::new(&mut pair_scratch);
         let find_ctx = FindPairsCtx {
@@ -887,7 +926,7 @@ pub fn update_broad_phase_pairs(world: &mut World) {
             custom_filter: crate::sync::SyncPtr::new(&mut custom_filter),
             use_custom_filter,
         };
-
+    
         let min_range = 64;
         // SAFETY: each moved-proxy index is visited by exactly one worker
         // (block partitioning), each worker_index is exclusive per task, and
@@ -920,11 +959,11 @@ pub fn update_broad_phase_pairs(world: &mut World) {
     // restores the trees.)
     if world.worker_count > 1 && world.task_system.is_parallel() {
         b3_assert!(world.tree_rebuild_task.is_none());
-        let mut job = Box::new(TreeRebuildJob {
-            dynamic_tree: std::mem::take(&mut world.broad_phase.trees[BodyType::Dynamic as usize]),
-            kinematic_tree: std::mem::take(&mut world.broad_phase.trees[BodyType::Kinematic as usize]),
-            use_refit: use_refit_dynamic,
-        });
+        let mut job = world.broad_phase.rebuild_job_scratch.take().unwrap_or_default();
+        job.dynamic_tree = std::mem::take(&mut world.broad_phase.trees[BodyType::Dynamic as usize]);
+        job.kinematic_tree = std::mem::take(&mut world.broad_phase.trees[BodyType::Kinematic as usize]);
+        job.hybrid_enabled = world.enable_broad_phase_hybrid;
+        job.use_refit = use_refit_dynamic;
         let job_ptr = &mut *job as *mut TreeRebuildJob as *mut ();
         // SAFETY: the boxed job is stored on the world and outlives the
         // task; finish_tree_task joins before the trees are used again.
@@ -935,22 +974,17 @@ pub fn update_broad_phase_pairs(world: &mut World) {
     } else {
         // Serial fallback, exactly the C else-branch (plus the PORT EXTENSION
         // refit path for the dynamic tree on high-churn steps).
-        maintain_dynamic_tree(&mut world.broad_phase.trees[BodyType::Dynamic as usize], use_refit_dynamic);
+        maintain_dynamic_tree(
+            &mut world.broad_phase.trees[BodyType::Dynamic as usize],
+            world.enable_broad_phase_hybrid,
+            use_refit_dynamic,
+        );
         dynamic_tree_rebuild(&mut world.broad_phase.trees[BodyType::Kinematic as usize], false);
     }
 
     // Single-threaded work
     // - Create contacts in deterministic order
-    if use_refit_dynamic {
-        // PORT EXTENSION — batch path: the filtered list is already in
-        // canonical (shape_a, shape_b, child) order, so creation order is
-        // deterministic. move_results is a local (disjoint from world) so
-        // create_contact can borrow world mutably while we read the list.
-        for idx in 0..move_results[0].pair_list.len() {
-            let pair = move_results[0].pair_list[idx];
-            crate::contact::create_contact(world, pair.shape_index_a, pair.shape_index_b, pair.child_index);
-        }
-    } else {
+    {
         // C builds each pair list with head insertion and then walks it, so
         // pairs are consumed in reverse discovery order; .rev() replicates that.
         // Only the first move_count entries are valid this step (the buffer may

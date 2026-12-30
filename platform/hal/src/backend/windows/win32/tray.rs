@@ -13,6 +13,7 @@
 //! it and clicks it itself (posts `NIN_SELECT` to the icon's callback), so a test sees the path to
 //! the `TrayClick` event without a user.
 
+use super::window::{end_session, WM_ENDSESSION};
 use super::{log_enabled, Shared};
 use crate::types::*;
 use crate::Id;
@@ -25,6 +26,10 @@ use makepad_windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_US
 use makepad_windows_sys::Win32::UI::Shell::*;
 use makepad_windows_sys::Win32::UI::WindowsAndMessaging::*;
 use std::cell::{Cell, RefCell};
+
+relax_api::option_layouts! {
+    Place,
+}
 
 /// The icons' callback message.
 const WM_TRAY: u32 = WM_APP + 2;
@@ -161,8 +166,24 @@ fn destroy_icon(icon: Option<HICON>) {
     }
 }
 
-/// `TraySet` of session `sid`: creates the icon or updates it in place.
+/// Whether this process runs in session 0, the services' (a task that runs whether its user is
+/// logged on or not): no desktop a person sees and no shell to show a notification icon in.
+fn services_session() -> bool {
+    use makepad_windows_sys::Win32::System::{RemoteDesktop::ProcessIdToSessionId, Threading::GetCurrentProcessId};
+    let mut session = u32::MAX;
+    unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }.is_ok() && session == 0
+}
+
+/// `TraySet` of session `sid`: creates the icon or updates it in place. None in the services'
+/// session ([`services_session`]): it says so once.
 pub(super) fn set(sid: u32, id: u64, w: u32, h: u32, alpha: Vec<u8>, tooltip: String, items: Vec<(MenuItem, String)>) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if services_session() {
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("[hal-win32] session {sid}: no tray: this process runs in the services' session, with no desktop to show it");
+        }
+        return;
+    }
     let Some(hwnd) = window() else { return };
     let icon = make_icon(w, h, &alpha, LIGHT.get());
     let existing = TRAYS.with_borrow(|t| t.iter().position(|t| t.sid == sid && t.id == id));
@@ -194,7 +215,7 @@ pub(super) fn set(sid: u32, id: u64, w: u32, h: u32, alpha: Vec<u8>, tooltip: St
             }
             let count = t.items.len();
             TRAYS.with_borrow_mut(|trays| trays.push(t));
-            if std::env::var_os("MAKEPAD_TRAY_SELFTEST").is_some() {
+            if relax_api::env::var_os("MAKEPAD_TRAY_SELFTEST").is_some() {
                 // the shell's own click on the new icon, through the icon's callback message
                 eprintln!("tray selftest: notify icon added={added}, {count} menu items; clicking it");
                 unsafe {
@@ -229,6 +250,18 @@ pub(super) fn remove(sid: u32, id: u64) {
 
 pub(super) fn session_closed(sid: u32) {
     remove_where(|t| t.sid == sid);
+}
+
+/// The sessions that have a tray icon. Empty, and said so, when the list is being changed up
+/// the stack of this very call (a message dispatched from inside one of those changes).
+pub(super) fn sessions() -> Vec<u32> {
+    TRAYS.with(|t| match t.try_borrow() {
+        Ok(t) => t.iter().map(|t| t.sid).collect(),
+        Err(_) => {
+            eprintln!("[hal-win32] tray list busy: its sessions are not listed");
+            Vec::new()
+        }
+    })
 }
 
 /// The tray's menu at `at` (screen pixels); the chosen item answers as `TrayMenu`.
@@ -350,7 +383,7 @@ pub(super) fn window_at(sid: u32, hwnd: HWND, tray: u64, w: f32, h: f32) {
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, width, height, SWP_SHOWWINDOW);
         let _ = SetForegroundWindow(hwnd);
     }
-    if std::env::var_os("MAKEPAD_TRAY_SELFTEST").is_some() {
+    if relax_api::env::var_os("MAKEPAD_TRAY_SELFTEST").is_some() {
         eprintln!(
             "tray selftest: dropdown {width}x{height} px at ({x}, {y}), icon {}x{} px at ({}, {}), work area ({}, {})-({}, {}), scale {}",
             icon.right - icon.left, icon.bottom - icon.top, icon.left, icon.top, work.left, work.top, work.right, work.bottom, p.scale
@@ -405,6 +438,11 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
     }
     if msg == WM_SETTINGCHANGE {
         theme_changed(hwnd);
+    }
+    // the session ends: the apps are told before Windows ends the process
+    if msg == WM_ENDSESSION && wparam.0 != 0 {
+        end_session();
+        return LRESULT(0);
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }

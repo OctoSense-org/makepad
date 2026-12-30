@@ -49,8 +49,9 @@ script_mod! {
         // The environment a glossy city surface reflects: the sky, and
         // below a hashed skyline elevation the towers across the street
         // (lit windows after dark), then the street below the horizon.
-        c_reflect: fn(r: vec3, rough: float, night: float, grid: float) -> vec3 {
-            let sky = self.sky_env(r, rough)
+        // `vis`: the key's visibility its lobe uses here; only the sky share takes it.
+        c_reflect: fn(r: vec3, rough: float, night: float, grid: float, vis: float) -> vec3 {
+            let sky = self.sky_env_lit(r, rough, vis)
             let az = atan2(r.z, r.x) * 9.0
             let col = floor(az)
             let hb = self.c_hash(vec2(col, 3.7))
@@ -148,31 +149,40 @@ script_mod! {
                 let rz = self.tn_noise(rp * 1.3 + vec2(5.3 - t * 0.27, 0.0)) - self.tn_noise(rp * 1.3 + vec2(2.2, -t * 0.33))
                 n = normalize(mix(n, ng, wet) + vec3(rx, 0.0, rz) * (0.07 * wet))
             }
+            // The scene's weather (shaders/weathering.rs) over the city's
+            // own puddles: film, streaks, damp and worn edges.
+            let wx = self.weather_at(pos, ng)
+            let porosity = self.weather_porosity(rough, orm.z)
+            albedo = self.weather_albedo(albedo, wx, porosity)
+            rough = max(self.weather_rough(rough, wx, porosity), 0.045)
+            n = self.weather_normal(n, ng, wx, porosity)
 
             // Light, as DrawScenePbr: AO, SSAO, cascades, local lights.
             let hash = fract(sin(dot(self.world.xy + self.world.zz, vec2(12.9898, 78.233))) * 43758.5453)
             let ao = clamp(self.v_tint.w + (hash - 0.5) * 0.03, 0.0, 1.0)
             let ao_direct = mix(1.0, ao, mix(0.75, 0.35, self.lin_ctl.x))
-            var sao = 1.0
-            if self.ssao_ctl.x > 0.001 {
-                let sp = self.v_spos.xy / max(self.v_spos.w, 0.000001)
-                let suv = vec2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5)
-                sao = 1.0 - (1.0 - self.ssao_map.sample_nearest(suv).x) * self.ssao_ctl.x
+            let sp = self.v_spos.xy / max(self.v_spos.w, 0.000001)
+            let ao_pack = self.screen_ao_pack(vec2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5))
+            let sao = self.screen_ao_ambient(ao_pack)
+            var sun_all = self.screen_ao_contact(ao_pack)
+            if self.csm_p.x >= 0.5 {
+                sun_all = sun_all * self.csm_vis(pos, self.v_csm_n, self.v_csm.w)
             }
-            let sun_all = mix(1.0, self.csm_vis(pos, self.v_csm_n, self.v_csm.w), self.csm_p.x)
             var local = self.v_dl
             if self.cluster_on > 0.5 { local = vec3(0.0, 0.0, 0.0) }
             let sun_lit = self.sun_filled(sun_all, local)
             let l = normalize(self.light_dir)
             let ndl = max(dot(n, l), 0.0)
             let pi_hdr = mix(1.0, 3.14159265, self.lin_ctl.x)
-            let direct = self.sun_color * (ndl * ao_direct * sun_lit)
-            let ambient = self.gi_ambient(pos, n, self.v_ambient) * (ao * sao)
+            let direct = self.sun_color * self.sun_cookie(pos, n) * (ndl * ao_direct * sun_lit)
+            let gi_ambient = self.gi_ambient(pos, n, self.v_ambient)
+            let spec_occ = self.gi_specular_occlusion(gi_ambient, self.v_ambient)
+            let ambient = gi_ambient * self.screen_ao_diffuse(ao_pack, ao, albedo)
             let ndv = max(dot(n, v), 0.0001)
             let refl = n * (2.0 * ndv) - v
 
             var lit = vec3(0.0, 0.0, 0.0)
-            var metal = orm.z
+            var metal = self.weather_metal(orm.z, wx)
             if kind > 3.5 {
                 // Emissive: lamps, lenses, lit posters.
                 let e = orm.y * 3.0 + orm.z * night * 9.0
@@ -182,32 +192,31 @@ script_mod! {
                 // Opaque part: frames, walls, paint base, plain surfaces.
                 if kind > 2.5 {
                     // Paint: metallic flake under the base lobe.
-                    metal = orm.z
+                    metal = self.weather_metal(orm.z, wx)
                 }
                 var fm = metal
-                if is_facade > 0.5 { fm = orm.z * (1.0 - glass) }
+                if is_facade > 0.5 { fm = metal * (1.0 - glass) }
                 let f0 = mix(vec3(0.04, 0.04, 0.04), albedo, fm)
                 let fv = f0 + (vec3(1.0, 1.0, 1.0) - f0) * self.pow5(1.0 - ndv)
-                let spec = self.c_ggx(n, v, l, rough) * pi_hdr
-                let smooth3 = 1.0 - rough
-                let fr = max(vec3(smooth3, smooth3, smooth3), f0)
-                // Rough dielectrics keep little of the grazing sheen (the
-                // split-sum's scale term falls with roughness).
-                let f_env = (f0 + (fr - f0) * self.pow5(1.0 - ndv)) * (1.0 - 0.9 * rough * (1.0 - fm))
-                var env = self.sky_env(normalize(refl), rough)
+                let spec = self.c_ggx(n, v, l, rough) * pi_hdr * self.key_lobe_gain(rough)
+                // The split-sum environment reflectance with the energy the
+                // single-scattering lobe loses on rough metal put back.
+                let dfg = self.brdf_env_dfg(rough, ndv)
+                let f_env = (f0 * dfg.x + dfg.y) * self.brdf_multiscatter(f0, dfg)
+                var env = self.sky_env_lit(normalize(refl), rough, sun_lit)
                 // Streets and pavements (plain) mirror the real sky only: a
                 // hashed skyline of lit windows pasted on the road read as a
                 // printed picture. Glass and paint keep the skyline.
-                if rough < 0.6 && kind > 0.5 { env = self.c_reflect(normalize(refl), rough, night, 1.0 - step(2.5, kind)) }
+                if rough < 0.6 && kind > 0.5 { env = self.c_reflect(normalize(refl), rough, night, 1.0 - step(2.5, kind), sun_lit) }
                 let local_pbr = self.cluster_pbr(pos, n, self.eye.xyz, albedo, rough, fm)
                 lit = albedo * ((1.0 - fm) * (ambient + direct + local * ao_direct))
-                    + direct * spec * fv + env * f_env * (ao * sao) + local_pbr * ao_direct
+                    + direct * spec * fv + env * f_env * (ao * sao * spec_occ) + local_pbr * ao_direct
                 if kind > 2.5 {
                     // Clear coat: a second, near-mirror interface on top.
                     let cf = 0.04 + 0.96 * self.pow5(1.0 - ndv)
-                    let cenv = self.c_reflect(normalize(refl), 0.12, night, 0.0)
-                    let cspec = self.c_ggx(n, v, l, 0.06) * pi_hdr
-                    lit = lit * (1.0 - cf) + (cenv * (ao * sao) + direct * cspec) * cf
+                    let cenv = self.c_reflect(normalize(refl), 0.12, night, 0.0, sun_lit)
+                    let cspec = self.c_ggx(n, v, l, 0.06) * pi_hdr * self.key_lobe_gain(0.12)
+                    lit = lit * (1.0 - cf) + (cenv * (ao * sao * spec_occ) + direct * cspec) * cf
                 }
                 // The reveal faces sideways, out of the sun: mostly sky fill.
                 lit = lit * (1.0 - 0.5 * reveal)
@@ -233,8 +242,8 @@ script_mod! {
                     let grough = clamp(orm.y, 0.03, 1.0)
                     let gf0 = mix(0.04, 0.5, orm.z)
                     let gf = gf0 + (1.0 - gf0) * self.pow5(1.0 - gdv)
-                    let genv = self.c_reflect(normalize(grefl), grough, night, is_facade * (1.0 - step(1.5, kind)))
-                    let gspec = self.c_ggx(gn, v, l, grough) * pi_hdr
+                    let genv = self.c_reflect(normalize(grefl), grough, night, is_facade * (1.0 - step(1.5, kind)), sun_lit)
+                    let gspec = self.c_ggx(gn, v, l, grough) * pi_hdr * self.key_lobe_gain(grough)
                     // What is behind the glass.
                     var room = albedo * (ambient * 0.6)
                     var glow = on * mix(0.3, 0.8, night) * mix(0.45, 1.0, m)
@@ -284,7 +293,7 @@ script_mod! {
                     let cap = max(max(lit.x, max(lit.y, lit.z)) * 3.0, 0.12)
                     let gl = warm * glow
                     room = room + gl * (min(1.0, cap / max(gl.x, 0.0001)) * (1.0 - roomed))
-                    let glass_lit = room * (1.0 - gf) + genv * (gf * ao) + direct * (gspec * gf)
+                    let glass_lit = room * (1.0 - gf) + genv * (gf * ao * spec_occ) + direct * (gspec * gf)
                     lit = mix(lit, glass_lit, glass)
                 } else {
                     let glow = warm * (on * mix(0.3, 0.8, night) * mix(0.45, 1.0, m))

@@ -1,6 +1,6 @@
 #![allow(non_camel_case_types)]
 
-use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
+use std::ffi::{c_int, c_uint, c_void, CStr};
 use std::fmt;
 use std::ptr::{self, NonNull};
 
@@ -89,205 +89,13 @@ pub const CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES:
 pub const CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES:
     cublasLtMatmulPreferenceAttributes_t = 8;
 
-// The CUDA runtime + cuBLAS entry points. Declared through `cuda_ffi!` (see
-// `link_gate.rs`) so that a build without kernels references no `cuda*`
-// symbol at all and still links.
-cuda_ffi! {
-    pub fn cudaGetDeviceCount(count: *mut c_int) -> cudaError_t;
-    pub fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> cudaError_t;
-    pub fn cudaSetDevice(device: c_int) -> cudaError_t;
-    pub fn cudaGetDevice(device: *mut c_int) -> cudaError_t;
-    pub fn cudaMalloc(dev_ptr: *mut *mut c_void, size: usize) -> cudaError_t;
-    pub fn cudaFree(dev_ptr: *mut c_void) -> cudaError_t;
-    pub fn cudaHostAlloc(host_ptr: *mut *mut c_void, size: usize, flags: c_uint) -> cudaError_t;
-    pub fn cudaFreeHost(ptr: *mut c_void) -> cudaError_t;
-    pub fn cudaHostGetDevicePointer(
-        device_ptr: *mut *mut c_void,
-        host_ptr: *mut c_void,
-        flags: c_uint,
-    ) -> cudaError_t;
-    pub fn cudaMemcpyAsync(
-        dst: *mut c_void,
-        src: *const c_void,
-        count: usize,
-        kind: c_int,
-        stream: cudaStream_t,
-    ) -> cudaError_t;
-    pub fn cudaMemsetAsync(
-        dst: *mut c_void,
-        value: c_int,
-        count: usize,
-        stream: cudaStream_t,
-    ) -> cudaError_t;
-    pub fn cudaMemcpy(
-        dst: *mut c_void,
-        src: *const c_void,
-        count: usize,
-        kind: c_int,
-    ) -> cudaError_t;
-    pub fn cudaStreamCreateWithFlags(stream: *mut cudaStream_t, flags: c_uint) -> cudaError_t;
-    pub fn cudaStreamDestroy(stream: cudaStream_t) -> cudaError_t;
-    pub fn cudaStreamSynchronize(stream: cudaStream_t) -> cudaError_t;
-    pub fn cudaEventCreate(event: *mut cudaEvent_t) -> cudaError_t;
-    pub fn cudaEventDestroy(event: cudaEvent_t) -> cudaError_t;
-    pub fn cudaEventRecord(event: cudaEvent_t, stream: cudaStream_t) -> cudaError_t;
-    pub fn cudaStreamWaitEvent(
-        stream: cudaStream_t,
-        event: cudaEvent_t,
-        flags: c_uint,
-    ) -> cudaError_t;
-    pub fn cudaEventSynchronize(event: cudaEvent_t) -> cudaError_t;
-    pub fn cudaEventElapsedTime(ms: *mut f32, start: cudaEvent_t, end: cudaEvent_t) -> cudaError_t;
-    pub fn cudaStreamBeginCapture(stream: cudaStream_t, mode: cudaStreamCaptureMode)
-        -> cudaError_t;
-    pub fn cudaStreamEndCapture(stream: cudaStream_t, graph: *mut cudaGraph_t) -> cudaError_t;
-    pub fn cudaDeviceSynchronize() -> cudaError_t;
-    pub fn cudaGraphInstantiate(
-        graph_exec: *mut cudaGraphExec_t,
-        graph: cudaGraph_t,
-        flags: u64,
-    ) -> cudaError_t;
-    pub fn cudaGraphLaunch(graph_exec: cudaGraphExec_t, stream: cudaStream_t) -> cudaError_t;
-    pub fn cudaGraphDestroy(graph: cudaGraph_t) -> cudaError_t;
-    pub fn cudaGraphExecDestroy(graph_exec: cudaGraphExec_t) -> cudaError_t;
-    pub fn cudaGetErrorString(error: cudaError_t) -> *const c_char;
+// The CUDA runtime's entry points, written over the Driver API (`driver_rt.rs`): the
+// same names and signatures the runtime library exported.
+pub use crate::driver_rt::*;
 
-    pub fn cublasCreate_v2(handle: *mut cublasHandle_t) -> cublasStatus_t;
-    pub fn cublasDestroy_v2(handle: cublasHandle_t) -> cublasStatus_t;
-    pub fn cublasSetStream_v2(handle: cublasHandle_t, stream: cudaStream_t) -> cublasStatus_t;
-    pub fn cublasSetWorkspace_v2(
-        handle: cublasHandle_t,
-        workspace: *mut c_void,
-        workspace_size_in_bytes: usize,
-    ) -> cublasStatus_t;
-    pub fn cublasSgemm_v2(
-        handle: cublasHandle_t,
-        transa: cublasOperation_t,
-        transb: cublasOperation_t,
-        m: c_int,
-        n: c_int,
-        k: c_int,
-        alpha: *const f32,
-        a: *const f32,
-        lda: c_int,
-        b: *const f32,
-        ldb: c_int,
-        beta: *const f32,
-        c: *mut f32,
-        ldc: c_int,
-    ) -> cublasStatus_t;
-    pub fn cublasGemmStridedBatchedEx(
-        handle: cublasHandle_t,
-        transa: cublasOperation_t,
-        transb: cublasOperation_t,
-        m: c_int,
-        n: c_int,
-        k: c_int,
-        alpha: *const c_void,
-        a: *const c_void,
-        atype: cudaDataType,
-        lda: c_int,
-        stride_a: i64,
-        b: *const c_void,
-        btype: cudaDataType,
-        ldb: c_int,
-        stride_b: i64,
-        beta: *const c_void,
-        c: *mut c_void,
-        ctype: cudaDataType,
-        ldc: c_int,
-        stride_c: i64,
-        batch_count: c_int,
-        compute_type: cublasComputeType_t,
-        algo: cublasGemmAlgo_t,
-    ) -> cublasStatus_t;
-    pub fn cublasGemmEx(
-        handle: cublasHandle_t,
-        transa: cublasOperation_t,
-        transb: cublasOperation_t,
-        m: c_int,
-        n: c_int,
-        k: c_int,
-        alpha: *const c_void,
-        a: *const c_void,
-        atype: cudaDataType,
-        lda: c_int,
-        b: *const c_void,
-        btype: cudaDataType,
-        ldb: c_int,
-        beta: *const c_void,
-        c: *mut c_void,
-        ctype: cudaDataType,
-        ldc: c_int,
-        compute_type: cublasComputeType_t,
-        algo: cublasGemmAlgo_t,
-    ) -> cublasStatus_t;
-
-    pub fn cublasLtCreate(handle: *mut cublasLtHandle_t) -> cublasStatus_t;
-    pub fn cublasLtDestroy(handle: cublasLtHandle_t) -> cublasStatus_t;
-    pub fn cublasLtMatmulDescCreate(
-        desc: *mut cublasLtMatmulDesc_t,
-        compute_type: cublasComputeType_t,
-        scale_type: cudaDataType,
-    ) -> cublasStatus_t;
-    pub fn cublasLtMatmulDescDestroy(desc: cublasLtMatmulDesc_t) -> cublasStatus_t;
-    pub fn cublasLtMatmulDescSetAttribute(
-        desc: cublasLtMatmulDesc_t,
-        attr: cublasLtMatmulDescAttributes_t,
-        value: *const c_void,
-        size_in_bytes: usize,
-    ) -> cublasStatus_t;
-    pub fn cublasLtMatrixLayoutCreate(
-        layout: *mut cublasLtMatrixLayout_t,
-        data_type: cudaDataType,
-        rows: u64,
-        cols: u64,
-        ld: i64,
-    ) -> cublasStatus_t;
-    pub fn cublasLtMatrixLayoutDestroy(layout: cublasLtMatrixLayout_t) -> cublasStatus_t;
-    pub fn cublasLtMatmulPreferenceCreate(
-        preference: *mut cublasLtMatmulPreference_t,
-    ) -> cublasStatus_t;
-    pub fn cublasLtMatmulPreferenceDestroy(
-        preference: cublasLtMatmulPreference_t,
-    ) -> cublasStatus_t;
-    pub fn cublasLtMatmulPreferenceSetAttribute(
-        preference: cublasLtMatmulPreference_t,
-        attr: cublasLtMatmulPreferenceAttributes_t,
-        value: *const c_void,
-        size_in_bytes: usize,
-    ) -> cublasStatus_t;
-    pub fn cublasLtMatmulAlgoGetHeuristic(
-        handle: cublasLtHandle_t,
-        operation_desc: cublasLtMatmulDesc_t,
-        a_desc: cublasLtMatrixLayout_t,
-        b_desc: cublasLtMatrixLayout_t,
-        c_desc: cublasLtMatrixLayout_t,
-        d_desc: cublasLtMatrixLayout_t,
-        preference: cublasLtMatmulPreference_t,
-        requested_algo_count: c_int,
-        heuristic_results: *mut cublasLtMatmulHeuristicResult_t,
-        returned_algo_count: *mut c_int,
-    ) -> cublasStatus_t;
-    pub fn cublasLtMatmul(
-        handle: cublasLtHandle_t,
-        operation_desc: cublasLtMatmulDesc_t,
-        alpha: *const c_void,
-        a: *const c_void,
-        a_desc: cublasLtMatrixLayout_t,
-        b: *const c_void,
-        b_desc: cublasLtMatrixLayout_t,
-        beta: *const c_void,
-        c: *const c_void,
-        c_desc: cublasLtMatrixLayout_t,
-        d: *mut c_void,
-        d_desc: cublasLtMatrixLayout_t,
-        algo: *const cublasLtMatmulAlgo_t,
-        workspace: *mut c_void,
-        workspace_size_in_bytes: usize,
-        stream: cudaStream_t,
-    ) -> cublasStatus_t;
-}
+// The cuBLAS and cuBLASLt entry points, over the libraries loaded at run time
+// (`cublas_rt.rs`): the names and signatures the libraries export.
+pub use crate::cublas_rt::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CudaError {
@@ -330,8 +138,12 @@ impl CublasError {
 }
 
 impl fmt::Display for CublasError {
+    /// The code, and when cuBLAS did not load, why: every entry point then answers 1.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "cuBLAS error code {}", self.code)
+        match crate::cublas_rt::load_failure() {
+            Some(why) => write!(f, "cuBLAS error code {} ({why})", self.code),
+            None => write!(f, "cuBLAS error code {}", self.code),
+        }
     }
 }
 
@@ -389,18 +201,115 @@ pub fn set_device(device: i32) -> Result<(), CudaError> {
     unsafe { check(cudaSetDevice(device)) }
 }
 
-pub fn create_non_blocking_stream() -> Result<cudaStream_t, CudaError> {
+/// `cudaDeviceScheduleBlockingSync`: a host thread waiting for the device
+/// sleeps on a sync primitive instead of spinning.
+const CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC: c_uint = 0x04;
+
+/// Waits for the device block (sleep) instead of spinning a CPU core: for a
+/// process that runs models beside other realtime work (a renderer, an
+/// audio engine) and wants its cores back while the GPU computes. Call it
+/// before the first CUDA work of the process; it sets the device's flags.
+pub fn set_blocking_sync() -> Result<(), CudaError> {
+    unsafe { check(cudaSetDeviceFlags(CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC)) }
+}
+
+/// Destroys this process's context on the current device, and with it every
+/// allocation, stream and handle in it: the device memory the context held
+/// is back, and the next CUDA call makes a fresh context (its flags as
+/// set before it, the default otherwise). Only for a process whose every
+/// CUDA user has finished, and whose threads holding CUDA state have ended.
+///
+/// The reset acts on the context the calling thread has current: from a
+/// thread that has made no CUDA call it returns success and resets nothing
+/// (measured). The device is made current first, so any thread can call it.
+pub fn device_reset() -> Result<(), CudaError> {
+    set_device(current_device()?)?;
+    unsafe { check(cudaDeviceReset()) }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CudaStreamPriority {
+    Realtime,
+    Interactive,
+    Background,
+}
+
+impl CudaStreamPriority {
+    /// CUDA calls the numerically smaller (more urgent) endpoint "greatest".
+    pub fn in_range(self, least: c_int, greatest: c_int) -> c_int {
+        match self {
+            Self::Realtime => greatest,
+            Self::Interactive => ((least as i64 + greatest as i64) / 2) as c_int,
+            Self::Background => least,
+        }
+    }
+}
+
+static UI_ACTIVE: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
+thread_local! {
+    static WORKER_PRIORITY: std::cell::Cell<Option<CudaStreamPriority>> = const { std::cell::Cell::new(None) };
+    // Dense workers own their streams and handles. Track the requested tier
+    // even on devices where several tiers collapse onto one driver priority.
+    static BACKGROUND_STREAMS: std::cell::RefCell<std::collections::HashSet<cudaStream_t>> = Default::default();
+    static BLAS_STREAMS: std::cell::RefCell<std::collections::HashMap<cublasHandle_t, cudaStream_t>> = Default::default();
+}
+
+pub fn install_gpu_pacing(ui_active: fn() -> bool) {
+    let _ = UI_ACTIVE.set(ui_active);
+}
+
+pub fn set_worker_priority(tier: CudaStreamPriority) {
+    WORKER_PRIORITY.set(Some(tier));
+}
+
+#[cfg(makepad_ai_cuda_kernels)]
+pub(crate) fn worker_priority(default: CudaStreamPriority) -> Option<CudaStreamPriority> {
+    UI_ACTIVE.get()?;
+    Some(WORKER_PRIORITY.get().unwrap_or(default))
+}
+
+fn pace_group(stream: cudaStream_t) {
+    #[cfg(makepad_ai_cuda_kernels)]
+    if UI_ACTIVE.get().is_some_and(|active| active())
+        && BACKGROUND_STREAMS.with_borrow(|streams| streams.contains(&stream)) {
+        crate::driver_rt::yield_background(stream);
+    }
+    #[cfg(not(makepad_ai_cuda_kernels))]
+    let _ = stream;
+}
+
+fn pace_gemm(handle: cublasHandle_t) {
+    if UI_ACTIVE.get().is_some() {
+        if let Some(stream) = BLAS_STREAMS.with_borrow(|streams| streams.get(&handle).copied()) {
+            pace_group(stream);
+        }
+    }
+}
+
+pub fn create_priority_stream(tier: CudaStreamPriority) -> Result<cudaStream_t, CudaError> {
     let mut stream = ptr::null_mut();
-    unsafe {
-        check(cudaStreamCreateWithFlags(
-            &mut stream,
-            CUDA_STREAM_NON_BLOCKING,
-        ))?;
+    // SAFETY: stream is writable and the caller receives the new owning handle.
+    unsafe { check(cudaStreamCreateForPriority(&mut stream, CUDA_STREAM_NON_BLOCKING, tier))?; }
+    if tier == CudaStreamPriority::Background {
+        BACKGROUND_STREAMS.with_borrow_mut(|streams| streams.insert(stream));
     }
     Ok(stream)
 }
 
+pub fn create_non_blocking_stream() -> Result<cudaStream_t, CudaError> {
+    #[cfg(makepad_ai_cuda_kernels)]
+    if let Some(tier) = worker_priority(CudaStreamPriority::Background) {
+        return create_priority_stream(tier);
+    }
+    let mut stream = ptr::null_mut();
+    unsafe { check(cudaStreamCreateWithFlags(&mut stream, CUDA_STREAM_NON_BLOCKING))?; }
+    Ok(stream)
+}
+
 pub fn destroy_stream(stream: cudaStream_t) -> Result<(), CudaError> {
+    // The owning backend can itself be in a thread-local destructor.
+    let _ = BACKGROUND_STREAMS.try_with(|streams| streams.borrow_mut().remove(&stream));
     unsafe { check(cudaStreamDestroy(stream)) }
 }
 
@@ -432,11 +341,16 @@ pub fn cublas_create() -> Result<cublasHandle_t, CublasError> {
 }
 
 pub fn cublas_destroy(handle: cublasHandle_t) -> Result<(), CublasError> {
+    let _ = BLAS_STREAMS.try_with(|streams| streams.borrow_mut().remove(&handle));
     unsafe { check_cublas(cublasDestroy_v2(handle)) }
 }
 
 pub fn cublas_set_stream(handle: cublasHandle_t, stream: cudaStream_t) -> Result<(), CublasError> {
-    unsafe { check_cublas(cublasSetStream_v2(handle, stream)) }
+    unsafe { check_cublas(cublasSetStream_v2(handle, stream))?; }
+    if UI_ACTIVE.get().is_some() {
+        BLAS_STREAMS.with_borrow_mut(|streams| streams.insert(handle, stream));
+    }
+    Ok(())
 }
 
 pub fn cublas_set_workspace(
@@ -629,7 +543,9 @@ pub unsafe fn cublas_lt_matmul(
             workspace_size_in_bytes,
             stream,
         ))
-    }
+    }?;
+    pace_group(stream);
+    Ok(())
 }
 
 /// Match PyTorch's cuBLASLt heuristic alignment calculation: report the
@@ -666,7 +582,9 @@ pub fn cublas_sgemm(
         check_cublas(cublasSgemm_v2(
             handle, transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc,
         ))
-    }
+    }?;
+    pace_gemm(handle);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -721,7 +639,9 @@ pub unsafe fn cublas_gemm_strided_batched_ex(
             compute_type,
             algo,
         ))
-    }
+    }?;
+    pace_gemm(handle);
+    Ok(())
 }
 
 /// Direct `cublasGemmEx` entry point used when a framework's observable
@@ -771,7 +691,9 @@ pub unsafe fn cublas_gemm_ex(
             compute_type,
             algo,
         ))
-    }
+    }?;
+    pace_gemm(handle);
+    Ok(())
 }
 
 /// cublasGemmEx with caller-typed scalars (COMPUTE_16F requires half alpha/beta).
@@ -790,7 +712,9 @@ pub unsafe fn cublas_gemm_ex_raw(
     unsafe { check_cublas(cublasGemmEx(
         handle, transa, transb, m, n, k, alpha, a, atype, lda, b, btype, ldb,
         beta, c, ctype, ldc, compute_type, algo,
-    )) }
+    )) }?;
+    pace_gemm(handle);
+    Ok(())
 }
 
 /// cublasGemmStridedBatchedEx with caller-typed alpha/beta scalars: compute
@@ -849,7 +773,9 @@ pub unsafe fn cublas_gemm_strided_batched_ex_raw(
             compute_type,
             algo,
         ))
-    }
+    }?;
+    pace_gemm(handle);
+    Ok(())
 }
 
 pub fn device_synchronize() -> Result<(), CudaError> {
@@ -890,7 +816,10 @@ pub fn event_destroy(event: cudaEvent_t) -> Result<(), CudaError> {
 }
 
 pub fn event_record(event: cudaEvent_t, stream: cudaStream_t) -> Result<(), CudaError> {
-    unsafe { check(cudaEventRecord(event, stream)) }
+    unsafe { check(cudaEventRecord(event, stream))?; }
+    // The weight streaming ring records this fence after its last group reader.
+    pace_group(stream);
+    Ok(())
 }
 
 /// Make `stream` wait for `event` (cross-stream ordering, no host sync).
@@ -979,7 +908,9 @@ pub struct CudaGraphExec {
 
 impl CudaGraphExec {
     pub fn launch(&self, stream: cudaStream_t) -> Result<(), CudaError> {
-        unsafe { check(cudaGraphLaunch(self.inner, stream)) }
+        unsafe { check(cudaGraphLaunch(self.inner, stream))?; }
+        pace_group(stream);
+        Ok(())
     }
 }
 
@@ -992,6 +923,34 @@ impl Drop for CudaGraphExec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn priority_mapping_orders_realtime_above_background() {
+        use CudaStreamPriority::*;
+        let priorities = |least, greatest| [Realtime, Interactive, Background]
+            .map(|tier| tier.in_range(least, greatest));
+        assert_eq!(priorities(0, -4), [-4, -2, 0]);
+        assert_eq!(priorities(0, -1), [-1, 0, 0]);
+        assert_eq!(priorities(3, 3), [3; 3]);
+        assert_eq!(priorities(i32::MAX, i32::MIN), [i32::MIN, 0, i32::MAX]);
+        #[cfg(not(makepad_ai_cuda_kernels))]
+        assert_eq!(create_priority_stream(Realtime).unwrap_err().code(), 100);
+    }
+
+    #[cfg(makepad_ai_cuda_kernels)]
+    #[test]
+    fn only_background_streams_take_the_group_yield() {
+        use CudaStreamPriority::*;
+        for tier in [Realtime, Interactive, Background] {
+            let stream = create_priority_stream(tier).unwrap();
+            let background = BACKGROUND_STREAMS.with_borrow(|streams| streams.contains(&stream));
+            assert_eq!(background, tier == Background);
+            if background { crate::driver_rt::yield_background(stream); }
+            synchronize_stream(stream).unwrap();
+            destroy_stream(stream).unwrap();
+            assert!(!BACKGROUND_STREAMS.with_borrow(|streams| streams.contains(&stream)));
+        }
+    }
 
     #[test]
     fn cublas_lt_abi_records_match_cuda_header() {
@@ -1011,10 +970,9 @@ mod tests {
     }
 
     /// A build with no kernels must answer the device questions itself
-    /// rather than call into a CUDA runtime that is not there. If the FFI
-    /// ever stops going through `cuda_ffi!` this test still passes — but the
-    /// build it passes in has already failed to link on Windows, which is
-    /// what makes it worth stating out loud here.
+    /// rather than call into a CUDA driver or library that is not there:
+    /// every entry point is the stub of `cuda_rt!`, and cuBLAS answers 100
+    /// without a library being looked for.
     #[cfg(not(makepad_ai_cuda_kernels))]
     #[test]
     fn a_kernel_less_build_reports_no_device_and_says_why() {
@@ -1025,5 +983,7 @@ mod tests {
             "unhelpful stub message: {}",
             err.message()
         );
+        assert_eq!(cublas_create().unwrap_err().code(), 100, "cuBLAS in a build without kernels");
+        assert!(cublas_runtime().unwrap_err().contains("built without kernels"));
     }
 }
