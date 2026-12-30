@@ -54,7 +54,18 @@ unsafe extern "C" fn module_init(env: napi_env, exports: napi_value) -> napi_val
                 eprintln!("[hal-ohos] the XComponent refused its callbacks");
             }
         }
+        return exports;
     }
+    #[cfg(feature = "ohos-napi-exports")]
+    {
+        // The ability imports the same module as the XComponent. Add the app's
+        // #[napi] functions to its exports without registering another module.
+        extern "C" {
+            fn napi_register_module_v1(env: napi_env, exports: napi_value) -> napi_value;
+        }
+        return napi_register_module_v1(env, exports);
+    }
+    #[cfg(not(feature = "ohos-napi-exports"))]
     exports
 }
 
@@ -112,7 +123,14 @@ unsafe fn undefined(env: napi_env) -> napi_value {
 /// `MAKEPAD_HAL_LOG=1`, as `cargo makepad android run` passes its extras.
 unsafe extern "C" fn start(env: napi_env, info: napi_callback_info) -> napi_value {
     let a = args::<9>(env, info);
-    for line in string(env, a[8]).lines() {
+    // The ability may be launched by another application. Require an
+    // explicit build-time opt-in before forwarding any launch parameters.
+    let launch = if option_env!("MAKEPAD_OHOS_FORWARD_LAUNCH_PARAMETERS") == Some("1") {
+        string(env, a[8])
+    } else {
+        String::new()
+    };
+    for line in launch.lines() {
         if let Some((name, value)) = line.split_once('=').filter(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) {
             std::env::set_var(format!("MAKEPAD_{name}"), value);
         }

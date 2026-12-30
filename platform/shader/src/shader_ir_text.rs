@@ -1098,21 +1098,33 @@ impl<'a> TextCx<'a> {
             }
             Builtin::Unpack2x16Float => {
                 if glsl {
-                    "unpackHalf2x16"
+                    if cfg!(target_env = "ohos") {
+                        "_mp_unpack_half2x16"
+                    } else {
+                        "unpackHalf2x16"
+                    }
                 } else {
                     "unpack2x16float"
                 }
             }
             Builtin::Unpack2x16Unorm => {
                 if glsl {
-                    "unpackUnorm2x16"
+                    if cfg!(target_env = "ohos") {
+                        "_mp_unpack_unorm2x16"
+                    } else {
+                        "unpackUnorm2x16"
+                    }
                 } else {
                     "unpack2x16unorm"
                 }
             }
             Builtin::Unpack2x16Snorm => {
                 if glsl {
-                    "unpackSnorm2x16"
+                    if cfg!(target_env = "ohos") {
+                        "_mp_unpack_snorm2x16"
+                    } else {
+                        "unpackSnorm2x16"
+                    }
                 } else {
                     "unpack2x16snorm"
                 }

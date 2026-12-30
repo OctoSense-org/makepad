@@ -90,6 +90,15 @@ fn draw_sources(output: &mut ShaderOutput, types: &impl crate::shader_types::Sha
         struct_def(&cx, s as u32, &mut done, &mut shared);
     }
     shared.push_str("uint _mp_iter = 0u;\n");
+    #[cfg(target_env = "ohos")]
+    {
+        shared.push_str("float _mp_half_to_float(uint h){ uint s = (h & 0x8000u) << 16u; uint e = (h >> 10u) & 0x1fu; uint m = h & 0x03ffu; if (e == 0u) { return (m == 0u) ? uintBitsToFloat(s) : ((s != 0u ? -1.0 : 1.0) * float(m) * 5.9604644775390625e-8); } if (e == 31u) { return uintBitsToFloat(s | 0x7f800000u | (m << 13u)); } return uintBitsToFloat(s | ((e + 112u) << 23u) | (m << 13u)); }\n");
+        shared.push_str("vec2 _mp_unpack_half2x16(uint u){ return vec2(_mp_half_to_float(u & 0xffffu), _mp_half_to_float(u >> 16u)); }\n");
+        shared.push_str("vec2 _mp_unpack2f16(float x){ return _mp_unpack_half2x16(floatBitsToUint(x)); }\n");
+        shared.push_str("vec2 _mp_unpack_unorm2x16(uint u){ return vec2(float(u & 0xffffu), float((u >> 16u) & 0xffffu)) * (1.0 / 65535.0); }\n");
+        shared.push_str("vec2 _mp_unpack_snorm2x16(uint u){ ivec2 i = ivec2(int(u << 16u), int(u)) >> 16; return clamp(vec2(i) / 32767.0, -1.0, 1.0); }\n");
+    }
+    #[cfg(not(target_env = "ohos"))]
     shared.push_str("vec2 _mp_unpack2f16(float x){ return unpackHalf2x16(floatBitsToUint(x)); }\n");
     shared.push_str("vec4 _mp_unpack4u8(float x){ uint u = floatBitsToUint(x); return vec4(float(u & 0xffu), float((u >> 8u) & 0xffu), float((u >> 16u) & 0xffu), float((u >> 24u) & 0xffu)) * (1.0 / 255.0); }\n");
     shared.push_str("vec4 _mp_unpack_unorm4x8(uint u){ return vec4(float(u & 0xffu), float((u >> 8u) & 0xffu), float((u >> 16u) & 0xffu), float((u >> 24u) & 0xffu)) * (1.0 / 255.0); }\n");

@@ -195,7 +195,7 @@ relax_api::option_layouts! {
     (makepad_apple_sys::ObjcId, u64),
     #[cfg(target_vendor = "apple")]
     (makepad_apple_sys::ObjcId, usize),
-    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
     (makepad_vulkan::vk::Buffer, makepad_vulkan::vk::DeviceMemory, *mut u8, u64),
     (types::Id, [f32; 4]),
     (types::Id, types::Id),
@@ -271,19 +271,19 @@ relax_api::option_layouts! {
     makepad_studio_protocol::PresentableDraw,
     #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     makepad_studio_protocol::shared_framebuf::LinuxVulkanSharedImage,
-    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
     makepad_vulkan::vk::DisplayPlaneAlphaFlagsKHR,
-    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
     makepad_vulkan::vk::Extent2D,
-    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
     makepad_vulkan::vk::Format,
-    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
     makepad_vulkan::vk::ImageView,
-    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
     makepad_vulkan::vk::QueryPool,
-    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
     makepad_vulkan::vk::Sampler,
-    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))]
     makepad_vulkan::vk::Semaphore,
     #[cfg(windows)]
     makepad_windows_sys::Win32::Foundation::HANDLE,

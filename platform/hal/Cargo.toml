@@ -38,7 +38,7 @@ makepad-micro-serde = { path = "../../libs/micro_serde", version = "1.0.0" }
 # media.rs: every backend's audio entry slot (the device thread never locks)
 makepad-lock-free = { path = "../../libs/lock_free", version = "0.1.0" }
 
-[target.'cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))'.dependencies]
+[target.'cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "android"))'.dependencies]
 makepad-vulkan = { path = "../../libs/vulkan", version = "0.1.0" }
 # the Vulkan pipeline compiles run inside the process CPU budget (backend/vulkan/device.rs Compilers)
 makepad-cpu-budget = { workspace = true }
@@ -67,6 +67,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)', 'cfg(relax)'
 [features]
 # the #[relax_api] wrappers and table entries; only the `makepad` loader enables it
 host-shims = []
+# OpenHarmony: chain the app crate's #[napi] exports (napi_register_module_v1) into libmakepad.so
+ohos-napi-exports = []
 
 [dev-dependencies]
 # tests/entries.rs reads the generated #[relax_api] table

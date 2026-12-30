@@ -448,9 +448,6 @@ impl Splash {
         crate::splash_host::set_caps_for_heap(heap_key, self.host_caps.clone());
         crate::splash_host::set_prompts_for_heap(heap_key, self.host_prompts);
         crate::splash_storage::set_quota_for_heap(heap_key, self.storage_quota);
-        if let Some(bytes) = self.memory_bytes {
-            cx.with_script_vm_id(self.vm_id, |vm| vm.bx.heap.set_max_heap_bytes(Some(bytes)));
-        }
         cx.set_splash_vm_time_budget(self.vm_id, self.time_budget);
         self.apply_policy(heap_key);
 
@@ -506,6 +503,13 @@ impl Splash {
                 });
             }
             let (view, body_modules, errors, records) = cx.with_script_vm_id(vm_id, |vm| {
+                if let Some(bytes) = self.memory_bytes {
+                    // Later isolates register UI lazily. Finish the trusted registration
+                    // before metering guest allocations, as on the first mount. The cap
+                    // includes the registered library and is in force before guest code.
+                    vm.expand_lazy_key(id!(prelude));
+                    vm.bx.heap.set_max_heap_bytes(Some(bytes));
+                }
                 // Everything on `mod` that is not the body's own; whatever the run
                 // adds beyond this is the body's.
                 let mut known = module_keys(vm);
