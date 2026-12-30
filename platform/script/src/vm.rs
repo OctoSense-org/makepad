@@ -5756,6 +5756,73 @@ mod tests {
             Some(ScriptTrapOn::Bail(_))
         ));
     }
+
+    #[test]
+    fn destructuring_defaults_keep_operand_stack_balanced() {
+        let mut host = ScriptVmHost::new((), ());
+        let mut vm = plain_vm(&mut host);
+        vm.bx.captured_errors = Some(Vec::new());
+        let code = "\
+let Box = {tag: 0}
+let build = fn(catalog) {
+    let tree = Box {
+        let {agents = [], label = \"fallback\"} = catalog
+        let [first = 10, second = 20] = agents
+        tag: first + second + label.len()
+    }
+    return tree.tag
+}
+build({agents: [3]}) + build({label: \"hi\"})
+;";
+        let result = vm.eval(ScriptMod {
+            file: "destruct-defaults.octoscript".to_owned(),
+            code: code.to_owned(),
+            ..Default::default()
+        });
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+        // (3 + 20 + 8) + (10 + 20 + 2) = 31 + 32 = 63
+        assert_eq!(result.as_number(), Some(63.0), "{result:?}");
+    }
+
+    #[test]
+    fn try_and_ok_valueless_blocks_yield_nil_without_stack_underflow() {
+        let mut host = ScriptVmHost::new((), ());
+        let mut vm = plain_vm(&mut host);
+        vm.bx.captured_errors = Some(Vec::new());
+        let code = "\
+use mod.std.assert
+let out = []
+let run = fn(input) {
+    try {
+        let stored = input
+        if stored != nil && stored.is_object() {
+            let {version = 0, ids = []} = stored
+            if version == 1 {
+                for id in ids { out.push(id) }
+            }
+        }
+    } { out.push(\"err\") }
+    return out.len()
+}
+assert(run({version: 1, ids: [\"a\", \"b\"]}) == 2)
+assert(run(nil) == 2)
+let a = try { let x = 1 } catch { 99 }
+let b = try { assert(false) } {}
+let c = ok { let y = 2 }
+let d = ok { 42 }
+assert(a == nil && b == nil && c == nil && d == 42)
+out.len()
+;";
+        let result = vm.eval(ScriptMod {
+            file: "try-ok-valueless.octoscript".to_owned(),
+            code: code.to_owned(),
+            ..Default::default()
+        });
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(result.as_number(), Some(2.0), "{result:?}");
+    }
 }
 
 impl ScriptVmBase {

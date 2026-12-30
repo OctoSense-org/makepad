@@ -179,6 +179,7 @@ pub(crate) enum State {
         allow_catch: bool,
         canonical_catch: bool,
         protected_was_block: bool,
+        protected_valued: bool,
         try_start: u32,
     },
     TryErrBlock {
@@ -4212,7 +4213,7 @@ impl ScriptParser {
                 return 0;
             }
             State::OkTestExpr { ok_start } => {
-                self.close_ok_test(tokenizer, ok_start, false);
+                self.close_ok_test(tokenizer, ok_start, false, false);
                 return 0;
             }
             State::OkTestBlock {
@@ -4220,11 +4221,11 @@ impl ScriptParser {
                 last_was_sep,
             } => {
                 if tok.is_close_curly() {
-                    self.close_ok_test(tokenizer, ok_start, !last_was_sep);
+                    self.close_ok_test(tokenizer, ok_start, true, !last_was_sep);
                     self.state.push(State::EndExpr);
                     return 1;
                 } else {
-                    self.close_ok_test(tokenizer, ok_start, false);
+                    self.close_ok_test(tokenizer, ok_start, true, false);
                     return 0;
                 }
             }
@@ -4238,6 +4239,7 @@ impl ScriptParser {
                     allow_catch: true,
                     canonical_catch: false,
                     protected_was_block: false,
+                    protected_valued: true,
                     try_start,
                 });
                 return 0;
@@ -4247,7 +4249,10 @@ impl ScriptParser {
                 last_was_sep,
             } => {
                 if tok.is_close_curly() {
-                    if !last_was_sep && self.has_pop_to_me() {
+                    let protected_valued = !last_was_sep
+                        && self.code_len() > try_start + 1
+                        && self.has_pop_to_me();
+                    if protected_valued {
                         self.clear_pop_to_me();
                     }
                     self.set_opcode_args(
@@ -4259,6 +4264,7 @@ impl ScriptParser {
                         allow_catch: true,
                         canonical_catch: false,
                         protected_was_block: true,
+                        protected_valued,
                         try_start,
                     });
                     return 1;
@@ -4272,6 +4278,7 @@ impl ScriptParser {
                         allow_catch: true,
                         canonical_catch: false,
                         protected_was_block: true,
+                        protected_valued: false,
                         try_start,
                     });
                     return 0;
@@ -4281,6 +4288,7 @@ impl ScriptParser {
                 allow_catch,
                 canonical_catch,
                 protected_was_block,
+                mut protected_valued,
                 try_start,
             } => {
                 if allow_catch && id == id!(catch) && !starts_field {
@@ -4288,8 +4296,13 @@ impl ScriptParser {
                     // block ends its final expression with a separator, which
                     // marked it pop-to-me; retain that tail value as the try
                     // value, then repatch the jump after removing the marker.
-                    if protected_was_block && self.has_pop_to_me() {
+                    if !protected_valued
+                        && protected_was_block
+                        && self.code_len() > try_start + 1
+                        && self.has_pop_to_me()
+                    {
                         self.clear_pop_to_me();
+                        protected_valued = true;
                     }
                     self.set_opcode_args(
                         tokenizer,
@@ -4302,9 +4315,18 @@ impl ScriptParser {
                         allow_catch: false,
                         canonical_catch: true,
                         protected_was_block,
+                        protected_valued,
                         try_start,
                     });
                     return 1;
+                }
+                if !protected_valued {
+                    self.push_code(Opcode::NIL_ARM.into(), self.index);
+                    self.set_opcode_args(
+                        tokenizer,
+                        try_start,
+                        OpcodeArgs::from_u32(self.code_len() as u32 - try_start),
+                    );
                 }
                 let err_start = self.code_len() as _;
                 self.push_code(Opcode::TRY_ERR.into(), self.index);
@@ -4324,7 +4346,7 @@ impl ScriptParser {
                 return 0;
             }
             State::TryErrExpr { err_start } => {
-                self.close_try_err(tokenizer, err_start, false);
+                self.close_try_err(tokenizer, err_start, false, false);
                 self.state.push(State::TryOk {
                     err_start,
                     was_block: false,
@@ -4338,14 +4360,14 @@ impl ScriptParser {
                 if tok.is_close_curly() {
                     // Canonical fallback blocks keep their final expression as
                     // the try value even when a separator terminated it.
-                    self.close_try_err(tokenizer, err_start, canonical_catch || !last_was_sep);
+                    self.close_try_err(tokenizer, err_start, true, canonical_catch || !last_was_sep);
                     self.state.push(State::TryOk {
                         err_start,
                         was_block: true,
                     });
                     return 1;
                 } else {
-                    self.close_try_err(tokenizer, err_start, false);
+                    self.close_try_err(tokenizer, err_start, true, false);
                     error!(self, tokenizer, "Expected }} not found");
                     self.state.push(State::TryOk {
                         err_start,
@@ -4393,13 +4415,13 @@ impl ScriptParser {
                 return 0;
             }
             State::TryOkExpr { ok_start } => {
-                self.close_try_ok(tokenizer, ok_start, false);
+                self.close_try_ok(tokenizer, ok_start, false, false);
             }
             State::TryOkBlock {
                 ok_start,
                 last_was_sep,
             } => {
-                self.close_try_ok(tokenizer, ok_start, tok.is_close_curly() && !last_was_sep);
+                self.close_try_ok(tokenizer, ok_start, true, tok.is_close_curly() && !last_was_sep);
                 if tok.is_close_curly() {
                     self.state.push(State::EndExpr);
                     return 1;
@@ -5716,30 +5738,43 @@ impl ScriptParser {
     }
 
     /// The end of an `ok` body: its OK_TEST jumps here, to its OK_END. A block's last value stays
-    /// the body's value (`clear_tail`).
-    fn close_ok_test(&mut self, tokenizer: &ScriptTokenizer, ok_start: u32, clear_tail: bool) {
-        self.set_opcode_args(tokenizer, ok_start, OpcodeArgs::from_u32(self.code_len() - ok_start));
-        if clear_tail && self.has_pop_to_me() {
-            self.clear_pop_to_me();
+    /// the body's value (`clear_tail`), or yields nil when the block left no value.
+    fn close_ok_test(&mut self, tokenizer: &ScriptTokenizer, ok_start: u32, is_block: bool, clear_tail: bool) {
+        if is_block {
+            if self.code_len() > ok_start + 1 && clear_tail && self.has_pop_to_me() {
+                self.clear_pop_to_me();
+            } else {
+                self.push_code(Opcode::NIL_ARM.into(), self.index);
+            }
         }
+        self.set_opcode_args(tokenizer, ok_start, OpcodeArgs::from_u32(self.code_len() - ok_start));
         self.push_code(Opcode::OK_END.into(), self.index);
     }
 
     /// The end of a `try` fallback: a successful try jumps over it, to here.
-    fn close_try_err(&mut self, tokenizer: &ScriptTokenizer, err_start: u32, clear_tail: bool) {
-        if clear_tail && self.has_pop_to_me() {
-            self.clear_pop_to_me();
+    fn close_try_err(&mut self, tokenizer: &ScriptTokenizer, err_start: u32, is_block: bool, clear_tail: bool) {
+        if is_block {
+            if self.code_len() > err_start + 1 && clear_tail && self.has_pop_to_me() {
+                self.clear_pop_to_me();
+            } else {
+                self.push_code(Opcode::NIL_ARM.into(), self.index);
+            }
         }
         self.last_jump_target = self.code_len();
         self.set_opcode_args(tokenizer, err_start, OpcodeArgs::from_u32(self.code_len() - err_start));
     }
 
     /// The end of the `ok` branch of a `try`: its TRY_OK jumps here.
-    fn close_try_ok(&mut self, tokenizer: &ScriptTokenizer, ok_start: u32, clear_tail: bool) {
-        self.set_opcode_args(tokenizer, ok_start, OpcodeArgs::from_u32(self.code_len() - ok_start));
-        if clear_tail && self.has_pop_to_me() {
-            self.clear_pop_to_me();
+    fn close_try_ok(&mut self, tokenizer: &ScriptTokenizer, ok_start: u32, is_block: bool, clear_tail: bool) {
+        if is_block {
+            if self.code_len() > ok_start + 1 && clear_tail && self.has_pop_to_me() {
+                self.clear_pop_to_me();
+            } else {
+                self.push_code(Opcode::NIL_ARM.into(), self.index);
+            }
         }
+        self.last_jump_target = self.code_len();
+        self.set_opcode_args(tokenizer, ok_start, OpcodeArgs::from_u32(self.code_len() - ok_start));
     }
 
     /// `match x {}`: patch the pending IF_ELSE of a previous arm, and the match is nil.
@@ -6016,14 +6051,14 @@ impl ScriptParser {
                 State::BeginStmt { last_was_sep: true } => self.mark_block_sep(),
                 State::ForBlock { code_start } => self.close_for(tokenizer, code_start),
                 State::ForExpr { code_start } => self.close_for_expr(tokenizer, code_start),
-                State::OkTestBlock { ok_start, last_was_sep } => self.close_ok_test(tokenizer, ok_start, !last_was_sep),
-                State::OkTestExpr { ok_start } => self.close_ok_test(tokenizer, ok_start, false),
+                State::OkTestBlock { ok_start, last_was_sep } => self.close_ok_test(tokenizer, ok_start, true, !last_was_sep),
+                State::OkTestExpr { ok_start } => self.close_ok_test(tokenizer, ok_start, false, false),
                 State::TryErrBlock { canonical_catch, err_start, last_was_sep } => {
-                    self.close_try_err(tokenizer, err_start, canonical_catch || !last_was_sep);
+                    self.close_try_err(tokenizer, err_start, true, canonical_catch || !last_was_sep);
                 }
-                State::TryErrExpr { err_start } => self.close_try_err(tokenizer, err_start, false),
-                State::TryOkBlock { ok_start, last_was_sep } => self.close_try_ok(tokenizer, ok_start, !last_was_sep),
-                State::TryOkExpr { ok_start } => self.close_try_ok(tokenizer, ok_start, false),
+                State::TryErrExpr { err_start } => self.close_try_err(tokenizer, err_start, false, false),
+                State::TryOkBlock { ok_start, last_was_sep } => self.close_try_ok(tokenizer, ok_start, true, !last_was_sep),
+                State::TryOkExpr { ok_start } => self.close_try_ok(tokenizer, ok_start, false, false),
                 State::MatchArmPattern { prev_else_start, index, .. } => {
                     self.close_empty_match(tokenizer, prev_else_start, index);
                 }
