@@ -131,7 +131,12 @@ impl KeyboardView {
         if keyboard_height <= 0.0 || !self.owns_ime(cx) {
             return 0.0;
         }
-        let window_inner_size = cx.windows[CxWindowPool::id_zero()].window_geom.inner_size;
+        let window_inner_size = cx
+            .windows
+            .id_iter()
+            .next()
+            .map(|id| cx.windows[id].window_geom.inner_size)
+            .unwrap_or_default();
         if self.keyboard_resize {
             // We only shrink by how far the keyboard reaches up past our bottom edge,
             // so whatever is below us (like a safe area inset) just goes behind it.
