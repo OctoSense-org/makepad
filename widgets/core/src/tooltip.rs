@@ -294,10 +294,13 @@ impl Tooltip {
     }
 
     pub fn hide(&mut self, cx: &mut Cx) {
+        let was_open = self.opened || self.anchor.is_some();
         self.opened = false;
         self.anchor = None;
-        if let Some(draw_list) = &self.draw_list {
-            draw_list.redraw(cx);
+        if was_open {
+            if let Some(draw_list) = &self.draw_list {
+                draw_list.redraw(cx);
+            }
         }
     }
 }

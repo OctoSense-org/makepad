@@ -142,6 +142,8 @@ pub struct GlyphClient {
     /// Glyphs looked up since they were last handed to a draw list (`take_uses`): the keys
     /// the list that is drawing records, so a list kept on screen keeps its glyphs.
     uses: Vec<GlyphUse>,
+    /// Deduplicates repeated glyphs within a single `DrawText` call before handing them to a list.
+    uses_seen: FxHashSet<GlyphUse>,
     /// A lookup since the last `take_uses` drew a stand-in or nothing for a glyph on its way.
     uses_awaited: bool,
     /// Lookups of glyphs on their way that no draw list took (`uses_awaited` at a frame's end).
@@ -235,7 +237,10 @@ impl GlyphClient {
         let sizeless = kind == wire::kind::SLUG;
         let bits = if sizeless { 0 } else { dpxs.to_bits() };
         let key: Key = (local, glyph, kind);
-        self.uses.push([local, glyph as u32, kind]);
+        let use_key = [local, glyph as u32, kind];
+        if self.uses_seen.insert(use_key) {
+            self.uses.push(use_key);
+        }
         let frame = self.frame;
         let mut stand_in = None;
         if let Some(held) = self.ready.get_mut(&key) {
@@ -639,6 +644,7 @@ impl GlyphClient {
 
     /// The glyphs looked up since the last call, for the draw list that drew them.
     pub fn take_uses(&mut self, into: &mut Vec<GlyphUse>) -> bool {
+        self.uses_seen.clear();
         into.append(&mut self.uses);
         std::mem::take(&mut self.uses_awaited)
     }
@@ -682,6 +688,7 @@ impl GlyphClient {
         self.frame += 1;
         // lookups no draw list took (a measurement) are no one's
         self.uses.clear();
+        self.uses_seen.clear();
         self.out_awaited_without_list |= std::mem::take(&mut self.uses_awaited);
         let sweep = self.frame.is_multiple_of(SWEEP_FRAMES);
         let soon = std::mem::take(&mut self.touch_soon);

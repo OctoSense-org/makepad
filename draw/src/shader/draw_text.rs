@@ -640,7 +640,12 @@ fn note_glyph_uses(cx: &mut Cx2d) {
     let fonts = cx.fonts.clone();
     let fonts = fonts.borrow();
     let mut rasterizer = fonts.rasterizer().borrow_mut();
-    if rasterizer.take_glyph_uses(&mut cx.cx.draw_lists[list].glyph_uses) {
+    let before = cx.cx.draw_lists[list].glyph_uses.len();
+    let awaited = rasterizer.take_glyph_uses(&mut cx.cx.draw_lists[list].glyph_uses);
+    if cx.cx.draw_lists[list].glyph_uses.len() != before {
+        cx.cx.draw_lists[list].glyph_uses_deduped = false;
+    }
+    if awaited {
         #[cfg(not(target_arch = "wasm32"))]
         cx.cx.hal_redraw_list_on_glyph_answer(list);
     }

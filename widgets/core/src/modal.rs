@@ -175,6 +175,9 @@ pub struct Modal {
     /// Closed, but still drawn while the backdrop fades out.
     #[rust]
     closing: bool,
+    /// True once this modal has drawn into its popup overlay and still needs a clear pass when closed.
+    #[rust]
+    overlay_active: bool,
     /// Whether the modal holds the sweep lock, on `draw_bg`'s area.
     #[rust]
     locked: bool,
@@ -398,6 +401,11 @@ impl Widget for Modal {
     /// sized by the pass, so its geometry comes from `Walk::fill()` against
     /// that root — never from the slot a parent thought it was handing over.
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, _walk: Walk) -> DrawStep {
+        let show = self.is_open || self.closing;
+        if !show && !self.overlay_active {
+            return DrawStep::done();
+        }
+        self.overlay_active = show;
         let draw_list = self.draw_list.as_mut().unwrap();
         // Tab stays inside an open modal.
         CxDraw::set_nav_trap(cx, draw_list.id(), self.is_open);
@@ -406,7 +414,7 @@ impl Widget for Modal {
 
         // Even an invisible `draw_bg` costs the GPU a full-window pass every frame,
         // so a closed modal leaves its overlay empty.
-        if self.is_open || self.closing {
+        if show {
             // Our overlay doesn't move with the window body when it pans up to keep a focused
             // text input above the soft keyboard, so we pan our content up by the same amount.
             let layout = self.view.layout.with_scroll(dvec2(0.0, cx.keyboard_shift));

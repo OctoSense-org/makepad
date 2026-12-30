@@ -636,7 +636,10 @@ impl Fonts {
             let client = rasterizer.client_mut();
             if client.sweep_due() {
                 // what the live draw lists show is in use, redrawn or not
-                for list in cx.draw_lists.iter_live() {
+                let ids: Vec<_> = cx.draw_lists.id_iter().collect();
+                for id in ids {
+                    let list = &mut cx.draw_lists[id];
+                    list.dedup_glyph_uses();
                     for glyph in &list.glyph_uses {
                         client.retained(*glyph);
                     }
