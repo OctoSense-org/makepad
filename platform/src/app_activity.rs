@@ -24,7 +24,7 @@ impl AppActivity {
     fn active_now(&self) -> bool {
         if cfg!(any(target_os = "ios", target_os = "tvos")) {
             self.resumed
-        } else if cfg!(target_os = "android") {
+        } else if cfg!(any(target_os = "android", target_env = "ohos")) {
             self.resumed && !self.focused.is_empty()
         } else {
             !self.focused.is_empty()
@@ -67,7 +67,7 @@ impl Cx {
     }
 
     /// Mobile: the Activity (UIKit: the app) resumed or paused; it is active or not at once.
-    #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
+    #[cfg(any(target_os = "android", target_env = "ohos", target_os = "ios", target_os = "tvos"))]
     pub(crate) fn app_activity_resumed(&mut self, resumed: bool) {
         self.app_activity.resumed = resumed;
         self.app_activity.losing = false;
@@ -85,7 +85,7 @@ impl Cx {
     }
 }
 
-#[cfg(all(test, not(any(target_os = "android", target_os = "ios", target_os = "tvos", target_arch = "wasm32"))))]
+#[cfg(all(test, not(any(target_os = "android", target_env = "ohos", target_os = "ios", target_os = "tvos", target_arch = "wasm32"))))]
 mod tests {
     use crate::cx::Cx;
     use crate::event::Event;

@@ -21,7 +21,7 @@ fn round_trip(platform: &mut TlsEngine, rust: &mut TlsConn) {
     pump(platform, rust);
     assert!(platform.handshake_done() && rust.handshake_done(), "handshake stalled");
     assert_eq!(platform.native.is_tls12().unwrap(), rust.version() == Some(NegotiatedVersion::Tls12Compat));
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     assert_eq!(rust.cipher_suite_id(), Some(platform.native.negotiated_cipher_suite()));
 
     let mut buf = [0; 8];
@@ -50,13 +50,13 @@ fn platform_client_to_rust_server() {
     let server = rust_server(client, id);
     #[cfg(target_os = "macos")]
     assert_eq!(server.version(), Some(NegotiatedVersion::Tls12Compat));
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     assert_eq!(server.version(), Some(NegotiatedVersion::Tls13));
     #[cfg(target_os = "windows")]
     assert!(matches!(server.version(), Some(NegotiatedVersion::Tls12Compat | NegotiatedVersion::Tls13)));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 #[test]
 fn openssl_clients_with_p256_and_tls12() {
     use crate::backend::linux::socket_stream::{p256_client, tls12_client};
@@ -82,7 +82,7 @@ fn pinned_rust_client_to_platform_tls12_only_server() {
     assert!(!client.resumed());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 #[test]
 fn pinned_rust_client_to_openssl_server() {
     let id = identity();
@@ -95,7 +95,7 @@ fn pinned_rust_client_to_openssl_server() {
     assert_eq!(client.peer_cert_der(), server.server_certificate_der());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 #[test]
 fn rust_client_resumes_an_openssl_ticket() {
     use makepad_os_net::tls13::{TlsClientConfig, TlsHelloProfile};

@@ -61,11 +61,11 @@ pub(crate) fn loop_reps(clip_secs: f64) -> u64 {
     if clip_secs.is_finite() && clip_secs > 0.0 { 1024 } else { 0 }
 }
 
-#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os))))]
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))))]
 use std::time::Instant;
 
 /// `MAKEPAD_TRACE=videoloop` measures the seam between a looping video's end and start.
-#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os))))]
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))))]
 pub(crate) struct LoopSeam {
     #[cfg(target_vendor = "apple")]
     created: Option<Instant>,
@@ -80,7 +80,7 @@ pub(crate) struct LoopSeam {
     last_clock_secs: Option<f64>,
 }
 
-#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os))))]
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))))]
 impl LoopSeam {
     pub(crate) fn new() -> Option<Self> {
         use std::sync::OnceLock;
@@ -107,7 +107,7 @@ impl LoopSeam {
         self.frame_secs = secs.filter(|s| s.is_finite() && *s > 0.0);
     }
 
-    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     pub(crate) fn needs_frame_secs(&self) -> bool {
         self.frame_secs.is_none()
     }
@@ -307,23 +307,23 @@ impl AudioEntry {
 
     // Desktop device backends are inside the HAL. The resident Linux-targeted
     // MakepadOS host crosses a crate boundary with the same callback ABI.
-    #[cfg(not(all(makepad_os, target_os = "linux")))]
+    #[cfg(not(all(makepad_os, target_os = "linux", not(target_env = "ohos"))))]
     pub(crate) fn from_cmd(entry: u64, ctx: u64) -> Option<Self> { Self::registered(entry, ctx) }
-    #[cfg(not(all(makepad_os, target_os = "linux")))]
+    #[cfg(not(all(makepad_os, target_os = "linux", not(target_env = "ohos"))))]
     #[inline]
     pub(crate) fn call(&self, block: &mut AudioBlock) { self.invoke(block) }
 
     /// Capture the submitting app's scope. Zero clears the callback.
     /// # Safety
     /// A nonzero address must be an `AudioFn` accepting this context.
-    #[cfg(all(makepad_os, target_os = "linux"))]
+    #[cfg(all(makepad_os, target_os = "linux", not(target_env = "ohos")))]
     pub unsafe fn from_cmd(entry: u64, ctx: u64) -> Option<Self> { Self::registered(entry, ctx) }
 
     /// Invoke an admitted callback on its device thread.
     /// # Safety
     /// Hold its entry slot. Each plane must be valid for the stated frame count
     /// and the callback and its context must remain live throughout the call.
-    #[cfg(all(makepad_os, target_os = "linux"))]
+    #[cfg(all(makepad_os, target_os = "linux", not(target_env = "ohos")))]
     #[inline]
     pub unsafe fn call(&self, block: &mut AudioBlock) { self.invoke(block) }
 }

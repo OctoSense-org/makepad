@@ -97,7 +97,7 @@
     }
 
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", all(windows, target_pointer_width = "64")))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_env = "ohos", target_vendor = "apple", all(windows, target_pointer_width = "64")))]
     fn real_busy_ui_thread_outlives_confirm_window_and_applies_click() {
         let progress = UiProgressState::new();
         let _turn = progress.enter_turn();
@@ -135,7 +135,7 @@
     }
 
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", all(windows, target_pointer_width = "64")))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_env = "ohos", target_vendor = "apple", all(windows, target_pointer_width = "64")))]
     fn real_parked_ui_thread_fails_fast_with_blocked_reason() {
         let progress = UiProgressState::new();
         let _turn = progress.enter_turn();

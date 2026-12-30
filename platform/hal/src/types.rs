@@ -447,7 +447,7 @@ impl OpenReq {
         match name {
             Ok("headless") => (backend_id::HEADLESS, 0),
             Ok("offscreen") if cfg!(target_vendor = "apple") => (backend_id::METAL, open_flags::OFFSCREEN_WINDOWS),
-            Ok("offscreen") if cfg!(all(target_os = "linux", not(makepad_os))) => (backend_id::AUTO, open_flags::OFFSCREEN_WINDOWS),
+            Ok("offscreen") if cfg!(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))) => (backend_id::AUTO, open_flags::OFFSCREEN_WINDOWS),
             Ok("offscreen") if cfg!(windows) => (backend_id::D3D11, open_flags::OFFSCREEN_WINDOWS),
             // An explicit native backend keeps OS windows for accessibility/automation.
             // MAKEPAD_HIDE_WINDOWS hides the Win32 HWNDs; "offscreen" creates none.
@@ -459,14 +459,14 @@ impl OpenReq {
             Ok("amd") => (backend_id::AMD, window_flags),
             Ok("intel") => (backend_id::INTEL, window_flags),
             Ok("agx") => (backend_id::AGX, window_flags),
-            Ok("gl") if cfg!(all(target_os = "linux", not(makepad_os))) => (backend_id::GL, window_flags | if hidden { open_flags::OFFSCREEN_WINDOWS } else { 0 }),
+            Ok("gl") if cfg!(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))) => (backend_id::GL, window_flags | if hidden { open_flags::OFFSCREEN_WINDOWS } else { 0 }),
             Ok("gl") if cfg!(target_os = "android") => (backend_id::GL, window_flags),
-            Ok("vulkan") if cfg!(all(target_os = "linux", not(makepad_os))) && !hidden => (backend_id::VULKAN, window_flags),
+            Ok("vulkan") if cfg!(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))) && !hidden => (backend_id::VULKAN, window_flags),
             Ok("vulkan") if cfg!(target_os = "android") => (backend_id::VULKAN, window_flags),
             Ok("vulkan") => (backend_id::VULKAN, window_flags | open_flags::OFFSCREEN_WINDOWS),
             _ if cfg!(target_vendor = "apple") && hidden => (backend_id::METAL, open_flags::OFFSCREEN_WINDOWS),
             _ if cfg!(target_vendor = "apple") => (backend_id::METAL, window_flags),
-            _ if cfg!(all(target_os = "linux", not(makepad_os))) => (backend_id::AUTO, if hidden { window_flags | open_flags::OFFSCREEN_WINDOWS } else { window_flags }),
+            _ if cfg!(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))) => (backend_id::AUTO, if hidden { window_flags | open_flags::OFFSCREEN_WINDOWS } else { window_flags }),
             // Vulkan where the device has 1.1, else GLES (`backend::android::open`)
             _ if cfg!(target_os = "android") => (backend_id::AUTO, window_flags),
             _ if cfg!(windows) => (backend_id::D3D11, if hidden { window_flags | open_flags::OFFSCREEN_WINDOWS } else { window_flags }),

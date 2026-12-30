@@ -70,7 +70,7 @@ pub enum DesktopCaptureUpdate {
         width: u32,
         height: u32,
         time_ns: u64,
-        #[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+        #[cfg(any(target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
         surface: Option<crate::screen_capture::ScreenCaptureSurface>,
         bgra: Option<Vec<u8>>,
     },
@@ -182,7 +182,7 @@ extern "C" fn deliver(ctx: usize, kind: u32, data: *const u8, len: usize, a: u32
                 #[cfg(any(
                     all(target_vendor = "apple", not(target_os = "macos")),
                     windows,
-                    target_os = "linux"
+                    all(target_os = "linux", not(target_env = "ohos"))
                 ))]
                 surface: None,
                 #[cfg(target_os = "macos")]

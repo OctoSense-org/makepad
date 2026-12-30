@@ -8,13 +8,13 @@
 
 use crate::stream_encoder::{EncodeTimings, EncodedPacket, EncoderCaps, QpGrid, StreamEncoderOs, StreamTile, StreamTuning, StreamVideoCodec, VideoStreamEncoderOptions};
 use crate::surface::{GpuCompletion, SurfaceHandle};
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 use crate::surface::{SurfaceFormat, SurfaceKind};
 use crate::VideoFileError;
 use makepad_hal::stream_encode as hal;
 #[cfg(any(target_os = "android", test))]
 use std::collections::VecDeque;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 use std::os::fd::IntoRawFd;
 
 fn last_error() -> VideoFileError {
@@ -31,7 +31,7 @@ pub(crate) struct HalStreamEncoder {
     pending_pts: VecDeque<i64>,
     key_wanted: bool,
     /// The next texture picture is a refinement (Linux's).
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     refine_wanted: bool,
     keyint: u32,
     since_key: u32,
@@ -63,7 +63,7 @@ impl HalStreamEncoder {
             #[cfg(target_os = "android")]
             pending_pts: VecDeque::new(),
             key_wanted: true,
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             refine_wanted: false,
             keyint: options.keyint,
             since_key: 0,
@@ -126,7 +126,7 @@ fn take_lagged_packet(pending_pts: &mut VecDeque<i64>, data: Vec<u8>, pts_100ns:
 
 impl StreamEncoderOs for HalStreamEncoder {
     fn caps() -> EncoderCaps {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         return EncoderCaps { engines: hal::hal_stream_encoder_engines().max(1), tiles: true, full_chroma: true, hevc: true };
         #[cfg(target_os = "android")]
         return EncoderCaps { engines: 1, tiles: false, full_chroma: false, hevc: true };
@@ -136,7 +136,7 @@ impl StreamEncoderOs for HalStreamEncoder {
         if matches!(codec, StreamVideoCodec::Vp9 | StreamVideoCodec::Av1) {
             return None;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         {
             let v = hal::hal_stream_encoder_max_size(if full_chroma { hal::FULL_CHROMA } else { 0 } | if codec == StreamVideoCodec::Hevc { hal::HEVC } else { 0 });
             return (v != 0).then(|| [(v >> 32) as u32, v as u32]);
@@ -159,7 +159,7 @@ impl StreamEncoderOs for HalStreamEncoder {
     }
 
     fn encode_picture(&mut self, picture: &crate::GpuPicture, pts_100ns: i64) -> Result<Vec<EncodedPacket>, VideoFileError> {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         return self.encode_nv12(&picture.nv12, pts_100ns);
         #[cfg(target_os = "android")]
         {
@@ -170,7 +170,7 @@ impl StreamEncoderOs for HalStreamEncoder {
 
     /// The tile of a packed NV12 DMA-BUF picture; the GPU waits for `ready`'s sync_file.
     fn encode_surface(&mut self, surface: &SurfaceHandle, tile: StreamTile, ready: &GpuCompletion, pts_100ns: i64) -> Result<Vec<EncodedPacket>, VideoFileError> {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         {
             if surface.kind != SurfaceKind::DmaBuf || surface.format != SurfaceFormat::PackedNv12 {
                 return Err(VideoFileError::new(format!("the stream encoder takes packed NV12 DMA-BUFs, not {surface:?}")));
@@ -195,7 +195,7 @@ impl StreamEncoderOs for HalStreamEncoder {
     }
 
     fn request_refinement(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         {
             self.refine_wanted = true;
         }
@@ -239,7 +239,7 @@ impl Drop for HalStreamEncoder {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     #[test]
     fn live_encoder_sps() {
         for codec in [StreamVideoCodec::H264, StreamVideoCodec::Hevc] {

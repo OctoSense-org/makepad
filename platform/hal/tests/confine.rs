@@ -269,7 +269,7 @@ fn lock_state_is_never_silent() {
         assert_eq!(enter(root), State::TurnedOffAtLaunch, "launch opt-out is reported");
         assert_eq!(fs::read(root.join("fakehome/secret.txt")).unwrap(), b"secret", "launch opt-out leaves files readable");
         env::remove_var("MAKEPAD_CONFINE");
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(all(target_os = "linux", not(target_env = "ohos")), windows))]
         {
             let os = if cfg!(windows) { "Windows" } else { "Linux" };
             assert_eq!(enter(root), State::Unsupported(format!("{os}: the file lock is not built yet")), "the missing OS lock is reported");

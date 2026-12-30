@@ -43,7 +43,7 @@ impl AacStreamEncoder {
     }
 }
 
-#[cfg(all(target_os = "linux", not(makepad_os)))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 #[path = "linux_audio_stream_encoder.rs"]
 mod backend;
 
@@ -51,7 +51,7 @@ mod backend;
 #[path = "apple_audio_stream_encoder.rs"]
 mod backend;
 
-#[cfg(not(all(any(target_os = "macos", target_os = "linux"), not(makepad_os))))]
+#[cfg(not(all(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))), not(makepad_os))))]
 mod backend {
     use super::*;
 

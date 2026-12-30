@@ -4,7 +4,7 @@
 use super::{fingerprint, TlsIdentity};
 #[cfg(any(target_os = "windows", makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
 use super::platform::NativeEngine;
-#[cfg(all(target_os = "linux", not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))))]
 use crate::backend::linux::socket_stream::NativeEngine;
 #[cfg(all(any(target_os = "macos", target_os = "ios", target_os = "tvos"), not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))))]
 use crate::socket_stream::apple_impl::NativeEngine;
@@ -438,7 +438,7 @@ pub(crate) mod tests {
     #[test]
     fn strict_tls_prefers_256_bit_suite_and_pq_group_if_supported() {
         let server_id = identity();
-        #[cfg(all(target_os = "linux", not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))))]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))))]
         {
             use crate::backend::linux::socket_stream::{ERR_clear_error, ERR_peek_error};
             // start() drives the handshake, which clears errors before each SSL call.
@@ -455,7 +455,7 @@ pub(crate) mod tests {
         server.take_ciphertext(&mut flight).unwrap();
         client.feed_ciphertext(&flight).unwrap();
         handshake(&mut client, &mut server);
-        #[cfg(all(target_os = "linux", not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))))]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))))]
         assert_eq!(unsafe { crate::backend::linux::socket_stream::ERR_peek_error() }, 0);
 
         fn word(bytes: &[u8]) -> u16 { u16::from_be_bytes([bytes[0], bytes[1]]) }
@@ -476,7 +476,7 @@ pub(crate) mod tests {
         assert_eq!(suite, 0xC02C);
         #[cfg(all(target_os = "windows", not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))))]
         assert!(matches!(suite, 0x1301..=0x1303 | 0xC02B | 0xC02C | 0xCCA9));
-        #[cfg(any(target_os = "linux", makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
+        #[cfg(any(all(target_os = "linux", not(target_env = "ohos")), makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
         {
             assert_eq!(suite, 0x1302);
             let mut extensions = &hello[suite_pos+5..];

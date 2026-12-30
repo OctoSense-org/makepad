@@ -246,7 +246,7 @@ pub fn verify_p256_sha256(public_point: &[u8], msg: &[u8], sig_der: &[u8]) -> bo
     N.reduce(P.mul(affine_x, ONE), false) == r
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(all(test, any(all(target_os = "linux", not(target_env = "ohos")), target_os = "macos", target_os = "windows")))]
 mod tests {
     use super::*;
     use crate::{digest::hmac_sha256, tls};

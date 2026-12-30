@@ -83,7 +83,7 @@ pub(crate) fn requested() -> bool {
     TERMINATION.pending()
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(all(target_os = "linux", not(target_env = "ohos")), target_os = "macos"))]
 mod native {
     use super::*;
     use std::{
@@ -106,7 +106,7 @@ mod native {
     static FIRST_SIGNAL_NS: AtomicU64 = AtomicU64::new(0);
     const SAME_REQUEST_NS: u64 = 250_000_000;
     /// The clock id differs: 1 on Linux, 6 on Darwin (where 1 is CLOCK_REALTIME-like and not monotonic).
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     const CLOCK_MONOTONIC: c_int = 1;
     #[cfg(target_os = "macos")]
     const CLOCK_MONOTONIC: c_int = 6;
@@ -124,7 +124,7 @@ mod native {
         fn signal(number: c_int, handler: usize) -> usize;
         fn write(fd: c_int, bytes: *const c_void, len: usize) -> isize;
         #[cfg_attr(target_os = "macos", link_name = "__error")]
-        #[cfg_attr(target_os = "linux", link_name = "__errno_location")]
+        #[cfg_attr(all(target_os = "linux", not(target_env = "ohos")), link_name = "__errno_location")]
         fn errno_location() -> *mut c_int;
         fn _exit(status: c_int) -> !;
         fn clock_gettime(clock: c_int, ts: *mut Timespec) -> c_int;

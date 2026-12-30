@@ -96,7 +96,7 @@ fn forget(cfg: &Config, pid: u32) {
 }
 
 /// The start time of a running process; None when there is no such process (or it is a zombie).
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_env = "ohos"))]
 pub fn proc_start(pid: u32) -> Option<u64> {
     if pid == 0 || pid > i32::MAX as u32 {
         return None;
@@ -144,7 +144,7 @@ pub fn proc_start(pid: u32) -> Option<u64> {
 
 /// Other Unix targets (iOS): no start time, only whether the process exists (signal 0 probe;
 /// the process list module is the server binary's, not this library's).
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android", target_os = "macos"))))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android", target_env = "ohos", target_os = "macos"))))]
 pub fn proc_start(pid: u32) -> Option<u64> {
     if pid == 0 || pid > i32::MAX as u32 {
         return None;

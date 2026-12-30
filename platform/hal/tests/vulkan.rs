@@ -292,7 +292,7 @@ fn cull_mode_front_and_back_pixel_guard() {
     assert_eq!(halves(&pixels(&hal, sid, 7), 16), [white, [0, 255, 0, 255]], "only the left half was repainted");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 fn sampled_shader() -> Vec<u8> {
     use makepad_shader::shader_output::TextureType;
     let mut ir = IrModule::new();
@@ -336,7 +336,7 @@ fn sampled_shader() -> Vec<u8> {
         samplers: vec![makepad_hal::spirv::SpirvSampler { filter: 0, address: 1, compare: false, pixel: false, anisotropy: 1 }], sampler_textures: Vec::new(), xr_vertex: Vec::new(), xr_fragment: Vec::new() }.encode()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 #[test]
 fn dmabuf_export_import_second_session_samples_identical_pixels() {
     let (hal, owner) = open();
@@ -411,7 +411,7 @@ fn dmabuf_export_import_second_session_samples_identical_pixels() {
 /// for as long as the device lives, and a batch slot keeps a pool per program for the next frames.
 /// The programs take turns between two shapes: a layout's handle may come back for the other shape,
 /// and a pool of the old shape would not serve it, so each turn's pixels are checked.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 #[test]
 fn programs_that_go_leave_no_descriptor_pools() {
     const TURNS: u32 = 40;
@@ -940,7 +940,7 @@ fn a_live_windows_last_upload_survives_idle() {
 /// bursts the clears go on for longer than a reset slot may idle (5.5 s of the HAL clock, moved
 /// by the test): an app that keeps submitting goes round all its slots, so the second burst
 /// finds the first one's slot.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 #[test]
 fn recurring_bursts_reuse_their_batch_slot() {
     let (hal, info) = open();

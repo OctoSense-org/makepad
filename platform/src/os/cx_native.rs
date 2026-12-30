@@ -1,4 +1,4 @@
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_env = "ohos")))]
 use std::{fs::File, io::Read};
 use {
     crate::cx::Cx,
@@ -77,7 +77,7 @@ fn parse_package_paths(root: &Path, text: &str) -> std::collections::HashMap<Str
 }
 
 /// `crate_name/rest` resolved through the package map, when the crate is in it.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_env = "ohos")))]
 fn source_resource_path(
     packages: &std::collections::HashMap<String, PathBuf>,
     path: &Path,
@@ -105,12 +105,12 @@ pub(crate) fn packaged_resource_path(
         let _ = packages;
         Some(Path::new(&makepad_hal::bundle_resource_dir()?).join(path))
     }
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     {
         let _ = packages;
         Some(path) // the APK asset manager roots these names inside the package
     }
-    #[cfg(not(any(target_os = "ios", target_os = "tvos", target_os = "android", all(target_os = "macos", apple_bundle))))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos", target_os = "android", target_env = "ohos", all(target_os = "macos", apple_bundle))))]
     {
         source_resource_path(packages, Path::new(dep_path)).or_else(|| Some(exe_dir()?.join(path)))
     }
@@ -120,7 +120,7 @@ pub(crate) fn packaged_resource_path(
 /// beside the executable; a layout that keeps the executable in a sibling folder (an AppImage
 /// runs `usr/bin/<app>` with its working directory at `usr/` and resources in `usr/lib/<app>`)
 /// has it under the working directory instead, so that one is taken when only it exists.
-#[cfg(not(any(target_os = "ios", target_os = "tvos", target_os = "android", all(target_os = "macos", apple_bundle))))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos", target_os = "android", target_env = "ohos", all(target_os = "macos", apple_bundle))))]
 pub(crate) fn resolve_package_root(root: &str, exe_dir: Option<&Path>, cwd: Option<&Path>) -> String {
     if Path::new(root).is_absolute() || exe_dir.is_some_and(|dir| dir.join(root).is_dir()) {
         return root.to_owned();
@@ -131,7 +131,7 @@ pub(crate) fn resolve_package_root(root: &str, exe_dir: Option<&Path>, cwd: Opti
         .unwrap_or_else(|| root.to_owned())
 }
 
-#[cfg(all(test, unix, not(any(target_os = "android", target_os = "ios", target_os = "tvos")), not(all(target_os = "macos", apple_bundle))))]
+#[cfg(all(test, unix, not(any(target_os = "android", target_env = "ohos", target_os = "ios", target_os = "tvos")), not(all(target_os = "macos", apple_bundle))))]
 mod tests {
     use super::*;
 
@@ -237,19 +237,19 @@ pub fn read_file_cwd_or_exe_relative(
     packages: &std::collections::HashMap<String, PathBuf>,
     path: impl AsRef<Path>,
 ) -> Option<Vec<u8>> {
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
     fn read(path: &Path) -> Option<Vec<u8>> {
         let mut buffer = Vec::<u8>::new();
         File::open(path).ok()?.read_to_end(&mut buffer).ok()?;
         Some(buffer)
     }
     let path = path.as_ref();
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     {
         let _ = packages;
         return crate::os::hal::read_asset(path.to_str()?);
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
     source_resource_path(packages, path).and_then(|p| read(&p))
         .or_else(|| read(path)).or_else(|| read(&exe_relative_path(path)?))
 }

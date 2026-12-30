@@ -235,9 +235,9 @@ impl StreamEncoderOs for MakepadOsStreamEncoder {
                     }
                 };
                 // Use the same monotonic clock as the scanout queue on MakepadOS.
-                #[cfg(target_os = "linux")]
+                #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
                 let t0 = makepad_hal::clock_ns();
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
                 let t0 = std::time::Instant::now();
                 let Some(is_key) = crate::makepados_hwenc::encode_surface(
                     surface.id,
@@ -254,9 +254,9 @@ impl StreamEncoderOs for MakepadOsStreamEncoder {
                 if gpu_fenced {
                     self.session.get_or_insert_with(|| std::sync::Arc::new(crate::makepados_hwenc::SurfaceSession));
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
                 let encode_us = (makepad_hal::clock_ns().saturating_sub(t0) / 1000).min(u64::from(u32::MAX)) as u32;
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
                 let encode_us = t0.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
                 self.timings = EncodeTimings { copy_us: 0, convert_us: 0, encode_us };
                 if is_key { self.force_idr_hw = false; }

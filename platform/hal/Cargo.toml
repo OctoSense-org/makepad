@@ -45,7 +45,7 @@ makepad-cpu-budget = { workspace = true }
 
 # MakepadOS (`--cfg makepad_os`, set only by its resident JIT image) is a Linux x86-64 build with no
 # desktop under it: it takes the HAL's core and the headless backend, none of these.
-[target.'cfg(all(target_os = "linux", not(makepad_os)))'.dependencies]
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))'.dependencies]
 makepad-dbus-wire = { path = "../../libs/dbus_wire", version = "0.1.0" }
 makepad-atspi = { path = "../../libs/atspi", version = "0.1.0" }
 makepad-zune-jpeg = { path = "../../libs/zune/zune-jpeg", version = "0.5.15" }

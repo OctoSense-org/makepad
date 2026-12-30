@@ -24,13 +24,13 @@ use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 
-#[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+#[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
 use crate::{
     event::game_input::{PressLatch, ForceTarget, GameInputConnectedEvent, GameInputForce, GameInputInfo, GameInputOutput, GameInputState, GamepadHapticCapabilities, GamepadHapticPulse, GamepadState, JoystickState, WheelState},
     game_input::CxGameInputApi,
     makepad_math::Vec2,
 };
-#[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+#[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
 use makepad_hal::media::{game, game_output};
 
 /// A stream's pictures that may wait for the GPU before the stream takes no more. Two frames
@@ -481,7 +481,7 @@ mod picture_tests {
 
 /// The controllers the HAL told the session about, in the HAL's order (the order
 /// `game_input_states` has), with their latest states.
-#[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+#[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
 #[derive(Default)]
 pub(crate) struct GameClient {
     infos: Vec<GameInputInfo>,
@@ -493,12 +493,12 @@ pub(crate) struct GameClient {
     devices: Vec<game::GameDevice>,
 }
 
-#[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+#[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
 impl GameClient {
     // MakepadOS can have a local controller while running a hosted session.
     // Keep Studio's forwarded state as the fallback when the last one leaves.
     fn use_forwarded(&self, hosted: bool) -> bool {
-        if cfg!(makepad_os) { self.devices.is_empty() } else { hosted && !cfg!(target_os = "linux") }
+        if cfg!(makepad_os) { self.devices.is_empty() } else { hosted && !cfg!(all(target_os = "linux", not(target_env = "ohos"))) }
     }
 
     fn output(&self, id: LiveId, session: u32, submit: impl Fn(&makepad_hal::CmdWriter) + Send + Sync + 'static) -> Option<GameInputOutput> {
@@ -542,7 +542,7 @@ impl GameClient {
     }
 }
 
-#[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+#[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
 fn cx_state(s: game::GameState) -> GameInputState {
     match s {
         game::GameState::Gamepad(p) => GameInputState::Gamepad(GamepadState {
@@ -592,13 +592,13 @@ pub(crate) struct InputCtx {
 fn audio_entry_buffer() -> AudioBuffer {
     // Linux and Android transports split every negotiated period into this scratch quantum. Allocate
     // before registering the entry so resize in a realtime callback only changes the length.
-    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     { AudioBuffer::new_with_size(makepad_hal::linux::AUDIO_BLOCK_FRAMES, 2) }
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     { AudioBuffer::new_with_size(makepad_hal::android::AUDIO_BLOCK_FRAMES, 2) }
     // Elsewhere the device picks the period: room for 8192 frames of 8 channels up front, so
     // the callback's resize only changes the length (a larger period grows it once).
-    #[cfg(not(any(all(target_os = "linux", not(makepad_os)), target_os = "android")))]
+    #[cfg(not(any(all(target_os = "linux", not(makepad_os)), target_os = "android", target_env = "ohos")))]
     { AudioBuffer::new_with_size(8192, 8) }
 }
 
@@ -652,7 +652,7 @@ extern "C" fn audio_output_entry(ctx: *mut c_void, block: *mut media::AudioBlock
         let b = unsafe { &mut *block };
         let (frames, channels) = (b.frames as usize, b.channels as usize);
         ctx.buffer.resize(frames, channels);
-        #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
+        #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android", target_env = "ohos"))]
         ctx.buffer.data.fill(0.0);
         (ctx.f)(block_info(b), &mut ctx.buffer);
         for c in 0..channels {
@@ -712,7 +712,7 @@ fn permission_screen_capture_wire_round_trip() {
     assert_eq!(crate::hosted_relay::permission_from_name("screen_capture"), Some(permission_of(code)));
 }
 
-#[cfg(all(test, any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux")))]
+#[cfg(all(test, any(makepad_os, target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(target_env = "ohos")))))]
 #[test]
 fn game_input_device_state_and_force_round_trip() {
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
@@ -752,13 +752,13 @@ fn game_input_device_state_and_force_round_trip() {
     cx.in_makepad_studio = true;
     let remote = GameInputState::Gamepad(GamepadState::default());
     cx.game_input_remote.push(remote.clone());
-    let local = cfg!(any(makepad_os, target_os = "linux"));
+    let local = cfg!(any(makepad_os, all(target_os = "linux", not(target_env = "ohos"))));
     assert_eq!(cx.game_input_state_mut(0).as_deref(), Some(if local { &wheel } else { &remote }));
     cx.hal_media_event(HalEvent::GameDevices { devices: &[] });
     cx.hal_media_event(HalEvent::GameInput { device: id.0, state: &state });
     assert!(cx.game_input_infos().is_empty());
     assert!(cx.game_input_output(id).is_none());
-    assert_eq!(cx.game_input_state(0), if cfg!(all(target_os = "linux", not(makepad_os))) { None } else { Some(&remote) });
+    assert_eq!(cx.game_input_state(0), if cfg!(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))) { None } else { Some(&remote) });
 }
 
 impl Cx {
@@ -768,7 +768,7 @@ impl Cx {
     }
 
     /// A system haptic (`media::haptic_kind::*`).
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     pub(crate) fn hal_haptic(&mut self, kind: crate::cx_api::HapticFeedback) {
         use crate::cx_api::HapticFeedback;
         self.hal.frames.w.haptic(match kind {
@@ -933,9 +933,9 @@ impl Cx {
     /// textures are made here and announced with `VideoYuvTexturesReady`, as every backend does.
     pub(crate) fn hal_prepare_video(&mut self, video_id: LiveId, source: VideoSource, texture: Option<TextureId>, autoplay: bool, looping: bool, camera_preview: CameraPreviewMode) {
         // Linux always delivers camera frames as textures: the preview mode is not consulted
-        #[cfg(all(target_os = "linux", not(makepad_os)))]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         let _ = camera_preview;
-        #[cfg(all(target_os = "linux", not(makepad_os)))]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         if source.is_adaptive_manifest() && std::env::var_os("MAKEPAD_FORCE_SOFTWARE_VIDEO").is_some() {
             self.call_event_handler(&Event::VideoDecodingError(VideoDecodingErrorEvent {
                 video_id, error: "MAKEPAD_FORCE_SOFTWARE_VIDEO cannot decode HLS/DASH manifests; unset it or use a progressive URL".into(),
@@ -962,8 +962,8 @@ impl Cx {
             VideoSource::Camera(input, format) => {
                 // a native preview: a native view shows the camera, no textures. Linux and Android
                 // also deliver camera frames as textures; the other platforms only have the view.
-                #[cfg(any(not(target_os = "linux"), makepad_os))]
-                if camera_preview == CameraPreviewMode::Native || cfg!(not(target_os = "android")) {
+                #[cfg(any(not(all(target_os = "linux", not(target_env = "ohos"))), makepad_os))]
+                if camera_preview == CameraPreviewMode::Native || cfg!(not(any(target_os = "android", target_env = "ohos"))) {
                     self.hal_prepare_camera_preview(video_id, *input, *format);
                     return;
                 }
@@ -1023,7 +1023,7 @@ impl Cx {
                 crate::trace!("media", "VideoPrepared video {video:x} {}x{} {duration_ms} ms seekable {seekable}", size[0], size[1]);
                 if let Some(native) = self.hal.native_videos.get_mut(&LiveId(video)) {
                     // GStreamer owns its negotiation and fallback timing on Linux.
-                    native.owes_picture = !cfg!(all(target_os = "linux", not(makepad_os))) && size[0] > 0 && size[1] > 0;
+                    native.owes_picture = !cfg!(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))) && size[0] > 0 && size[1] > 0;
                     native.settle(std::time::Instant::now());
                 }
                 let (video_tracks, audio_tracks) = media::read_tracks(tracks);
@@ -1068,7 +1068,7 @@ impl Cx {
                 let video_id = LiveId(video);
                 match kind {
                     // the native player failed to prepare: the app's decoder tries
-                    media::video_status::ERROR if self.hal.native_videos.get(&video_id).is_some_and(|n| !matches!(n.source, VideoSource::Camera(..)) && !(cfg!(all(target_os = "linux", not(makepad_os))) && n.source.is_adaptive_manifest())) => {
+                    media::video_status::ERROR if self.hal.native_videos.get(&video_id).is_some_and(|n| !matches!(n.source, VideoSource::Camera(..)) && !(cfg!(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))) && n.source.is_adaptive_manifest())) => {
                         let reason = String::from_utf8_lossy(text).into_owned();
                         self.hal_switch_to_software(video_id, &reason);
                     }
@@ -1144,7 +1144,7 @@ impl Cx {
                 };
                 self.call_event_handler(&Event::PermissionResult(PermissionResult { permission: permission_of(kind), request_id: req as i32, status }));
             }
-            #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+            #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
             HalEvent::GameDevices { devices } => {
                 let list = game::read_devices(devices);
                 let old: Vec<GameInputInfo> = std::mem::take(&mut self.hal.game.infos);
@@ -1189,7 +1189,7 @@ impl Cx {
                     self.call_event_handler(&Event::GameInputConnected(GameInputConnectedEvent::Connected(info)));
                 }
             }
-            #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+            #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
             HalEvent::GameInput { device, state } => {
                 if let (Some(index), Some(state)) = (self.hal.game.infos.iter().position(|i| i.id.0 == device), game::read_state(state)) {
                     let truth = cx_state(state);
@@ -1223,7 +1223,7 @@ impl Cx {
                 crate::screen_capture::deliver_capture_surface(Some(window.index as usize), surface);
             }
             HalEvent::MidiData { .. } => {}
-            #[cfg(all(target_os = "linux", not(makepad_os)))]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
             HalEvent::ScreenSurface { window, size: _, handle } => {
                 let lease = makepad_hal::linux::capture_surface::take_lease(self.hal.frames.w.session(), handle);
                 if lease.found() {
@@ -1238,14 +1238,14 @@ impl Cx {
     }
 }
 
-#[cfg(all(target_os = "linux", not(makepad_os)))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 impl crate::screen_capture::MappedCapture for makepad_hal::linux::capture_surface::CaptureLease {
     fn bytes(&self) -> &[u8] { self.bytes() }
     fn stride(&self) -> usize { self.width() as usize * 4 }
     fn bgra(&self) -> bool { self.bgra() }
 }
 
-#[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+#[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
 impl CxGameInputApi for Cx {
     fn game_input_state(&mut self, index: usize) -> Option<&GameInputState> {
         self.game_input_states().get(index)

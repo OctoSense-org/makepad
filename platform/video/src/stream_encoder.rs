@@ -206,16 +206,16 @@ use crate::makepados_stream_encoder::MakepadOsStreamEncoder as OsStreamEncoder;
 use crate::apple_stream_encoder::AppleStreamEncoder as OsStreamEncoder;
 #[cfg(all(target_os = "windows", not(makepad_os)))]
 use crate::windows_stream_encoder::WindowsStreamEncoder as OsStreamEncoder;
-#[cfg(any(all(target_os = "linux", not(makepad_os)), all(target_os = "android", not(makepad_os))))]
+#[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), all(target_os = "android", not(makepad_os))))]
 use crate::hal_stream_encoder::HalStreamEncoder as OsStreamEncoder;
-#[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android")))]
+#[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(target_env = "ohos")), target_os = "android")))]
 use NoStreamEncoder as OsStreamEncoder;
 
 /// No stream encoder on this platform.
-#[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android")))]
+#[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(target_env = "ohos")), target_os = "android")))]
 pub(crate) enum NoStreamEncoder {}
 
-#[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android")))]
+#[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(target_env = "ohos")), target_os = "android")))]
 impl StreamEncoderOs for NoStreamEncoder {
     fn caps() -> EncoderCaps {
         EncoderCaps { engines: 1, tiles: false, full_chroma: false, hevc: false }
@@ -248,9 +248,9 @@ pub struct VideoStreamEncoder {
     /// The band of its pictures this encoder takes (all of them: `y0` 0, `source_height` its
     /// height).
     tile: StreamTile,
-    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     os: Box<dyn StreamEncoderOs>,
-    #[cfg(not(all(target_os = "linux", not(makepad_os))))]
+    #[cfg(not(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))))]
     os: OsStreamEncoder,
 }
 
@@ -258,7 +258,7 @@ impl VideoStreamEncoder {
     /// Probe the same encoder, dimensions and profile the caller will use.
     /// Opening a codec may allocate native resources. Run on a worker.
     pub fn encodes(options: VideoStreamEncoderOptions) -> bool {
-        #[cfg(all(target_os = "linux", not(makepad_os)))]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         if matches!(options.codec, StreamVideoCodec::Vp9 | StreamVideoCodec::Av1) {
             // GStreamer negotiates the actual encoder profile on the first input.
             let Ok(mut encoder) = Self::new(options) else { return false };
@@ -281,7 +281,7 @@ impl VideoStreamEncoder {
     /// Encode whole NV12 pictures as raw VP8 frames. This dedicated constructor
     /// ignores `options.codec`. On a media worker each push waits for its packet.
     pub fn new_vp8(options: VideoStreamEncoderOptions) -> Result<Self, VideoFileError> {
-        #[cfg(all(target_os = "linux", not(makepad_os)))]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         {
             Self::validate_picture(&options)?;
             let tile = StreamTile { engine: 0, x0: 0, y0: 0, source_height: options.height };
@@ -290,7 +290,7 @@ impl VideoStreamEncoder {
             )?;
             Ok(Self { options, tile, os: Box::new(os) })
         }
-        #[cfg(not(all(target_os = "linux", not(makepad_os))))]
+        #[cfg(not(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))))]
         {
             let _ = options;
             Err(VideoFileError::new("VP8 encoding is unavailable on this platform"))
@@ -342,12 +342,12 @@ impl VideoStreamEncoder {
             return Err(VideoFileError::new("this encoder has no 4:4:4 streams"));
         }
         Self::validate_picture(&options)?;
-        #[cfg(all(target_os = "linux", not(makepad_os)))]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         let os: Box<dyn StreamEncoderOs> = match options.codec {
             StreamVideoCodec::H264 | StreamVideoCodec::Hevc => Box::new(OsStreamEncoder::open(&options, tile, tuning)?),
             StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => Box::new(crate::linux_stream_encoder::LinuxStreamEncoder::open(&options, tile, tuning)?),
         };
-        #[cfg(not(all(target_os = "linux", not(makepad_os))))]
+        #[cfg(not(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))))]
         let os = OsStreamEncoder::open(&options, tile, tuning)?;
         Ok(Self { options, tile, os })
     }

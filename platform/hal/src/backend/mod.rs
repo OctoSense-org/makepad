@@ -8,7 +8,7 @@ pub(crate) mod screen;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn end_run() {
     shell::end_run();
-    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     {
         linux::end_run();
         vulkan::share::copy::end_run();
@@ -20,10 +20,10 @@ pub(crate) fn end_run() {
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod shell;
-#[cfg(any(target_os = "macos", all(target_os = "linux", not(makepad_os))))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))))]
 pub mod main_lag;
 pub mod headless;
-#[cfg(all(target_os = "linux", not(makepad_os)))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 pub mod linux;
 #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 pub mod gl;
@@ -114,7 +114,7 @@ impl WindowRead {
 /// Every backend reports completed frames through `World::frame_done`, including asynchronous
 /// GPU completions, so presenters and parent compositors receive the same notifications.
 pub trait Backend: Send {
-    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     fn dmabuf(&mut self) -> Option<&mut dyn crate::dmabuf::Api> { None }
     /// The completion of everything `session` submitted so far, for a reader outside this
     /// backend (an encoder, another process): [`crate::completion`]. `notify` when it answers.

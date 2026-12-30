@@ -1494,7 +1494,7 @@
     /// (fields 19 and 41 of /proc/thread-self/stat, the thread's /proc/self/task/<tid>/stat), the
     /// QoS rank on Apple targets.
     fn os_priority() -> (i64, i64) {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         {
             let stat = std::fs::read_to_string("/proc/thread-self/stat").expect("the thread's stat reads");
             let fields: Vec<&str> = stat[stat.rfind(')').expect("the stat names its thread") + 2..].split(' ').collect();
@@ -1505,7 +1505,7 @@
         {
             (thread_rank() as i64, 0)
         }
-        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+        #[cfg(not(any(all(target_os = "linux", not(target_env = "ohos")), target_vendor = "apple")))]
         {
             (0, 0)
         }

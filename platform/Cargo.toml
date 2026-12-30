@@ -89,7 +89,7 @@ foldhash = { version = "0.2", path = "../libs/vulkan/foldhash" }
 makepad-core-util = { path = "../libs/core_util", version = "0.1.0" }
 
 # The profiler stream of a native build (src/prof_native.rs), built on the targets that serve it.
-[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+[target.'cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))'.dependencies]
 makepad-prof-stream = { path = "../libs/prof_stream", version = "1.0.0" }
 
 # The process's remote endpoint (`--remote`, `makepad inspect <pid> gpu`); it does not exist on

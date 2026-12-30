@@ -177,7 +177,7 @@ fn tag(aes: &mut impl BlockEncrypt, h: &[u8; 16], nonce: &[u8; 12], aad: &[u8], 
     Ok((hash ^ u128::from_be_bytes(mask)).to_be_bytes())
 }
 
-#[cfg(all(test, any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "windows", target_os = "linux")))]
+#[cfg(all(test, any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos")))))]
 mod tests {
     use super::*;
     use crate::tls::from_hex;

@@ -194,7 +194,7 @@ impl Cx {
             }
         }
         // A pending IME hide needs to know when there's no draw coming to wait for.
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
         if let HalEvent::Lifecycle { kind } = event {
             match kind {
                 makepad_hal::lifecycle::PAUSE => self.hal.activity_paused = true,
@@ -210,9 +210,9 @@ impl Cx {
                 Ok(rec) => self.hal.gpu_prof = Some(rec),
                 Err(error) => crate::error!("hal gpu profile: {error}"),
             },
-            #[cfg(all(target_os = "linux", not(makepad_os)))]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
             HalEvent::HostedNativeOut { bytes } => self.hal_hosted_native_out(bytes),
-            #[cfg(any(not(target_os = "linux"), makepad_os))]
+            #[cfg(any(not(all(target_os = "linux", not(target_env = "ohos"))), makepad_os))]
             HalEvent::HostedNativeOut { .. } => {}
             // ---- pointer
             HalEvent::MouseDown { window, x, y, button, mods } => {
@@ -500,21 +500,21 @@ impl Cx {
             HalEvent::PayloadSize { bytes } => {
                 self.hal.event_arena.ask(bytes as usize);
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             HalEvent::DirectDisplays { window, generation, inventory } => self.hal_display_inventory(window, generation, inventory),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             HalEvent::DirectFrameTiming { window, generation, output, last_present_ns, refresh_interval } => {
                 self.hal_display_timing(window, generation, output, last_present_ns, refresh_interval);
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             HalEvent::DirectDisplayResult { req, command, ok, message } => self.hal_display_result(req, command, ok, message),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             HalEvent::DirectInput { window, mouse_speed, touchpad_speed, natural_scroll_mouse, natural_scroll_touchpad, tap_to_click } => {
                 if self.hal.direct_display.window == Some(window) {
                     crate::linux_input::report([mouse_speed, touchpad_speed], [natural_scroll_mouse, natural_scroll_touchpad], tap_to_click);
                 }
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
             HalEvent::DirectDisplays { .. } | HalEvent::DirectFrameTiming { .. }
                 | HalEvent::DirectDisplayResult { .. } | HalEvent::DirectInput { .. } => {}
             HalEvent::Clipboard { req, supported, content } => {
@@ -557,7 +557,7 @@ impl Cx {
             }
             HalEvent::ImeResize { window, height, open } => {
                 // Every closed report lets the next show go out, even one the checks below ignore.
-                #[cfg(target_os = "android")]
+                #[cfg(any(target_os = "android", target_env = "ohos"))]
                 if !open { self.hal.ime_shown = None; }
                 let window_id = window_id(window);
                 if !self.windows.is_valid(window_id) {
@@ -692,7 +692,7 @@ impl Cx {
             }
             HalEvent::Geom { window, x, y, w, h, dpi, state } => self.hal_window_geom(window_id(window), dvec2(x, y), dvec2(w, h), dpi as f64, state),
             HalEvent::Display { window, dpi, refresh: _ } => {
-                #[cfg(target_os = "android")]
+                #[cfg(any(target_os = "android", target_env = "ohos"))]
                 self.hal_update_android_os_type();
                 let window_id = window_id(window);
                 if self.windows.is_valid(window_id) {
@@ -706,7 +706,7 @@ impl Cx {
                 }
             }
             HalEvent::Chrome { window, x, y, w, h, topmost } => {
-                #[cfg(target_os = "linux")]
+                #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
                 if w > 0.0 && h > 0.0 {
                     if let crate::cx::OsType::LinuxWindow(params) = &mut self.os_type { params.custom_window_chrome = true; }
                 }
@@ -716,7 +716,7 @@ impl Cx {
                     // Do not mix native points into the current layout geometry: it is the
                     // old side of the next change, and repeated Geom events must scale once.
                     self.hal.windows.entry(window_id.0).or_default().chrome = Some((Rect { pos: dvec2(x, y), size: dvec2(w, h) }, topmost));
-                    #[cfg(target_os = "linux")]
+                    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
                     {
                         let window = &mut self.windows[window_id];
                         window.uses_client_side_decorations = w > 0.0 && h > 0.0;
@@ -796,7 +796,7 @@ impl Cx {
                     self.hal.frames.w.drag_reply(window, input::reply::QUERY, answer, fullscreen);
                 }
             }
-            #[cfg(all(target_os = "linux", not(makepad_os)))]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
             HalEvent::AppMessage { message, .. } if message == makepad_hal::wm_socket::HOST_ATTACHED.as_bytes() => {
                 self.call_event_handler(&Event::HostAttached);
             }
@@ -898,15 +898,15 @@ impl Cx {
                     self.call_event_handler(&Event::Background);
                 }
                 makepad_hal::lifecycle::PAUSE => {
-                    #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
+                    #[cfg(any(target_os = "android", target_env = "ohos", target_os = "ios", target_os = "tvos"))]
                     self.app_activity_resumed(false);
                     self.call_event_handler(&Event::Pause);
                 }
                 makepad_hal::lifecycle::RESUME => {
-                    #[cfg(any(target_os = "android", target_os = "ios", target_os = "tvos"))]
+                    #[cfg(any(target_os = "android", target_env = "ohos", target_os = "ios", target_os = "tvos"))]
                     self.app_activity_resumed(true);
                     // Java may cover the surface across a pause, and only a present lifts that.
-                    #[cfg(target_os = "android")]
+                    #[cfg(any(target_os = "android", target_env = "ohos"))]
                     self.redraw_all();
                     self.call_event_handler(&Event::Resume);
                 }
@@ -1134,7 +1134,7 @@ impl Cx {
                         use std::sync::atomic::{AtomicBool, Ordering};
                         static APP_DRAWN: AtomicBool = AtomicBool::new(false);
                         if window_frame { self.hal_window_presented(present_ns, frame); }
-                        #[cfg(all(target_os = "linux", not(makepad_os)))]
+                        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
                         self.hal.frames.w.hosted_presented(window, frame);
                         Self::send_studio_message(crate::studio::AppToStudio::DrawCompleteAndFlip(draw));
                         if !APP_DRAWN.swap(true, Ordering::Relaxed) {
@@ -1142,7 +1142,7 @@ impl Cx {
                         }
                     }
                     // a hosted frame the GPU dropped: nothing to publish, paint it again
-                    #[cfg(all(target_os = "linux", not(makepad_os)))]
+                    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
                     Some(crate::os::hal::HostedDone::Dropped) => self.hal_repaint_all(RepaintAll::FrameDropped),
                     // the HAL presented the window's frame itself (other targets' frames are passes)
                     Some(crate::os::hal::HostedDone::Unknown) | None => if window_frame { self.hal_window_presented(present_ns, frame) },
@@ -1251,9 +1251,9 @@ impl Cx {
                 self.hal.frames.texture_shared(texture, handle);
                 self.redraw_all();
             }
-            #[cfg(not(target_os = "android"))]
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
             HalEvent::GlShare { display, config, context } => self.hal.gl.share = Some([display, config, context]),
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             HalEvent::GlShare { .. } => {}
             HalEvent::TextureImported { texture, ok } => {
                 // Forget the failed binding so a cached plane is imported again.
@@ -1445,7 +1445,7 @@ impl Cx {
             window.windowed_frame = Some((position, inner_size));
         }
         window.os_dpi_factor = Some(dpi);
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         { window.wayland_is_fullscreen = new_geom.is_fullscreen; }
         let mut new_geom = window.native_window_geom_to_layout(new_geom);
         new_geom.safe_area_insets = window.native_safe_area_insets_to_layout(safe);
@@ -1543,7 +1543,7 @@ impl Cx {
         let hook_signal = SignalToUI::check_and_clear_hook_signal();
         let mut did = false;
         if internal_signal || ui_signal {
-            #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "macos", target_os = "windows"))]
+            #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "macos", target_os = "windows"))]
             self.handle_termination_signal();
             self.settle_app_activity();
             self.handle_script_signals();
@@ -1581,7 +1581,7 @@ impl Cx {
 
     /// The app starts: `Event::Startup`, then every backend paints its windows once.
     pub(crate) fn hal_start_ui(&mut self) {
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
         self.hal_update_android_os_type();
         if self.hal.hosted.is_some() {
             Self::send_studio_message(crate::studio::AppToStudio::BeforeStartup);

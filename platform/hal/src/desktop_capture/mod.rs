@@ -2,22 +2,22 @@
 //! of the callback. Neither Rust closures nor their vtables cross the host ABI.
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(not(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(makepad_os)))))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))))]
 mod stub;
 #[cfg(target_os = "macos")]
 use macos as backend;
-#[cfg(not(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(makepad_os)))))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))))]
 use stub as backend;
 
-#[cfg(all(target_os = "linux", not(makepad_os)))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 mod linux;
-#[cfg(all(target_os = "linux", not(makepad_os)))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 use linux as native;
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
 use windows as native;
-#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "windows"))]
+#[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows"))]
 use worker as backend;
 
 pub const DISPLAY: u32 = 0;
@@ -174,11 +174,11 @@ pub fn stop_capture(id: u64) {
     backend::stop_capture(id);
 }
 
-#[cfg(any(target_os = "macos", all(target_os = "linux", not(makepad_os)), target_os = "windows"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows"))]
 pub(crate) use backend::{end_run, session_closed};
 
 /// Common CPU-frame delivery for the Linux and Windows capture workers.
-#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "windows"))]
+#[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows"))]
 mod worker {
     use super::*;
     use crate::{call_scope::Scope, lock};
@@ -481,7 +481,7 @@ mod worker {
         region: Mutex<Region>,
         sink: Mutex<Option<Arc<Sink>>>,
         state: AtomicU8,
-        #[cfg(all(target_os = "linux", not(makepad_os)))]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         portal_socket: Mutex<std::sync::Weak<std::os::unix::net::UnixStream>>,
         thread: OnceLock<thread::Thread>,
     }
@@ -523,7 +523,7 @@ mod worker {
         pub fn frame(&self, frame: &Image) {
             self.send(FRAME, &frame.bytes, frame.size);
         }
-        #[cfg(all(target_os = "linux", not(makepad_os)))]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         pub fn interrupt_portal_on_stop(
             &self,
             fd: std::os::fd::BorrowedFd<'_>,
@@ -542,7 +542,7 @@ mod worker {
             if let Some(thread) = self.thread.get() {
                 thread.unpark();
             }
-            #[cfg(all(target_os = "linux", not(makepad_os)))]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
             if let Some(socket) = lock(&self.portal_socket).upgrade() {
                 let _ = socket.shutdown(std::net::Shutdown::Both);
             }
@@ -587,7 +587,7 @@ mod worker {
                 geometry: None,
             }),
             state: AtomicU8::new(RUNNING),
-            #[cfg(all(target_os = "linux", not(makepad_os)))]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
             portal_socket: Mutex::new(std::sync::Weak::new()),
             thread: OnceLock::new(),
         });

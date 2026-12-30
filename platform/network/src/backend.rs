@@ -12,12 +12,12 @@ use crate::ui_signal::SignalToUI;
 #[path = "backend/linux/web_socket.rs"]
 mod socket_web_socket;
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 mod android;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 #[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
 pub(crate) use self::android::{connect_platform_socket_stream, platform_crypto};
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 pub use self::android::{
     clear_platform_socket_factory, register_platform_crypto, register_platform_socket_factory, PlatformCrypto, PlatformSocketFactory, PlatformSocketStream,
     PlatformTlsServer, PlatformTlsSession,
@@ -26,7 +26,7 @@ pub use self::android::{
 pub mod apple;
 // Linux socket workers are native-only and never compiled into a web app. MakepadOS links no
 // OpenSSL: it takes the unsupported backend.
-#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
+#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android", target_env = "ohos"))]
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 pub mod linux;
 #[cfg(target_arch = "wasm32")]
@@ -238,7 +238,7 @@ pub fn default_backend() -> Arc<dyn NetworkBackend> {
     not(target_arch = "wasm32"),
     not(target_os = "windows"),
     not(any(target_os = "ios", target_os = "macos", target_os = "tvos")),
-    any(all(target_os = "linux", not(makepad_os)), target_os = "android")
+    any(all(target_os = "linux", not(makepad_os)), target_os = "android", target_env = "ohos")
 ))]
 pub fn default_backend() -> Arc<dyn NetworkBackend> {
     linux::create_backend()
@@ -246,7 +246,7 @@ pub fn default_backend() -> Arc<dyn NetworkBackend> {
 
 #[cfg(not(any(
     target_arch = "wasm32",
-    target_os = "android",
+    target_os = "android", target_env = "ohos",
     target_os = "windows",
     all(target_os = "linux", not(makepad_os)),
     target_os = "ios",

@@ -743,16 +743,16 @@ pub(super) fn fetch(req: &Request, url: &ParsedUrl, writer: &mut dyn Write) -> R
     }
     #[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
     {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         use linux_tls::LinuxTls as Tls;
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         use apple_tls::AppleTls as Tls;
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        #[cfg(any(all(target_os = "linux", not(target_env = "ohos")), target_os = "macos", target_os = "ios", target_os = "tvos"))]
         {
             let tcp = tcp_connect(url, &req.cancel, deadline)?;
             exchange(&mut Tls::handshake(tcp, &url.host, &req.cancel, deadline)?)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "tvos")))]
+        #[cfg(not(any(all(target_os = "linux", not(target_env = "ohos")), target_os = "macos", target_os = "ios", target_os = "tvos")))]
         Err(Error::Unsupported)
     }
 }
@@ -1074,7 +1074,7 @@ fn tcp_connect(
     }
 }
 
-#[cfg(all(target_os = "linux", not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))))]
 mod linux_tls {
     use super::{check_watch, remaining, Error, IO_SLICE};
     use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CString};

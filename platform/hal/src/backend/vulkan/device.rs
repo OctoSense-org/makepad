@@ -22,7 +22,7 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub(super) fn error(e: vk::Result) -> String { format!("Vulkan: {e:?}") }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub struct VideoQueue {
     pub family: u32,
     pub queue: vk::Queue,
@@ -58,7 +58,7 @@ pub struct Device {
     /// profiler places its pass times on the HAL clock with them ([`Device::calibrate`]).
     pub calibrated: bool,
     pub extensions: HashSet<String>,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     pub present_wait: bool,
     /// Multiview render passes (Vulkan 1.1 `multiview`, enabled when the device has it).
     pub multiview: bool,
@@ -83,7 +83,7 @@ pub struct Device {
     /// The queue of the GPU's hardware video encoder (VK_KHR_video_encode_queue + H.264), when
     /// it has one: `video_encode::Stream` submits there. Its own lock: video submits never wait
     /// for the graphics queue's.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     pub video_encode: Option<VideoQueue>,
     /// The instance, destroyed after the last device made on it (display peers and a device
     /// that replaced a lost one share it).
@@ -207,7 +207,7 @@ struct Wanted<'a> {
 impl Device {
     /// The process's Vulkan device if a backend made it already (code outside any session,
     /// such as the DMA-BUF copies of `crate::dmabuf::copy`, uses it and never makes one).
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     pub(crate) fn existing() -> Option<Arc<Self>> {
         lock(&SHARED).as_ref().map(|(_, device)| device.clone())
     }
@@ -324,9 +324,9 @@ impl Device {
         let mut wanted = if optional.iter().all(|n| supported(n)) { optional.to_vec() } else { Vec::new() };
         #[cfg(target_os = "android")]
         if supported(vk::KHR_EXTERNAL_SEMAPHORE_FD_NAME) { wanted.push(vk::KHR_EXTERNAL_SEMAPHORE_FD_NAME); }
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         {
             // OPAQUE_FD hosted imports and sync are independent of modifier support.
             if supported(vk::KHR_EXTERNAL_MEMORY_FD_NAME) { wanted.push(vk::KHR_EXTERNAL_MEMORY_FD_NAME); }
@@ -467,12 +467,12 @@ impl Device {
         let video_priorities = [1.0; 4];
         let mut queue_infos = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(family as u32).queue_priorities(&priorities)];
         if let Some(video) = video_family { queue_infos.push(vk::DeviceQueueCreateInfo::default().queue_family_index(video as u32).queue_priorities(&video_priorities[..video_count as usize])); }
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         let video_timestamp_bits = video_family.map_or(0, |f| queues[f].timestamp_valid_bits);
         let queues = queue_infos;
         let mut create = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues).enabled_extension_names(&wanted).enabled_features(&features);
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         if timeline.timeline_semaphore != 0 { create = create.next_physical_device_timeline_semaphore_features(&mut timeline); }
         if pacing { create = create.next_physical_device_present_id_features_khr(&mut present_id)
             .next_physical_device_present_wait_features_khr(&mut present_wait); }
@@ -519,7 +519,7 @@ impl Device {
         });
         let calibrated = calibration.is_some() && raw.table.get_calibrated_timestamps_khr.is_some();
         report_profiling(name, &properties, queue.timestamp_valid_bits, calibrated);
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         let video_encode = video_family.map(|f| VideoQueue { family: f as u32, queue: unsafe { raw.get_device_queue(f as u32, 0) }, timestamp_bits: video_timestamp_bits,
             more: (1..video_count).map(|i| (unsafe { raw.get_device_queue(f as u32, i) }, Mutex::new(()))).collect(), lock: Mutex::new(()), h265, qp_map: has_qp_map });
         if let Some(family) = video_family { if log_enabled() { eprintln!("[hal-vulkan] hardware video encode queue family={family}"); } }
@@ -528,9 +528,9 @@ impl Device {
             queue: unsafe { raw.get_device_queue(family as u32, 0) }, queue_lock: Mutex::new(()), raw, instance: instance.clone(),
             physical, family: family as u32, properties, memory, features, formats,
             timestamp_bits: queue.timestamp_valid_bits, calibrated, extensions, multiview: has_multiview, compute, fdm: has_fdm, msaa, life: life.clone(),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             present_wait: pacing,
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             video_encode,
             pools: Default::default(), blocks: Default::default(), lost: AtomicBool::new(false), starved: AtomicBool::new(false), files_reported: AtomicBool::new(false), rebar_fallback_logged: AtomicBool::new(false), append_route_logged: AtomicBool::new(false), budget: Mutex::new(None),
             ycbcr: has_ycbcr, video_samplers: Mutex::new(Default::default()), unfiltered_samplers: Mutex::new(Default::default()), draw_samplers: Mutex::new(Default::default()),
@@ -670,7 +670,7 @@ impl Device {
 
     /// A display-only peer on another GPU. Rendering remains on the process's compositor
     /// device; this queue only reads imported images and drives that GPU's KMS outputs.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     pub(crate) fn display_peer(owner: Arc<Self>, physical: vk::PhysicalDevice) -> Result<Arc<Self>, String> {
         if physical == owner.physical { return Ok(owner); }
         let instance = &owner.instance;
@@ -714,9 +714,9 @@ impl Device {
             raw, physical, queue_lock: Mutex::new(()), family: family as u32, properties, memory, features, formats,
             // a display peer only scans out: the GPU profiler times the rendering device
             timestamp_bits: queue.timestamp_valid_bits, calibrated: false, extensions, multiview: false, compute: false, fdm: false, msaa: 1, life: owner.life.clone(),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             present_wait: pacing,
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             video_encode: None,
             pools: Default::default(), blocks: Default::default(), lost: AtomicBool::new(false), starved: AtomicBool::new(false), files_reported: AtomicBool::new(false), rebar_fallback_logged: AtomicBool::new(false), append_route_logged: AtomicBool::new(false), budget: Mutex::new(None),
             ycbcr: false, video_samplers: Mutex::new(Default::default()), unfiltered_samplers: Mutex::new(Default::default()), draw_samplers: Mutex::new(Default::default()),

@@ -138,10 +138,10 @@ impl Cx {
     }
 
     pub(crate) fn hal_refresh_video_inputs(&mut self) {
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_env = "ohos")))]
         self.hal.frames.w.video_input(0, media::REFRESH_VIDEO_INPUTS);
         // Android's discovery worker lists on startup and monitors for changes.
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
         self.hal_camera_sync();
     }
 
@@ -325,7 +325,7 @@ impl Cx {
     }
 
     /// A camera preview of a camera (the video is of camera source): the camera runs for it only.
-    #[cfg(any(not(target_os = "linux"), makepad_os))]
+    #[cfg(any(not(all(target_os = "linux", not(target_env = "ohos"))), makepad_os))]
     pub(crate) fn hal_prepare_camera_preview(&mut self, video_id: LiveId, input: VideoInputId, format: VideoFormatId) {
         // the preview overrides slot 0: its frame callbacks are cleared
         *lock(&self.hal.camera.frame_cb[0]) = None;
@@ -503,7 +503,7 @@ mod tests {
         (VideoInputId(LiveId(n)), VideoFormatId(LiveId(n + 100)))
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
     #[test]
     fn refresh_video_inputs_preserves_slots_and_requires_device_io() {
         use crate::{media_api::CxMediaApi, script::HostGrants};

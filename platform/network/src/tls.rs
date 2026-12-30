@@ -32,19 +32,19 @@ use crate::digest::sha256_hash;
 
 #[cfg(any(
     makepad_os, feature = "pure-rust-tls", feature = "makepados",
-    target_os = "linux", target_os = "macos", target_os = "ios", target_os = "tvos",
+    all(target_os = "linux", not(target_env = "ohos")), target_os = "macos", target_os = "ios", target_os = "tvos",
     target_os = "windows",
 ))]
 #[path = "tls_engine.rs"]
 pub(crate) mod engine;
 #[cfg(any(
     makepad_os, feature = "pure-rust-tls", feature = "makepados",
-    target_os = "linux", target_os = "macos", target_os = "ios", target_os = "tvos",
+    all(target_os = "linux", not(target_env = "ohos")), target_os = "macos", target_os = "ios", target_os = "tvos",
     target_os = "windows",
 ))]
 pub use engine::TlsEngine;
 
-#[cfg(all(test, not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")), any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(all(test, not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")), any(all(target_os = "linux", not(target_env = "ohos")), target_os = "macos", target_os = "windows")))]
 #[path = "tls_interop.rs"]
 mod interop;
 
@@ -362,13 +362,13 @@ pub fn is_fleet_endpoint(host_port: &str) -> bool {
 
 /// The process's one OpenSSL setup (no exit handler): what code outside this crate that calls
 /// OpenSSL itself calls first.
-#[cfg(all(target_os = "linux", not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))))]
 pub use crate::backend::linux::socket_stream::init_openssl;
 
 /// Compatibility for callers which link their own OpenSSL on Linux. Resolve
 /// only the library the caller already loaded, without a link dependency here.
 /// The Rust TLS stack never calls this.
-#[cfg(all(target_os = "linux", not(makepad_os), any(feature = "pure-rust-tls", feature = "makepados")))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os), any(feature = "pure-rust-tls", feature = "makepados")))]
 pub fn init_openssl() -> io::Result<()> {
     use std::ffi::{c_char, c_int, c_void};
     unsafe extern "C" {
@@ -391,7 +391,7 @@ pub fn init_openssl() -> io::Result<()> {
 }
 
 /// MakepadOS links no OpenSSL: there is none to set up, and a caller's TLS stops here.
-#[cfg(all(target_os = "linux", makepad_os))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), makepad_os))]
 pub fn init_openssl() -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "MakepadOS links no OpenSSL"))
 }
@@ -758,7 +758,7 @@ pub mod x509 {
         test_tbs(issuer, dns, spki, &san)
     }
 
-    #[cfg(all(test, any(target_os = "linux", target_os = "macos", target_os = "windows"), any(target_os = "linux", feature = "pure-rust-tls", feature = "makepados")))]
+    #[cfg(all(test, any(all(target_os = "linux", not(target_env = "ohos")), target_os = "macos", target_os = "windows"), any(all(target_os = "linux", not(target_env = "ohos")), feature = "pure-rust-tls", feature = "makepados")))]
     pub(crate) fn ca_tbs(issuer: &str, point: &[u8]) -> Vec<u8> {
         let yes = [1, 1, 0xff];
         let ca = seq(&[OID_BASIC_CONSTRAINTS, &yes, &tlv(4, &seq(&[&yes]))]);
@@ -1400,7 +1400,7 @@ impl Write for TlsStream {
 pub(crate) mod platform;
 
 #[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 #[path = "backend/linux/tls_server.rs"]
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 pub(crate) mod platform;
@@ -1411,7 +1411,7 @@ pub(crate) mod platform;
 pub(crate) mod platform;
 
 #[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos")))))]
 mod unsupported_aes {
     use std::{cell::Cell, io};
 
@@ -1434,7 +1434,7 @@ mod unsupported_aes {
 }
 
 #[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 mod platform {
     //! The JIT host's registered provider (Java security on the device: backend/android.rs).
     pub(super) use super::unsupported_aes::{NativeAes128Ecb, NativeAes256Ecb};
@@ -1571,7 +1571,7 @@ pub fn aes256_gcm_backend() -> Option<makepad_os_net::aead_ext::Aes256GcmBackend
 /// One hardware AES block for QUIC header protection.
 #[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
 pub fn aes128_ecb_backend() -> Option<makepad_os_net::crypto::Aes128Ecb> {
-    #[cfg(any(all(makepad_os, target_os = "linux"), all(relax, unix)))]
+    #[cfg(any(all(makepad_os, target_os = "linux", not(target_env = "ohos")), all(relax, unix)))]
     if record_crypto::block().is_some() { return Some(record_crypto::ecb); }
     #[cfg(all(not(relax), any(target_arch = "aarch64", target_arch = "x86_64")))]
     if native_gcm::aes_available() { return Some(native_gcm::ecb); }
@@ -1582,7 +1582,7 @@ pub fn aes128_ecb_backend() -> Option<makepad_os_net::crypto::Aes128Ecb> {
 // lends its own (os/jit_host/src/hw_aes.rs, relax-compiler host_syms.rs).
 #[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))]
 fn aes_gcm_backend<const K: usize>() -> Option<makepad_os_net::crypto::AesGcmBackend<K>> {
-    #[cfg(any(all(makepad_os, target_os = "linux"), all(relax, unix)))]
+    #[cfg(any(all(makepad_os, target_os = "linux", not(target_env = "ohos")), all(relax, unix)))]
     if let Some(backend) = record_crypto::backend() { return Some(backend); }
     #[cfg(all(not(relax), any(target_arch = "aarch64", target_arch = "x86_64")))]
     if native_gcm::available() {
@@ -1595,7 +1595,7 @@ fn aes_gcm_backend<const K: usize>() -> Option<makepad_os_net::crypto::AesGcmBac
 #[path = "../../../os/jit_host/src/hw_aes.rs"]
 mod hw_aes;
 
-#[cfg(any(all(target_os = "linux", makepad_os), all(relax, unix, any(feature = "pure-rust-tls", feature = "makepados")),
+#[cfg(any(all(target_os = "linux", not(target_env = "ohos"), makepad_os), all(relax, unix, any(feature = "pure-rust-tls", feature = "makepados")),
           all(test, feature = "pure-rust-tls", not(relax), any(target_arch = "aarch64", target_arch = "x86_64"))))]
 mod record_crypto {
     use makepad_os_net::crypto::AesGcmBackend;
@@ -1977,7 +1977,7 @@ pub(crate) mod platform {
     target_os = "tvos",
     target_os = "linux",
     target_os = "windows",
-    target_os = "android"
+    target_os = "android", target_env = "ohos"
 )))]
 mod platform {
     pub(super) use super::unsupported_aes::{NativeAes128Ecb, NativeAes256Ecb};
@@ -2038,7 +2038,7 @@ mod platform {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     #[test]
     fn non_strict_server_and_client_handshake() {
         let identity = engine::tests::identity();
@@ -2118,7 +2118,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+#[cfg(all(test, any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos")), target_os = "windows")))]
 mod server_tests {
     use super::*;
     use std::net::TcpListener;
@@ -2131,7 +2131,7 @@ mod server_tests {
         dir
     }
 
-    #[cfg(all(target_os = "linux", feature = "pure-rust-tls", not(makepad_os)))]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "pure-rust-tls", not(makepad_os)))]
     #[test]
     fn rust_clients_to_tls12_only_openssl_server() -> io::Result<()> {
         use crate::blocking_http::{self, Request};

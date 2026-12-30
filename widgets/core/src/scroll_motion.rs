@@ -18,7 +18,7 @@ use std::sync::{
     OnceLock,
 };
 
-static NATIVE_ANDROID_TOUCH: AtomicBool = AtomicBool::new(cfg!(target_os = "android"));
+static NATIVE_ANDROID_TOUCH: AtomicBool = AtomicBool::new(cfg!(any(target_os = "android", target_env = "ohos")));
 
 /// Whether scrolling follows Android's native touch feel: the `OverScroller` fling
 /// spline, a `VelocityTracker` least-squares release velocity, the platform's touch

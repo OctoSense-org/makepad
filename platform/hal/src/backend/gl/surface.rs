@@ -4,9 +4,9 @@
 use crate::Id;
 use std::sync::Arc;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub const PLATFORM_X11: u32 = 0x31D5;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub const PLATFORM_WAYLAND: u32 = 0x31D8;
 pub const PLATFORM_SURFACELESS: u32 = 0x31DD;
 /// Android's default display (`eglGetDisplay`), whose windows are `ANativeWindow`s
@@ -46,10 +46,10 @@ pub trait EglSurfaceSource: Send {
 }
 
 /// Hidden runs and tests: windows are render targets only, the display is the surfaceless one.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub struct Offscreen;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 impl EglSurfaceSource for Offscreen {
     fn display(&self) -> Result<Display, String> {
         Ok(Display { platform: PLATFORM_SURFACELESS, native: 0, visual: 0 })

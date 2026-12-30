@@ -47,7 +47,7 @@ impl PlatformClass {
     pub const fn current() -> Self {
         if cfg!(target_arch = "wasm32") {
             Self::Web
-        } else if cfg!(any(target_os = "ios", target_os = "tvos", target_os = "android")) {
+        } else if cfg!(any(target_os = "ios", target_os = "tvos", target_os = "android", target_env = "ohos")) {
             Self::Mobile
         } else {
             Self::Desktop

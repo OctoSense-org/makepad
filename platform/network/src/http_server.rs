@@ -1276,7 +1276,7 @@ mod tests {
         assert_eq!(calls.try_iter().collect::<Vec<_>>(), [(thread::current().id(), Err(()))], "a failed send reports failure once before returning");
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos")), target_os = "macos", target_os = "windows"))]
     #[test]
     fn http_server_serves_over_tls() {
         use crate::tls::{fingerprint, generate_p256, TlsIdentity, TlsServer};

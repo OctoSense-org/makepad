@@ -694,7 +694,7 @@ impl Cx {
             {
                 // A crate resource already carries its resolved file path. Android reads APK
                 // assets through get_dependency above. Raw file resources require an unpackaged app.
-                if !is_packaged || (!cfg!(target_os = "android") && res.dependency_path.is_some()) {
+                if !is_packaged || (!cfg!(any(target_os = "android", target_env = "ohos")) && res.dependency_path.is_some()) {
                     if let Some(result) = load_file_direct(&res.abs_path) {
                         res.data = match result {
                             Ok(data) => CxScriptResourceData::Loaded(data),

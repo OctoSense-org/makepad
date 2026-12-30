@@ -30,7 +30,7 @@ pub mod android {
     };
 }
 /// The Linux backend's media items the platform crate and the camera example use.
-#[cfg(all(target_os = "linux", not(makepad_os)))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 pub mod linux {
     pub use crate::backend::linux::media::{capture_surface, v4l2_camera, AUDIO_BLOCK_FRAMES};
 }
@@ -52,7 +52,7 @@ pub use backend::WindowRead;
 /// provided-crate check requires of code that reaches the session table and the font service.
 #[cfg(makepad_os)]
 pub use backend::{exec, Backend, Pixels, SessionNotify};
-#[cfg(all(target_os = "linux", not(makepad_os)))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 pub mod dmabuf;
 /// Shared textures outside any session on Windows (frame rings): a producer's copy or upload
 /// into a slot a host shared, a slot read back.
@@ -61,7 +61,7 @@ pub use backend::windows::d3d11::share_copy as shared_texture;
 pub mod spirv;
 pub mod hlsl;
 pub mod glsl;
-#[cfg(all(target_os = "linux", not(makepad_os)))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 pub mod gl_interop;
 pub mod automation;
 pub mod buffers;
@@ -79,22 +79,22 @@ pub mod drag_promise;
 pub mod direct;
 pub mod display_profiles;
 pub mod user_input;
-#[cfg(all(target_os = "linux", not(makepad_os)))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 pub mod wide_desktop;
-#[cfg(all(target_os = "linux", not(makepad_os)))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 pub mod wm_socket;
 /// Descriptor I/O over Unix sockets: hosted clients and hosts, and frame rings (app_host).
-#[cfg(all(target_os = "linux", not(makepad_os)))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 pub mod linux_ipc;
-#[cfg(all(target_os = "linux", not(makepad_os)))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 pub mod hosted_ipc;
 /// The native-layer bridge used by process-hosted Cx; the WM HAL shell uses it directly.
-#[cfg(all(target_os = "linux", not(makepad_os)))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 pub use backend::linux::wm::native as hosted_native;
 /// The WM connection kept across an exec of a WM-hosted process (a restart into a rebuilt
 /// makepad): the next image resumes on it as the same client and window.
-#[cfg(all(target_os = "linux", not(makepad_os)))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 pub use backend::linux::wm::{prepare_exec as wm_prepare_exec, undo_exec as wm_undo_exec};
 pub mod cmds;
 #[cfg(test)]
@@ -147,7 +147,7 @@ pub use backend::apple::media::{can_play_type, video_h264_probe};
 /// stacking and its focus (the exec restart).
 #[cfg(target_os = "macos")]
 pub use backend::apple::appkit::restack_handover;
-#[cfg(all(target_os = "linux", not(makepad_os)))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 pub use backend::linux::media::can_play_type;
 #[cfg(target_os = "android")]
 pub use backend::android::media::can_play_type;
@@ -167,7 +167,7 @@ relax_api::option_layouts! {
     (),
     #[cfg(target_os = "android")]
     (*mut core::ffi::c_void, *mut core::ffi::c_void),
-    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     (*mut backend::linux::media::gstreamer_sys::GstElement, *mut backend::linux::media::gstreamer_sys::GstElement),
     #[cfg(all(target_os = "ios", target_arch = "aarch64"))]
     (*mut u8, usize),
@@ -222,7 +222,7 @@ relax_api::option_layouts! {
     (usize, u32),
     (usize, u32, i32),
     (usize, u64),
-    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     *mut backend::linux::media::pulse_sys::pa_threaded_mainloop,
     #[cfg(target_os = "android")]
     [f32; 2],
@@ -249,9 +249,9 @@ relax_api::option_layouts! {
     backend::apple::media::ar::Rows,
     #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
     backend::gl::surface::Display,
-    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     backend::vulkan::share::OpaqueMemory,
-    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     backend::vulkan::share::copy::Layout,
     lease::Held,
     makepad_a11y::NodeId,
@@ -260,9 +260,9 @@ relax_api::option_layouts! {
     makepad_apple_sys::IOSurfaceRef,
     #[cfg(target_vendor = "apple")]
     makepad_apple_sys::ObjcId,
-    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     makepad_studio_protocol::PresentableDraw,
-    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     makepad_studio_protocol::shared_framebuf::LinuxVulkanSharedImage,
     #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
     makepad_vulkan::vk::DisplayPlaneAlphaFlagsKHR,
@@ -321,12 +321,12 @@ relax_api::option_layouts! {
     #[cfg(target_os = "android")]
     types::XrHeadAt,
     types::XrPose,
-    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     wide_desktop::SliceRect,
     window_controls::HostCaption,
     window_controls::HostedAppFrame,
     window_controls::HostedResize,
-    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     wm_socket::Versions,
 }
 
@@ -960,14 +960,14 @@ static GLOBAL: OnceLock<Arc<Hal>> = OnceLock::new();
 /// process that ends that way stopped the HAL already (a native app's `run_app`), or hosts it
 /// (the JIT, whose own exit work still draws and reads the run's window: stopped first, the runs
 /// of `makepad run` ended with 1).
-#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "macos"))]
+#[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "macos"))]
 fn before_exit_at_exit() {
     extern "C" { fn atexit(f: extern "C" fn()) -> i32; }
     extern "C" fn at_exit() { if let Some(hal) = GLOBAL.get() { hal.before_exit(); } }
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| { unsafe { atexit(at_exit) }; });
 }
-#[cfg(not(any(all(target_os = "linux", not(makepad_os)), target_os = "macos")))]
+#[cfg(not(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "macos")))]
 fn before_exit_at_exit() {}
 
 #[relax_api::relax_api(loader = "the loader's HAL: JIT code reaches it through the `hal_*` ops")]
@@ -1046,7 +1046,7 @@ impl Hal {
     }
 
     fn open_as(&self, req: &OpenReq, caps: Caps, trusted: bool, host_session: bool) -> HalInfo {
-        #[cfg(all(target_os = "linux", not(makepad_os)))]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         backend::linux::atspi::start();
         let mut req_val = *req;
         let auxiliary = !host_session && req_val.flags & open_flags::AUXILIARY != 0;
@@ -1102,12 +1102,12 @@ impl Hal {
                     { *backend::shell::snapshot() = backend::shell::Snapshot::new("headless", "no registered backend available".into()); }
                     Some(Box::new(Headless::default()))
                 }
-                #[cfg(all(target_os = "linux", not(makepad_os)))]
+                #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
                 backend_id::AUTO => match backend::linux::open(req.flags, wake.clone(), sessions.clone(), notify.clone()) {
                     Ok(b) => Some(b),
                     Err(e) => { eprintln!("[hal] {e}"); None }
                 },
-                #[cfg(all(target_os = "linux", not(makepad_os)))]
+                #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
                 backend_id::GL => match backend::gl::GlBackend::new(req.flags, wake.clone(), notify.clone()) {
                     Ok(gl) => Some(Box::new(gl)),
                     Err(e) => {
@@ -1128,7 +1128,7 @@ impl Hal {
                     Ok(d) => Some(Box::new(d)),
                     Err(e) => { eprintln!("[hal-d3d11] {e}"); None }
                 },
-                #[cfg(all(target_os = "linux", not(makepad_os)))]
+                #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
                 backend_id::VULKAN => match backend::vulkan::Vulkan::new(req.flags, sessions.clone(), notify.clone()) {
                     Ok(v) => Some(Box::new(v)),
                     Err(e) => { eprintln!("[hal-vulkan] {e}"); None }
@@ -1163,7 +1163,7 @@ impl Hal {
                     #[cfg(not(target_arch = "wasm32"))]
                     if b.info().backend != backend_id::HEADLESS {
                         let offscreen = req.flags & open_flags::OFFSCREEN_WINDOWS != 0;
-                        if offscreen || !cfg!(all(target_os = "linux", not(makepad_os))) {
+                        if offscreen || !cfg!(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))) {
                             *backend::shell::snapshot() = if offscreen {
                                 backend::shell::Snapshot::new("offscreen", "hidden windows: no shell or WM".into())
                             } else {
@@ -1285,7 +1285,7 @@ impl Hal {
         drop(guard);
         self.sig.notify(&targets);
         for (id, relaunched) in closed {
-            #[cfg(any(target_os = "macos", all(target_os = "linux", not(makepad_os)), target_os = "windows"))]
+            #[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows"))]
             desktop_capture::session_closed(id);
             if !relaunched {
                 lock(&self.sig.signal).forget(id);
@@ -1510,7 +1510,7 @@ impl Hal {
                         backend::exec::free_retired_surfaces(gpu, &mut st.world);
                     }
                     xr_remote::drain_events(sid, &mut st.world);
-                    #[cfg(all(target_os = "linux", not(makepad_os)))]
+                    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
                     hosted_native::drain_events(sid, &mut st.world);
                     // glyphs the font workers finished go to the atlas and to the sessions
                     if let Some(gpu) = b.host_gpu() {
@@ -2011,7 +2011,7 @@ pub fn expect_main_loop() {
 #[cfg(not(target_arch = "wasm32"))]
 #[relax_api::relax_api]
 pub fn end_run() {
-    #[cfg(any(target_os = "macos", all(target_os = "linux", not(makepad_os)), target_os = "windows"))]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows"))]
     desktop_capture::end_run();
     completion::end_run();
     framecap::end_run();
@@ -2096,7 +2096,7 @@ mod main_loop {
 }
 
 /// The Linux shell owns the display connection and all native window objects.
-#[cfg(all(target_os = "linux", not(makepad_os)))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 mod main_loop {
     pub use super::backend::linux::{expect_main_loop as expect, run_main_loop as run, stop_main_loop as stop};
     pub use super::backend::linux::host_dark;
@@ -2110,7 +2110,7 @@ mod main_loop {
     pub use super::backend::windows::win32::{expect_main_loop as expect, host_dark, launch, run_main_loop as run, screens, stop_main_loop as stop};
 }
 
-#[cfg(not(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os)), windows)))]
+#[cfg(not(any(target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), windows)))]
 mod main_loop {
     use std::sync::{Condvar, Mutex};
 

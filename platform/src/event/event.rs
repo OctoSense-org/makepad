@@ -310,11 +310,11 @@ pub enum Event {
     /// A reply to `Cx::read_clipboard`, routed by its request id.
     Clipboard(crate::clipboard_read::ClipboardEvent),
     /// Acceptance/error from a queued direct-display control request.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     LinuxDisplayResult(crate::linux_display::LinuxDisplayResultEvent),
     /// The direct displays' inventory changed (`Cx::linux_display_snapshot`): a monitor came
     /// or went, its modes were read, or a mode, arrangement or pacing took.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     LinuxDisplays,
     TextRangeReplace(TextRangeReplaceEvent),
     TextCopy(TextClipboardEvent),
@@ -625,9 +625,9 @@ impl Event {
             Self::PhysicalKeyboard(_) => 68,
             Self::TextInput(_) => 34,
             Self::Clipboard(_) => 85,
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             Self::LinuxDisplayResult(_) => 86,
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             Self::LinuxDisplays => 104,
             Self::MousePointerLockChanged(_) => 105,
             Self::TextRangeReplace(_) => 35,

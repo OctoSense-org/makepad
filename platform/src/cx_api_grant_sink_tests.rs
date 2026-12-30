@@ -266,7 +266,7 @@
         cx.repin_mouse_pointer();
         cx.set_native_appearance(NativeAppearance::Dark);
         assert_ne!(cx.display_context.native_appearance, Some(NativeAppearance::Dark), "denied appearance changed host state");
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
         assert!(!cx.activate_process(1), "denied process activation reported success");
         cx.quit();
         assert!(!cx.request_quit(QuitReason::App), "denied quit request reported handled");

@@ -123,14 +123,14 @@ impl DecodedFrame {
 
 /// A stream decoder's spare NV12 picture buffers, given back by its caller with `recycle`. A CPU
 /// picture takes a spare when there is one, and a new buffer (counted in `allocated`) when not.
-#[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "android", target_os = "linux", makepad_os, feature = "makepados-bridge"))]
+#[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos")), makepad_os, feature = "makepados-bridge"))]
 #[derive(Default)]
 pub(crate) struct PictureBuffers {
     spares: Vec<Vec<u8>>,
     pub(crate) allocated: u64,
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "android", target_os = "linux", makepad_os, feature = "makepados-bridge"))]
+#[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos")), makepad_os, feature = "makepados-bridge"))]
 impl PictureBuffers {
     pub(crate) fn take(&mut self) -> Vec<u8> {
         self.spares.pop().unwrap_or_else(|| {
@@ -154,10 +154,10 @@ use crate::apple_stream_decoder::AppleStreamDecoder as OsStreamDecoder;
 use crate::windows_stream_decoder::WindowsStreamDecoder as OsStreamDecoder;
 #[cfg(all(target_os = "android", not(makepad_os)))]
 use crate::hal_stream_decoder::HalStreamDecoder as OsStreamDecoder;
-#[cfg(all(target_os = "linux", not(makepad_os)))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 use crate::linux_stream_decoder::LinuxStreamDecoder as OsStreamDecoder;
 
-#[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", target_os = "linux")))]
+#[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos")))))]
 const UNSUPPORTED: &str = "hardware video stream decode is not implemented on this platform yet";
 
 /// Description from a file's video track. A decoder may need it to open;
@@ -172,16 +172,16 @@ pub struct FileTrack {
 }
 
 pub struct VideoStreamDecoder {
-    #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", target_os = "linux"))]
+    #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos"))))]
     os: OsStreamDecoder,
 }
 
 impl VideoStreamDecoder {
     /// Low-latency decoder taking one raw VP8 picture per packet.
     pub fn new_vp8() -> Result<Self, VideoFileError> {
-        #[cfg(all(target_os = "linux", not(makepad_os)))]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         return Ok(Self { os: OsStreamDecoder::new_vp8()? });
-        #[cfg(not(all(target_os = "linux", not(makepad_os))))]
+        #[cfg(not(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))))]
         Err(VideoFileError::new("VP8 decoding is unavailable on this platform"))
     }
 
@@ -191,11 +191,11 @@ impl VideoStreamDecoder {
     pub fn decodes_hardware(codec: StreamVideoCodec) -> bool {
         #[cfg(all(target_vendor = "apple", not(makepad_os)))]
         return OsStreamDecoder::decodes(codec);
-        #[cfg(all(target_os = "linux", not(makepad_os)))]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         return OsStreamDecoder::decodes_hardware(codec);
         #[cfg(makepad_os)]
         return Self::new(codec).ok().and_then(|d| d.hardware()) == Some(true);
-        #[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "linux")))]
+        #[cfg(not(any(makepad_os, target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos")))))]
         {
             let _ = codec;
             false
@@ -235,9 +235,9 @@ impl VideoStreamDecoder {
     /// Whether this computer supports opening a low-latency decoder for live use.
     /// The probe may load the platform's media runtime. Call it off the UI thread.
     pub fn decodes(codec: StreamVideoCodec) -> bool {
-        #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", target_os = "linux"))]
+        #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos"))))]
         return OsStreamDecoder::decodes(codec);
-        #[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", target_os = "linux")))]
+        #[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos")))))]
         {
             let _ = codec;
             false
@@ -287,16 +287,16 @@ impl VideoStreamDecoder {
 
     /// Whether this platform implements file decoding. This does not load a decoder.
     pub const fn has_file_decoder() -> bool {
-        cfg!(any(all(target_os = "linux", not(makepad_os)), target_os = "windows"))
+        cfg!(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows"))
     }
 
     /// Whether a file decoder for this codec is available. Call off the UI thread:
     /// the first query may load the media runtime. The result is cached per codec
     /// until the next process start, including when a codec is installed meanwhile.
     pub fn decodes_file(codec: StreamVideoCodec) -> bool {
-        #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "windows"))]
+        #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows"))]
         return OsStreamDecoder::decodes_file(codec);
-        #[cfg(not(any(all(target_os = "linux", not(makepad_os)), target_os = "windows")))]
+        #[cfg(not(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows")))]
         {
             let _ = codec;
             false
@@ -308,9 +308,9 @@ impl VideoStreamDecoder {
     pub fn new_file(track: &FileTrack) -> Result<Self, VideoFileError> {
         #[cfg(target_os = "windows")]
         return Ok(Self { os: OsStreamDecoder::new_file(track)? });
-        #[cfg(all(target_os = "linux", not(makepad_os)))]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         return Ok(Self { os: OsStreamDecoder::new_file(track.codec)? });
-        #[cfg(not(any(all(target_os = "linux", not(makepad_os)), target_os = "windows")))]
+        #[cfg(not(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows")))]
         {
             let _ = track;
             Err(VideoFileError::new("playing a file through the session is not available on this platform yet"))
@@ -320,32 +320,32 @@ impl VideoStreamDecoder {
     /// Returns true once when the decoder switches to its next element before producing a picture.
     /// A file caller resubmits from its original starting unit. A live caller waits for a new key frame.
     pub fn take_restart(&mut self) -> bool {
-        #[cfg(all(target_os = "linux", not(makepad_os)))]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         return self.os.take_restart();
-        #[cfg(any(not(target_os = "linux"), makepad_os))]
+        #[cfg(any(not(all(target_os = "linux", not(target_env = "ohos"))), makepad_os))]
         return false;
     }
 
     pub fn wants_input(&self) -> bool {
-        #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "windows"))]
+        #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows"))]
         return self.os.wants_input();
-        #[cfg(not(any(all(target_os = "linux", not(makepad_os)), target_os = "windows")))]
+        #[cfg(not(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows")))]
         return true;
     }
 
     /// Finish submitting units to a file decoder. Delayed pictures can still be pulled.
     pub fn end_input(&mut self) -> Result<(), VideoFileError> {
-        #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "windows"))]
+        #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows"))]
         return self.os.end_input();
-        #[cfg(not(any(all(target_os = "linux", not(makepad_os)), target_os = "windows")))]
+        #[cfg(not(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows")))]
         return Err(VideoFileError::new("end_input requires a file decoder"));
     }
 
     /// Whether output EOS has arrived and the last decoded picture has been pulled.
     pub fn finished(&self) -> bool {
-        #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "windows"))]
+        #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows"))]
         return self.os.finished();
-        #[cfg(not(any(all(target_os = "linux", not(makepad_os)), target_os = "windows")))]
+        #[cfg(not(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "windows")))]
         return false;
     }
 
@@ -359,11 +359,11 @@ impl VideoStreamDecoder {
     /// submission for its own picture; a later one can be polled with `ready_into`.
     /// Other platforms use the same decoder as [`Self::new`].
     pub fn new_low_latency(codec: StreamVideoCodec) -> Result<Self, VideoFileError> {
-        #[cfg(all(target_os = "linux", not(makepad_os)))]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         return Ok(Self { os: OsStreamDecoder::new_low_latency(codec)? });
         #[cfg(all(target_vendor = "apple", not(makepad_os)))]
         return Ok(Self { os: OsStreamDecoder::new_low_latency(codec, false)? });
-        #[cfg(not(all(any(target_os = "linux", target_vendor = "apple"), not(makepad_os))))]
+        #[cfg(not(all(any(all(target_os = "linux", not(target_env = "ohos")), target_vendor = "apple"), not(makepad_os))))]
         return Self::new(codec);
     }
 
@@ -374,15 +374,15 @@ impl VideoStreamDecoder {
     pub fn new_low_latency_gpu(codec: StreamVideoCodec) -> Result<Self, VideoFileError> {
         #[cfg(all(target_vendor = "apple", not(makepad_os)))]
         return Ok(Self { os: OsStreamDecoder::new_low_latency(codec, true)? });
-        #[cfg(all(target_os = "linux", not(makepad_os)))]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         return Self::new_low_latency(codec);
-        #[cfg(not(all(any(target_os = "linux", target_vendor = "apple"), not(makepad_os))))]
+        #[cfg(not(all(any(all(target_os = "linux", not(target_env = "ohos")), target_vendor = "apple"), not(makepad_os))))]
         return Self::new_gpu(codec);
     }
 
     /// Opens one of the codec's live GStreamer decoder entries for measuring its latency.
     /// Apps should use [`Self::new_low_latency`] for decoder selection.
-    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     pub fn new_low_latency_engine(codec: StreamVideoCodec, element: &str) -> Result<Self, VideoFileError> {
         Ok(Self { os: OsStreamDecoder::new_low_latency_engine(codec, element)? })
     }
@@ -419,9 +419,9 @@ impl VideoStreamDecoder {
 
     /// The selected decoder's name, including any GStreamer settings on Linux.
     pub fn name(&self) -> Option<String> {
-        #[cfg(any(makepad_os, target_os = "android", all(target_os = "linux", not(makepad_os))))]
+        #[cfg(any(makepad_os, target_os = "android", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))))]
         return Some(self.os.name());
-        #[cfg(not(any(makepad_os, target_os = "android", all(target_os = "linux", not(makepad_os)))))]
+        #[cfg(not(any(makepad_os, target_os = "android", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))))]
         return None;
     }
 
@@ -446,12 +446,12 @@ impl VideoStreamDecoder {
         {
             return Ok(Self { os: OsStreamDecoder::new_with(codec, [1920, 1080], gpu)? });
         }
-        #[cfg(all(target_os = "linux", not(makepad_os)))]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         {
             let _ = gpu;
             return Ok(Self { os: OsStreamDecoder::new(codec)? });
         }
-        #[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", target_os = "linux")))]
+        #[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos")))))]
         {
             let _ = (codec, gpu);
             return Err(VideoFileError::new(UNSUPPORTED));
@@ -469,9 +469,9 @@ impl VideoStreamDecoder {
 
     /// Push one access unit and append its decoded pictures to the caller's output.
     pub fn push_packet_into(&mut self, annex_b: &[u8], pts_100ns: i64, out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> {
-        #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", target_os = "linux"))]
+        #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos"))))]
         return self.os.push_packet_into(annex_b, pts_100ns, out);
-        #[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", target_os = "linux")))]
+        #[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos")))))]
         {
             let _ = (annex_b, pts_100ns, out);
             return Err(VideoFileError::new(UNSUPPORTED));
@@ -482,9 +482,9 @@ impl VideoStreamDecoder {
     /// returns without waiting. During Linux live startup, a stream refusal can
     /// reopen the decoder and replay pending units here.
     pub fn ready_into(&mut self, out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> {
-        #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", target_os = "linux"))]
+        #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos"))))]
         return self.os.ready_into(out);
-        #[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", target_os = "linux")))]
+        #[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos")))))]
         {
             let _ = out;
             Ok(())
@@ -493,17 +493,17 @@ impl VideoStreamDecoder {
 
     /// Return storage for a later CPU picture. Every buffer with nonzero capacity is kept.
     pub fn recycle(&mut self, nv12: Vec<u8>) {
-        #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", target_os = "linux"))]
+        #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos"))))]
         self.os.recycle(nv12);
-        #[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", target_os = "linux")))]
+        #[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos")))))]
         let _ = nv12;
     }
 
     /// Number of CPU picture buffers obtained when there was no recycled buffer available.
     pub fn allocated_buffers(&self) -> u64 {
-        #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", target_os = "linux"))]
+        #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos"))))]
         return self.os.allocated_buffers();
-        #[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", target_os = "linux")))]
+        #[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos")))))]
         return 0;
     }
 
@@ -514,9 +514,9 @@ impl VideoStreamDecoder {
         return self.os.hardware();
         #[cfg(all(target_vendor = "apple", not(makepad_os)))]
         return self.os.hardware();
-        #[cfg(all(target_os = "linux", not(makepad_os)))]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
         return self.os.hardware();
-        #[cfg(not(any(makepad_os, target_vendor = "apple", all(target_os = "linux", not(makepad_os)))))]
+        #[cfg(not(any(makepad_os, target_vendor = "apple", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))))]
         return None;
     }
 
@@ -533,9 +533,9 @@ impl VideoStreamDecoder {
     /// On a file decoder, end input and pull one ready batch. Continue calling
     /// `ready_into` until `finished`. Other decoders use their native flush.
     pub fn flush_into(&mut self, out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> {
-        #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", target_os = "linux"))]
+        #[cfg(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos"))))]
         return self.os.flush_into(out);
-        #[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", target_os = "linux")))]
+        #[cfg(not(any(makepad_os, target_vendor = "apple", target_os = "windows", target_os = "android", all(target_os = "linux", not(target_env = "ohos")))))]
         {
             let _ = out;
             Ok(())
@@ -593,18 +593,18 @@ mod tests {
         assert_eq!(claim_pushed_time(&mut unclaimed, &mut last, 90), 100, "with nothing unclaimed, never below the last time");
     }
 
-    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "macos", target_os = "windows"))]
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "macos", target_os = "windows"))]
     #[test]
     fn a_file_decoder_keeps_every_picture() {
         check_file_decoder(StreamVideoCodec::H264, false);
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        #[cfg(any(all(target_os = "linux", not(target_env = "ohos")), target_os = "windows"))]
         {
             check_file_decoder(StreamVideoCodec::Hevc, false);
             check_file_decoder(StreamVideoCodec::H264, true);
         }
     }
 
-    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "macos", target_os = "windows"))]
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)), target_os = "macos", target_os = "windows"))]
     fn check_file_decoder(codec: StreamVideoCodec, keyframe_only: bool) {
         use crate::{VideoFileCodec, VideoFileEncoder, VideoFileEncoderOptions};
         use makepad_mp4_index::{parameter_sets_annex_b, parse_file, sample_to_annex_b, VideoCodec};
@@ -615,7 +615,7 @@ mod tests {
         };
         // At 25 fps the Windows encoder's three-second key has four pictures after it.
         const COUNT: u32 = 80;
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        #[cfg(any(all(target_os = "linux", not(target_env = "ohos")), target_os = "windows"))]
         let available = {
             let start = std::time::Instant::now();
             let result = VideoStreamDecoder::decodes_file(codec);
@@ -623,13 +623,13 @@ mod tests {
             result
         };
         // A machine missing HEVC may also lack the recorder.
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        #[cfg(any(all(target_os = "linux", not(target_env = "ohos")), target_os = "windows"))]
         if codec == StreamVideoCodec::Hevc && !available {
             let track = FileTrack { codec, width: 64, height: 48, pictures: COUNT, duration_100ns: 32_000_000 };
             let e = VideoStreamDecoder::new_file(&track).err().expect("unavailable HEVC decoder must fail to open");
             #[cfg(target_os = "windows")]
             assert_eq!(e.context, crate::windows_stream_decoder::HEVC_MISSING);
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             for element in OsStreamDecoder::file_elements(codec) {
                 assert!(e.context.contains(element), "missing decoder {element}: {e}");
             }
@@ -653,7 +653,7 @@ mod tests {
             codec, width: index.width, height: index.height,
             pictures: index.samples.len().try_into().unwrap(), duration_100ns: index.duration_100ns,
         };
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        #[cfg(any(all(target_os = "linux", not(target_env = "ohos")), target_os = "windows"))]
         let decoder = {
             let start = std::time::Instant::now();
             let opened = VideoStreamDecoder::new_file(&track);
@@ -678,10 +678,10 @@ mod tests {
         let reordered = units.windows(2).any(|pair| pair[0].1 > pair[1].1);
         #[cfg(target_os = "windows")]
         eprintln!("Windows {codec:?} file recording: {} access units, reordered PTS = {reordered}", units.len());
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         let fallback = (codec == StreamVideoCodec::H264 && !keyframe_only && !reordered)
             .then(|| crate::linux_stream_decoder::tests::b_frame_units(COUNT));
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         let units = fallback.as_ref().unwrap_or(units);
         #[cfg(target_os = "macos")]
         if !reordered {
@@ -714,9 +714,9 @@ mod tests {
             assert_eq!(VideoStreamDecoder::new_file(&track).is_ok(), actual == expected,
                 "Apple file opener must agree with the reordered recording");
         }
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        #[cfg(any(all(target_os = "linux", not(target_env = "ohos")), target_os = "windows"))]
         {
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             if codec == StreamVideoCodec::H264 && !keyframe_only { crate::linux_stream_decoder::tests::report_file_open_times(); }
             let no_size = VideoStreamDecoder::new_file(&FileTrack { width: 0, height: 0, ..track });
             if cfg!(target_os = "windows") && codec == StreamVideoCodec::Hevc {
@@ -812,7 +812,7 @@ mod tests {
                 assert_eq!(rgb.len(), 64 * 64 * 3, "{codec:?}: tightly packed RGB");
                 assert!(rgb.iter().all(|&v| v <= 2), "{codec:?}: limited-range black is black in RGB");
             }
-            #[cfg(all(target_os = "linux", not(makepad_os)))]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
             if let Ok(name) = opened {
                 let name = name.expect("an open Linux decoder must report its element");
                 assert!(OsStreamDecoder::live_elements(codec).contains(&name.as_str()),

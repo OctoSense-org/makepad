@@ -997,7 +997,7 @@ mod native {
     mod tests {
         use super::*;
 
-        #[cfg(all(not(relax), any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        #[cfg(all(not(relax), any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos")), target_os = "windows")))]
         #[test]
         fn confine_native_script_manifest_is_registered_before_ui() {
             // The platform crate links script modules; the test never evaluates one.

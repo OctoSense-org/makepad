@@ -1,12 +1,12 @@
 //! Headless watcher tests against a temporary directory on the host OS.
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos")), target_os = "windows"))]
 use super::*;
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos")), target_os = "windows"))]
 use std::sync::mpsc;
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos")), target_os = "windows"))]
 use std::time::Duration;
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos")), target_os = "windows"))]
 fn scratch(tag: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
@@ -24,7 +24,7 @@ fn scratch(tag: &str) -> PathBuf {
 
 /// Wait for an event whose path ends with `name` (or the root itself when
 /// `name` is empty) and satisfies `accept`.
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos")), target_os = "windows"))]
 fn wait_for(
     rx: &mpsc::Receiver<FileSystemEvent>,
     seen: &mut Vec<FileSystemEvent>,
@@ -50,7 +50,7 @@ fn wait_for(
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos")), target_os = "windows"))]
 #[test]
 fn kinds_sequence_and_epochs_on_the_host_backend() {
     let dir = scratch("kinds");
@@ -183,7 +183,7 @@ fn kinds_sequence_and_epochs_on_the_host_backend() {
 /// A watcher whose roots see no change is stopped and dropped: its root threads are waiting in
 /// their directory reads and must end (Windows: a synchronous ReadDirectoryChangesW never
 /// returned, so the drop's join hung -- every `makepad run` hung at its quit).
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos")), target_os = "windows"))]
 #[test]
 fn a_watcher_with_quiet_roots_stops() {
     let dir = scratch("quiet");

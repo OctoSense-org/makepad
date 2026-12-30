@@ -167,7 +167,7 @@ impl Renderer {
             }
         }
         let key = Key::of(&state.code.vertex, &state.code.fragment);
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
         if self.compile_later(state, key) { return; }
         self.compile_here(state, key);
     }

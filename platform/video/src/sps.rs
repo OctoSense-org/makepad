@@ -388,7 +388,7 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(any(target_os = "macos", all(target_os = "linux", not(makepad_os))))]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))))]
     pub(crate) fn assert_live_encoder_limits(codec: StreamVideoCodec) {
         use crate::{VideoStreamEncoder, VideoStreamEncoderOptions};
         let options = VideoStreamEncoderOptions {

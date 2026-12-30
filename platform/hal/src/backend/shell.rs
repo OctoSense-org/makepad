@@ -24,7 +24,7 @@ pub(crate) struct Snapshot {
     pub refused: Option<String>,
     pub hub: &'static str,
     // A retiring reader must not mark a replacement connection broken.
-    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     pub hub_id: usize,
     pub app_frame_shown: Option<bool>,
     /// When the first app frame went to the WM (`crate::clock_ns`).
@@ -41,7 +41,7 @@ impl Snapshot {
             backend, reason,
             wm_socket: None, protocol: None, wire: None, admitted: None, refused: None,
             hub: "none",
-            #[cfg(all(target_os = "linux", not(makepad_os)))]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
             hub_id: 0,
             app_frame_shown: None, app_frame_at: None, detached: false,
             windows: HashMap::new(),

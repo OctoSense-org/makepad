@@ -338,7 +338,7 @@ impl ReplayWindow {
 mod tests {
     use super::*;
 
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
     #[test]
     fn seal256_roundtrip_replay_and_tamper() {
         let keys = || SealKeys256::derive(b"secret", b"stream", &[b"sender", b"/voice"]).unwrap();
@@ -371,7 +371,7 @@ mod tests {
         assert_eq!(receiver.open(b"aad", &packet, &mut plain), Err(OpenError::Replayed));
     }
 
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
     #[test]
     fn aes128_fips197_and_block_batches() {
         use crate::tls::from_hex;
@@ -395,13 +395,13 @@ mod tests {
         assert_eq!(batch, singles, "100 blocks together must match separate calls");
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos")))))]
     #[test]
     fn aes128_reports_unsupported() {
         assert!(matches!(Aes128Ecb::new(&[0; 16]), Err(e) if e.kind() == std::io::ErrorKind::Unsupported));
     }
 
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
     #[test]
     fn ctr_rfc3686_and_counter_boundaries() {
         use crate::tls::from_hex;
@@ -522,7 +522,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
     mod streams {
         use super::*;
 

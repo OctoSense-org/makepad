@@ -195,7 +195,7 @@ pub trait MediaPlaybackSession {
     /// Return the picture once playback has copied its planes or skipped the frame.
     fn recycle_yuv_frame(&mut self, _planes: YuvPlaneData) {}
     /// Optional Android zero-copy present: OES texture id for `sample_video`.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     fn take_oes_frame(&mut self) -> Option<crate::gpu_texture::OesFrame> {
         None
     }

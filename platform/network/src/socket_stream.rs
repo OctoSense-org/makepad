@@ -5,7 +5,7 @@ use std::time::Duration;
 use crate::makepad_os_tls as backend;
 
 #[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 use crate::backend::linux::socket_stream as backend;
 
 #[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
@@ -195,7 +195,7 @@ impl makepad_network_api::NetworkSocket for SocketStream {
 }
 
 #[cfg(not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados")))]
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 mod backend {
     use super::*;
 
@@ -357,13 +357,13 @@ mod tests {
         let err = SocketStream::connect_timeout("127.0.0.1", &port, false, true, Duration::from_secs(3))
             .err().expect("a port without a listener accepted a connection");
         assert_ne!(err.kind(), io::ErrorKind::TimedOut, "connect missed the refusal");
-        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        #[cfg(any(all(target_os = "linux", not(target_env = "ohos")), target_vendor = "apple"))]
         assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
         assert!(started.elapsed() < Duration::from_millis(750), "loopback refusal took {:?}", started.elapsed());
         Ok(())
     }
 
-    #[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados", target_os = "macos", target_os = "linux"))]
+    #[cfg(any(makepad_os, feature = "pure-rust-tls", feature = "makepados", target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
     #[test]
     fn socket_stream_into_tls_timeout_upgrades_after_plaintext_greeting() -> io::Result<()> {
         use crate::tls::{generate_p256, TlsIdentity, TlsServer};

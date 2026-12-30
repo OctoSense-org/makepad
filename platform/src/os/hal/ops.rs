@@ -15,14 +15,14 @@ use crate::{
 use super::{DialogKind, PendingDialog};
 use makepad_hal::{buffers::Wire, cursor, menu_kind as menu, mobile_ui, pointer_lock as pointer, selection_handles, window_kind, window_state, Id, MenuItem};
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
 pub(super) enum AppIcon {
     New,
     Loading(crate::thread::TaskHandle<Option<(u32, u32, Vec<u8>)>>),
     Done,
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
 impl AppIcon {
     fn load() -> Option<(u32, u32, Vec<u8>)> {
         let icon = crate::app_icon::window_icon();
@@ -42,7 +42,7 @@ impl AppIcon {
 /// The largest side of the application icon sent to the HAL: the Dock draws it at most 128
 /// points, 256 pixels on a 2x screen. A 1024 px icon would cost 4 MB here and, drawn at its
 /// size, a 16 MB backing store per copy in AppKit.
-#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+#[cfg(any(test, target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
 const APP_ICON_MAX: u32 = 256;
 
 /// The application icon as sent to the HAL (`width`, `height`, RGBA8 rows): the smallest of
@@ -51,7 +51,7 @@ const APP_ICON_MAX: u32 = 256;
 /// output pixel covers, so a fractional ratio (257 to 256) keeps 1 px edges. Pixels are straight
 /// alpha (as PNGs decode), so colour is averaged weighted by alpha too: a transparent pixel's
 /// colour does not darken the edge. A buffer whose data is short of its size is never read.
-#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+#[cfg(any(test, target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))]
 fn app_icon_buffer(buffers: &[crate::window::WindowIconBuffer]) -> Option<(u32, u32, std::borrow::Cow<'_, [u8]>)> {
     let valid = buffers.iter().filter_map(|b| {
         let len = (b.width as usize).checked_mul(b.height as usize)?.checked_mul(4)?;
@@ -173,7 +173,7 @@ impl Cx {
         self.hal.focused.filter(|w| self.windows.is_valid(*w)).or_else(|| self.windows.id_iter().find(|w| self.hal.window_ready(*w)))
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     pub(super) fn hal_send_pending_ime_hide(&mut self) {
         self.hal.pending_ime_hide = false;
         let w = self.hal_target_window();
@@ -243,7 +243,7 @@ impl Cx {
         // the geometry the app lays out against until the HAL confirms the window
         window.os_dpi_factor = Some(dpi);
         window.draws_chrome_buttons = !window.is_popup && self.hal.info.is_some_and(|info| info.flags & makepad_hal::info_flags::CLIENT_CHROME != 0);
-        if cfg!(target_os = "linux") {
+        if cfg!(all(target_os = "linux", not(target_env = "ohos"))) {
             window.uses_client_side_decorations = window.draws_chrome_buttons;
         }
         let placed = if position.x.is_nan() || position.y.is_nan() { crate::makepad_math::dvec2(0.0, 0.0) } else { position };
@@ -287,7 +287,7 @@ impl Cx {
         }
         // Decoding and filtering a full-size icon can outlast the first
         // frame. The pool wakes the event loop when its pixels are ready.
-        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
         if matches!(self.hal.icon, AppIcon::New) {
             if crate::app_meta::package_dir().is_some() {
                 self.hal.icon = AppIcon::Done;
@@ -362,7 +362,7 @@ impl Cx {
     /// Drains the platform ops into HAL commands. False when the app asked to quit.
     pub(crate) fn hal_handle_platform_ops(&mut self) -> bool {
         let _phase = crate::thread::ui_phase(crate::thread::UiPhase::PlatformOps);
-        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
         if let AppIcon::Loading(task) = &mut self.hal.icon {
             if let Some(icon) = task.try_take() {
                 self.hal.icon.finish(&mut self.hal.frames.w, icon.ok().flatten());
@@ -419,7 +419,7 @@ impl Cx {
                     // are asked over the hosted wire, the main window's as `HostedResize`, a later
                     // one's with its id (Linux's hosted transport asks from the WM's shell,
                     // linux/wm.rs; here the HAL is in-process and keeps hosted geometry)
-                    let asks_host = cfg!(not(target_os = "linux")) && self.hal.hosted.is_some();
+                    let asks_host = cfg!(not(all(target_os = "linux", not(target_env = "ohos")))) && self.hal.hosted.is_some();
                     if asks_host && self.hal_hosted_extra_window(window_id) {
                         Self::send_hosted_window(makepad_hal::window_controls::HostedWindow { x: size.x, y: size.y, ..makepad_hal::window_controls::HostedWindow::new(window_id.id(), makepad_hal::window_controls::hosted_window_op::RESIZE) });
                     } else if asks_host {
@@ -615,12 +615,12 @@ impl Cx {
                 CxOsOp::ShowTextIME(area, cursor_rect, config) => {
                     // An input asking for the keyboard right after a hide (e.g., it just took
                     // focus from another input) keeps the keyboard up.
-                    #[cfg(target_os = "android")]
+                    #[cfg(any(target_os = "android", target_env = "ohos"))]
                     { self.hal.pending_ime_hide = false; }
                     let config = ime_config(&config);
                     // The backend forgets its last show the moment the keyboard closes, so a repeat
                     // drawn before we've heard about that close would bring the keyboard back.
-                    #[cfg(target_os = "android")]
+                    #[cfg(any(target_os = "android", target_env = "ohos"))]
                     if !self.hal_is_embedded() && self.hal.ime_shown.replace(config) == Some(config) {
                         continue;
                     }
@@ -632,11 +632,11 @@ impl Cx {
                     self.hal.frames.w.ime_show(hal_window_id(window_id), [tl.x as f32, tl.y as f32, (br.x - tl.x) as f32, (br.y - tl.y) as f32], config);
                 }
                 CxOsOp::HideTextIME => {
-                    #[cfg(target_os = "android")]
+                    #[cfg(any(target_os = "android", target_env = "ohos"))]
                     { self.hal.ime_shown = None; }
                     // On Android a hide waits until after the next draw, but only the non-hosted
                     // beat in `hal_run` sends it, so a hosted or embedded session hides right away.
-                    #[cfg(target_os = "android")]
+                    #[cfg(any(target_os = "android", target_env = "ohos"))]
                     if self.hal.hosted.is_none() && !self.hal.externally_driven {
                         self.hal.pending_ime_hide = true;
                         continue;
@@ -652,7 +652,7 @@ impl Cx {
                 CxOsOp::SetCursor(cursor) => {
                     // the direct display's cursor is the window's own quad: a next-frame event lets
                     // the window patch its shape in place, so nothing draws again
-                    #[cfg(target_os = "linux")]
+                    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
                     if matches!(self.os_type, crate::cx::OsType::LinuxDirect) && self.hal.direct_cursor != cursor {
                         self.hal.direct_cursor = cursor;
                         self.new_next_frame();
@@ -680,7 +680,7 @@ impl Cx {
                     }
                 }
                 CxOsOp::Quit => {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
                     if std::env::var_os("MAKEPAD_HAL_LOG").is_some() {
                         eprintln!("[hal-linux] CxOsOp::Quit consumed: session={} windows={} confirmed={} completed_frames={}",
                             self.hal.info.map_or(0, |i| i.session), self.hal.windows.len(),
@@ -907,7 +907,7 @@ impl Cx {
                 CxOsOp::CheckPermission { permission, request_id } => self.hal_permission(makepad_hal::media::permission_op::CHECK, permission, request_id),
                 CxOsOp::RequestPermission { permission, request_id } => self.hal_permission(makepad_hal::media::permission_op::REQUEST, permission, request_id),
                 CxOsOp::StartLocationUpdates => self.hal_location(makepad_hal::media::location_op::START),
-                #[cfg(target_os = "android")]
+                #[cfg(any(target_os = "android", target_env = "ohos"))]
                 CxOsOp::HapticFeedback(kind) => self.hal_haptic(kind),
                 CxOsOp::StopLocationUpdates => self.hal_location(makepad_hal::media::location_op::STOP),
                 // AVPlayer and other native players send sound directly to the OS, outside the output seam.
@@ -1096,7 +1096,7 @@ mod tests {
         assert_eq!(px(100, 100), [0, 0, 0, 255], "inside: black");
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", all(target_os = "linux", not(target_env = "ohos"))))]
     #[test]
     fn the_app_icon_goes_to_the_hal_once_even_without_workers() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
@@ -1149,7 +1149,7 @@ mod tests {
 
     /// On the direct display a new cursor shape asks for one next-frame event, in which the
     /// window patches its cursor quad in place: nothing redraws, and the HAL hears each shape.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     #[test]
     fn a_direct_display_cursor_change_redraws_nothing() {
         use crate::{cursor::MouseCursor, CxOsOp};

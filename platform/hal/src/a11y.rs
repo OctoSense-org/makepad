@@ -144,16 +144,16 @@ pub fn window_key(session: u32, window: u32) -> u64 {
 /// Hosted shells supply desktop placement separately from their input coordinates.
 #[relax_api::relax_api(loader = "the HAL's hosted shells place a window's accessibility tree on the desktop: JIT code has no use for it")]
 pub fn set_screen_origin(key: u64, origin: Option<(f32, f32)>) {
-    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     crate::backend::linux::atspi::geometry(key, origin.filter(|(x,y)| x.is_finite() && y.is_finite()));
-    #[cfg(not(all(target_os = "linux", not(makepad_os))))]
+    #[cfg(not(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))))]
     let _ = (key, origin);
 }
 #[relax_api::relax_api(loader = "the HAL's shells tell the accessibility backend which window is active: JIT code has no use for it")]
 pub fn set_window_active(key: u64, active: bool) {
-    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     crate::backend::linux::atspi::focus(key, active);
-    #[cfg(not(all(target_os = "linux", not(makepad_os))))]
+    #[cfg(not(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os))))]
     let _ = (key, active);
 }
 
@@ -200,7 +200,7 @@ pub(crate) fn lookup_done(session: u32, seq: u32) {
 pub(crate) fn drop_window(session: u32, window: u32) {
     lock(refusals_by_window()).remove(&window_key(session, window));
     lock(mirrors()).drop_window(window_key(session, window));
-    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     crate::backend::linux::atspi::notify(window_key(session, window), &[]);
 }
 
@@ -210,7 +210,7 @@ fn drop_session(session: u32) {
     holds.drop_session(session);
     lock(mirrors()).trees.retain(|key, _| (key >> 32) as u32 != session);
     drop(holds);
-    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     crate::backend::linux::atspi::session_closed(session);
 }
 

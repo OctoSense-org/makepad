@@ -10,7 +10,7 @@ use crate::types::{
 };
 
 pub mod http;
-#[cfg(all(target_os = "linux", not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(any(makepad_os, feature = "pure-rust-tls", feature = "makepados"))))]
 pub(crate) mod socket_stream;
 pub mod web_socket;
 

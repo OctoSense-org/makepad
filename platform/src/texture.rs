@@ -22,7 +22,7 @@ pub fn image_cache_use_mipmaps() -> bool {
     }
     // The Linux desktop HAL builds the mip chain on its Vulkan queue; MakepadOS
     // drivers (AGX/NV/V3D) accept single-level 2D image textures only.
-    cfg!(all(target_os = "linux", not(makepad_os)))
+    cfg!(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))
 }
 
 /// A shared, reusable texture handle. GPU storage is allocated lazily by rendering.
@@ -43,11 +43,11 @@ pub fn image_cache_use_mipmaps() -> bool {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Texture(Rc<PoolId>);
 
-#[cfg(all(target_os = "linux", not(makepad_os)))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 #[derive(Debug)]
 pub(crate) struct WeakTexture(std::rc::Weak<PoolId>);
 
-#[cfg(all(target_os = "linux", not(makepad_os)))]
+#[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
 impl WeakTexture {
     pub(crate) fn upgrade(&self) -> Option<Texture> {
         self.0.upgrade().map(Texture)
@@ -103,7 +103,7 @@ pub(crate) enum ReadbackChannelOrder { Bgra, Rgba }
 pub(crate) enum ReadbackOrigin {
     /// Metal's raw window grab (`remote::deliver_grab_pixels`).
     TopLeft,
-    #[cfg_attr(target_os = "android", allow(dead_code))] // constructed by the readbacks that arrive bottom-up
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))] // constructed by the readbacks that arrive bottom-up
     BottomLeft,
 }
 
@@ -335,7 +335,7 @@ impl Default for TextureId {
 }
 
 impl Texture {
-    #[cfg(all(target_os = "linux", not(makepad_os)))]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))]
     pub(crate) fn downgrade(&self) -> WeakTexture {
         WeakTexture(Rc::downgrade(&self.0))
     }
@@ -2237,7 +2237,7 @@ mod tests {
         if std::env::var_os("MAKEPAD_IMAGE_MIPMAPS").is_none() {
             assert_eq!(
                 super::image_cache_use_mipmaps(),
-                cfg!(all(target_os = "linux", not(makepad_os)))
+                cfg!(all(target_os = "linux", not(target_env = "ohos"), not(makepad_os)))
             );
         }
     }

@@ -1,11 +1,11 @@
 //! Sample the registered UI thread from the command waiter, without interrupting it.
 use super::ThreadExecSample;
-#[cfg(any(test, target_os = "linux", target_os = "android", target_vendor = "apple", windows))]
+#[cfg(any(test, target_os = "linux", target_os = "android", target_env = "ohos", target_vendor = "apple", windows))]
 use super::ThreadExecState;
 
 pub use os::{register_ui_thread, UiThreadProbe};
 
-#[cfg(any(test, target_os = "linux", target_os = "android"))]
+#[cfg(any(test, target_os = "linux", target_os = "android", target_env = "ohos"))]
 fn parse_linux_stat(bytes: &[u8], tick_ns: u64) -> Option<ThreadExecSample> {
     // comm can contain spaces, closing parentheses, and non-UTF-8 bytes.
     let end = bytes.iter().rposition(|&byte| byte == b')')?;
@@ -23,13 +23,13 @@ fn parse_linux_stat(bytes: &[u8], tick_ns: u64) -> Option<ThreadExecSample> {
     Some(ThreadExecSample { state, cpu_ns: user.checked_add(system)?.checked_mul(tick_ns), run_delay_ns: None })
 }
 
-#[cfg(any(test, target_os = "linux", target_os = "android"))]
+#[cfg(any(test, target_os = "linux", target_os = "android", target_env = "ohos"))]
 fn parse_linux_schedstat(bytes: &[u8]) -> Option<(u64, u64)> {
     let mut fields = std::str::from_utf8(bytes).ok()?.split_ascii_whitespace();
     Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_env = "ohos"))]
 mod os {
     use super::*;
     use std::{ffi::c_long, fs::File, io::{self, Read}, sync::atomic::{AtomicU64, Ordering}};
@@ -50,9 +50,9 @@ mod os {
     impl ProcFiles {
         fn new(tid: u64) -> Self {
             unsafe extern "C" { fn sysconf(name: i32) -> c_long; }
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             const SC_CLK_TCK: i32 = 2;
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             const SC_CLK_TCK: i32 = 6;
             // SAFETY: sysconf takes a selector, no pointers.
             let tick_ns = 1_000_000_000 / unsafe { sysconf(SC_CLK_TCK) }.max(1) as u64;
@@ -404,7 +404,7 @@ mod os {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_env = "ohos", target_vendor = "apple", windows)))]
 mod os {
     use super::ThreadExecSample;
     pub fn register_ui_thread() {}
@@ -472,7 +472,7 @@ mod ui_thread_probe_tests {
 
     #[test]
     fn os_thread_probe_distinguishes_runnable_and_parked_threads() {
-        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", all(windows, target_pointer_width = "64")))]
+        #[cfg(any(target_os = "linux", target_os = "android", target_env = "ohos", target_vendor = "apple", all(windows, target_pointer_width = "64")))]
         {
             use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Condvar, Mutex};
             use std::thread;
@@ -525,7 +525,7 @@ mod ui_thread_probe_tests {
         }
         #[cfg(all(windows, not(target_pointer_width = "64")))]
         assert_eq!(UiThreadProbe::for_current_thread().sample().state, ThreadExecState::Unknown);
-        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows)))]
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_env = "ohos", target_vendor = "apple", windows)))]
         assert_eq!(UiThreadProbe::for_current_thread().sample(), ThreadExecSample::unknown());
     }
 }
