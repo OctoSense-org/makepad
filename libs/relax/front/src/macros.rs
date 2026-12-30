@@ -2326,7 +2326,7 @@ impl MacroScope {
         let r = Res { table: &self.table };
         let standard = matches!(k, "core" | "std" | "alloc") && m == k
             && (crate::program::BUILTIN_MACROS.contains(&name) || name == "cfg_select" || (k == "std" && name == "dbg"));
-        let smallvec = krate_name(k) == "smallvec" && name == "smallvec" && r.crate_root(k).1 == m;
+        let smallvec = crate::crates::base_crate_name(krate_name(k)) == "smallvec" && name == "smallvec" && r.crate_root(k).1 == m;
         if standard || smallvec { return Some(name.to_string()); }
         if let Some(cm) = self.table.crates.get(k) {
             if let Some(uses) = cm.uses.get(m) {
