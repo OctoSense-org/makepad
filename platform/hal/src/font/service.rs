@@ -9,7 +9,7 @@
 //! raster atlas first grows to a taller texture, and goes back to its base size once it's idle.
 
 use super::atlas::{RasterAtlas, SlotRec, SlugStore};
-use super::pool::{Claim, Done, HostFont, HostSource, Job, JobKind, Known, Payload, Pool, RasterKey, ReqKey, Work};
+use super::pool::{Claim, Done, HostFont, Job, JobKind, Known, Payload, Pool, RasterKey, ReqKey, Work};
 use super::wire::{self, atlas, font_status, glyph, kind, FontSource, GlyphEntry};
 use super::{FrameProgress, RetireFence};
 use crate::backend::exec::{self, Gpu};
@@ -21,7 +21,7 @@ use makepad_font_core::{
     geom::{Point, Size},
     raster::{coverage_phase_rect, default_text_atlas_size, Settings, COVERAGE_PHASES, UNRESOLVED_RASTER_RECT},
     slug::{SlugCurves, ROW_TEXELS},
-    MappedBytes,
+    HostBuf, MappedBytes,
 };
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -32,9 +32,9 @@ const SLUG_WIDTH: usize = ROW_TEXELS;
 const SLUG_ROWS: usize = 128;
 /// How much of an atlas at its base size an eviction frees (a grown one frees no more at once).
 const EVICT_FRACTION: f32 = 0.25;
-/// The most a grown raster atlas's texture takes up, as much as a 2048x8192 BGRA texture (the
-/// host keeps a copy of the same size). Under 4 GiB of GPU memory it's 1/64 of that memory.
-const MAX_RASTER_BYTES: u64 = 64 * 1024 * 1024;
+/// The most a grown raster atlas's texture takes up: 2048x16384 BGRA, which fits every emoji at
+/// Retina sizes (the host keeps a copy too). Under 2 GiB of GPU memory it's 1/16 of that memory.
+const MAX_RASTER_BYTES: u64 = 128 * 1024 * 1024;
 /// How long a grown raster atlas waits for new glyphs before it goes back to its base size.
 const RASTER_IDLE_NS: u64 = 300_000_000_000;
 /// Entries per `GlyphsReady` event.
@@ -334,13 +334,13 @@ impl FontService {
             self.stats.shared_opens += 1;
         } else {
             // map the file (once, for every session and worker), or take the bytes
-            let source = match source {
+            let data = match source {
                 FontSource::Path(_) => match crate::read_virtual(&path) {
                     // a file the run serves from a virtual folder: no file on disk to map
                     Some(Ok(b)) => {
                         entry.len = b.len() as u64;
                         entry.hash = table_hash(&b, index);
-                        HostSource::Inline(Arc::new(b))
+                        HostBuf::from_vec(b)
                     }
                     Some(Err(_)) => {
                         answer(world, font_status::MISSING, 0, 0, &path);
@@ -350,7 +350,7 @@ impl FontService {
                         Ok(m) => {
                             entry.len = m.len() as u64;
                             entry.hash = table_hash(m.as_slice(), index);
-                            HostSource::Mapped(m)
+                            HostBuf::from_mapped(m)
                         }
                         Err(err) => {
                             if err.kind() != std::io::ErrorKind::NotFound {
@@ -364,19 +364,15 @@ impl FontService {
                 FontSource::Bytes(b) => {
                     entry.len = b.len() as u64;
                     entry.hash = table_hash(b, index);
-                    HostSource::Inline(Arc::new(b.to_vec()))
+                    HostBuf::from_vec(b.to_vec())
                 }
             };
-            let readable = match &source {
-                HostSource::Mapped(m) => makepad_font_core::ttf_parser::RawFace::parse(m.as_slice(), index).is_ok(),
-                HostSource::Inline(v) => makepad_font_core::ttf_parser::RawFace::parse(v.as_slice(), index).is_ok(),
-            };
-            if !readable {
+            if makepad_font_core::ttf_parser::RawFace::parse(data.as_slice(), index).is_err() {
                 answer(world, font_status::BAD, entry.len, 0, &path);
                 return;
             }
             self.stats.maps += 1;
-            entry.host = Some(Arc::new(HostFont { id, source, index, vars }));
+            entry.host = Some(Arc::new(HostFont { id, data, index, vars }));
         }
         let (len, hash) = (entry.len, entry.hash);
         *entry.refs.entry(sid).or_default() += 1;
@@ -518,7 +514,9 @@ impl FontService {
         let id = world.alloc_lent();
         let host = world.session_mut(HOST)?;
         host.strings.entry(label).or_insert_with(|| if label == LABEL_RASTER { "font glyph atlas".into() } else { "font slug curves".into() });
-        let obj = TextureObj { format: fmt, w: w as u32, h: h as u32, depth: 1, mips: 1, usage: usage::SAMPLED, bytes: exec::texture_bytes(fmt, w as u32, h as u32, 1, 1), imported: false, uploaded: 0, lent: None };
+        // the raster atlas is too big to keep copies of
+        let usage = if label == LABEL_SLUG { usage::SAMPLED | usage::APPEND_ONLY } else { usage::SAMPLED };
+        let obj = TextureObj { format: fmt, w: w as u32, h: h as u32, depth: 1, mips: 1, usage, bytes: exec::texture_bytes(fmt, w as u32, h as u32, 1, 1), imported: false, uploaded: 0, lent: None };
         exec::insert_texture(gpu, host, id, obj, Attr { label, ..Default::default() }, now);
         if host.textures.get(HOST, id).is_ok() {
             return Some(id);
@@ -950,11 +948,15 @@ impl FontService {
         Ok(Some(slot))
     }
 
-    /// Makes room in a full raster atlas: slots no session holds go first, then it grows (if
-    /// `grow`), then held slots nobody drew since the last touch. False when only glyphs on
-    /// screen are left: taking one back would just bring it back in place of another.
+    /// Makes room in a full raster atlas: one that started small takes its base size, then slots no
+    /// session holds go, then it grows (if `grow`), then held slots nobody drew since the last touch.
+    /// False when only glyphs on screen are left: taking one back would just bring it back in place of another.
     fn make_raster_room(&mut self, gpu: &mut dyn Gpu, world: &mut World, grow: bool) -> bool {
-        self.evict_raster(world, 0) || (grow && self.grow_raster(gpu, world)) || self.evict_raster(world, self.tick)
+        let is_small = self.raster.as_ref().is_some_and(|a| a.size.height < self.settings.atlas_size.height);
+        (grow && is_small && self.grow_raster(gpu, world))
+            || self.evict_raster(world, 0)
+            || (grow && self.grow_raster(gpu, world))
+            || self.evict_raster(world, self.tick)
     }
 
     /// Takes back up to a quarter of the raster atlas's base size: slots no session holds, and
@@ -985,24 +987,30 @@ impl FontService {
         self.send_evicted(world, atlas::RASTER, generation, per_session);
     }
 
-    /// Moves a full raster atlas to a texture twice as tall, as far as its cap. False when it's that
-    /// tall already, the app is in the background, or the device has no room (not asked again soon).
+    /// Moves a full raster atlas to a texture twice as tall, as far as its cap, and one that started small
+    /// straight to its base size. False when it's that tall already, the app is in the background, or the
+    /// device has no room (not asked again soon).
     fn grow_raster(&mut self, gpu: &mut dyn Gpu, world: &mut World) -> bool {
         let now = world.now();
-        if self.in_background || self.grow_refused_at.is_some_and(|at| now < at + RASTER_IDLE_NS) {
+        let Some(a) = self.raster.as_ref() else { return false };
+        let (keep, base) = (a.size.height, self.settings.atlas_size.height);
+        // the base size is the atlas's own, so only the device can refuse it
+        let is_small = keep < base;
+        if (self.in_background && !is_small) || self.grow_refused_at.is_some_and(|at| now < at + RASTER_IDLE_NS) {
             return false;
         }
-        let Some(a) = self.raster.as_ref() else { return false };
-        let working_set = crate::gpu_limits::gpu_working_set_bytes();
-        let cap = if working_set == 0 { MAX_RASTER_BYTES } else { MAX_RASTER_BYTES.min(working_set / 64) };
-        let tallest = (cap as usize / (a.size.width * 4)).min(world.max_texture as usize);
-        let (keep, height) = (a.size.height, (a.size.height * 2).min(tallest));
+        let height = if is_small { base } else {
+            let working_set = crate::gpu_limits::gpu_working_set_bytes();
+            let cap = if working_set == 0 { MAX_RASTER_BYTES } else { MAX_RASTER_BYTES.min(working_set / 16) };
+            let tallest = (cap as usize / (a.size.width * 4)).min(world.max_texture as usize);
+            (keep * 2).min(tallest)
+        };
         if height <= keep {
             return false;
         }
         // memory the atlas can do without never eats into what the UI keeps free on the device
         let bytes = (a.size.width * height * 4) as u64;
-        let room = gpu.gpu_budget().is_none_or(|(budget, used)| budget.saturating_sub(used) >= bytes + crate::gpu_pressure::ui_reserve(budget));
+        let room = is_small || gpu.gpu_budget().is_none_or(|(budget, used)| budget.saturating_sub(used) >= bytes + crate::gpu_pressure::ui_reserve(budget));
         if !room || self.move_raster(gpu, world, height, keep).is_none() {
             self.grow_refused_at = Some(now);
             return false;

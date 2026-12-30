@@ -44,7 +44,7 @@ impl egl::EglSurfaceSource for OhosEglSurfaces {
         if sid != crate::session::HOST || r.host != Some(id) { return egl::SurfaceState::Lost; }
         match (&r.window, r.state.status()) {
             (Some(window), state::SurfaceStatus::Native { generation, size }) =>
-                egl::SurfaceState::Native(egl::NativeSurface { generation, window: window.0, size, keep: Arc::new(window.clone()) }),
+                egl::SurfaceState::Native(egl::NativeSurface { generation, window: window.0, size, exposed: false, _keep: Arc::new(window.clone()), present_hook: None }),
             _ => egl::SurfaceState::Lost,
         }
     }

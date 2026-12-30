@@ -149,6 +149,13 @@ fn log_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("MAKEPAD_HAL_LOG").is_some())
 }
 
+/// Touch batches that move the same contacts merge until this long after the last one the app
+/// got: about a frame at 60 Hz.
+const TOUCH_MERGE_NS: u64 = 16_000_000;
+/// Moves this much older than the newest one always merge: a fling's speed doesn't use them, and
+/// an app that fell behind couldn't catch up.
+const TOUCH_HISTORY_NS: u64 = 100_000_000;
+
 /// Whether touch batch `cur` tells the app nothing the `next` event does not: `next` is a touch
 /// batch of the same window with the same contacts in the same order, none starting or stopping
 /// in either, and every contact moving in `cur` moves again in `next` (a `STABLE` contact
@@ -867,13 +874,24 @@ impl Cx {
         // Pointer moves are coalesced per batch: a move directly followed by another move of
         // the same window and modifiers is dropped and its delta carried into the next, so a
         // fast pointer costs the app one move per pump, not one per hardware sample. Touch
-        // batches likewise give way to a next batch that moves the same contacts again.
+        // batches likewise give way to a next batch that moves the same contacts again, but
+        // only within a frame's time: a slow frame can leave a whole swipe waiting here, and
+        // the app gets its speed from these moves.
+        let newest_touch_ns = store.reader(n, buf.arena_len)
+            .filter(|(_, event)| matches!(event, makepad_hal::HalEvent::Touch { .. }))
+            .last()
+            .map_or(0, |(time_ns, _)| time_ns);
         let mut events = store.reader(n, buf.arena_len).peekable();
         let mut carry = (0.0, 0.0);
         while let Some((time_ns, mut event)) = events.next() {
             use makepad_hal::HalEvent;
-            if events.peek().is_some_and(|(_, next)| touch_superseded(&event, next)) {
-                continue;
+            if let HalEvent::Touch { .. } = event {
+                let is_too_soon = time_ns.saturating_sub(self.hal.last_touch_ns) < TOUCH_MERGE_NS;
+                let is_old = newest_touch_ns.saturating_sub(time_ns) > TOUCH_HISTORY_NS;
+                if (is_too_soon || is_old) && events.peek().is_some_and(|(_, next)| touch_superseded(&event, next)) {
+                    continue;
+                }
+                self.hal.last_touch_ns = time_ns;
             }
             if let HalEvent::MouseMove { window, dx, dy, mods, .. } = event {
                 if let Some((_, HalEvent::MouseMove { window: next_window, mods: next_mods, .. })) = events.peek() {
@@ -1306,6 +1324,7 @@ impl Cx {
             // a partial first frame or a timeout fallback.
             let first_frame = self.windows.id_iter().any(|id| self.hal.window_ready(id)
                 && !self.hal.glyph_wait.presented.contains(&hal_window_id(id)));
+            let mut waits_here = false;
             if self.hal.externally_driven || first_frame {
                 let pending_glyphs = self.hal.glyph_wait.pending.len();
                 // Later glyph waits already hold the gate; only the first frame needs both counts.
@@ -1315,7 +1334,18 @@ impl Cx {
                     self.hal.frames = fb;
                     pending
                 } else { 0 };
-                if pending_glyphs != 0 || pending_pipelines != 0 {
+                let in_place = first_frame && !self.hal.externally_driven;
+                let mut glyphs_hold = pending_glyphs != 0;
+                if in_place {
+                    // A window's own first frame waits for every glyph its first drawing misses. Text drawn since
+                    // then waits only as long as in a later frame: while it keeps changing, some glyph is always missing.
+                    let glyphs = &mut self.hal.glyph_wait;
+                    let first_missing = glyphs.first_missing.get_or_insert_with(|| glyphs.pending.clone());
+                    let now = std::time::Instant::now();
+                    waits_here = glyphs_hold && now < *deadline.get_or_insert(now + GLYPH_WAIT);
+                    glyphs_hold = waits_here || !first_missing.is_disjoint(&glyphs.pending);
+                }
+                if glyphs_hold || pending_pipelines != 0 {
                     // On a launch whose pipeline cache started cold, the Activity's cover explains this wait.
                     // No frame has sent it the app's background color yet, so we send that first, for the screen to match.
                     #[cfg(any(target_os = "android", target_env = "ohos"))]
@@ -1342,8 +1372,8 @@ impl Cx {
                     // Only pipelines are missing: the drawing is whole, so it waits here for them
                     // (one budget per beat) and is not drawn again on every beat until they
                     // answer. An embedder pumps its session's events itself: it keeps the beat's
-                    // return. Glyphs still pending are consumed by a new drawing, as before.
-                    if first_frame && !self.hal.externally_driven && pending_glyphs == 0 {
+                    // return.
+                    if in_place && !glyphs_hold {
                         let end = *pipeline_hold.get_or_insert_with(|| std::time::Instant::now() + FIRST_FRAME_PIPELINE_WAIT);
                         let hold = {
                             let _phase = crate::thread::ui_phase(crate::thread::UiPhase::PipelineUpload);
@@ -1367,11 +1397,13 @@ impl Cx {
                                 FIRST_FRAME_PIPELINE_WAIT.as_millis());
                         }
                     }
-                    self.frame_drawn_again();
-                    self.redraw_all();
-                    return true;
-                }
-                if first_frame {
+                    if !waits_here {
+                        self.frame_drawn_again();
+                        self.redraw_all();
+                        return true;
+                    }
+                } else if first_frame {
+                    self.hal.glyph_wait.first_missing = None;
                     crate::cx::first_frame_hold::passed();
                 }
             }
@@ -1382,7 +1414,7 @@ impl Cx {
                 break;
             }
             let end = *deadline.get_or_insert_with(|| std::time::Instant::now() + GLYPH_WAIT);
-            if std::time::Instant::now() >= end {
+            if !waits_here && std::time::Instant::now() >= end {
                 if !std::mem::replace(&mut self.hal.glyph_wait.timed_out, true) {
                     crate::warning!("hal: presenting after 250 ms with {} glyph requests still pending", self.hal.glyph_wait.pending.len());
                 }
@@ -1397,8 +1429,11 @@ impl Cx {
                 }
             }
             // Rebuild even on timeout, so every glyph that arrived within the budget is used.
-            self.frame_drawn_again();
-            self.redraw_all();
+            // The lists that drew no glyph still on its way keep what they recorded.
+            self.redraw_lists_awaiting_answers();
+            if self.need_redrawing() {
+                self.frame_drawn_again();
+            }
         }
         self.hal.beat_phases[2] = [walk_start, makepad_hal::clock_ns()];
         let build_start = draw_start.map(|start| {

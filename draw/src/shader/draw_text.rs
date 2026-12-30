@@ -1434,6 +1434,7 @@ impl DrawText {
             cx.turtle_mut().move_to(dvec2(end_x, end_y));
             self.extend_area = saved_extend_area;
             self.flush_slug_textures_if_allowed(cx);
+            note_glyph_uses(cx);
         } else {
             // ── SINGLE-WALK path (single-row text, reuse mode, or Linux/Win) ──
             // A wrapped run's rows share one batch, so the whole run drops to center its first
@@ -1752,12 +1753,6 @@ impl DrawText {
         // set also CJK and emoji, before the bundled faces). Laid out again
         // at once, the text shows the real glyph on this very frame.
         let system_first = cx.font_set().prefers_system_fonts();
-        // Under a `System` set the OS is asked first: while its font index is
-        // still being built (Linux, started with the fonts, some ms) the
-        // glyph waits for it instead of opening a bundled face it may not need.
-        if system_first && !fonts.borrow_mut().system_fallback.index_ready() {
-            return laidout;
-        }
         for system in [system_first, !system_first] {
             let started = Cx::time_now();
             let found = if system {
@@ -1921,6 +1916,8 @@ impl DrawText {
     }
 
     pub(crate) fn update_draw_vars(&mut self, cx: &mut Cx2d) {
+        // Binding the shader fills in the script's uniforms, so it comes before our own.
+        self.draw_vars.ensure_shader_ready(cx);
         self.draw_vars.append_group_id = cx.draw_call_group_content().0;
         let fonts = cx.fonts.borrow();
         let rasterizer = fonts.rasterizer().borrow();
@@ -2709,12 +2706,23 @@ impl FontFamily {
         fonts
     }
 
-    /// Request emoji presentation before shaping, including when a text face already covers
-    /// the base. The flag says this text awaits the OS's answer (a `System` set) or the emoji resource.
+    /// Loads the fonts that `text` asks for before shaping: the emoji face for emoji presentation, even
+    /// when a text face already covers the base, and the CJK face for the plain symbols that both have.
+    /// The flag says this text awaits the OS's answer (a `System` set) or the emoji resource.
     pub(crate) fn ensure_fonts_for_text(&self, cx: &mut Cx, text: &str) -> (Rc<RefCell<Fonts>>, bool) {
         let fonts = self.ensure_fonts_loaded(cx);
         let id = self.to_font_family_id();
         let requested = fonts.borrow().lazy_font_is_requested(id, LazyFontFamily::Emoji);
+        // A plain symbol that both lazy faces have, like ⚠, comes from the CJK one. It doesn't
+        // count as missing once the emoji face is open, so it has to ask for the CJK face here.
+        let is_in_both = |ch: char| ch >= '\u{203C}' && LazyFontFamily::Cjk.contains(ch) && LazyFontFamily::Emoji.contains(ch);
+        if text.chars().any(is_in_both) && !fonts.borrow().lazy_font_is_requested(id, LazyFontFamily::Cjk)
+            && text.graphemes(true).any(|cluster| cluster.chars().any(is_in_both) && !needs_emoji_presentation(cluster))
+            && (requested || text.graphemes(true).any(needs_emoji_presentation))
+            && fonts.borrow_mut().take_lazy_font_request(id, LazyFontFamily::Cjk, text)
+        {
+            self.ensure_fonts_loaded(cx);
+        }
         // Every emoji-presentation range and U+FE0F sit at U+231A or above, the keycap mark U+20E3
         // aside: other text (Latin with accents, say) skips the grapheme scan, which runs on each
         // layout until the emoji face has been asked for; under a `System` set on each, the OS asked first.

@@ -31,10 +31,23 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 type Key = (u32, Id);
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The time between two frames of a display that refreshes `refresh` times a second.
+fn frame_period(refresh: f32) -> Duration {
+    Duration::try_from_secs_f64(1.0 / refresh as f64).unwrap_or(Duration::from_nanos(16_666_667))
+}
+
+/// Picks the time the next frame counts from: when this one was `due`, so that late starts
+/// don't add up, or now once it's a whole period late.
+fn pick_frame_start(due: Instant, refresh: f32) -> Instant {
+    let now = Instant::now();
+    if now.saturating_duration_since(due) < frame_period(refresh) { due } else { now }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +113,8 @@ struct Native {
     available: AtomicBool,
     presented: AtomicBool,
     transparent: AtomicBool,
+    /// the X server lost some of the window's picture since the last frame
+    exposed: AtomicBool,
     present_hook: Option<Arc<dyn super::PresentHook>>,
 }
 
@@ -349,6 +364,7 @@ impl Shared {
             available: AtomicBool::new(false),
             presented: AtomicBool::new(false),
             transparent: AtomicBool::new(false),
+            exposed: AtomicBool::new(false),
             present_hook,
         });
         let old = lock(&self.surfaces).insert(key, native);
@@ -397,7 +413,8 @@ impl super::gl::surface::EglSurfaceSource for EglSurfaceSource {
         let native = lock(&self.0.surfaces).get(&(sid, id)).filter(|n| n.available.load(Ordering::Acquire)).cloned();
         let Some(n) = native else { return SurfaceState::Lost };
         let size = n.pixels.load(Ordering::Acquire);
-        SurfaceState::Native(NativeSurface { generation: n.token, window: n.window, size: [(size >> 32) as u32, size as u32], present_hook: n.present_hook.clone(), _keep: n })
+        let exposed = n.exposed.swap(false, Ordering::AcqRel);
+        SurfaceState::Native(NativeSurface { generation: n.token, window: n.window, size: [(size >> 32) as u32, size as u32], exposed, present_hook: n.present_hook.clone(), _keep: n })
     }
 }
 impl VkSurfaceSource for SurfaceSource {

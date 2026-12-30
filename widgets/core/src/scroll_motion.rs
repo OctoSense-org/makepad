@@ -211,6 +211,13 @@ pub const FLING_VELOCITY_SPAN: f64 = 0.04;
 /// lift that re-flicks; holding longer is a deliberate stop.
 pub const FLING_BOOST_MAX_DWELL: f64 = 0.4;
 
+/// A re-flick gets none of the caught speed up to the first share of the previous swipe's speed,
+/// since a much slower swipe is meant to slow the content down, and all of it from the second on.
+const FLING_BOOST_SHARES: (f64, f64) = (1.0 / 3.0, 2.0 / 3.0);
+
+/// A re-flick is measured against at least this speed (px/s), so slow swipes in a row don't add up.
+const FLING_BOOST_MIN_REFERENCE: f64 = 1_500.0;
+
 /// The minimum total travel (pixels) across the retained samples for a release to count as a
 /// fling. Filters out taps and micro-jitters.
 pub const FLING_MIN_TOTAL_DELTA: f64 = 10.0;
@@ -529,6 +536,14 @@ pub fn push_sample(samples: &mut Vec<ScrollSample>, abs: f64, time: f64) {
     }
 }
 
+/// Append the lift that ends a drag at `time`. It tells how long the finger rested, which some touch
+/// screens don't report, but it's no move: its own position can be a bit off, and older samples stay.
+pub fn push_lift(samples: &mut Vec<ScrollSample>, time: f64) {
+    if let Some(&last) = samples.last() {
+        samples.push(ScrollSample { time, ..last });
+    }
+}
+
 /// Estimate the release velocity (pixels/second) and total travel (pixels) across the
 /// retained samples, like a native `VelocityTracker`: oldest→newest over their time span.
 ///
@@ -540,21 +555,21 @@ pub fn estimate_release_velocity(samples: &[ScrollSample]) -> (f64, f64) {
     for w in samples.windows(2) {
         total_delta += w[1].abs - w[0].abs;
     }
-    if native_android_touch() {
-        if let Some(velocity) = lsq2_release_velocity(samples) {
-            return (velocity, total_delta);
-        }
-    }
     // A lift reported at the last move's position within the span (the up event
-    // carries no new motion) is not a deceleration: measure the moves, as LSQ2 does.
+    // carries no new motion) is not a deceleration: measure the moves, as Android does.
     let samples = match samples {
         [.., prev, last] if last.abs == prev.abs && last.time - prev.time <= FLING_VELOCITY_SPAN => {
             &samples[..samples.len() - 1]
         }
         _ => samples,
     };
+    if native_android_touch() {
+        if let Some(velocity) = lsq2_release_velocity(samples) {
+            return (velocity, total_delta);
+        }
+    }
     // Velocity comes from the last FLING_VELOCITY_SPAN of the gesture (falling
-    // back to the oldest sample when the gesture is shorter), so it reflects the
+    // back to the last sample before it after a pause), so it reflects the
     // speed at lift-off rather than the whole-gesture average.
     let release_velocity = if let Some(last) = samples.last() {
         let start = samples
@@ -563,8 +578,8 @@ pub fn estimate_release_velocity(samples: &[ScrollSample]) -> (f64, f64) {
             .unwrap_or(last);
         let (start, dt) = if last.time - start.time > FLING_MIN_SAMPLE_SPAN {
             (start, last.time - start.time)
-        } else if let Some(first) = samples.first() {
-            (first, last.time - first.time)
+        } else if let Some(before) = samples.iter().rfind(|s| last.time - s.time > FLING_MIN_SAMPLE_SPAN) {
+            (before, last.time - before.time)
         } else {
             (last, 0.0)
         };
@@ -596,14 +611,10 @@ pub fn lsq2_release_velocity(samples: &[ScrollSample]) -> Option<f64> {
     if samples.len() >= 2 && newest.time - samples[samples.len() - 2].time > LSQ2_STOPPED_GAP {
         return Some(0.0);
     }
-    // The lift reported at the last move's position (the up event carries no new
-    // motion) is not a deceleration: fit the moves only, as Android does.
-    let samples = match samples {
-        [.., prev, last] if last.abs == prev.abs => &samples[..samples.len() - 1],
-        _ => samples,
-    };
-    let newest = samples.last()?;
+    // Like Android, only count what came after the last such gap.
     let recent: Vec<&ScrollSample> = samples
+        .chunk_by(|a, b| b.time - a.time <= LSQ2_STOPPED_GAP)
+        .next_back()?
         .iter()
         .rev()
         .take_while(|s| newest.time - s.time <= LSQ2_HORIZON)
@@ -639,6 +650,24 @@ pub fn lsq2_release_velocity(samples: &[ScrollSample]) -> Option<f64> {
     Some(det_b / det)
 }
 
+/// A fling that a press caught, for [`Fling::new_boosted`].
+#[derive(Clone, Copy, Debug)]
+pub struct CaughtFling {
+    velocity: f64,
+    swipe_velocity: f64,
+    time: f64,
+}
+
+impl CaughtFling {
+    /// Whether the finger that caught the fling came to rest or turned back since, going by its
+    /// recent `samples`. It gets [`FLING_SAMPLE_MAX_AGE`] to get going.
+    pub fn is_stopped(&self, samples: &[ScrollSample]) -> bool {
+        let (Some(first), Some(last)) = (samples.first(), samples.last()) else { return false };
+        last.time - self.time > FLING_SAMPLE_MAX_AGE
+            && (last.abs - first.abs) * self.velocity.signum() < FLING_MIN_TOTAL_DELTA
+    }
+}
+
 /// One kinetic-scroll animation along a single scroll axis, stepped per frame so the
 /// motion is smooth and frame-rate-independent. The curve is the platform's native one:
 /// Android's fling spline, or exponentially decaying velocity everywhere else.
@@ -652,6 +681,8 @@ pub fn lsq2_release_velocity(samples: &[ScrollSample]) -> Option<f64> {
 pub struct Fling {
     /// Current velocity in pixels per second.
     pub velocity: f64,
+    /// The velocity of the swipe that launched this fling, without any boost.
+    swipe_velocity: f64,
     /// Per-millisecond velocity decay factor applied each step (exponential model only).
     decay_rate_per_ms: f64,
     /// Whether this fling may overscroll into the pulldown bounce (touch-drag) or clips at the
@@ -689,6 +720,7 @@ impl Fling {
         };
         Self {
             velocity,
+            swipe_velocity: velocity,
             decay_rate_per_ms,
             overscroll: true,
             last_time: 0.0,
@@ -698,6 +730,32 @@ impl Fling {
             spline_duration,
             spline_emitted: 0.0,
         }
+    }
+
+    /// A touch-drag flick released at `release_velocity` px/s and `time`. If its press caught
+    /// a fling, a quick flick that keeps going adds that speed back, up to `max_velocity`.
+    pub fn new_boosted(
+        release_velocity: f64,
+        caught_fling: Option<CaughtFling>,
+        time: f64,
+        max_velocity: f64,
+        decay_rate_per_ms: f64,
+    ) -> Self {
+        let boost = match caught_fling {
+            Some(caught) if caught.velocity * release_velocity > 0.0 && time - caught.time < FLING_BOOST_MAX_DWELL => {
+                let share = release_velocity.abs() / caught.swipe_velocity.abs().max(FLING_BOOST_MIN_REFERENCE);
+                let (none, all) = FLING_BOOST_SHARES;
+                caught.velocity * ((share - none) / (all - none)).clamp(0.0, 1.0)
+            }
+            _ => 0.0,
+        };
+        let velocity = (release_velocity + boost).clamp(-max_velocity, max_velocity);
+        Self { swipe_velocity: release_velocity, ..Self::new(velocity, decay_rate_per_ms) }
+    }
+
+    /// Remembers this fling's speed for the press that catches it at `time`.
+    pub fn caught_at(&self, time: f64) -> CaughtFling {
+        CaughtFling { velocity: self.velocity, swipe_velocity: self.swipe_velocity, time }
     }
 
     /// Whether this fling may overscroll into the pulldown bounce.
@@ -872,7 +930,7 @@ mod tests {
         pts.pop();
         pts.push((0.14, 80.0));
         let (v, _) = estimate_release_velocity(&samples(&pts));
-        assert!(v < 750.0, "{v}");
+        assert_eq!(v, 0.0);
     }
 
     /// Runs a fling at 60 Hz until it stops: (total travel, frames).
