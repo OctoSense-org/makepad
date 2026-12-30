@@ -1603,11 +1603,11 @@ impl ScriptParser {
         // DROP outer source
         self.push_code(Opcode::DROP.into(), index);
 
-        // Emit stored defaults with lazy evaluation: [id, ASSIGN_IFNIL(jump), value, ASSIGN]
-        // jump_dist = value_code.len() + 2 to skip past value_code AND the ASSIGN opcode
+        // Emit stored defaults with lazy evaluation: [id, ASSIGN_IFNIL(jump), value, ASSIGN, DROP]
+        // jump_dist = value_code.len() + 2 lands on DROP so both branches leave the stack balanced.
         let defaults = self.destruct_defaults.split_off(frame.defaults_base as usize);
         for DestructDefault { binding: binding_id, code: value_code, map: value_map, records } in defaults {
-            if !self.charge_work(tokenizer, 1 + value_code.len() + value_map.len()) { return false; }
+            if !self.charge_work(tokenizer, 2 + value_code.len() + value_map.len()) { return false; }
             let jump_dist = (value_code.len() + 2) as u32;
             self.push_code(binding_id.into(), index);
             self.push_code(
@@ -1622,6 +1622,7 @@ impl ScriptParser {
             self.source_map.extend(value_map);
             self.put_records(records, base);
             self.push_code(Opcode::ASSIGN.into(), index);
+            self.push_code(Opcode::DROP.into(), index);
         }
 
         self.nested_patterns.truncate(frame.nested_base as usize);
@@ -1697,11 +1698,11 @@ impl ScriptParser {
         // DROP source
         self.push_code(Opcode::DROP.into(), index);
 
-        // Emit stored defaults with lazy evaluation: [id, ASSIGN_IFNIL(jump), value, ASSIGN]
-        // jump_dist = value_code.len() + 2 to skip past value_code AND the ASSIGN opcode
+        // Emit stored defaults with lazy evaluation: [id, ASSIGN_IFNIL(jump), value, ASSIGN, DROP]
+        // jump_dist = value_code.len() + 2 lands on DROP so both branches leave the stack balanced.
         let defaults = self.destruct_defaults.split_off(frame.defaults_base as usize);
         for DestructDefault { binding: binding_id, code: value_code, map: value_map, records } in defaults {
-            if !self.charge_work(tokenizer, 1 + value_code.len() + value_map.len()) { return false; }
+            if !self.charge_work(tokenizer, 2 + value_code.len() + value_map.len()) { return false; }
             let jump_dist = (value_code.len() + 2) as u32;
             self.push_code(binding_id.into(), index);
             self.push_code(
@@ -1716,6 +1717,7 @@ impl ScriptParser {
             self.source_map.extend(value_map);
             self.put_records(records, base);
             self.push_code(Opcode::ASSIGN.into(), index);
+            self.push_code(Opcode::DROP.into(), index);
         }
 
         self.nested_patterns.truncate(frame.nested_base as usize);
