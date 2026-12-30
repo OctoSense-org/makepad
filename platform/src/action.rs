@@ -139,6 +139,12 @@ impl<T: ActionTrait + ActionDefaultRef> ActionCastRef<T>
 }
 
 impl Cx {
+    /// Marks a headless `Cx` (created directly with `Cx::new` outside a platform event loop)
+    /// as started so [`Cx::handle_action_receiver`] delivers posted actions.
+    pub fn mark_started(&mut self) {
+        self.started = true;
+    }
+
     pub fn handle_action_receiver(&mut self) {
         // what other threads posted waits for `Event::Startup` (which a background launch holds
         // back); its delivery signals the actions then
