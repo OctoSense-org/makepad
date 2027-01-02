@@ -241,11 +241,21 @@ fn parse(data: &[u8], terminator: OscTerminator) -> Option<OscCommand> {
             url: lossy(payload?),
         }),
         "8" => parse_hyperlink(&lossy(payload?)),
-        // OSC 9: iTerm2 notification, body only.
-        "9" => Some(OscCommand::ShowDesktopNotification {
-            title: String::new(),
-            body: lossy(payload?),
-        }),
+        // OSC 9: Windows ConPTY / Windows Terminal reports CWD as `9;9;<path>`;
+        // other `9;...` payloads remain iTerm2 notifications.
+        "9" => {
+            let body = lossy(payload?);
+            if let Some(pwd) = body.strip_prefix("9;") {
+                Some(OscCommand::ReportPwd {
+                    url: pwd.to_owned(),
+                })
+            } else {
+                Some(OscCommand::ShowDesktopNotification {
+                    title: String::new(),
+                    body,
+                })
+            }
+        }
         "52" => parse_clipboard(&lossy(payload?), terminator),
         "133" => parse_semantic_prompt(&lossy(payload?)),
         "777" => parse_rxvt_extension(&lossy(payload?)),
@@ -1444,6 +1454,32 @@ mod tests {
     fn empty_string_is_no_command() {
         let mut p = OscParser::new();
         assert_eq!(p.end(None), None);
+    }
+
+    #[test]
+    fn osc_9_9_reports_windows_pwd() {
+        let mut p = OscParser::new();
+        for b in br"9;9;C:\Users\ychen\project" {
+            p.next(*b);
+        }
+        assert_eq!(
+            p.end(Some(0x07)),
+            Some(OscCommand::ReportPwd {
+                url: r"C:\Users\ychen\project".into(),
+            })
+        );
+
+        // Regular iTerm2 notifications (`9;<body>`) must still parse as notifications.
+        for b in b"9;build finished" {
+            p.next(*b);
+        }
+        assert_eq!(
+            p.end(Some(0x07)),
+            Some(OscCommand::ShowDesktopNotification {
+                title: String::new(),
+                body: "build finished".into(),
+            })
+        );
     }
 
     #[test]

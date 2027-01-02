@@ -27,6 +27,8 @@ pub enum TermEvent {
     Bell,
     ClipboardSet { kind: u8, text: String },
     PwdChanged(String),
+    CommandStarted,
+    CommandFinished { exit_code: Option<u8> },
     Notification { title: String, body: String },
 }
 
@@ -1850,10 +1852,14 @@ impl Terminal {
                 self.screen_mut().row_mut(y).semantic = SemanticPrompt::Input;
             }
             OscCommand::EndOfInput => {
-                let y = self.screen().cursor.y;
-                self.screen_mut().row_mut(y).semantic = SemanticPrompt::Output;
+                // In shells emitting `133;A ... 133;B ... 133;C\r\n`, `133;C` arrives
+                // while the cursor is still on the prompt/input row; preserve that row's
+                // semantic tag (subsequent output lines already default to Output).
+                self.events.push(TermEvent::CommandStarted);
             }
-            OscCommand::EndOfCommand { .. } => {}
+            OscCommand::EndOfCommand { exit_code } => {
+                self.events.push(TermEvent::CommandFinished { exit_code });
+            }
             OscCommand::ShowDesktopNotification { title, body } => {
                 self.events.push(TermEvent::Notification { title, body });
             }
@@ -2771,6 +2777,26 @@ mod tests {
         assert_eq!(t.take_outbound(), b"\x1b[?2004;1$y".to_vec());
         feed(&mut s, &mut t, b"\x1b[?2026$p");
         assert_eq!(t.take_outbound(), b"\x1b[?2026;2$y".to_vec());
+    }
+
+    #[test]
+    fn osc_133_preserves_prompt_row_and_emits_command_events() {
+        let (mut s, mut t) = term(40, 4);
+        feed(
+            &mut s,
+            &mut t,
+            b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi\x1b]133;C\x07\r\nhi\r\n\x1b]133;D;42\x07",
+        );
+        let events = t.take_events();
+        assert!(events.contains(&TermEvent::CommandStarted));
+        assert!(events.contains(&TermEvent::CommandFinished { exit_code: Some(42) }));
+        // Row 0 carried the prompt + input before OSC 133;C and must keep its
+        // Prompt/Input semantic tag instead of being overwritten to Output.
+        let row0 = t.screen().row(0).semantic;
+        assert!(
+            matches!(row0, SemanticPrompt::Prompt | SemanticPrompt::Input),
+            "expected row 0 to stay Prompt/Input, got {row0:?}"
+        );
     }
 
     #[test]

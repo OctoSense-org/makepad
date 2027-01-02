@@ -141,6 +141,9 @@ pub fn answer(call: &ServiceCall, target: &mut impl TerminalTarget) -> ToolResul
                 return ToolResult::refused(&call.call_id, error);
             }
             let mut bytes = command.as_bytes().to_vec();
+            #[cfg(windows)]
+            bytes.push(b'\r');
+            #[cfg(not(windows))]
             bytes.push(b'\n');
             if target.type_bytes(&bytes) {
                 ToolResult::ok(&call.call_id, "command typed into the live shell", "typed")

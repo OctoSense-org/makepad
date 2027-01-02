@@ -2891,6 +2891,7 @@ impl MpTerm {
                         makepad_wm_api::set_cwd(cx, Path::new(&path));
                         actions.push(MpTermAction::PwdChanged(path));
                     }
+                    TermEvent::CommandStarted | TermEvent::CommandFinished { .. } => {}
                     TermEvent::Notification { .. } => {}
                 }
             }
