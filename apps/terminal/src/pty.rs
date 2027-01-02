@@ -1157,6 +1157,7 @@ fn windows_shell_command(shell: &str, command: Option<&str>) -> String {
         || lower == "sh"
         || lower == "sh.exe"
         || lower.contains("brush")
+        || lower.contains("octosh")
         || lower == "nu"
         || lower == "nu.exe"
     {

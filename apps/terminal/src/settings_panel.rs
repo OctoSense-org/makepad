@@ -126,6 +126,7 @@ fn push_shell_if_exists(out: &mut Vec<String>, candidate: std::path::PathBuf) {
 #[cfg(windows)]
 fn discover_windows_shells(out: &mut Vec<String>) {
     const NAMES: &[&str] = &[
+        "octosh.exe",
         "brush.exe",
         "pwsh.exe",
         "powershell.exe",
