@@ -67,7 +67,16 @@ pub trait ScanBackend: Send + Sync {
         // This mutex belongs solely to scan workers, never to the UI.
         let kinds = std::sync::Mutex::new(SourceKinds::new(root));
         let classify = |p: &Path, is_dir: bool| {
-            kinds.lock().unwrap_or_else(|e| e.into_inner()).classify(p, is_dir)
+            // Fast path: non-Code files and directories never need GitIgnore
+            // checks, so skip acquiring the shared mutex completely.
+            let kind = kind_for(p, is_dir);
+            if kind != kind::FileKind::Code {
+                return kind as u8;
+            }
+            kinds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .classify_code(p)
         };
         let home = kind::home_dir();
         let skip = |path: &Path| kind::skip_for_scan(path, &home);
@@ -87,6 +96,10 @@ pub trait ScanBackend: Send + Sync {
 struct SourceKinds {
     root: std::path::PathBuf,
     ignore: Option<makepad_git::ignore::GitIgnore>,
+    /// Memoizes whether a relative directory prefix contains a nested `.git`
+    /// entry, avoiding O(files × depth) redundant `stat` syscalls under the
+    /// shared worker mutex.
+    nested_git_dir: std::collections::HashMap<String, bool>,
     reported_error: bool,
 }
 
@@ -95,8 +108,25 @@ impl SourceKinds {
         Self {
             root: root.into(),
             ignore: None,
+            nested_git_dir: std::collections::HashMap::new(),
             reported_error: false,
         }
+    }
+
+    fn has_nested_git(&mut self, dir: &str) -> bool {
+        if let Some(&cached) = self.nested_git_dir.get(dir) {
+            return cached;
+        }
+        // Check ancestor prefixes first so deep subdirs reuse parent answers.
+        if let Some((parent, _)) = dir.rsplit_once('/') {
+            if self.has_nested_git(parent) {
+                self.nested_git_dir.insert(dir.to_owned(), true);
+                return true;
+            }
+        }
+        let exists = self.root.join(dir).join(".git").exists();
+        self.nested_git_dir.insert(dir.to_owned(), exists);
+        exists
     }
 
     fn allows_path(&mut self, rel: &str) -> Result<bool, makepad_git::ignore::IgnoreError> {
@@ -122,18 +152,14 @@ impl SourceKinds {
             if dir.split('/').any(|part| part == "local") {
                 return Ok(false);
             }
-            for (end, _) in rel.match_indices('/') {
-                if self.root.join(&rel[..end]).join(".git").exists() {
-                    return Ok(false);
-                }
+            if !dir.is_empty() && self.has_nested_git(dir) {
+                return Ok(false);
             }
         }
         Ok(true)
     }
 
-    fn classify(&mut self, path: &Path, is_dir: bool) -> u8 {
-        let kind = kind_for(path, is_dir);
-        if kind != kind::FileKind::Code { return kind as u8; }
+    fn classify_code(&mut self, path: &Path) -> u8 {
         let allowed = path.strip_prefix(&self.root).ok().is_some_and(|path| {
             match self.allows_path(&path.to_string_lossy().replace('\\', "/")) {
                 Ok(allowed) => allowed,
@@ -146,7 +172,15 @@ impl SourceKinds {
                 }
             }
         });
-        if allowed { kind as u8 } else { kind::FileKind::Text as u8 }
+        if allowed { kind::FileKind::Code as u8 } else { kind::FileKind::Text as u8 }
+    }
+
+    fn classify(&mut self, path: &Path, is_dir: bool) -> u8 {
+        let kind = kind_for(path, is_dir);
+        if kind != kind::FileKind::Code {
+            return kind as u8;
+        }
+        self.classify_code(path)
     }
 }
 

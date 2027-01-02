@@ -208,48 +208,76 @@ impl Default for SortSpec {
     }
 }
 
+/// Zero-allocation case-insensitive name comparison (fast ASCII path with
+/// full Unicode fallback), breaking ties by exact lexicographic order.
+#[inline]
+fn cmp_name_nocase(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (&ab, &bb) in a.as_bytes().iter().zip(b.as_bytes()) {
+            let ord = ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        return a.len().cmp(&b.len()).then_with(|| a.cmp(b));
+    }
+    let mut ai = a.chars().flat_map(char::to_lowercase);
+    let mut bi = b.chars().flat_map(char::to_lowercase);
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(ac), Some(bc)) => {
+                let ord = ac.cmp(&bc);
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+        }
+    }
+}
+
+#[inline]
+fn cmp_entries(l: &FileEntry, r: &FileEntry, sort: SortSpec) -> std::cmp::Ordering {
+    // Folders first, always: a listing that scatters them is unreadable.
+    let dirs = r.is_dir.cmp(&l.is_dir);
+    if dirs != std::cmp::Ordering::Equal {
+        return dirs;
+    }
+    let by_key = match sort.key {
+        SortKey::Name => std::cmp::Ordering::Equal,
+        // Folders sort by how much they hold, files by their bytes.
+        SortKey::Size => l
+            .child_count
+            .cmp(&r.child_count)
+            .then_with(|| l.size.cmp(&r.size)),
+        SortKey::Kind => l.kind_text().cmp(&r.kind_text()),
+        SortKey::Modified => l.modified_secs.cmp(&r.modified_secs),
+        SortKey::Created => l.created_secs.cmp(&r.created_secs),
+        SortKey::Permissions => l.permissions.cmp(&r.permissions),
+    };
+    let by_key = if sort.ascending {
+        by_key
+    } else {
+        by_key.reverse()
+    };
+    if by_key != std::cmp::Ordering::Equal {
+        return by_key;
+    }
+    // Name is the tiebreaker for every key, and reverses with the sort so
+    // a descending listing is the exact mirror of the ascending one.
+    let by_name = cmp_name_nocase(&l.name, &r.name);
+    if sort.ascending || sort.key != SortKey::Name {
+        by_name
+    } else {
+        by_name.reverse()
+    }
+}
+
 /// Order `order` (indices into `entries`) by `sort`, folders always first.
 pub fn sort_indices(entries: &[FileEntry], order: &mut [usize], sort: SortSpec) {
-    order.sort_by(|a, b| {
-        let (l, r) = (&entries[*a], &entries[*b]);
-        // Folders first, always: a listing that scatters them is unreadable.
-        let dirs = r.is_dir.cmp(&l.is_dir);
-        if dirs != std::cmp::Ordering::Equal {
-            return dirs;
-        }
-        let by_key = match sort.key {
-            SortKey::Name => std::cmp::Ordering::Equal,
-            // Folders sort by how much they hold, files by their bytes.
-            SortKey::Size => l
-                .child_count
-                .cmp(&r.child_count)
-                .then_with(|| l.size.cmp(&r.size)),
-            SortKey::Kind => l.kind_text().cmp(&r.kind_text()),
-            SortKey::Modified => l.modified_secs.cmp(&r.modified_secs),
-            SortKey::Created => l.created_secs.cmp(&r.created_secs),
-            SortKey::Permissions => l.permissions.cmp(&r.permissions),
-        };
-        let by_key = if sort.ascending {
-            by_key
-        } else {
-            by_key.reverse()
-        };
-        if by_key != std::cmp::Ordering::Equal {
-            return by_key;
-        }
-        // Name is the tiebreaker for every key, and reverses with the sort so
-        // a descending listing is the exact mirror of the ascending one.
-        let by_name = l
-            .name
-            .to_lowercase()
-            .cmp(&r.name.to_lowercase())
-            .then_with(|| l.name.cmp(&r.name));
-        if sort.ascending || sort.key != SortKey::Name {
-            by_name
-        } else {
-            by_name.reverse()
-        }
-    });
+    order.sort_unstable_by(|a, b| cmp_entries(&entries[*a], &entries[*b], sort));
 }
 
 /// Whether the size map measures the system folders too. Off by default —
@@ -373,8 +401,363 @@ pub(crate) fn real_entry_at(path: &Path) -> Option<FileEntry> {
     })
 }
 
+#[cfg(windows)]
+mod win32_dir {
+    use super::{
+        cmp_entries, created_secs, kind_for, modified_secs, permissions_text, FileEntry,
+        SortSpec, FOLDER_COUNT_CAP,
+    };
+    use std::ffi::c_void;
+    use std::fs;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const FIND_EX_INFO_BASIC: i32 = 1;
+    const FIND_EX_SEARCH_NAME_MATCH: i32 = 0;
+    const FIND_FIRST_EX_LARGE_FETCH: u32 = 2;
+
+    const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+    const WINDOWS_TO_UNIX_100NS: u64 = 116_444_736_000_000_000;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    struct Win32FindDataW {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        file_size_high: u32,
+        file_size_low: u32,
+        reserved0: u32,
+        reserved1: u32,
+        file_name: [u16; 260],
+        alternate_file_name: [u16; 14],
+    }
+
+    #[repr(C)]
+    struct SystemTimeW {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+
+    #[repr(C)]
+    struct TimeZoneInformation {
+        bias: i32,
+        standard_name: [u16; 32],
+        standard_date: SystemTimeW,
+        standard_bias: i32,
+        daylight_name: [u16; 32],
+        daylight_date: SystemTimeW,
+        daylight_bias: i32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn FindFirstFileExW(
+            file_name: *const u16,
+            info_level_id: i32,
+            find_file_data: *mut Win32FindDataW,
+            search_op: i32,
+            search_filter: *const c_void,
+            additional_flags: u32,
+        ) -> *mut c_void;
+        fn FindNextFileW(find_file: *mut c_void, find_file_data: *mut Win32FindDataW) -> i32;
+        fn FindClose(find_file: *mut c_void) -> i32;
+        fn GetTimeZoneInformation(lp_time_zone_information: *mut TimeZoneInformation) -> u32;
+    }
+
+    struct FindHandle(*mut c_void);
+    impl Drop for FindHandle {
+        fn drop(&mut self) {
+            if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
+                unsafe {
+                    FindClose(self.0);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn filetime_to_unix_secs(ft: FileTime) -> u64 {
+        let ticks = ((ft.high as u64) << 32) | (ft.low as u64);
+        ticks.saturating_sub(WINDOWS_TO_UNIX_100NS) / 10_000_000
+    }
+
+    fn wildcard_wide(dir: &Path) -> Vec<u16> {
+        let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+        for ch in &mut wide {
+            if *ch == b'/' as u16 {
+                *ch = b'\\' as u16;
+            }
+        }
+        if wide.len() > 240
+            && !(wide.len() >= 4
+                && wide[0] == b'\\' as u16
+                && wide[1] == b'\\' as u16
+                && wide[2] == b'?' as u16
+                && wide[3] == b'\\' as u16)
+            && wide.len() >= 2
+            && wide[1] == b':' as u16
+        {
+            let mut prefixed = Vec::with_capacity(wide.len() + 6);
+            prefixed.extend_from_slice(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
+            prefixed.extend_from_slice(&wide);
+            wide = prefixed;
+        }
+        if !wide.ends_with(&[b'\\' as u16]) {
+            wide.push(b'\\' as u16);
+        }
+        wide.push(b'*' as u16);
+        wide.push(0);
+        wide
+    }
+
+    #[inline]
+    fn is_dot_wide(name: &[u16]) -> bool {
+        (name.len() == 1 && name[0] == b'.' as u16)
+            || (name.len() == 2 && name[0] == b'.' as u16 && name[1] == b'.' as u16)
+    }
+
+    /// Count direct children up to `FOLDER_COUNT_CAP` without allocating a
+    /// `PathBuf`/`OsString` per entry.
+    pub fn count_children_fast(dir: &Path) -> Option<u32> {
+        let pattern = wildcard_wide(dir);
+        let mut data: Win32FindDataW = unsafe { std::mem::zeroed() };
+        let raw = unsafe {
+            FindFirstFileExW(
+                pattern.as_ptr(),
+                FIND_EX_INFO_BASIC,
+                &mut data,
+                FIND_EX_SEARCH_NAME_MATCH,
+                std::ptr::null(),
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let _guard = FindHandle(raw);
+        let mut count = 0u32;
+        loop {
+            let len = data
+                .file_name
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(data.file_name.len());
+            if !is_dot_wide(&data.file_name[..len]) {
+                count += 1;
+                if count >= FOLDER_COUNT_CAP {
+                    break;
+                }
+            }
+            if unsafe { FindNextFileW(raw, &mut data) } == 0 {
+                break;
+            }
+        }
+        Some(count)
+    }
+
+    pub fn local_utc_offset_secs_windows() -> i64 {
+        let mut tzi: TimeZoneInformation = unsafe { std::mem::zeroed() };
+        let mode = unsafe { GetTimeZoneInformation(&mut tzi) };
+        // Windows bias is UTC = local + bias (minutes), so offset_east = -(bias + adj) * 60.
+        let bias_mins = match mode {
+            1 => tzi.bias + tzi.standard_bias,
+            2 => tzi.bias + tzi.daylight_bias,
+            _ => tzi.bias,
+        };
+        -(bias_mins as i64) * 60
+    }
+
+    #[inline]
+    fn utf16_to_string_fast(slice: &[u16]) -> String {
+        if slice.iter().all(|&u| u < 0x80) {
+            let mut bytes = Vec::with_capacity(slice.len());
+            for &u in slice {
+                bytes.push(u as u8);
+            }
+            // SAFETY: every unit was verified < 0x80 (valid ASCII / UTF-8).
+            unsafe { String::from_utf8_unchecked(bytes) }
+        } else {
+            String::from_utf16_lossy(slice)
+        }
+    }
+
+    #[inline]
+    fn join_fast(base_with_sep: &str, name: &str) -> PathBuf {
+        let mut s = String::with_capacity(base_with_sep.len() + name.len());
+        s.push_str(base_with_sep);
+        s.push_str(name);
+        PathBuf::from(s)
+    }
+
+    /// Single-pass Windows directory listing via `FindFirstFileExW` with
+    /// `FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`, plus parallel
+    /// subdirectory `child_count` when multiple folders are present.
+    pub fn read_directory_windows(path: &Path, show_hidden: bool) -> Result<Vec<FileEntry>, String> {
+        let pattern = wildcard_wide(path);
+        let mut data: Win32FindDataW = unsafe { std::mem::zeroed() };
+        let raw = unsafe {
+            FindFirstFileExW(
+                pattern.as_ptr(),
+                FIND_EX_INFO_BASIC,
+                &mut data,
+                FIND_EX_SEARCH_NAME_MATCH,
+                std::ptr::null(),
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE {
+            let err = std::io::Error::last_os_error();
+            return Err(format!("Could not read {}: {}", path.display(), err));
+        }
+        let _guard = FindHandle(raw);
+
+        let mut base_with_sep = path.to_string_lossy().into_owned();
+        if !base_with_sep.ends_with(['\\', '/']) {
+            base_with_sep.push('\\');
+        }
+
+        let mut entries: Vec<FileEntry> = Vec::with_capacity(256);
+        let mut dir_indices: Vec<(usize, PathBuf)> = Vec::new();
+
+        loop {
+            let name_len = data
+                .file_name
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(data.file_name.len());
+            let slice = &data.file_name[..name_len];
+            if !is_dot_wide(slice) {
+                let name = utf16_to_string_fast(slice);
+                let attrs = data.file_attributes;
+                let hidden = name.starts_with('.') || (attrs & FILE_ATTRIBUTE_HIDDEN) != 0;
+                if show_hidden || !hidden {
+                    let child_path = join_fast(&base_with_sep, &name);
+                    let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                    if is_reparse {
+                        // Follow symlinks/junctions the same way `item.metadata()` does;
+                        // skip broken links cleanly.
+                        if let Ok(meta) = fs::metadata(&child_path) {
+                            let is_dir = meta.is_dir();
+                            let idx = entries.len();
+                            if is_dir {
+                                dir_indices.push((idx, child_path.clone()));
+                            }
+                            entries.push(FileEntry {
+                                kind: kind_for(&child_path, is_dir),
+                                name,
+                                is_dir,
+                                size: if is_dir { 0 } else { meta.len() },
+                                modified_secs: modified_secs(&meta),
+                                created_secs: created_secs(&meta),
+                                permissions: permissions_text(&meta),
+                                child_count: None,
+                                path: child_path,
+                            });
+                        }
+                    } else {
+                        let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                        let size = if is_dir {
+                            0
+                        } else {
+                            ((data.file_size_high as u64) << 32) | (data.file_size_low as u64)
+                        };
+                        let permissions = if (attrs & FILE_ATTRIBUTE_READONLY) != 0 {
+                            "read-only".to_string()
+                        } else {
+                            "read-write".to_string()
+                        };
+                        let idx = entries.len();
+                        if is_dir {
+                            dir_indices.push((idx, child_path.clone()));
+                        }
+                        entries.push(FileEntry {
+                            kind: kind_for(&child_path, is_dir),
+                            name,
+                            is_dir,
+                            size,
+                            modified_secs: filetime_to_unix_secs(data.last_write_time),
+                            created_secs: filetime_to_unix_secs(data.creation_time),
+                            permissions,
+                            child_count: None,
+                            path: child_path,
+                        });
+                    }
+                }
+            }
+            if unsafe { FindNextFileW(raw, &mut data) } == 0 {
+                break;
+            }
+        }
+
+        // Fill subdirectory item counts in parallel when enough folders exist.
+        if dir_indices.len() >= 4 {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 8))
+                .unwrap_or(4)
+                .min(dir_indices.len());
+            let next = AtomicUsize::new(0);
+            let counts: Vec<std::sync::atomic::AtomicI64> = (0..dir_indices.len())
+                .map(|_| std::sync::atomic::AtomicI64::new(-1))
+                .collect();
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= dir_indices.len() {
+                            break;
+                        }
+                        if let Some(c) = count_children_fast(&dir_indices[i].1) {
+                            counts[i].store(c as i64, Ordering::Relaxed);
+                        }
+                    });
+                }
+            });
+            for (slot, (entry_idx, _)) in dir_indices.into_iter().enumerate() {
+                let c = counts[slot].load(Ordering::Relaxed);
+                if c >= 0 {
+                    entries[entry_idx].child_count = Some(c as u32);
+                }
+            }
+        } else {
+            for (entry_idx, sub_path) in dir_indices {
+                entries[entry_idx].child_count = count_children_fast(&sub_path);
+            }
+        }
+
+        entries.sort_unstable_by(|l, r| cmp_entries(l, r, SortSpec::default()));
+        Ok(entries)
+    }
+}
+
 /// Read one directory. Runs on a worker thread — never the UI thread.
 pub fn read_directory(path: &Path, show_hidden: bool) -> Result<Vec<FileEntry>, String> {
+    #[cfg(windows)]
+    {
+        return win32_dir::read_directory_windows(path, show_hidden);
+    }
+
+    #[cfg(not(windows))]
+    {
     let read_dir = fs::read_dir(path)
         .map_err(|error| format!("Could not read {}: {}", path.display(), error))?;
     let mut entries = Vec::new();
@@ -404,9 +787,9 @@ pub fn read_directory(path: &Path, show_hidden: bool) -> Result<Vec<FileEntry>, 
             path,
         });
     }
-    let mut order: Vec<usize> = (0..entries.len()).collect();
-    sort_indices(&entries, &mut order, SortSpec::default());
-    Ok(order.into_iter().map(|i| entries[i].clone()).collect())
+    entries.sort_unstable_by(|l, r| cmp_entries(l, r, SortSpec::default()));
+    Ok(entries)
+    }
 }
 
 fn modified_secs(metadata: &fs::Metadata) -> u64 {
@@ -458,8 +841,15 @@ fn permissions_text(metadata: &fs::Metadata) -> String {
 /// How many entries a folder holds, up to [`FOLDER_COUNT_CAP`]; `None` when
 /// it cannot be read (permissions, a vanished directory).
 fn count_children(path: &Path) -> Option<u32> {
-    let read_dir = fs::read_dir(path).ok()?;
-    Some(read_dir.take(FOLDER_COUNT_CAP as usize).count() as u32)
+    #[cfg(windows)]
+    {
+        return win32_dir::count_children_fast(path);
+    }
+    #[cfg(not(windows))]
+    {
+        let read_dir = fs::read_dir(path).ok()?;
+        Some(read_dir.take(FOLDER_COUNT_CAP as usize).count() as u32)
+    }
 }
 
 /// "1.5 KB" / "—" for folders.
@@ -500,7 +890,11 @@ pub fn local_utc_offset_secs() -> i64 {
             };
             return parse_utc_offset(String::from_utf8_lossy(&out.stdout).trim());
         }
-        #[cfg(any(target_arch = "wasm32", not(any(target_os = "macos", target_os = "linux"))))]
+        #[cfg(windows)]
+        {
+            return win32_dir::local_utc_offset_secs_windows();
+        }
+        #[cfg(any(target_arch = "wasm32", not(any(target_os = "macos", target_os = "linux", windows))))]
         0
     })
 }
@@ -615,6 +1009,12 @@ pub fn read_head(path: &Path, lines: usize, max_bytes: usize) -> Result<String, 
 
 /// The user's home, or the cwd, or `/`.
 pub fn home_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(p) = std::env::var_os("USERPROFILE") {
+            return PathBuf::from(p);
+        }
+    }
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
@@ -789,11 +1189,13 @@ mod tests {
             entry("Alpha", true, 0, 900),
             entry("beta.txt", false, 500, 300),
             entry("Gamma", true, 0, 50),
+            entry("ALPHA.txt", false, 20, 100),
+            entry("alpha.txt", false, 20, 100),
         ];
         let mut order: Vec<usize> = (0..entries.len()).collect();
         sort_indices(&entries, &mut order, SortSpec::default());
         let names: Vec<&str> = order.iter().map(|i| entries[*i].name.as_str()).collect();
-        assert_eq!(names, ["Alpha", "Gamma", "beta.txt", "zeta.txt"]);
+        assert_eq!(names, ["Alpha", "Gamma", "ALPHA.txt", "alpha.txt", "beta.txt", "zeta.txt"]);
     }
 
     #[test]
