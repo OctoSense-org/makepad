@@ -222,6 +222,252 @@ pub fn trash_dir(home: &Path) -> PathBuf {
     }
 }
 
+#[cfg(windows)]
+mod win32_ops {
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Condvar, Mutex,
+    };
+
+    const FIND_EX_INFO_BASIC: i32 = 1;
+    const FIND_EX_SEARCH_NAME_MATCH: i32 = 0;
+    const FIND_FIRST_EX_LARGE_FETCH: u32 = 2;
+
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    struct Win32FindDataW {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        file_size_high: u32,
+        file_size_low: u32,
+        reserved0: u32,
+        reserved1: u32,
+        file_name: [u16; 260],
+        alternate_file_name: [u16; 14],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn FindFirstFileExW(
+            file_name: *const u16,
+            info_level_id: i32,
+            find_file_data: *mut Win32FindDataW,
+            search_op: i32,
+            search_filter: *const c_void,
+            additional_flags: u32,
+        ) -> *mut c_void;
+        fn FindNextFileW(find_file: *mut c_void, find_file_data: *mut Win32FindDataW) -> i32;
+        fn FindClose(find_file: *mut c_void) -> i32;
+        fn CopyFileW(existing_file: *const u16, new_file: *const u16, fail_if_exists: i32) -> i32;
+    }
+
+    struct FindHandle(*mut c_void);
+    impl Drop for FindHandle {
+        fn drop(&mut self) {
+            if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
+                unsafe {
+                    FindClose(self.0);
+                }
+            }
+        }
+    }
+
+    pub fn to_wide_path(path: &Path) -> Vec<u16> {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        for ch in &mut wide {
+            if *ch == b'/' as u16 {
+                *ch = b'\\' as u16;
+            }
+        }
+        if wide.len() > 240
+            && !(wide.len() >= 4
+                && wide[0] == b'\\' as u16
+                && wide[1] == b'\\' as u16
+                && wide[2] == b'?' as u16
+                && wide[3] == b'\\' as u16)
+            && wide.len() >= 2
+            && wide[1] == b':' as u16
+        {
+            let mut prefixed = Vec::with_capacity(wide.len() + 6);
+            prefixed.extend_from_slice(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
+            prefixed.extend_from_slice(&wide);
+            wide = prefixed;
+        }
+        wide.push(0);
+        wide
+    }
+
+    fn wildcard_wide(dir: &Path) -> Vec<u16> {
+        let mut wide = to_wide_path(dir);
+        wide.pop(); // drop trailing NUL
+        if !wide.ends_with(&[b'\\' as u16]) {
+            wide.push(b'\\' as u16);
+        }
+        wide.push(b'*' as u16);
+        wide.push(0);
+        wide
+    }
+
+    #[inline]
+    fn is_dot_wide(name: &[u16]) -> bool {
+        (name.len() == 1 && name[0] == b'.' as u16)
+            || (name.len() == 2 && name[0] == b'.' as u16 && name[1] == b'.' as u16)
+    }
+
+    pub struct FastChild {
+        pub name: String,
+        pub is_dir: bool,
+        pub is_symlink: bool,
+        pub size: u64,
+    }
+
+    pub fn list_dir_fast(dir: &Path) -> io::Result<Vec<FastChild>> {
+        let pattern = wildcard_wide(dir);
+        let mut data: Win32FindDataW = unsafe { std::mem::zeroed() };
+        let raw = unsafe {
+            FindFirstFileExW(
+                pattern.as_ptr(),
+                FIND_EX_INFO_BASIC,
+                &mut data,
+                FIND_EX_SEARCH_NAME_MATCH,
+                std::ptr::null(),
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let _guard = FindHandle(raw);
+        let mut out = Vec::with_capacity(64);
+        loop {
+            let len = data
+                .file_name
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(data.file_name.len());
+            let slice = &data.file_name[..len];
+            if !is_dot_wide(slice) {
+                let attrs = data.file_attributes;
+                let is_symlink = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 && !is_symlink;
+                let size = if is_dir || is_symlink {
+                    0
+                } else {
+                    ((data.file_size_high as u64) << 32) | (data.file_size_low as u64)
+                };
+                out.push(FastChild {
+                    name: String::from_utf16_lossy(slice),
+                    is_dir,
+                    is_symlink,
+                    size,
+                });
+            }
+            if unsafe { FindNextFileW(raw, &mut data) } == 0 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Parallel single-pass Windows byte counter via `FindFirstFileExW`
+    /// (zero per-file `symlink_metadata` syscalls, skips reparse points).
+    pub fn total_bytes_windows(root: &Path, cancel: &AtomicBool) -> u64 {
+        let Ok(meta) = std::fs::symlink_metadata(root) else {
+            return 0;
+        };
+        if meta.file_type().is_symlink() {
+            return 0;
+        }
+        if !meta.is_dir() {
+            return meta.len();
+        }
+        let state = Mutex::new((vec![root.to_path_buf()], 0usize));
+        let wake = Condvar::new();
+        let total = AtomicU64::new(0);
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(4, 12))
+            .unwrap_or(8);
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let dir = {
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if cancel.load(Ordering::Relaxed) {
+                                wake.notify_all();
+                                return;
+                            }
+                            if let Some(d) = guard.0.pop() {
+                                guard.1 += 1;
+                                break d;
+                            }
+                            if guard.1 == 0 {
+                                wake.notify_all();
+                                return;
+                            }
+                            guard = wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+
+                    let mut local_bytes = 0u64;
+                    let mut subdirs: Vec<PathBuf> = Vec::new();
+                    if let Ok(children) = list_dir_fast(&dir) {
+                        for child in children {
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if child.is_dir {
+                                subdirs.push(dir.join(child.name));
+                            } else if !child.is_symlink {
+                                local_bytes += child.size;
+                            }
+                        }
+                    }
+                    if local_bytes > 0 {
+                        total.fetch_add(local_bytes, Ordering::Relaxed);
+                    }
+
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.0.extend(subdirs);
+                    guard.1 -= 1;
+                    wake.notify_all();
+                });
+            }
+        });
+        total.load(Ordering::Relaxed)
+    }
+
+    /// Fast kernel-assisted single-file copy on Windows (preserves attributes
+    /// in one syscall without extra `metadata`/`set_permissions` round-trips).
+    pub fn copy_file_win32(src: &Path, dst: &Path) -> io::Result<()> {
+        let src_w = to_wide_path(src);
+        let dst_w = to_wide_path(dst);
+        let ok = unsafe { CopyFileW(src_w.as_ptr(), dst_w.as_ptr(), 0) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
 /// Recursive byte total of a path — the size a folder reports in the
 /// properties panel and the total a copy is measured against. Never
 /// follows symlinks (a link's target is not this path's content, and
@@ -229,6 +475,13 @@ pub fn trash_dir(home: &Path) -> PathBuf {
 /// entirely), and gives up early with whatever it has counted so far once
 /// `cancel` is raised, so a huge folder does not block a cancel forever.
 pub fn total_bytes(path: &Path, cancel: &AtomicBool) -> u64 {
+    #[cfg(windows)]
+    {
+        return win32_ops::total_bytes_windows(path, cancel);
+    }
+
+    #[cfg(not(windows))]
+    {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return 0;
     };
@@ -249,6 +502,7 @@ pub fn total_bytes(path: &Path, cancel: &AtomicBool) -> u64 {
         total += total_bytes(&entry.path(), cancel);
     }
     total
+    }
 }
 
 /// Copy a file or a whole tree. Reports bytes as it goes through `on_bytes`
@@ -264,35 +518,207 @@ pub fn copy_tree(src: &Path, dst: &Path, cancel: &AtomicBool, on_bytes: &dyn Fn(
     }
     let meta = fs::symlink_metadata(src)?;
     if meta.file_type().is_symlink() {
-        let link_target = fs::read_link(src)?;
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&link_target, dst)?;
-        }
-        #[cfg(windows)]
-        {
-            let points_at_dir = fs::metadata(src).map(|m| m.is_dir()).unwrap_or(false);
-            if points_at_dir {
-                std::os::windows::fs::symlink_dir(&link_target, dst)?;
-            } else {
-                std::os::windows::fs::symlink_file(&link_target, dst)?;
-            }
-        }
-        return Ok(());
+        return copy_symlink(src, dst);
     }
-    if meta.is_dir() {
-        fs::create_dir_all(dst)?;
-        for entry in fs::read_dir(src)? {
+    if !meta.is_dir() {
+        return copy_file_with_progress(src, dst, cancel, on_bytes);
+    }
+
+    // Walk directory tree, create target directory skeleton + symlinks, and
+    // collect regular file copies so multi-file trees copy in parallel.
+    let mut file_tasks: Vec<(PathBuf, PathBuf, u64)> = Vec::new();
+    collect_copy_tasks(src, dst, cancel, &mut file_tasks)?;
+
+    if file_tasks.len() < 4 {
+        for (s, d, size) in file_tasks {
             if cancel.load(Ordering::SeqCst) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
             }
-            let entry = entry?;
-            copy_tree(&entry.path(), &dst.join(entry.file_name()), cancel, on_bytes)?;
+            copy_single_file(&s, &d, size, cancel, on_bytes)?;
+        }
+        return Ok(());
+    }
+
+    // Parallel file copy pool: workers write bytes into an `AtomicU64` while
+    // the calling thread periodically drains deltas into `on_bytes` on its own
+    // thread (preserving the non-`Sync` `&dyn Fn(u64)` contract).
+    use std::sync::atomic::AtomicU64;
+    let next = AtomicUsize::new(0);
+    let pending_bytes = AtomicU64::new(0);
+    let done_workers = AtomicUsize::new(0);
+    let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
+    let workers = std::thread::available_parallelism()
+        .map(|n| {
+            #[cfg(windows)]
+            {
+                n.get().clamp(4, 12)
+            }
+            #[cfg(not(windows))]
+            {
+                n.get().clamp(2, 6)
+            }
+        })
+        .unwrap_or(6)
+        .min(file_tasks.len());
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    if cancel.load(Ordering::Relaxed)
+                        || first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                    {
+                        break;
+                    }
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= file_tasks.len() {
+                        break;
+                    }
+                    let (ref s, ref d, size) = file_tasks[idx];
+                    let res = copy_file_worker(s, d, size, cancel, &pending_bytes);
+                    if let Err(e) = res {
+                        let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                        break;
+                    }
+                }
+                done_workers.fetch_add(1, Ordering::Release);
+            });
+        }
+
+        // Drain progress on the caller thread until all workers finish.
+        while done_workers.load(Ordering::Acquire) < workers {
+            let delta = pending_bytes.swap(0, Ordering::AcqRel);
+            if delta > 0 {
+                on_bytes(delta);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        let rem = pending_bytes.swap(0, Ordering::AcqRel);
+        if rem > 0 {
+            on_bytes(rem);
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(err);
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+    }
+    Ok(())
+}
+
+fn copy_symlink(src: &Path, dst: &Path) -> io::Result<()> {
+    let link_target = fs::read_link(src)?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&link_target, dst)?;
+    }
+    #[cfg(windows)]
+    {
+        let points_at_dir = fs::metadata(src).map(|m| m.is_dir()).unwrap_or(false);
+        if points_at_dir {
+            std::os::windows::fs::symlink_dir(&link_target, dst)?;
+        } else {
+            std::os::windows::fs::symlink_file(&link_target, dst)?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_copy_tasks(
+    src: &Path,
+    dst: &Path,
+    cancel: &AtomicBool,
+    out: &mut Vec<(PathBuf, PathBuf, u64)>,
+) -> io::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+    }
+    fs::create_dir_all(dst)?;
+
+    #[cfg(windows)]
+    {
+        for child in win32_ops::list_dir_fast(src)? {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
+            let s = src.join(&child.name);
+            let d = dst.join(&child.name);
+            if child.is_symlink {
+                copy_symlink(&s, &d)?;
+            } else if child.is_dir {
+                collect_copy_tasks(&s, &d, cancel, out)?;
+            } else {
+                out.push((s, d, child.size));
+            }
         }
         Ok(())
-    } else {
-        copy_file_with_progress(src, dst, cancel, on_bytes)
     }
+
+    #[cfg(not(windows))]
+    {
+        for entry in fs::read_dir(src)? {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
+            let entry = entry?;
+            let s = entry.path();
+            let d = dst.join(entry.file_name());
+            let meta = fs::symlink_metadata(&s)?;
+            if meta.file_type().is_symlink() {
+                copy_symlink(&s, &d)?;
+            } else if meta.is_dir() {
+                collect_copy_tasks(&s, &d, cancel, out)?;
+            } else {
+                out.push((s, d, meta.len()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Fast path for small/medium files (<= 4 MiB) on Windows uses kernel `CopyFileW`
+/// directly; larger files stream in 256 KiB chunks for mid-file cancel & progress.
+const WIN32_DIRECT_COPY_MAX: u64 = 4 * 1024 * 1024;
+
+fn copy_single_file(
+    src: &Path,
+    dst: &Path,
+    size: u64,
+    cancel: &AtomicBool,
+    on_bytes: &dyn Fn(u64),
+) -> io::Result<()> {
+    #[cfg(windows)]
+    if size <= WIN32_DIRECT_COPY_MAX {
+        win32_ops::copy_file_win32(src, dst)?;
+        on_bytes(size);
+        return Ok(());
+    }
+    let _ = size;
+    copy_file_with_progress(src, dst, cancel, on_bytes)
+}
+
+fn copy_file_worker(
+    src: &Path,
+    dst: &Path,
+    size: u64,
+    cancel: &AtomicBool,
+    pending_bytes: &std::sync::atomic::AtomicU64,
+) -> io::Result<()> {
+    #[cfg(windows)]
+    if size <= WIN32_DIRECT_COPY_MAX {
+        win32_ops::copy_file_win32(src, dst)?;
+        pending_bytes.fetch_add(size, Ordering::Relaxed);
+        return Ok(());
+    }
+    let _ = size;
+    copy_file_with_progress(src, dst, cancel, &|delta| {
+        pending_bytes.fetch_add(delta, Ordering::Relaxed);
+    })
 }
 
 /// The single-file half of [`copy_tree`]: streamed in chunks so `on_bytes`
@@ -1210,6 +1636,38 @@ mod tests {
         fs::write(dir.join("README"), b"x").unwrap();
         assert_eq!(unique_path(&dir, "README"), dir.join("README (2)"));
         cleanup(&dir);
+    }
+
+    #[test]
+    fn copy_tree_parallel_multi_file_tree_preserves_every_byte() {
+        let root = fresh_dir("copytree-par");
+        let src = root.join("src");
+        let mut expected_total = 0u64;
+        for d in 0..4 {
+            let sub = src.join(format!("dir_{d}"));
+            fs::create_dir_all(&sub).unwrap();
+            for f in 0..8 {
+                let payload = format!("dir={d} file={f} payload={}", "x".repeat(128 + d * 17 + f));
+                expected_total += payload.len() as u64;
+                fs::write(sub.join(format!("f_{f}.txt")), payload).unwrap();
+            }
+        }
+
+        let dst = root.join("dst");
+        let cancel = AtomicBool::new(false);
+        let total = Cell::new(0u64);
+        copy_tree(&src, &dst, &cancel, &|n| total.set(total.get() + n)).unwrap();
+
+        assert_eq!(total.get(), expected_total);
+        assert_eq!(total_bytes(&dst, &cancel), expected_total);
+        for d in 0..4 {
+            for f in 0..8 {
+                let s = fs::read(src.join(format!("dir_{d}/f_{f}.txt"))).unwrap();
+                let t = fs::read(dst.join(format!("dir_{d}/f_{f}.txt"))).unwrap();
+                assert_eq!(s, t);
+            }
+        }
+        cleanup(&root);
     }
 
     #[test]

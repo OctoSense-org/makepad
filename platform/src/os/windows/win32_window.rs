@@ -1691,7 +1691,9 @@ impl Win32Window {
                     cyBottomHeight: 0,
                 }
             };
-            DwmExtendFrameIntoClientArea(self.hwnd, &margins).unwrap();
+            // Best effort: returns DWM_E_COMPOSITIONDISABLED (0x80263001) in
+            // headless / Session 0 / non-composited environments where DWM is off.
+            let _ = DwmExtendFrameIntoClientArea(self.hwnd, &margins);
         }
 
         if !self.is_popup {

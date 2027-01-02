@@ -22,8 +22,9 @@
 //! inside it. A folder with 200 000 files in a 40×40 box costs the same as one
 //! with 200.
 
+#[cfg(any(test, not(windows)))]
+use std::fs;
 use std::{
-    fs,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -449,6 +450,192 @@ struct Listing {
 /// mounted backup disk under the folder being measured is not that folder's
 /// bytes, and counting it would make every number on the map wrong. So is
 /// anything [`ScanRules::skip`] refuses.
+#[cfg(windows)]
+mod win32_listing {
+    use super::{Growth, Listed, Listing, ScanRules};
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    const FIND_EX_INFO_BASIC: i32 = 1;
+    const FIND_EX_SEARCH_NAME_MATCH: i32 = 0;
+    const FIND_FIRST_EX_LARGE_FETCH: u32 = 2;
+
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+    const WINDOWS_TO_UNIX_100NS: u64 = 116_444_736_000_000_000;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    struct Win32FindDataW {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        file_size_high: u32,
+        file_size_low: u32,
+        reserved0: u32,
+        reserved1: u32,
+        file_name: [u16; 260],
+        alternate_file_name: [u16; 14],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn FindFirstFileExW(
+            file_name: *const u16,
+            info_level_id: i32,
+            find_file_data: *mut Win32FindDataW,
+            search_op: i32,
+            search_filter: *const c_void,
+            additional_flags: u32,
+        ) -> *mut c_void;
+        fn FindNextFileW(find_file: *mut c_void, find_file_data: *mut Win32FindDataW) -> i32;
+        fn FindClose(find_file: *mut c_void) -> i32;
+    }
+
+    struct FindHandle(*mut c_void);
+    impl Drop for FindHandle {
+        fn drop(&mut self) {
+            if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
+                unsafe {
+                    FindClose(self.0);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn filetime_to_unix_minutes(ft: FileTime) -> u32 {
+        let ticks = ((ft.high as u64) << 32) | (ft.low as u64);
+        let secs = ticks.saturating_sub(WINDOWS_TO_UNIX_100NS) / 10_000_000;
+        (secs / 60).min(u32::MAX as u64) as u32
+    }
+
+    fn wildcard_wide(dir: &Path) -> Vec<u16> {
+        let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+        for ch in &mut wide {
+            if *ch == b'/' as u16 {
+                *ch = b'\\' as u16;
+            }
+        }
+        // Extended-length prefix avoids MAX_PATH (260) failures on deep trees.
+        if wide.len() > 240
+            && !(wide.len() >= 4
+                && wide[0] == b'\\' as u16
+                && wide[1] == b'\\' as u16
+                && wide[2] == b'?' as u16
+                && wide[3] == b'\\' as u16)
+        {
+            if wide.len() >= 2 && wide[1] == b':' as u16 {
+                let mut prefixed = Vec::with_capacity(wide.len() + 6);
+                prefixed.extend_from_slice(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
+                prefixed.extend_from_slice(&wide);
+                wide = prefixed;
+            }
+        }
+        if !wide.ends_with(&[b'\\' as u16]) {
+            wide.push(b'\\' as u16);
+        }
+        wide.push(b'*' as u16);
+        wide.push(0);
+        wide
+    }
+
+    /// Single-pass Windows directory listing via `FindFirstFileExW` with
+    /// `FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`. Size, timestamps, and
+    /// reparse-point attributes arrive directly in the directory buffer,
+    /// eliminating all per-file `symlink_metadata` syscalls.
+    pub fn read_listing_windows(
+        dir: &Path,
+        rules: &ScanRules,
+        growth: &mut Growth,
+    ) -> Listing {
+        let pattern = wildcard_wide(dir);
+        let mut data: Win32FindDataW = unsafe { std::mem::zeroed() };
+        let raw = unsafe {
+            FindFirstFileExW(
+                pattern.as_ptr(),
+                FIND_EX_INFO_BASIC,
+                &mut data,
+                FIND_EX_SEARCH_NAME_MATCH,
+                std::ptr::null(),
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE {
+            let err = std::io::Error::last_os_error();
+            let denied = err.raw_os_error() == Some(ERROR_ACCESS_DENIED)
+                || err.kind() == std::io::ErrorKind::PermissionDenied;
+            return Listing {
+                entries: Vec::new(),
+                denied,
+            };
+        }
+        let _guard = FindHandle(raw);
+        let mut entries = Vec::with_capacity(64);
+        loop {
+            let name_len = data
+                .file_name
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(data.file_name.len());
+            let slice = &data.file_name[..name_len];
+            let is_dot = (name_len == 1 && slice[0] == b'.' as u16)
+                || (name_len == 2 && slice[0] == b'.' as u16 && slice[1] == b'.' as u16);
+            if !is_dot {
+                let name = String::from_utf16_lossy(slice);
+                if name != ".DS_Store" {
+                    let attrs = data.file_attributes;
+                    let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                    // Never recurse into symlinks or NTFS junctions.
+                    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 && !is_reparse;
+                    let path = dir.join(&name);
+                    if !is_dir || !(rules.skip)(&path) {
+                        let size = if is_dir || is_reparse {
+                            0
+                        } else {
+                            ((data.file_size_high as u64) << 32) | (data.file_size_low as u64)
+                        };
+                        let modified = if is_dir {
+                            0
+                        } else {
+                            filetime_to_unix_minutes(data.last_write_time)
+                        };
+                        if !is_dir {
+                            growth.add(size);
+                        }
+                        let kind = (rules.classify)(&path, is_dir);
+                        entries.push(Listed {
+                            name,
+                            path,
+                            is_dir,
+                            size,
+                            modified,
+                            kind,
+                        });
+                    }
+                }
+            }
+            if unsafe { FindNextFileW(raw, &mut data) } == 0 {
+                break;
+            }
+        }
+        Listing {
+            entries,
+            denied: false,
+        }
+    }
+}
+
 fn read_listing(
     dir: &Path,
     rules: &ScanRules,
@@ -456,6 +643,14 @@ fn read_listing(
     growth: &mut Growth,
     pool: Option<&TaskPool>,
 ) -> Listing {
+    #[cfg(windows)]
+    {
+        let _ = (device, pool);
+        return win32_listing::read_listing_windows(dir, rules, growth);
+    }
+
+    #[cfg(not(windows))]
+    {
     let read_dir = match fs::read_dir(dir) {
         Ok(read_dir) => read_dir,
         Err(error) => {
@@ -546,11 +741,13 @@ fn read_listing(
         entries,
         denied: false,
     }
+    }
 }
 
 /// One entry between "the directory says it is there" and "we know how big it
 /// is". Directories carry no size and are only checked for being another
 /// volume; files carry nothing but.
+#[cfg(not(windows))]
 struct Found {
     name: String,
     path: PathBuf,
@@ -562,6 +759,7 @@ struct Found {
 
 /// A file mtime as whole minutes since the epoch, saturating; 0 when the
 /// filesystem would not say.
+#[cfg(not(windows))]
 fn modified_minutes(metadata: &fs::Metadata) -> u32 {
     metadata.modified().ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -576,6 +774,7 @@ fn modified_minutes(metadata: &fs::Metadata) -> u32 {
 ///
 /// `symlink_metadata` never traverses the link, so a symlink is sized by the
 /// link itself and never by whatever it points at.
+#[cfg(not(windows))]
 fn stat_all(slice: &mut [Found], device: Option<u64>) {
     for item in slice {
         if item.is_dir {
@@ -692,10 +891,12 @@ struct Queue {
 /// A directory with at least this many entries has its metadata read by
 /// several threads at once. Below it the coordination costs more than the
 /// wait it saves.
+#[cfg(not(windows))]
 const STAT_PARALLEL_MIN: usize = 1024;
 /// Threads one big directory's metadata read is split across. Small on
 /// purpose: several folders can be doing this at once, and past a handful of
 /// outstanding requests a disk stops going any faster.
+#[cfg(not(windows))]
 const STAT_THREADS: usize = 4;
 
 /// Threads the walk uses.
@@ -708,6 +909,19 @@ const STAT_THREADS: usize = 4;
 /// thread takes the next one, so the threads stay busy right down to the
 /// last directory of the deepest build tree.
 const SCAN_THREADS: usize = 6;
+
+fn scan_worker_count() -> usize {
+    #[cfg(windows)]
+    {
+        std::thread::available_parallelism()
+            .map(|n| n.get().clamp(SCAN_THREADS, 16))
+            .unwrap_or(8)
+    }
+    #[cfg(not(windows))]
+    {
+        SCAN_THREADS
+    }
+}
 
 /// Walk `root`, streaming the tree back through `sink` as it is discovered.
 ///
@@ -745,7 +959,7 @@ pub fn scan_stream(
     // the caller-helping `fan_out` replacement for the `std::thread::scope`
     // this used to be. `scan_stream` only ever runs as a Heavy pool job
     // itself (see `treemap_view`), never on the UI thread.
-    pool.fan_out(Lane::Heavy, SCAN_THREADS, |_index| {
+    pool.fan_out(Lane::Heavy, scan_worker_count(), |_index| {
         let mut growth = Growth::new(sink, &open);
         while let Some(job) = take(&queue, &wake, cancel) {
             let children = run_job(job, rules, device, cancel, sink, &mut growth, pool);
