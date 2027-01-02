@@ -113,10 +113,63 @@ const CONTRAST: &[f32] = &[1.0, 1.5, 2.0, 3.0, 4.5, 7.0, 10.0, 21.0];
 const OPACITY: &[Option<f32>] =
     &[None, Some(1.0), Some(0.95), Some(0.9), Some(0.85), Some(0.8), Some(0.75), Some(0.7), Some(0.6), Some(0.5)];
 
-/// The shells a person can pick: the default (`$SHELL`), each login shell
-/// the system lists, and whatever the file names now.
+#[cfg(windows)]
+fn push_shell_if_exists(out: &mut Vec<String>, candidate: std::path::PathBuf) {
+    if candidate.is_file() {
+        let s = candidate.to_string_lossy().into_owned();
+        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&s)) {
+            out.push(s);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn discover_windows_shells(out: &mut Vec<String>) {
+    const NAMES: &[&str] = &[
+        "octosh.exe",
+        "brush.exe",
+        "pwsh.exe",
+        "powershell.exe",
+        "nu.exe",
+        "cmd.exe",
+        "bash.exe",
+    ];
+
+    if let Ok(sysroot) = std::env::var("SystemRoot") {
+        let root = std::path::PathBuf::from(sysroot);
+        push_shell_if_exists(
+            out,
+            root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+        );
+        push_shell_if_exists(out, root.join(r"System32\cmd.exe"));
+    }
+    if let Ok(comspec) = std::env::var("COMSPEC") {
+        push_shell_if_exists(out, std::path::PathBuf::from(comspec));
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        let pf = std::path::PathBuf::from(pf);
+        push_shell_if_exists(out, pf.join(r"PowerShell\7\pwsh.exe"));
+        push_shell_if_exists(out, pf.join(r"Git\bin\bash.exe"));
+        push_shell_if_exists(out, pf.join(r"Git\usr\bin\bash.exe"));
+    }
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            for name in NAMES {
+                push_shell_if_exists(out, dir.join(name));
+            }
+        }
+    }
+    if out.len() <= 1 {
+        out.push("powershell.exe".to_owned());
+        out.push("cmd.exe".to_owned());
+    }
+}
+
+/// The shells a person can pick: the default (`$SHELL` on Unix, system shell on
+/// Windows), each shell discovered on the system, and whatever the file names now.
 pub fn shell_choices(current: &str) -> Vec<String> {
     let mut out = vec![String::new()];
+    #[cfg(not(windows))]
     if let Ok(text) = std::fs::read_to_string("/etc/shells") {
         for line in text.lines().map(str::trim) {
             if line.starts_with('/') && !out.iter().any(|s| s == line) {
@@ -124,6 +177,8 @@ pub fn shell_choices(current: &str) -> Vec<String> {
             }
         }
     }
+    #[cfg(windows)]
+    discover_windows_shells(&mut out);
     if !out.iter().any(|s| s == current) {
         out.push(current.to_owned());
     }
@@ -290,7 +345,18 @@ impl Row {
             .collect(),
             Row::Shell => shell_choices(&s.shell)
                 .into_iter()
-                .map(|sh| Choice { label: if sh.is_empty() { "Default ($SHELL)".into() } else { sh.clone() }, value: sh, note: String::new() })
+                .map(|sh| {
+                    let default_label = if cfg!(windows) {
+                        "Default (System)"
+                    } else {
+                        "Default ($SHELL)"
+                    };
+                    Choice {
+                        label: if sh.is_empty() { default_label.into() } else { sh.clone() },
+                        value: sh,
+                        note: String::new(),
+                    }
+                })
                 .collect(),
             Row::Shortcuts => shortcut_choices(s, cfg!(target_os = "macos")),
             Row::Profile => crate::settings::list_profiles()
@@ -443,7 +509,11 @@ impl Row {
             Row::CopyOnSelect => yes(s.copy_on_select),
             Row::Shell => {
                 if s.shell.is_empty() {
-                    "Default ($SHELL)".into()
+                    if cfg!(windows) {
+                        "Default (System)".into()
+                    } else {
+                        "Default ($SHELL)".into()
+                    }
                 } else {
                     s.shell.clone()
                 }

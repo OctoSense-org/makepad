@@ -191,6 +191,25 @@ fn a_collection_whose_offsets_point_anywhere_is_safe() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+fn spawn_exit_zero() -> std::process::Child {
+    #[cfg(windows)]
+    {
+        let comspec = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_owned());
+        std::process::Command::new(comspec)
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .unwrap()
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .unwrap()
+    }
+}
+
 #[test]
 fn process_queries_take_any_pid() {
     for pid in [i32::MIN, -1, 0, 1, i32::MAX, 999_999] {
@@ -199,13 +218,13 @@ fn process_queries_take_any_pid() {
     }
     // A child that has exited and been reaped: its pid names nothing now
     // (or, recycled, something else) — never a crash.
-    let mut child = std::process::Command::new("/bin/sh").arg("-c").arg("exit 0").spawn().unwrap();
+    let mut child = spawn_exit_zero();
     let pid = child.id() as i32;
     child.wait().unwrap();
     let _ = procinfo::cwd(pid);
     let _ = procinfo::name(pid);
     // A zombie (exited, not yet reaped).
-    let child = std::process::Command::new("/bin/sh").arg("-c").arg("exit 0").spawn().unwrap();
+    let child = spawn_exit_zero();
     std::thread::sleep(std::time::Duration::from_millis(100));
     let _ = procinfo::cwd(child.id() as i32);
     let _ = procinfo::name(child.id() as i32);

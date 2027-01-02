@@ -11,6 +11,7 @@ type UnixChild = std::process::Child;
 
 #[cfg(windows)]
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::{Read, Write},
     os::windows::io::FromRawHandle,
@@ -30,12 +31,75 @@ use windows::{
             Threading::{
                 CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
                 TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
-                EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTUPINFOEXW,
+                EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
+                PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                STARTUPINFOEXW,
             },
         },
     },
 };
+
+#[cfg(windows)]
+const WINDOWS_READER_BACKLOG_CHUNKS: usize = 32;
+
+#[cfg(windows)]
+mod win_job_ffi {
+    use std::ffi::c_void;
+
+    pub const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    pub const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    pub const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct JobObjectBasicLimitInformation {
+        pub per_process_user_time_limit: i64,
+        pub per_job_user_time_limit: i64,
+        pub limit_flags: u32,
+        pub minimum_working_set_size: usize,
+        pub maximum_working_set_size: usize,
+        pub active_process_limit: u32,
+        pub affinity: usize,
+        pub priority_class: u32,
+        pub scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct IoCounters {
+        pub read_operation_count: u64,
+        pub write_operation_count: u64,
+        pub other_operation_count: u64,
+        pub read_transfer_count: u64,
+        pub write_transfer_count: u64,
+        pub other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct JobObjectExtendedLimitInformation {
+        pub basic: JobObjectBasicLimitInformation,
+        pub io_info: IoCounters,
+        pub process_memory_limit: usize,
+        pub job_memory_limit: usize,
+        pub peak_process_memory_used: usize,
+        pub peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> *mut c_void;
+        pub fn SetInformationJobObject(
+            job: *mut c_void,
+            info_class: i32,
+            info: *const c_void,
+            info_len: u32,
+        ) -> i32;
+        pub fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        pub fn ResumeThread(thread: *mut c_void) -> u32;
+    }
+}
 
 /// Input bytes that may wait in a session's writer queue before a paste is
 /// refused. A program that stops reading (raw mode, then busy or asleep)
@@ -240,6 +304,8 @@ pub struct Pty {
     #[cfg(windows)]
     process_handle: isize,
     #[cfg(windows)]
+    job_handle: isize,
+    #[cfg(windows)]
     pseudo_console: isize,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     child: Option<UnixChild>,
@@ -298,7 +364,7 @@ impl Pty {
         rows: u16,
         shell: Option<&str>,
         command: Option<&str>,
-        _env: &[(&str, &str)],
+        env: &[(&str, &str)],
         cwd: Option<&std::path::Path>,
     ) -> io::Result<Self> {
         let shell = shell
@@ -384,12 +450,41 @@ impl Pty {
         }
         startup_info.lpAttributeList = attr_list.raw();
 
+        // Attach a Job Object so dropping the Pty terminates the entire
+        // Windows process tree (shell + all children + grandchildren).
+        let raw_job = unsafe { win_job_ffi::CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if raw_job.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut job = WinHandle(HANDLE(raw_job));
+        unsafe {
+            let mut limits = win_job_ffi::JobObjectExtendedLimitInformation::default();
+            limits.basic.limit_flags = win_job_ffi::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = win_job_ffi::SetInformationJobObject(
+                job.raw().0,
+                win_job_ffi::JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&limits as *const win_job_ffi::JobObjectExtendedLimitInformation).cast(),
+                std::mem::size_of::<win_job_ffi::JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+
+        let env_block = build_windows_env_block(env);
+        let env_ptr = Some(env_block.as_ptr().cast::<std::ffi::c_void>());
+
         let mut process_info = PROCESS_INFORMATION::default();
         let cwd_wide = cwd.map(|path| wide_null_os(path.as_os_str()));
         let cwd_ptr = cwd_wide
             .as_ref()
             .map(|value| PCWSTR(value.as_ptr()))
             .unwrap_or(PCWSTR::null());
+        let creation_flags = PROCESS_CREATION_FLAGS(
+            EXTENDED_STARTUPINFO_PRESENT.0
+                | win_job_ffi::CREATE_UNICODE_ENVIRONMENT
+                | win_job_ffi::CREATE_SUSPENDED,
+        );
         unsafe {
             CreateProcessW(
                 PCWSTR::null(),
@@ -397,8 +492,8 @@ impl Pty {
                 None,
                 None,
                 false,
-                EXTENDED_STARTUPINFO_PRESENT,
-                None,
+                creation_flags,
+                env_ptr,
                 cwd_ptr,
                 &startup_info.StartupInfo,
                 &mut process_info,
@@ -406,7 +501,20 @@ impl Pty {
             .map_err(windows_err)?;
         }
 
+        let assign_ok =
+            unsafe { win_job_ffi::AssignProcessToJobObject(job.raw().0, process_info.hProcess.0) };
+        if assign_ok == 0 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                let _ = TerminateProcess(process_info.hProcess, 1);
+                let _ = CloseHandle(process_info.hThread);
+                let _ = CloseHandle(process_info.hProcess);
+            }
+            return Err(err);
+        }
+
         unsafe {
+            let _ = win_job_ffi::ResumeThread(process_info.hThread.0);
             let _ = CloseHandle(process_info.hThread);
         }
         drop(attr_list);
@@ -415,7 +523,7 @@ impl Pty {
         let stdout_file = host_output_read.into_file();
         let stdin = Arc::new(Mutex::new(stdin_file));
 
-        let (read_tx, read_rx) = mpsc::channel::<Vec<u8>>();
+        let (read_tx, read_rx) = mpsc::sync_channel::<Vec<u8>>(WINDOWS_READER_BACKLOG_CHUNKS);
         spawn_pipe_reader(stdout_file, read_tx);
 
         Ok(Self {
@@ -423,6 +531,7 @@ impl Pty {
             read_rx,
             child_pid: process_info.dwProcessId as i32,
             process_handle: process_info.hProcess.0 as isize,
+            job_handle: job.take().0 as isize,
             pseudo_console: pseudo_console.take().0,
         })
     }
@@ -897,6 +1006,11 @@ impl Drop for Pty {
         }
         #[cfg(windows)]
         unsafe {
+            let job_handle = raw_handle(self.job_handle);
+            if !job_handle.is_invalid() {
+                let _ = CloseHandle(job_handle);
+                self.job_handle = 0;
+            }
             let process_handle = raw_handle(self.process_handle);
             if !process_handle.is_invalid() {
                 let _ = TerminateProcess(process_handle, 1);
@@ -930,10 +1044,126 @@ fn wide_null_os(value: &std::ffi::OsStr) -> Vec<u16> {
 }
 
 #[cfg(windows)]
+fn build_windows_env_block(extra: &[(&str, &str)]) -> Vec<u16> {
+    let mut map: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (k, v) in std::env::vars() {
+        map.insert(k.to_ascii_uppercase(), (k, v));
+    }
+    for (k, v) in [
+        ("TERM", "xterm-256color"),
+        ("COLORTERM", "truecolor"),
+        ("PYTHONUTF8", "1"),
+        ("TERM_PROGRAM", "terminal"),
+        ("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION")),
+    ] {
+        map.insert(k.to_ascii_uppercase(), (k.to_owned(), v.to_owned()));
+    }
+    for (k, v) in extra {
+        if v.is_empty() {
+            map.remove(&k.to_ascii_uppercase());
+        } else {
+            map.insert(k.to_ascii_uppercase(), ((*k).to_owned(), (*v).to_owned()));
+        }
+    }
+    let mut block: Vec<u16> = Vec::new();
+    for (_, (k, v)) in map {
+        let entry = format!("{k}={v}");
+        block.extend(entry.encode_utf16());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+#[cfg(windows)]
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[cfg(windows)]
+fn quote_windows_argv_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..backslashes * 2 + 1 {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push('"');
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..backslashes * 2 {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(windows)]
 fn windows_shell_command(shell: &str, command: Option<&str>) -> String {
-    match command {
-        Some(command) => format!("{} /c {}", shell, command),
-        None => shell.to_string(),
+    let quoted_shell = if shell.contains(' ') && !shell.starts_with('"') {
+        format!("\"{shell}\"")
+    } else {
+        shell.to_owned()
+    };
+    let Some(command) = command else {
+        return quoted_shell;
+    };
+    let lower = std::path::Path::new(shell)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(shell)
+        .to_ascii_lowercase();
+    if lower.contains("powershell") || lower == "pwsh" || lower == "pwsh.exe" {
+        let utf16: Vec<u8> = command
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let encoded = base64_encode(&utf16);
+        format!("{quoted_shell} -NoLogo -NoProfile -EncodedCommand {encoded}")
+    } else if lower.contains("bash")
+        || lower == "sh"
+        || lower == "sh.exe"
+        || lower.contains("brush")
+        || lower.contains("octosh")
+        || lower == "nu"
+        || lower == "nu.exe"
+    {
+        format!("{quoted_shell} -c {}", quote_windows_argv_arg(command))
+    } else {
+        format!("{quoted_shell} /c {command}")
     }
 }
 
@@ -1069,9 +1299,9 @@ impl Drop for ProcThreadAttributeList {
 }
 
 #[cfg(windows)]
-fn spawn_pipe_reader<R: Read + Send + 'static>(mut reader: R, tx: mpsc::Sender<Vec<u8>>) {
+fn spawn_pipe_reader<R: Read + Send + 'static>(mut reader: R, tx: mpsc::SyncSender<Vec<u8>>) {
     std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; 8192];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
@@ -1292,5 +1522,41 @@ mod libc_ffi {
         pub ws_col: u16,
         pub ws_xpixel: u16,
         pub ws_ypixel: u16,
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn windows_shell_command_handles_all_backends() {
+        let ps = windows_shell_command("powershell.exe", Some("Write-Output \"hi\""));
+        assert!(ps.starts_with("powershell.exe -NoLogo -NoProfile -EncodedCommand "));
+        let pwsh = windows_shell_command(r"C:\Program Files\PowerShell\7\pwsh.exe", Some("echo 1"));
+        assert!(pwsh.starts_with(r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo -NoProfile -EncodedCommand "#));
+        let brush = windows_shell_command(r"C:\shells\brush.exe", Some(r#"echo "a b""#));
+        assert_eq!(brush, r#"C:\shells\brush.exe -c "echo \"a b\"""#);
+        let cmd = windows_shell_command("cmd.exe", Some("echo ok"));
+        assert_eq!(cmd, "cmd.exe /c echo ok");
+        let interactive = windows_shell_command(r"C:\Program Files\Git\bin\bash.exe", None);
+        assert_eq!(interactive, r#""C:\Program Files\Git\bin\bash.exe""#);
+    }
+
+    #[test]
+    fn windows_env_block_merges_and_terminates() {
+        let block = build_windows_env_block(&[
+            ("MAKEPAD_WIN_TEST_KEY", "hello_世界"),
+            ("TERM", "xterm-ghostty"),
+        ]);
+        assert!(block.ends_with(&[0, 0]));
+        let entries: Vec<String> = block
+            .split(|&u| u == 0)
+            .filter(|s| !s.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect();
+        assert!(entries.iter().any(|e| e == "MAKEPAD_WIN_TEST_KEY=hello_世界"));
+        assert!(entries.iter().any(|e| e == "TERM=xterm-ghostty"));
+        assert!(entries.iter().any(|e| e == "COLORTERM=truecolor"));
     }
 }
